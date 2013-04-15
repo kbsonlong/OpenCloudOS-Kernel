@@ -364,6 +364,21 @@ static int pci_call_probe(struct pci_driver *drv, struct pci_dev *dev,
 	return error;
 }
 
+#ifdef CONFIG_TKERNEL_PROBE_DELAY
+#define STORAGE_PROBE_DELAY	(5*HZ)
+static void
+storage_probe_delay(struct device *dev) {
+	static long lastprobe = 0;
+	long delta = lastprobe + STORAGE_PROBE_DELAY - jiffies;
+	if(lastprobe && delta > 0 && delta < STORAGE_PROBE_DELAY) {
+		dev_info(dev, "probe delay %ld ms\n", delta * 1000 / HZ);
+		while(delta > 0)
+			delta = schedule_timeout_interruptible(delta);
+	}
+	lastprobe = jiffies;
+}
+#endif
+
 /**
  * __pci_device_probe - check if a driver wants to claim a specific PCI device
  * @drv: driver to call to check if it wants the PCI device
@@ -381,8 +396,13 @@ static int __pci_device_probe(struct pci_driver *drv, struct pci_dev *pci_dev)
 		error = -ENODEV;
 
 		id = pci_match_device(drv, pci_dev);
-		if (id)
+		if (id) {
+#ifdef CONFIG_TKERNEL_PROBE_DELAY
+			if((pci_dev->class>>16) == PCI_BASE_CLASS_STORAGE)
+				storage_probe_delay(&pci_dev->dev);
+#endif
 			error = pci_call_probe(drv, pci_dev, id);
+		}
 	}
 	return error;
 }

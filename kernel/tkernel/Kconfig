@@ -9,6 +9,10 @@ config TKERNEL_WAN_TS
 	bool "Tencent IPv4 WAN Timestamp Control"
 	default y
 
+config TKERNEL_PROBE_DELAY
+	bool "Add Probe delay to preserved sdX/ethX device order"
+	default y
+
 source "kernel/tkernel/irqlatency/Kconfig"
 
 endif
