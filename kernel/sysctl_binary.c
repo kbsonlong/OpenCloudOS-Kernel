@@ -386,6 +386,7 @@ static const struct bin_table bin_net_ipv4_table[] = {
 	{ CTL_INT,	NET_TCP_TW_REUSE,			"tcp_tw_reuse" },
 	{ CTL_INT,	NET_TCP_FRTO,				"tcp_frto" },
 	{ CTL_INT,	NET_TCP_FRTO_RESPONSE,			"tcp_frto_response" },
+	{ CTL_INT,	NET_TCP_TW_IGNORE_SYN_TSVAL_ZERO,	"tcp_tw_ignore_syn_tsval_zero" },
 	{ CTL_INT,	NET_TCP_LOW_LATENCY,			"tcp_low_latency" },
 	{ CTL_INT,	NET_TCP_NO_METRICS_SAVE,		"tcp_no_metrics_save" },
 	{ CTL_INT,	NET_TCP_MODERATE_RCVBUF,		"tcp_moderate_rcvbuf" },
