@@ -82,6 +82,7 @@
 
 int sysctl_tcp_max_orphans __read_mostly = NR_FILE;
 int sysctl_tcp_tw_ignore_syn_tsval_zero __read_mostly = 1;
+int sysctl_tcp_loss_init_cwnd = 1;
 
 #define FLAG_DATA		0x01 /* Incoming frame contained data.		*/
 #define FLAG_WIN_UPDATE		0x02 /* Incoming ACK was a window update.	*/
@@ -2011,6 +2012,8 @@ void tcp_enter_loss(struct sock *sk)
 		tcp_init_undo(tp);
 	}
 	tp->snd_cwnd	   = tcp_packets_in_flight(tp) + 1;
+	if (sysctl_tcp_loss_init_cwnd >= 0)
+		tp->snd_cwnd = max_t(unsigned int, sysctl_tcp_loss_init_cwnd, tp->snd_cwnd);
 	tp->snd_cwnd_cnt   = 0;
 	tp->snd_cwnd_stamp = tcp_jiffies32;
 
