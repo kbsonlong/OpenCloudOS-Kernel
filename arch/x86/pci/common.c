@@ -193,6 +193,7 @@ static int __init set_bf_sort(const struct dmi_system_id *d)
 	return 0;
 }
 
+#if 0
 static void __init read_dmi_type_b1(const struct dmi_header *dm,
 				    void *private_data)
 {
@@ -209,6 +210,7 @@ static int __init find_sort_method(const struct dmi_system_id *d)
 	dmi_walk(read_dmi_type_b1, (void *)d);
 	return 0;
 }
+#endif
 
 /*
  * Enable renumbering of PCI bus# ranges to reach all PCI busses (Cardbus)
@@ -285,6 +287,7 @@ static const struct dmi_system_id pciprobe_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_PRODUCT_NAME, "PowerEdge R900"),
 		},
 	},
+#if 0
 	{
 		.callback = find_sort_method,
 		.ident = "Dell System",
@@ -292,6 +295,7 @@ static const struct dmi_system_id pciprobe_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "Dell Inc"),
 		},
 	},
+#endif
 	{
 		.callback = set_bf_sort,
 		.ident = "HP ProLiant BL20p G3",
