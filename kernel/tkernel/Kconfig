@@ -21,6 +21,13 @@ config TRACK_GPU
 	  This option support track the event/ops about open and
 	  close gpu dev.
 
+config PTRACE_PROTECT
+	tristate "ptrace protect"
+	default y
+	help
+	  This option adds support for ptrace protect. Users could set
+	  which pids forbidden to be ptraced.
+
 source "kernel/tkernel/irqlatency/Kconfig"
 
 endif
