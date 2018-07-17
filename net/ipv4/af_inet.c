@@ -119,6 +119,7 @@
 
 #include <trace/events/sock.h>
 #include <linux/hook_frame.h>
+#include <linux/tkernel.h>
 
 /* The inetsw table contains everything that inet_create needs to
  * build a new socket.
@@ -507,7 +508,7 @@ int __inet_bind(struct sock *sk, struct sockaddr *uaddr, int addr_len,
 
 	snum = ntohs(addr->sin_port);
 	err = -EACCES;
-	if (snum && snum < inet_prot_sock(net) &&
+	if (snum && snum < PROT_SOCK && !prot_sock_flag[snum] &&
 	    !ns_capable(net->user_ns, CAP_NET_BIND_SERVICE))
 		goto out;
 

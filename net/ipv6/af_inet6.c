@@ -63,6 +63,7 @@
 
 #include <linux/uaccess.h>
 #include <linux/mroute6.h>
+#include <linux/tkernel.h>
 
 #include "ip6_offload.h"
 
@@ -300,8 +301,8 @@ static int __inet6_bind(struct sock *sk, struct sockaddr *uaddr, int addr_len,
 		return -EINVAL;
 
 	snum = ntohs(addr->sin6_port);
-	if (snum && snum < inet_prot_sock(net) &&
-	    !ns_capable(net->user_ns, CAP_NET_BIND_SERVICE))
+	if (snum && snum < PROT_SOCK && !prot_sock_flag[snum] &&
+			!ns_capable(net->user_ns, CAP_NET_BIND_SERVICE))
 		return -EACCES;
 
 	if (flags & BIND_WITH_LOCK)
