@@ -692,7 +692,7 @@ static inline bool blk_account_rq(struct request *rq)
 
 static inline bool queue_is_mq(struct request_queue *q)
 {
-	return q->mq_ops;
+	return q && q->mq_ops;
 }
 
 static inline enum blk_zoned_model
