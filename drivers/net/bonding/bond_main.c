@@ -4151,6 +4151,8 @@ out:
 	return ret;
 }
 
+static netdev_tx_t bond_xmit_broadcast(struct sk_buff *skb,
+				       struct net_device *bond_dev);
 /* Use this Xmit function for 3AD as well as XOR modes. The current
  * usable slave array is formed in the control path. The xmit function
  * just calculates hash and sends the packet out.
@@ -4162,6 +4164,10 @@ static netdev_tx_t bond_3ad_xor_xmit(struct sk_buff *skb,
 	struct slave *slave;
 	struct bond_up_slave *slaves;
 	unsigned int count;
+
+	/* Broadcast arp to all slaves. */
+	if (bond->params.broadcast_arp && ntohs(skb->protocol) == ETH_P_ARP)
+		return bond_xmit_broadcast(skb, dev);
 
 	slaves = rcu_dereference(bond->usable_slaves);
 	count = slaves ? READ_ONCE(slaves->count) : 0;
