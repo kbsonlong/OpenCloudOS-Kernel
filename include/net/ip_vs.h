@@ -930,6 +930,7 @@ struct netns_ipvs {
 	int			sysctl_conn_reuse_mode;
 	int			sysctl_schedule_icmp;
 	int			sysctl_ignore_tunneled;
+	int			sysctl_tunnel_df_force_zero;
 
 	/* ip_vs_lblc */
 	int			sysctl_lblc_expiration;
