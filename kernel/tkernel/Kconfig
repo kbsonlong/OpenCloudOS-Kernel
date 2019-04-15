@@ -28,6 +28,15 @@ config PTRACE_PROTECT
 	  This option adds support for ptrace protect. Users could set
 	  which pids forbidden to be ptraced.
 
+config NET_ATOP
+	tristate "network traffic statistics per task"
+	depends on NETFILTER
+	default y
+	help
+	  Using the netfilter interface to maintain statistics
+	  about the network traffic per task, on level of thread
+	  group and individual thread.
+
 source "kernel/tkernel/irqlatency/Kconfig"
 source "kernel/tkernel/kpatch/Kconfig"
 
