@@ -1006,9 +1006,8 @@ xfs_file_iomap_begin(
 			goto out_found;
 
 		/* may drop and re-acquire the ilock */
-		cmap = imap;
-		error = xfs_reflink_allocate_cow(ip, &cmap, &shared, &lockmode,
-				directio);
+		error = xfs_reflink_allocate_cow(ip, &imap, &cmap, &shared,
+				&lockmode, directio);
 		if (error)
 			goto out_unlock;
 
@@ -1024,7 +1023,8 @@ xfs_file_iomap_begin(
 		 * Otherwise, ensure that the imap range does not extend past
 		 * the range allocated/found in cmap.
 		 */
-		if (directio || imap.br_startblock == HOLESTARTBLOCK)
+		if (shared &&
+			(directio || imap.br_startblock == HOLESTARTBLOCK))
 			imap = cmap;
 		else
 			xfs_trim_extent(&imap, cmap.br_startoff,
