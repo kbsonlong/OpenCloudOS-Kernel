@@ -577,7 +577,7 @@ static int do_task_stat(struct seq_file *m, struct pid_namespace *ns,
 
 	/* apply timens offset for boottime and convert nsec -> ticks */
 	start_time =
-		nsec_to_clock_t(timens_add_boottime_ns(task->real_start_time));
+		nsec_to_clock_t(timens_add_boottime_ns(task->start_boottime));
 
 	seq_put_decimal_ull(m, "", pid_nr_ns(pid, ns));
 	seq_puts(m, " (");
