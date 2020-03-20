@@ -9,6 +9,7 @@
 #include <linux/debugfs.h>
 #include <linux/seq_file.h>
 #include <linux/ratelimit.h>
+#include <linux/pid_namespace.h>
 
 #include "super.h"
 #include "mds_client.h"
@@ -787,6 +788,11 @@ static void __register_request(struct ceph_mds_client *mdsc,
 
 	req->r_uid = current_fsuid();
 	req->r_gid = current_fsgid();
+	if (pid_alive(current)) {
+		req->r_pid = task_pid_nr_ns(current, task_active_pid_ns(current->parent));
+	} else {
+		req->r_pid = -1;
+	}
 
 	if (mdsc->oldest_tid == 0 && req->r_op != CEPH_MDS_OP_SETFILELOCK)
 		mdsc->oldest_tid = req->r_tid;
