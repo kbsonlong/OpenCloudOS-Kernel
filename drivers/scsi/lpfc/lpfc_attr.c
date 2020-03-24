@@ -5028,7 +5028,7 @@ static DEVICE_ATTR(lpfc_aer_support, S_IRUGO | S_IWUSR,
  * Description:
  * If the @buf contains 1 and the device currently has the AER support
  * enabled, then invokes the kernel AER helper routine
- * pci_aer_clear_nonfatal_status to clean up the uncorrectable error
+ * pci_aer_clear_nonfatal_status() to clean up the uncorrectable
  * status register.
  *
  * Notes:
@@ -5054,11 +5054,7 @@ lpfc_aer_cleanup_state(struct device *dev, struct device_attribute *attr,
 		return -EINVAL;
 
 	if (phba->hba_flag & HBA_AER_ENABLED)
-#if defined(BUILD_SLES15SP2) || defined(BUILD_RHEL83)
 		rc = pci_aer_clear_nonfatal_status(phba->pcidev);
-#else
-		rc = pci_cleanup_aer_uncorrect_error_status(phba->pcidev);
-#endif
 
 	if (rc == 0)
 		return strlen(buf);
