@@ -59,7 +59,6 @@
 #include <asm/uv/uv.h>
 #endif
 #include <asm/sigframe.h>
-#include <asm/resctrl.h>
 
 #ifdef CONFIG_NUMA_AWARE_SPINLOCKS
 #include <asm/qspinlock.h>
@@ -957,7 +956,6 @@ void get_cpu_cap(struct cpuinfo_x86 *c)
 
 	init_scattered_cpuid_features(c);
 	init_speculation_control(c);
-	resctrl_cpu_detect(c);
 
 	/*
 	 * Clear/Set all flags overridden by options, after probe.
