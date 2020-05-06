@@ -5,6 +5,10 @@ menuconfig TKERNEL
 
 if TKERNEL
 
+config TKERNEL_WAN_TS
+	bool "Tencent IPv4 WAN Timestamp Control"
+	default y
+
 source "kernel/tkernel/irqlatency/Kconfig"
 
 endif

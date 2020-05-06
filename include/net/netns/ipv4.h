@@ -223,5 +223,8 @@ struct netns_ipv4 {
 
 	atomic_t	rt_genid;
 	siphash_key_t	ip_id_key;
+#ifdef CONFIG_TKERNEL_WAN_TS
+	int sysctl_tcp_wan_timestamps;
+#endif
 };
 #endif
