@@ -84,6 +84,9 @@ extern int sysctl_protected_symlinks;
 extern int sysctl_protected_hardlinks;
 extern int sysctl_protected_fifos;
 extern int sysctl_protected_regular;
+#ifdef CONFIG_TRACK_GPU
+extern unsigned int sysctl_nvidia_smi_trap;
+#endif
 
 typedef __kernel_rwf_t rwf_t;
 
