@@ -13,6 +13,14 @@ config TKERNEL_PROBE_DELAY
 	bool "Add Probe delay to preserved sdX/ethX device order"
 	default y
 
+config TRACK_GPU
+	tristate "Track open and close gpu dev"
+	depends on NET
+	default y
+	help
+	  This option support track the event/ops about open and
+	  close gpu dev.
+
 source "kernel/tkernel/irqlatency/Kconfig"
 
 endif

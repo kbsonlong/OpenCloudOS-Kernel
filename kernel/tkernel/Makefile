@@ -1,2 +1,3 @@
 obj-y     = base.o
 obj-$(CONFIG_IRQ_LATENCY)	+= irqlatency/
+obj-$(CONFIG_TRACK_GPU)	  += trackgpu.o
