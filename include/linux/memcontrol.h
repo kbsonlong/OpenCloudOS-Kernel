@@ -235,6 +235,7 @@ struct mem_cgroup {
 	 * Should the accounting and control be hierarchical, per subtree?
 	 */
 	bool use_hierarchy;
+	bool meminfo_recursive;
 
 	/*
 	 * Should the OOM killer kill all belonging tasks, had it kill one?
