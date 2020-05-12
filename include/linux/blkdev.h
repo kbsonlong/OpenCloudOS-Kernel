@@ -346,6 +346,7 @@ struct queue_limits {
 	unsigned int		max_write_zeroes_sectors;
 	unsigned int		discard_granularity;
 	unsigned int		discard_alignment;
+	unsigned short		nbd_ignore_blksize_set;
 
 	unsigned short		max_segments;
 	unsigned short		max_integrity_segments;

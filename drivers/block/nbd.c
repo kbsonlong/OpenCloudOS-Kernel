@@ -305,7 +305,8 @@ static void nbd_size_update(struct nbd_device *nbd, bool start)
 		nbd->disk->queue->limits.discard_alignment = config->blksize;
 		blk_queue_max_discard_sectors(nbd->disk->queue, UINT_MAX);
 	}
-	blk_queue_logical_block_size(nbd->disk->queue, config->blksize);
+	if (!nbd->disk->queue->limits.nbd_ignore_blksize_set)
+		blk_queue_logical_block_size(nbd->disk->queue, config->blksize);
 	blk_queue_physical_block_size(nbd->disk->queue, config->blksize);
 	set_capacity(nbd->disk, config->bytesize >> 9);
 	if (bdev) {
@@ -1506,6 +1507,8 @@ static int nbd_open(struct block_device *bdev, fmode_t mode)
 			goto out;
 		}
 		nbd->config = config;
+		if (nbd->disk->queue->limits.nbd_ignore_blksize_set)
+			nbd->config->blksize = 512;
 		refcount_set(&nbd->config_refs, 1);
 		refcount_inc(&nbd->refs);
 		mutex_unlock(&nbd->config_lock);
@@ -1935,6 +1938,8 @@ again:
 		return PTR_ERR(config);
 	}
 	nbd->config = config;
+	if (nbd->disk->queue->limits.nbd_ignore_blksize_set)
+		nbd->config->blksize = 512;
 	refcount_set(&nbd->config_refs, 1);
 	set_bit(NBD_RT_BOUND, &config->runtime_flags);
 
