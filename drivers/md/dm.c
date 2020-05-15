@@ -26,6 +26,7 @@
 #include <linux/wait.h>
 #include <linux/pr.h>
 #include <linux/refcount.h>
+#include <linux/blk-cgroup.h>
 
 #define DM_MSG_PREFIX "core"
 
@@ -679,6 +680,10 @@ static void end_io_acct(struct mapped_device *md, struct bio *bio,
 			unsigned long start_time, struct dm_stats_aux *stats_aux)
 {
 	unsigned long duration = jiffies - start_time;
+#ifdef CONFIG_BLK_CGROUP
+	struct blkcg *blkcg = bio_blkcg(bio);
+	int rw = bio_data_dir(bio), cpu;
+#endif
 
 	if (unlikely(dm_stats_used(&md->stats)))
 		dm_stats_account_io(&md->stats, bio_data_dir(bio),
@@ -689,6 +694,13 @@ static void end_io_acct(struct mapped_device *md, struct bio *bio,
 
 	generic_end_io_acct(md->queue, bio_op(bio), &dm_disk(md)->part0,
 			    start_time);
+
+#ifdef CONFIG_BLK_CGROUP
+	cpu = part_stat_lock();
+	blkcg_part_stat_add(blkcg, cpu, &dm_disk(md)->part0, nsecs[rw],
+			    jiffies_to_nsecs(duration));
+	part_stat_unlock();
+#endif
 
 	/* nudge anyone waiting on suspend queue */
 	if (unlikely(wq_has_sleeper(&md->wait)))
@@ -1762,6 +1774,17 @@ static blk_qc_t dm_make_request(struct request_queue *q, struct bio *bio)
 	blk_qc_t ret = BLK_QC_T_NONE;
 	int srcu_idx;
 	struct dm_table *map;
+#ifdef CONFIG_BLK_CGROUP
+	struct blkcg *blkcg = bio_blkcg(bio);
+	int rw = bio_data_dir(bio), cpu;
+
+	cpu = part_stat_lock();
+	blkcg_part_stat_inc(blkcg, cpu, &dm_disk(md)->part0, ios[rw]);
+	blkcg_part_stat_add(blkcg, cpu, &dm_disk(md)->part0, sectors[rw],
+			    bio_sectors(bio));
+	part_stat_unlock();
+
+#endif
 
 	map = dm_get_live_table(md, &srcu_idx);
 
