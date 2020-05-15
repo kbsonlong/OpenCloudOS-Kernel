@@ -105,6 +105,9 @@
 
 /* External variables not in a header file. */
 extern int suid_dumpable;
+#ifdef CONFIG_CGROUPS
+extern int cpuset_cpuinfo_show_realinfo;
+#endif
 #ifdef CONFIG_COREDUMP
 extern int core_uses_pid;
 extern char core_pattern[];
@@ -392,6 +395,15 @@ static struct ctl_table kern_table[] = {
 		.mode		= 0644,
 		.proc_handler	= proc_dointvec,
 	},
+#ifdef CONFIG_CGROUPS
+	{
+		.procname	= "cpuset_cpuinfo_show_realinfo",
+		.data		= &cpuset_cpuinfo_show_realinfo,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec,
+	},
+#endif
 #ifdef CONFIG_SCHED_DEBUG
 	{
 		.procname	= "sched_min_granularity_ns",
