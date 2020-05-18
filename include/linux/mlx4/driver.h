@@ -66,6 +66,7 @@ struct mlx4_interface {
 	int			flags;
 };
 
+int mlx4_load_mlx4_en(void);
 int mlx4_register_interface(struct mlx4_interface *intf);
 void mlx4_unregister_interface(struct mlx4_interface *intf);
 

@@ -35,6 +35,7 @@
 #include <linux/export.h>
 #include <linux/errno.h>
 #include <net/devlink.h>
+#include <linux/kmod.h>
 
 #include "mlx4.h"
 
@@ -48,6 +49,7 @@ struct mlx4_device_context {
 static LIST_HEAD(intf_list);
 static LIST_HEAD(dev_list);
 static DEFINE_MUTEX(intf_mutex);
+static struct work_struct load_mlx4_en_work;
 
 static void mlx4_add_device(struct mlx4_interface *intf, struct mlx4_priv *priv)
 {
@@ -85,6 +87,26 @@ static void mlx4_remove_device(struct mlx4_interface *intf, struct mlx4_priv *pr
 			kfree(dev_ctx);
 			return;
 		}
+}
+
+static void load_mlx4(struct work_struct *work)
+{
+	request_module("mlx4_en");
+}
+
+int mlx4_load_mlx4_en(void)
+{
+	int load_mlx4_en = 0;
+	mutex_lock(&intf_mutex);
+	if (list_empty(&intf_list))
+		load_mlx4_en = 1;
+	mutex_unlock(&intf_mutex);
+	if (load_mlx4_en)
+	{
+		INIT_WORK(&load_mlx4_en_work, load_mlx4);
+		queue_work(mlx4_wq, &load_mlx4_en_work);
+	}
+	return 0;
 }
 
 int mlx4_register_interface(struct mlx4_interface *intf)
