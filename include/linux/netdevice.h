@@ -67,6 +67,7 @@ struct xdp_buff;
 
 void netdev_set_default_ethtool_ops(struct net_device *dev,
 				    const struct ethtool_ops *ops);
+extern unsigned long snmp_fold_field(void __percpu *mib, int offt);
 
 /* Backlog congestion levels */
 #define NET_RX_SUCCESS		0	/* keep 'em coming, baby */
@@ -1456,6 +1457,15 @@ struct net_device_ops {
 	struct devlink_port *	(*ndo_get_devlink_port)(struct net_device *dev);
 };
 
+#define DEV_MIB_MAX	__DEV_MIB_MAX
+struct dev_mib {
+	unsigned long mibs[DEV_MIB_MAX];
+};
+
+struct netdev_mib {
+	DEFINE_SNMP_STAT(struct dev_mib, dev_statistics);
+};
+
 /**
  * enum net_device_priv_flags - &struct net_device priv_flags
  *
@@ -1843,6 +1853,7 @@ struct net_device {
 	int			group;
 
 	struct net_device_stats	stats;
+	struct netdev_mib mib;
 
 	atomic_long_t		rx_dropped;
 	atomic_long_t		tx_dropped;

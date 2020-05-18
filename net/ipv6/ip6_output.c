@@ -65,6 +65,10 @@ static int ip6_finish_output2(struct net *net, struct sock *sk, struct sk_buff *
 	struct neighbour *neigh;
 	int ret;
 
+	SNMP_INC_STATS(dev->mib.dev_statistics, DEV_MIB_IPV6_TX_PKTS);
+	SNMP_ADD_STATS(dev->mib.dev_statistics, DEV_MIB_IPV6_TX_BYTES,
+		       skb->len);
+
 	/* Be paranoid, rather than too clever. */
 	if (unlikely(delta > 0) && dev->header_ops) {
 		/* pskb_expand_head() might crash, if skb is shared */

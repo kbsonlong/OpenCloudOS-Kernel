@@ -9603,8 +9603,12 @@ struct net_device *alloc_netdev_mqs(int sizeof_priv, const char *name,
 	if (!dev->pcpu_refcnt)
 		goto free_dev;
 
-	if (dev_addr_init(dev))
+	dev->mib.dev_statistics = alloc_percpu(struct dev_mib);
+	if (!dev->mib.dev_statistics)
 		goto free_pcpu;
+
+	if (dev_addr_init(dev))
+		goto free_dev_mib;
 
 	dev_mc_init(dev);
 	dev_uc_init(dev);
@@ -9660,7 +9664,8 @@ struct net_device *alloc_netdev_mqs(int sizeof_priv, const char *name,
 free_all:
 	free_netdev(dev);
 	return NULL;
-
+free_dev_mib:
+	free_percpu(dev->mib.dev_statistics);
 free_pcpu:
 	free_percpu(dev->pcpu_refcnt);
 free_dev:
@@ -9695,6 +9700,7 @@ void free_netdev(struct net_device *dev)
 		netif_napi_del(p);
 
 	free_percpu(dev->pcpu_refcnt);
+	free_percpu(dev->mib.dev_statistics);
 	dev->pcpu_refcnt = NULL;
 
 	netdev_unregister_lockdep_key(dev);
