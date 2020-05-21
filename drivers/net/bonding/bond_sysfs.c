@@ -720,46 +720,87 @@ static ssize_t bonding_show_ad_user_port_key(struct device *d,
 static DEVICE_ATTR(ad_user_port_key, 0644,
 		   bonding_show_ad_user_port_key, bonding_sysfs_store_option);
 
-static ssize_t bonding_show_broadcast_arp_nd(struct device *d,
-					     struct device_attribute *attr,
-					     char *buf)
+static ssize_t bonding_show_broadcast_arp(struct device *d,
+					  struct device_attribute *attr,
+					  char *buf)
 {
 	struct bonding *bond = to_bond(d);
 
-	return sprintf(buf, "%d\n", bond->params.broadcast_arp_nd);
+	return sprintf(buf, "%d\n", bond->params.broadcast_arp);
 }
 
-static ssize_t bonding_store_broadcast_arp_nd(struct device *d,
-					      struct device_attribute *attr,
-					      const char *buf, size_t count)
+static ssize_t bonding_store_broadcast_arp(struct device *d,
+					   struct device_attribute *attr,
+					   const char *buf, size_t count)
 {
 	int new_value, ret = count;
 	struct bonding *bond = to_bond(d);
 
 	if (sscanf(buf, "%d", &new_value) != 1) {
-		pr_err("%s: no broadcast_arp_nd value specified.\n",
+		pr_err("%s: no broadcast_arp value specified.\n",
 		       bond->dev->name);
 		ret = -EINVAL;
 		goto out;
 	}
 
 	if (new_value != 0 && new_value != 1) {
-		pr_err("%s: Invalid broadcast_arp_nd value %d not in range 0-1; rejected.\n",
+		pr_err("%s: Invalid broadcast_arp value %d not in range 0-1; rejected.\n",
 		       bond->dev->name, new_value);
 		ret = -EINVAL;
 		goto out;
 	}
-	pr_info("%s: Setting broadcast_arp_nd to %d.\n",
+	pr_info("%s: Setting broadcast_arp to %d.\n",
 		bond->dev->name, new_value);
-	bond->params.broadcast_arp_nd = new_value;
+	bond->params.broadcast_arp = new_value;
 
 out:
 	return ret;
 }
 
-static DEVICE_ATTR(broadcast_arp_nd, S_IRUGO | S_IWUSR,
-		   bonding_show_broadcast_arp_nd,
-		   bonding_store_broadcast_arp_nd);
+static DEVICE_ATTR(broadcast_arp, S_IRUGO | S_IWUSR,
+		   bonding_show_broadcast_arp,
+		   bonding_store_broadcast_arp);
+
+static ssize_t bonding_show_broadcast_nd(struct device *d,
+					 struct device_attribute *attr,
+					 char *buf)
+{
+	struct bonding *bond = to_bond(d);
+
+	return sprintf(buf, "%d\n", bond->params.broadcast_nd);
+}
+
+static ssize_t bonding_store_broadcast_nd(struct device *d,
+					  struct device_attribute *attr,
+					  const char *buf, size_t count)
+{
+	int new_value, ret = count;
+	struct bonding *bond = to_bond(d);
+
+	if (sscanf(buf, "%d", &new_value) != 1) {
+		pr_err("%s: no broadcast_nd value specified.\n",
+		       bond->dev->name);
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (new_value != 0 && new_value != 1) {
+		pr_err("%s: Invalid broadcast_nd value %d not in range 0-1; rejected.\n",
+		       bond->dev->name, new_value);
+		ret = -EINVAL;
+		goto out;
+	}
+	pr_info("%s: Setting broadcast_nd to %d.\n",
+		bond->dev->name, new_value);
+	bond->params.broadcast_nd = new_value;
+
+out:
+	return ret;
+}
+
+static DEVICE_ATTR(broadcast_nd, S_IRUGO | S_IWUSR,
+		   bonding_show_broadcast_nd,
+		   bonding_store_broadcast_nd);
 
 static ssize_t bonding_show_periodic_na(struct device *d,
 					struct device_attribute *attr,
@@ -874,7 +915,8 @@ static struct attribute *per_bond_attrs[] = {
 	&dev_attr_ad_actor_sys_prio.attr,
 	&dev_attr_ad_actor_system.attr,
 	&dev_attr_ad_user_port_key.attr,
-	&dev_attr_broadcast_arp_nd.attr,
+	&dev_attr_broadcast_arp.attr,
+	&dev_attr_broadcast_nd.attr,
 	&dev_attr_periodic_na.attr,
 	&dev_attr_periodic_na_interval.attr,
 	NULL,

@@ -1210,7 +1210,8 @@ static void ad_rx_machine(struct lacpdu *lacpdu, struct port *port)
 			if ((last_state != AD_RX_CURRENT) &&
 			    port->slave &&
 			    port->slave->bond &&
-			    port->slave->bond->params.broadcast_arp_nd)
+			    (port->slave->bond->params.broadcast_arp ||
+			     port->slave->bond->params.broadcast_nd))
 				port->slave->bond->send_peer_notif++;
 			break;
 		default:
