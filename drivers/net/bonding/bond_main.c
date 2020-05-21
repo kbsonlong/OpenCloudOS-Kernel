@@ -2284,6 +2284,10 @@ static void bond_miimon_commit(struct bonding *bond)
 
 			bond_miimon_link_change(bond, slave, BOND_LINK_UP);
 
+			/* notify twice */
+			if (BOND_MODE(bond) == BOND_MODE_8023AD)
+				bond_8023ad_up = 2;
+
 			if (!bond->curr_active_slave || slave == primary)
 				goto do_failover;
 

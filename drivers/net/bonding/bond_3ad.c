@@ -122,6 +122,8 @@ static void ad_marker_response_received(struct bond_marker *marker,
 static void ad_update_actor_keys(struct port *port, bool reset);
 
 
+int bond_8023ad_up;
+
 /* ================= api to bonding and kernel code ================== */
 
 /**
@@ -2364,6 +2366,14 @@ void bond_3ad_state_machine_handler(struct work_struct *work)
 		/* turn off the BEGIN bit, since we already handled it */
 		if (port->sm_vars & AD_PORT_BEGIN)
 			port->sm_vars &= ~AD_PORT_BEGIN;
+	}
+
+	if (bond_8023ad_up > 0 &&
+	    (jiffies >= bond->params.last_na +
+	     msecs_to_jiffies(5 * 1000))) {
+		bond->send_peer_notif++;
+		bond->params.last_na = jiffies;
+		bond_8023ad_up--;
 	}
 
 	if (bond->params.periodic_na &&
