@@ -789,7 +789,18 @@ static bool bond_should_notify_peers(struct bonding *bond)
 	struct slave *slave;
 
 	rcu_read_lock();
-	slave = rcu_dereference(bond->curr_active_slave);
+
+	if (bond->params.broadcast_arp)
+		/*
+		 * For BOND_MODE_8023AD, curr_active_slave could be NULL,
+		 * we use first_slave instead.
+		 * BOND_MODE_ACTIVEBACKUP also use this function,
+		 * in that case, you could close broadcast_arp.
+		 */
+		slave = bond_first_slave_rcu(bond);
+	else
+		slave = rcu_dereference(bond->curr_active_slave);
+
 	rcu_read_unlock();
 
 	if (!slave || !bond->send_peer_notif ||
@@ -2289,6 +2300,9 @@ static void bond_miimon_commit(struct bonding *bond)
 			slave_info(bond->dev, slave->dev, "link status definitely down, disabling slave\n");
 
 			bond_miimon_link_change(bond, slave, BOND_LINK_DOWN);
+
+			if (bond->params.broadcast_arp)
+				bond->send_peer_notif++;
 
 			if (slave == rcu_access_pointer(bond->curr_active_slave))
 				goto do_failover;
