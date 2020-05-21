@@ -140,6 +140,9 @@ struct bond_params {
 	u16 ad_actor_sys_prio;
 	u16 ad_user_port_key;
 	int broadcast_arp_nd;
+	unsigned long last_na;
+	int periodic_na;
+	u32 periodic_na_interval;
 
 	/* 2 bytes of padding : see ether_addr_equal_64bits() */
 	u8 ad_actor_system[ETH_ALEN + 2];

@@ -2366,6 +2366,14 @@ void bond_3ad_state_machine_handler(struct work_struct *work)
 			port->sm_vars &= ~AD_PORT_BEGIN;
 	}
 
+	if (bond->params.periodic_na &&
+	    (bond->params.periodic_na_interval >= 1) &&
+	    (jiffies >= bond->params.last_na +
+	     msecs_to_jiffies(bond->params.periodic_na_interval * 1000))) {
+		bond->send_peer_notif++;
+		bond->params.last_na = jiffies;
+	}
+
 re_arm:
 	bond_for_each_slave_rcu(bond, slave, iter) {
 		if (slave->should_notify) {
