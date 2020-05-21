@@ -793,7 +793,8 @@ static bool bond_should_notify_peers(struct bonding *bond)
 
 	rcu_read_lock();
 
-	if (bond->params.broadcast_arp_nd)
+	if (bond->params.broadcast_arp_nd &&
+	    bond->params.mode == BOND_MODE_8023AD)
 		/*
 		 * For BOND_MODE_8023AD, curr_active_slave could be NULL,
 		 * we use first_slave instead.
@@ -2304,7 +2305,8 @@ static void bond_miimon_commit(struct bonding *bond)
 
 			bond_miimon_link_change(bond, slave, BOND_LINK_DOWN);
 
-			if (bond->params.broadcast_arp_nd)
+			if (bond->params.broadcast_arp_nd &&
+			    bond->params.mode == BOND_MODE_8023AD)
 				bond->send_peer_notif++;
 
 			if (slave == rcu_access_pointer(bond->curr_active_slave))

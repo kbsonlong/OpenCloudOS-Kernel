@@ -193,11 +193,8 @@ static inline void __enable_port(struct port *port)
 {
 	struct slave *slave = port->slave;
 
-	if ((slave->link == BOND_LINK_UP) && bond_slave_is_up(slave)) {
+	if ((slave->link == BOND_LINK_UP) && bond_slave_is_up(slave))
 		bond_set_slave_active_flags(slave, BOND_SLAVE_NOTIFY_LATER);
-		if (slave->bond && slave->bond->params.broadcast_arp_nd)
-			slave->bond->send_peer_notif++;
-	}
 }
 
 /**
@@ -1207,6 +1204,12 @@ static void ad_rx_machine(struct lacpdu *lacpdu, struct port *port)
 			__record_pdu(lacpdu, port);
 			port->sm_rx_timer_counter = __ad_timer_to_ticks(AD_CURRENT_WHILE_TIMER, (u16)(port->actor_oper_port_state & AD_STATE_LACP_TIMEOUT));
 			port->actor_oper_port_state &= ~AD_STATE_EXPIRED;
+
+			if ((last_state != AD_RX_CURRENT) &&
+			    port->slave &&
+			    port->slave->bond &&
+			    port->slave->bond->params.broadcast_arp_nd)
+				port->slave->bond->send_peer_notif++;
 			break;
 		default:
 			break;
