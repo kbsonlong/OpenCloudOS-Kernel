@@ -76,6 +76,9 @@
 #include <net/netns/generic.h>
 #include <net/pkt_sched.h>
 #include <linux/rculist.h>
+#include <linux/ipv6.h>
+#include <linux/icmpv6.h>
+#include <net/ndisc.h>
 #include <net/flow_dissector.h>
 #include <net/bonding.h>
 #include <net/bond_3ad.h>
@@ -790,12 +793,12 @@ static bool bond_should_notify_peers(struct bonding *bond)
 
 	rcu_read_lock();
 
-	if (bond->params.broadcast_arp)
+	if (bond->params.broadcast_arp_nd)
 		/*
 		 * For BOND_MODE_8023AD, curr_active_slave could be NULL,
 		 * we use first_slave instead.
 		 * BOND_MODE_ACTIVEBACKUP also use this function,
-		 * in that case, you could close broadcast_arp.
+		 * in that case, you could close broadcast_arp_nd.
 		 */
 		slave = bond_first_slave_rcu(bond);
 	else
@@ -2301,7 +2304,7 @@ static void bond_miimon_commit(struct bonding *bond)
 
 			bond_miimon_link_change(bond, slave, BOND_LINK_DOWN);
 
-			if (bond->params.broadcast_arp)
+			if (bond->params.broadcast_arp_nd)
 				bond->send_peer_notif++;
 
 			if (slave == rcu_access_pointer(bond->curr_active_slave))
@@ -4179,9 +4182,25 @@ static netdev_tx_t bond_3ad_xor_xmit(struct sk_buff *skb,
 	struct bond_up_slave *slaves;
 	unsigned int count;
 
-	/* Broadcast arp to all slaves. */
-	if (bond->params.broadcast_arp && ntohs(skb->protocol) == ETH_P_ARP)
-		return bond_xmit_broadcast(skb, dev);
+	/* Broadcast arp or nd to all slaves. */
+	if (bond->params.broadcast_arp_nd) {
+		if (ntohs(skb->protocol) == ETH_P_ARP)
+			return bond_xmit_broadcast(skb, dev);
+
+		if ((ntohs(skb->protocol) == ETH_P_IPV6) &&
+		    pskb_may_pull(skb, sizeof(struct ipv6hdr) +
+				  sizeof(struct icmp6hdr))) {
+			if (ipv6_hdr(skb)->nexthdr == IPPROTO_ICMPV6) {
+				struct icmp6hdr *icmph = icmp6_hdr(skb);
+
+				if ((icmph->icmp6_type ==
+				     NDISC_NEIGHBOUR_SOLICITATION) ||
+				    (icmph->icmp6_type ==
+				     NDISC_NEIGHBOUR_ADVERTISEMENT))
+					return bond_xmit_broadcast(skb, dev);
+			}
+		}
+	}
 
 	slaves = rcu_dereference(bond->usable_slaves);
 	count = slaves ? READ_ONCE(slaves->count) : 0;

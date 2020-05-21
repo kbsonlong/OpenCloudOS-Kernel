@@ -195,7 +195,7 @@ static inline void __enable_port(struct port *port)
 
 	if ((slave->link == BOND_LINK_UP) && bond_slave_is_up(slave)) {
 		bond_set_slave_active_flags(slave, BOND_SLAVE_NOTIFY_LATER);
-		if (slave->bond && slave->bond->params.broadcast_arp)
+		if (slave->bond && slave->bond->params.broadcast_arp_nd)
 			slave->bond->send_peer_notif++;
 	}
 }
