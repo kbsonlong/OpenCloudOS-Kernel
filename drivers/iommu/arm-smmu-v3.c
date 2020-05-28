@@ -398,30 +398,51 @@ struct smmu_bypass_device {
 	unsigned short vendor;
 	unsigned short device;
 };
-#define MAX_CMDLINE_SMMU_BYPASS_DEV 16
+#define MAX_CMDLINE_SMMU_BYPASS_DEV 32
 
 static struct smmu_bypass_device smmu_bypass_devices[MAX_CMDLINE_SMMU_BYPASS_DEV];
 static int smmu_bypass_devices_num;
+static bool smmu_bypass_all_blkdev = false;
 
 static int __init arm_smmu_bypass_dev_setup(char *str)
 {
+#define PARAMS_LEN  256
 	unsigned short vendor;
 	unsigned short device;
-	int ret;
+	int ret, len;
+	char params[PARAMS_LEN];
+	char *p1, *p2, *e;
 
 	if (!str)
 		return -EINVAL;
+	
+	len = min((size_t)(PARAMS_LEN - 1), strlen(str));
+	strncpy(params, str, PARAMS_LEN);
+	p1 = params;
+	e = params + len;
 
-	ret = sscanf(str, "%hx:%hx", &vendor, &device);
-	if (ret != 2)
-		return -EINVAL;
+	while (p1 <= e) {
+		p2 = strstr(p1, ",");
+		if (p2)
+			*p2 = 0;
+		if (!strcmp(p1, "blk")) {
+			smmu_bypass_all_blkdev = true;
+		} else {
+			ret = sscanf(p1, "%hx:%hx", &vendor, &device);
+			if (ret != 2)
+				return -EINVAL;
 
-	if (smmu_bypass_devices_num >= MAX_CMDLINE_SMMU_BYPASS_DEV)
-		return -ERANGE;
+			if (smmu_bypass_devices_num >= MAX_CMDLINE_SMMU_BYPASS_DEV)
+				return -ERANGE;
 
-	smmu_bypass_devices[smmu_bypass_devices_num].vendor = vendor;
-	smmu_bypass_devices[smmu_bypass_devices_num].device = device;
-	smmu_bypass_devices_num++;
+			smmu_bypass_devices[smmu_bypass_devices_num].vendor = vendor;
+			smmu_bypass_devices[smmu_bypass_devices_num].device = device;
+			smmu_bypass_devices_num++;
+		}
+		if (!p2)
+			break;
+		p1 = p2 + 1;
+	}
 
 	return 0;
 }
@@ -2777,6 +2798,15 @@ static int arm_smmu_device_domain_type(struct device *dev, unsigned int *type)
 		return -ERANGE;
 
 	pdev = to_pci_dev(dev);
+
+	if (smmu_bypass_all_blkdev &&
+			(pdev->class >> 16) == PCI_BASE_CLASS_STORAGE) {
+		dev_info(dev, "device 0x%hx:0x%hx uses identity mapping.",
+				pdev->vendor, pdev->device);
+		*type = IOMMU_DOMAIN_IDENTITY;
+		return 0;
+	}
+
 	for (i = 0; i < smmu_bypass_devices_num; i++) {
 		if ((smmu_bypass_devices[i].vendor == pdev->vendor)
 			&& (smmu_bypass_devices[i].device == pdev->device)) {
