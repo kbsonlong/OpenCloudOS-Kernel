@@ -194,7 +194,7 @@ void *dma_direct_alloc_pages(struct device *dev, size_t size,
 				dma_pgprot(dev, PAGE_KERNEL, attrs),
 				__builtin_return_address(0));
 		if (!ret)
-			goto out_free_pages;
+			goto out_encrypt_pages;
 		memset(ret, 0, size);
 		goto done;
 	}
@@ -226,6 +226,12 @@ void *dma_direct_alloc_pages(struct device *dev, size_t size,
 done:
 	*dma_handle = phys_to_dma_direct(dev, page_to_phys(page));
 	return ret;
+
+out_encrypt_pages:
+	if (force_dma_unencrypted(dev))
+		set_memory_encrypted((unsigned long)page_address(page),
+
+				     1 << get_order(size));
 out_free_pages:
 	dma_free_contiguous(dev, page, size);
 	return NULL;
