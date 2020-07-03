@@ -441,6 +441,11 @@ struct pmu {
 	 */
 	size_t				task_ctx_size;
 
+	/*
+	 * Kmem cache of PMU specific data
+	 */
+	struct kmem_cache		*task_ctx_cache;
+
 
 	/*
 	 * Set up pmu-private data structures for an AUX area
