@@ -58,7 +58,8 @@
 #define ARM64_SPECTRE_BHB			48
 #define ARM64_WORKAROUND_1742098		49
 #define ARM64_HAS_ARMv8_4_TTL			50
+#define ARM64_HAS_TLB_RANGE			51
 
-#define ARM64_NCAPS				51
+#define ARM64_NCAPS				52
 
 #endif /* __ASM_CPUCAPS_H */
