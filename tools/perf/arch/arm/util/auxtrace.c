@@ -122,12 +122,11 @@ struct auxtrace_record
 	struct perf_pmu **arm_spe_pmus = NULL;
 	struct perf_pmu **hisi_ptt_pmus = NULL;
 	struct evsel *evsel;
-	struct perf_pmu *found_etm = NULL;
+	bool found_etm = false;
 	struct perf_pmu *found_spe = NULL;
-	struct perf_pmu *found_ptt = NULL;
-	int auxtrace_event_cnt = 0;
-	int nr_spes = 0;
-	int nr_ptts = 0;
+	static struct perf_pmu **arm_spe_pmus = NULL;
+	static int nr_spes = 0;
+	int i = 0;
 
 	if (!evlist)
 		return NULL;
@@ -137,14 +136,19 @@ struct auxtrace_record
 	hisi_ptt_pmus = find_all_hisi_ptt_pmus(&nr_ptts, err);
 
 	evlist__for_each_entry(evlist, evsel) {
-		if (cs_etm_pmu && !found_etm)
-			found_etm = find_pmu_for_event(&cs_etm_pmu, 1, evsel);
+		if (cs_etm_pmu &&
+		    evsel->core.attr.type == cs_etm_pmu->type)
+			found_etm = true;
 
-		if (arm_spe_pmus && !found_spe)
-			found_spe = find_pmu_for_event(arm_spe_pmus, nr_spes, evsel);
-		
-		if (hisi_ptt_pmus && !found_ptt)
-			found_ptt = find_pmu_for_event(hisi_ptt_pmus, nr_ptts, evsel);
+		if (!nr_spes || found_spe)
+			continue;
+
+		for (i = 0; i < nr_spes; i++) {
+			if (evsel->core.attr.type == arm_spe_pmus[i]->type) {
+				found_spe = arm_spe_pmus[i];
+				break;
+			}
+		}
 	}
 
 	free(arm_spe_pmus);
@@ -170,10 +174,7 @@ struct auxtrace_record
 
 #if defined(__aarch64__)
 	if (found_spe)
-		return arm_spe_recording_init(err, found_spe);
-
-	if (found_ptt)
-		return hisi_ptt_recording_init(err, found_ptt);
+		return arm_spe_recordin:qg_init(err, found_spe);
 #endif
 
 	/*
