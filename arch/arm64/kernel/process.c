@@ -41,6 +41,7 @@
 #include <linux/percpu.h>
 #include <linux/thread_info.h>
 #include <linux/prctl.h>
+#include <linux/processor-type.h>
 
 #include <asm/alternative.h>
 #include <asm/arch_gicv3.h>
@@ -65,6 +66,29 @@ EXPORT_SYMBOL(__stack_chk_guard);
  */
 void (*pm_power_off)(void);
 EXPORT_SYMBOL_GPL(pm_power_off);
+
+void _pm_power_off(void)
+{
+	if (is_phytium2000()) {
+		unsigned long gpio_ctl_base;
+		unsigned long value;
+
+		gpio_ctl_base = (unsigned long)ioremap(0x80028006000, 0x10000);
+		gpio_ctl_base += 0x24;
+
+		value = 0;
+		value = readl((void __iomem *)(gpio_ctl_base)+0x4);        //GPIO_DDR
+		value = value&(~0x18);
+		value = value | 0x18;
+		writel(value, ((void __iomem *)(gpio_ctl_base)+0x4)); //GPIO_DDR
+
+		pr_info("---system restart by gpio---\n");
+		value = readl((void __iomem *)(gpio_ctl_base)+0x0);        //GPIO_DR
+		value = value & (~0x18);
+		value = value | 0x8;
+		writel(value, ((void __iomem *)(gpio_ctl_base)+0x0)); //GPIO_DR
+	}
+}
 
 void (*arm_pm_restart)(enum reboot_mode reboot_mode, const char *cmd);
 
@@ -170,8 +194,7 @@ void machine_power_off(void)
 {
 	local_irq_disable();
 	smp_send_stop();
-	if (pm_power_off)
-		pm_power_off();
+	_pm_power_off();
 }
 
 /*

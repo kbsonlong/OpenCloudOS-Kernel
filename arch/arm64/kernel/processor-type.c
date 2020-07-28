@@ -9,14 +9,20 @@
 #include <linux/dmi.h>
 
 /* check phytium via dtb */
-unsigned int  is_phytium(void)
+unsigned int  is_phytium2000(void)
 {
-	return of_machine_is_compatible("phytium,ft-1500a")
-		|| of_machine_is_compatible("phytium,ft-2000a")
+	return of_machine_is_compatible("phytium,ft-2000a")
 		|| of_machine_is_compatible("phytium,ft-2000ahk")
 		|| of_machine_is_compatible("phytium,ft-2000plus");
 }
-EXPORT_SYMBOL(is_phytium);
+EXPORT_SYMBOL(is_phytium2000);
+
+/* check phytium via dtb */
+unsigned int  is_phytium1500(void)
+{
+	return of_machine_is_compatible("phytium,ft-1500a");
+}
+EXPORT_SYMBOL(is_phytium1500);
 
 /* check huawei via dmi info
  * notice: only available after subsys initcall !

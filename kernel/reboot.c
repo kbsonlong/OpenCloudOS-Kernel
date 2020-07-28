@@ -254,7 +254,7 @@ void kernel_restart(char *cmd)
 
 #ifdef CONFIG_ARCH_PHYTIUM
 	/* ---Use GPIO to reset phytium cpu ---*/
-	if (is_phytium()) {
+	if (is_phytium1500()) {
 		unsigned long gpio_ctl_base;
 		unsigned long value;
 
@@ -271,6 +271,24 @@ void kernel_restart(char *cmd)
 		value = readl((void __iomem *)(gpio_ctl_base)+0x0);	//GPIO_DR
 		value = value & (~0x60);
 		value = value | 0x40;
+		writel(value, ((void __iomem *)(gpio_ctl_base)+0x0)); //GPIO_DR
+	} else if (is_phytium2000()) {
+		unsigned long gpio_ctl_base;
+		unsigned long value;
+
+		gpio_ctl_base = (unsigned long)ioremap(0x80028006000, 0x10000);
+		gpio_ctl_base += 0x24;
+
+		value = 0;
+		value = readl((void __iomem *)(gpio_ctl_base)+0x4);        //GPIO_DDR
+		value = value&(~0x18);
+		value = value | 0x18;
+		writel(value, ((void __iomem *)(gpio_ctl_base)+0x4)); //GPIO_DDR
+
+		pr_info("---system restart by gpio---\n");
+		value = readl((void __iomem *)(gpio_ctl_base)+0x0);        //GPIO_DR
+		value = value&(~0x18);
+		value = value | 0x10;
 		writel(value, ((void __iomem *)(gpio_ctl_base)+0x0)); //GPIO_DR
 	}
 #endif
@@ -302,7 +320,7 @@ void kernel_halt(void)
 
 #ifdef CONFIG_ARCH_PHYTIUM
 	/* ---Use GPIO to halt phytium system ---*/
-	if (is_phytium()) {
+	if (is_phytium1500()) {
 		unsigned long gpio_ctl_base;
 		unsigned long value;
 

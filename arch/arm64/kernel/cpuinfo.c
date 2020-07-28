@@ -142,8 +142,10 @@ static int c_show(struct seq_file *m, void *v)
 		 */
 		seq_printf(m, "processor\t: %d\n", i);
 
-		if (is_phytium())
-			seq_puts(m, "model name\t: Phytium Series\n");
+		if (is_phytium2000())
+			seq_puts(m, "model name\t: Phytium 2000 Series\n");
+		else if (is_phytium1500())
+			seq_puts(m, "model name\t: Phytium 1500 Series\n");
 		else if (is_huawei())
 			seq_printf(m, "model name\t: %s %s\n",
 				dmi_get_system_info(DMI_SYS_VENDOR),
@@ -167,7 +169,7 @@ static int c_show(struct seq_file *m, void *v)
 		 * rather than attempting to parse this, but there's a body of
 		 * software which does already (at least for 32-bit).
 		 */
-		seq_puts(m, "flags\t:");
+		seq_puts(m, "flags\t\t:");
 		if (compat) {
 #ifdef CONFIG_COMPAT
 			for (j = 0; compat_hwcap_str[j]; j++)
