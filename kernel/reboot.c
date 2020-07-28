@@ -17,6 +17,7 @@
 #include <linux/syscalls.h>
 #include <linux/syscore_ops.h>
 #include <linux/uaccess.h>
+#include <linux/processor-type.h>
 
 /*
  * this indicates whether you can reboot with ctrl-alt-del: the default is yes
@@ -250,6 +251,30 @@ void kernel_restart(char *cmd)
 		pr_emerg("Restarting system\n");
 	else
 		pr_emerg("Restarting system with command '%s'\n", cmd);
+
+#ifdef CONFIG_ARCH_PHYTIUM
+	/* ---Use GPIO to reset phytium cpu ---*/
+	if (is_phytium()) {
+		unsigned long gpio_ctl_base;
+		unsigned long value;
+
+		gpio_ctl_base = (unsigned long)ioremap(0x28006000, 0x10000);
+		gpio_ctl_base += 0xC;
+
+		value = 0;
+		value = readl((void __iomem *)(gpio_ctl_base)+0x4);	//GPIO_DDR
+		value = value&(~0x60);
+		value = value | 0x60;
+		writel(value, ((void __iomem *)(gpio_ctl_base)+0x4)); //GPIO_DDR
+
+		pr_info("---system restart by gpio---\n");
+		value = readl((void __iomem *)(gpio_ctl_base)+0x0);	//GPIO_DR
+		value = value & (~0x60);
+		value = value | 0x40;
+		writel(value, ((void __iomem *)(gpio_ctl_base)+0x0)); //GPIO_DR
+	}
+#endif
+
 	kmsg_dump(KMSG_DUMP_RESTART);
 	machine_restart(cmd);
 }
@@ -274,6 +299,30 @@ void kernel_halt(void)
 	migrate_to_reboot_cpu();
 	syscore_shutdown();
 	pr_emerg("System halted\n");
+
+#ifdef CONFIG_ARCH_PHYTIUM
+	/* ---Use GPIO to halt phytium system ---*/
+	if (is_phytium()) {
+		unsigned long gpio_ctl_base;
+		unsigned long value;
+
+		gpio_ctl_base = (unsigned long)ioremap(0x28006000, 0x10000);
+		gpio_ctl_base += 0xC;
+
+		value = 0;
+		value = readl((void __iomem *)(gpio_ctl_base)+0x4);	//GPIO_DDR
+		value = value&(~0x60);
+		value = value | 0x60;
+		writel(value, ((void __iomem *)(gpio_ctl_base)+0x4)); //GPIO_DDR
+
+		pr_info("---system halt by gpio---\n");
+		value = readl((void __iomem *)(gpio_ctl_base)+0x0);	//GPIO_DR
+		value = value&(~0x60);
+		value = value | 0x20;
+		writel(value, ((void __iomem *)(gpio_ctl_base)+0x0)); //GPIO_DR
+	}
+#endif
+
 	kmsg_dump(KMSG_DUMP_HALT);
 	machine_halt();
 }

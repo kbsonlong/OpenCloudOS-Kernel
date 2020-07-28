@@ -17,6 +17,7 @@
 #include <linux/pci-acpi.h>
 #include <linux/pci-ecam.h>
 #include <linux/slab.h>
+#include <linux/vgaarb.h>
 
 #ifdef CONFIG_ACPI
 /*
@@ -215,6 +216,15 @@ void pcibios_add_bus(struct pci_bus *bus)
 void pcibios_remove_bus(struct pci_bus *bus)
 {
 	acpi_pci_remove_bus(bus);
+}
+
+/*
+ * Called after each bus is probed, but before its children are examined
+ */
+void pcibios_fixup_bus(struct pci_bus *bus)
+{
+	if (likely(bus->self != NULL))
+		pci_read_bridge_bases(bus);
 }
 
 #endif
