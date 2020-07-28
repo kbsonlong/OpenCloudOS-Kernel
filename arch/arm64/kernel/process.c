@@ -87,7 +87,8 @@ void _pm_power_off(void)
 		value = value & (~0x18);
 		value = value | 0x8;
 		writel(value, ((void __iomem *)(gpio_ctl_base)+0x0)); //GPIO_DR
-	}
+	} else if (pm_power_off)
+		pm_power_off();
 }
 
 void (*arm_pm_restart)(enum reboot_mode reboot_mode, const char *cmd);

@@ -33,3 +33,10 @@ unsigned int  is_huawei(void)
 		|| dmi_name_in_vendors("Huawei");
 }
 EXPORT_SYMBOL(is_huawei);
+
+unsigned int  is_virtual(void)
+{
+	return dmi_name_in_vendors("QEMU")
+		|| dmi_match(DMI_PRODUCT_NAME, "KVM Virtual Machine");
+}
+EXPORT_SYMBOL(is_virtual);

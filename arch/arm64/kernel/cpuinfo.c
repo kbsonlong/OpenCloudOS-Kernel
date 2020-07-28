@@ -146,6 +146,8 @@ static int c_show(struct seq_file *m, void *v)
 			seq_puts(m, "model name\t: Phytium 2000 Series\n");
 		else if (is_phytium1500())
 			seq_puts(m, "model name\t: Phytium 1500 Series\n");
+		else if (is_virtual())
+			seq_puts(m, "model name\t: Virtual\n");
 		else if (is_huawei())
 			seq_printf(m, "model name\t: %s %s\n",
 				dmi_get_system_info(DMI_SYS_VENDOR),
@@ -157,7 +159,7 @@ static int c_show(struct seq_file *m, void *v)
 			seq_printf(m, "model type\t: ARMv8 Processor rev %d (%s)\n",
 				   MIDR_REVISION(midr), COMPAT_ELF_PLATFORM);
 		else
-			seq_puts(m, "model type\t: Unknown(jws) Type\n");
+			seq_puts(m, "model type\t: General Arm64 Type(jws)\n");
 
 		seq_printf(m, "BogoMIPS\t: %lu.%02lu\n",
 			   loops_per_jiffy / (500000UL/HZ),
