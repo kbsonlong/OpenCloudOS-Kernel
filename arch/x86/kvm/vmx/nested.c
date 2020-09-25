@@ -4410,7 +4410,7 @@ static int enter_vmx_operation(struct kvm_vcpu *vcpu)
 
 	if (pt_mode == PT_MODE_HOST_GUEST) {
 		vmx->pt_desc.guest.ctl = 0;
-		pt_update_intercept_for_msr(vmx);
+		pt_update_intercept_for_msr(vcpu);
 	}
 
 	return 0;
