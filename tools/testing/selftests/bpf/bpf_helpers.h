@@ -236,6 +236,8 @@ static long long (*bpf_tcp_gen_syncookie)(struct bpf_sock *sk, void *ip,
 static long (*bpf_redirect_neigh)(__u32 ifindex, struct bpf_redir_neigh *params,
 				  int plen, __u64 flags) =
 	(void *) BPF_FUNC_redirect_neigh;
+static long (*bpf_redirect_peer)(__u32 ifindex, __u64 flags) =
+	(void *) BPF_FUNC_redirect_peer;
 
 /* llvm builtin functions that eBPF C program may use to
  * emit BPF_LD_ABS and BPF_LD_IND instructions
