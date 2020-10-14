@@ -13,14 +13,18 @@ unsigned int  is_phytium2000(void)
 {
 	return of_machine_is_compatible("phytium,ft-2000a")
 		|| of_machine_is_compatible("phytium,ft-2000ahk")
-		|| of_machine_is_compatible("phytium,ft-2000plus");
+		|| of_machine_is_compatible("phytium,ft-2000plus")
+		|| (dmi_name_in_processor_vendor("Phytium")
+		&& dmi_name_in_socket_designation("FT2000"));
 }
 EXPORT_SYMBOL(is_phytium2000);
 
 /* check phytium via dtb */
 unsigned int  is_phytium1500(void)
 {
-	return of_machine_is_compatible("phytium,ft-1500a");
+	return of_machine_is_compatible("phytium,ft-1500a")
+		|| (dmi_name_in_processor_vendor("Phytium")
+		&& dmi_name_in_socket_designation("FT1500"));
 }
 EXPORT_SYMBOL(is_phytium1500);
 

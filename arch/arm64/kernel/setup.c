@@ -192,8 +192,10 @@ static void __init setup_machine_fdt(phys_addr_t dt_phys)
 	fixmap_remap_fdt(dt_phys, &size, PAGE_KERNEL_RO);
 
 	name = of_flat_dt_get_machine_name();
-	if (!name)
+	if (!name) {
+		pr_info("%s no machine name\n", __func__);
 		return;
+	}
 
 	pr_info("Machine model: %s\n", name);
 	dump_stack_set_arch_desc("%s (DT)", name);
