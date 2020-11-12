@@ -738,11 +738,15 @@ static inline int ip_vs_gather_frags(struct netns_ipvs *ipvs,
 static int ip_vs_route_me_harder(struct netns_ipvs *ipvs, int af,
 				 struct sk_buff *skb, unsigned int hooknum)
 {
+	struct net *net;
 	if (!sysctl_snat_reroute(ipvs))
 		return 0;
 	/* Reroute replies only to remote clients (FORWARD and LOCAL_OUT) */
 	if (NF_INET_LOCAL_IN == hooknum)
 		return 0;
+	net = ipvs->net;
+	if (share_ns)
+		net = ip_vs_skb_net(skb);
 #ifdef CONFIG_IP_VS_IPV6
 	if (af == AF_INET6) {
 		struct dst_entry *dst = skb_dst(skb);
@@ -753,7 +757,7 @@ static int ip_vs_route_me_harder(struct netns_ipvs *ipvs, int af,
 	} else
 #endif
 		if (!(skb_rtable(skb)->rt_flags & RTCF_LOCAL) &&
-		    ip_route_me_harder(ipvs->net, skb->sk, skb, RTN_LOCAL) != 0)
+		    ip_route_me_harder(net, skb->sk, skb, RTN_LOCAL) != 0)
 			return 1;
 
 	return 0;
@@ -1341,6 +1345,12 @@ drop:
 	return NF_STOLEN;
 }
 
+static void switch_netns(struct netns_ipvs **ipvs, struct sk_buff *skb)
+{
+	if (share_ns)
+		*ipvs = net_ipvs(&init_net);
+}
+
 /*
  *	Check if outgoing packet belongs to the established ip_vs_conn.
  */
@@ -1354,7 +1364,7 @@ ip_vs_out(struct netns_ipvs *ipvs, unsigned int hooknum, struct sk_buff *skb, in
 	struct sock *sk;
 
 	EnterFunction(11);
-
+	switch_netns(&ipvs, skb);
 	/* Already marked as IPVS request or reply? */
 	if (skb->ipvs_property)
 		return NF_ACCEPT;
@@ -1507,10 +1517,30 @@ ip_vs_reply4(void *priv, struct sk_buff *skb,
  *	It is hooked at the NF_INET_LOCAL_OUT chain, used only for VS/NAT.
  *	Check if packet is reply for established ip_vs_conn.
  */
+
 static unsigned int
 ip_vs_local_reply4(void *priv, struct sk_buff *skb,
 		   const struct nf_hook_state *state)
 {
+	/* Delete IPVS nf local_out hook to handle response packet.
+	 * Consider following steps:
+	 * 1. curl vip:vport on a vm. packet is (nodeip:tmport->vip:vport)
+	 * 2. Ipvs does DNAT and choose a POD on this vm.
+	 *    packet is (nodeip:tmpport->rsip:rsport)
+	 * 3. The POD replies. packet is (rsip:rsport -> nodeip:tmpport)
+	 *    In nf local-out, ipvs ip_vs_local_reply4
+	 *    does reverse DNAT, and modifies the packet to be
+	 *    (VIP:VPORT->nodeip:tmpport)
+	 * 4. The packet go out of the POD's ENI to the iaas switch.
+	 * 5. Iaas switch will drop the packet as it expects the source
+	 *    to be the ENI's ip.
+	 * Any side effect to delete the hook?
+	 * If a client out of the cluster accesses the service on a cvm,
+	 * and the cvm choose a process runs on default net ns as the target,
+	 * Break!. However, It doesn't matter as we haven't such case.
+	 */
+	if (share_ns)
+		return NF_ACCEPT;
 	return ip_vs_out(net_ipvs(state->net), state->hook, skb, AF_INET);
 }
 
@@ -1663,6 +1693,8 @@ ip_vs_in_icmp(struct netns_ipvs *ipvs, struct sk_buff *skb, int *related,
 	unsigned int offset, offset2, ihl, verdict;
 	bool ipip, new_cp = false;
 	union nf_inet_addr *raddr;
+
+	switch_netns(&ipvs, skb);
 
 	*related = 1;
 
@@ -1983,6 +2015,8 @@ ip_vs_in(struct netns_ipvs *ipvs, unsigned int hooknum, struct sk_buff *skb, int
 	struct ip_vs_conn *cp;
 	int ret, pkts;
 	struct sock *sk;
+
+	switch_netns(&ipvs, skb);
 
 	/* Already marked as IPVS request or reply? */
 	if (skb->ipvs_property)
@@ -2347,6 +2381,7 @@ static const struct nf_hook_ops ip_vs_ops[] = {
 	},
 #endif
 };
+
 /*
  *	Initialize IP Virtual Server netns mem.
  */
@@ -2490,6 +2525,7 @@ static int __init ip_vs_init(void)
 	}
 
 	pr_info("ipvs loaded.\n");
+	pr_info("share ns is %d.\n", share_ns);
 
 	return ret;
 
