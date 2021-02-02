@@ -127,6 +127,7 @@ struct perf_missing_features {
 	bool cgroup;
 	bool data_page_size;
 	bool code_page_size;
+	bool weight_struct;
 };
 
 extern struct perf_missing_features perf_missing_features;
@@ -230,6 +231,8 @@ int perf_evsel__set_filter(struct evsel *evsel, const char *filter);
 int perf_evsel__append_tp_filter(struct evsel *evsel, const char *filter);
 int perf_evsel__append_addr_filter(struct evsel *evsel,
 				   const char *filter);
+void arch_evsel__set_sample_weight(struct evsel *evsel);
+
 int evsel__enable(struct evsel *evsel);
 int evsel__disable(struct evsel *evsel);
 
