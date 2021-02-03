@@ -379,6 +379,7 @@ static const struct x86_cpu_id intel_uncore_cpu_ids[] = {
 	ICPU(INTEL_FAM6_SKYLAKE_X),
 	ICPU(INTEL_FAM6_ICELAKE_X),
 	ICPU(INTEL_FAM6_ICELAKE_D),
+	ICPU(INTEL_FAM6_SAPPHIRERAPIDS_X),
 	{}
 };
 
