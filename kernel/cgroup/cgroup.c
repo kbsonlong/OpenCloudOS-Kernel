@@ -3919,6 +3919,26 @@ bool cgroup_psi_enabled(void)
 
 #endif /* CONFIG_PSI */
 
+void *cgroup_mbuf_start(struct seq_file *s, loff_t *pos)
+{
+	return RUE_CALL_PTR(MBUF, cgroup_mbuf_start, s, pos);
+}
+
+void *cgroup_mbuf_next(struct seq_file *s, void *v, loff_t *pos)
+{
+	return RUE_CALL_PTR(MBUF, cgroup_mbuf_next, s, v, pos);
+}
+
+void cgroup_mbuf_stop(struct seq_file *s, void *v)
+{
+	RUE_CALL_VOID(MBUF, cgroup_mbuf_stop, s, v);
+}
+
+int cgroup_mbuf_show(struct seq_file *s, void *v)
+{
+	return RUE_CALL_INT(MBUF, cgroup_mbuf_show, s, v);
+}
+
 static int cgroup_freeze_show(struct seq_file *seq, void *v)
 {
 	struct cgroup *cgrp = seq_css(seq)->cgroup;
@@ -5328,6 +5348,14 @@ static struct cftype cgroup_base_files[] = {
 	},
 #endif
 #endif /* CONFIG_PSI */
+	{
+		.name = "mbuf",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = cgroup_mbuf_show,
+		.seq_start = cgroup_mbuf_start,
+		.seq_next = cgroup_mbuf_next,
+		.seq_stop = cgroup_mbuf_stop,
+	},
 	{ }	/* terminate */
 };
 
@@ -5646,6 +5674,7 @@ static struct cgroup *cgroup_create(struct cgroup *parent)
 	cgrp->root = root;
 	cgrp->level = level;
 	cgrp->priority = parent->priority;
+	cgrp->mbuf = NULL;
 
 	ret = psi_cgroup_alloc(cgrp);
 	if (ret)
@@ -5756,6 +5785,33 @@ fail:
 	return ret;
 }
 
+/* mbuf only support cpu/memory/io/net cgroup */
+static inline bool cgroup_need_mbuf(struct cgroup *cgrp)
+{
+#if IS_ENABLED(CONFIG_CGROUP_SCHED)
+	if (cgroup_css(cgrp, cgroup_subsys[cpu_cgrp_id]))
+		return true;
+#endif
+
+#if IS_ENABLED(CONFIG_BLK_CGROUP)
+	if (cgroup_css(cgrp, cgroup_subsys[io_cgrp_id]))
+		return true;
+#endif
+
+#if IS_ENABLED(CONFIG_MEMCG)
+	if (cgroup_css(cgrp, cgroup_subsys[memory_cgrp_id]))
+		return true;
+#endif
+
+#if IS_ENABLED(CONFIG_CGROUP_NET_CLASSID)
+	if (cgroup_css(cgrp, cgroup_subsys[net_cls_cgrp_id]))
+		return true;
+#endif
+
+	return false;
+}
+
+
 int cgroup_mkdir(struct kernfs_node *parent_kn, const char *name, umode_t mode)
 {
 	struct cgroup *parent, *cgrp;
@@ -5794,7 +5850,6 @@ int cgroup_mkdir(struct kernfs_node *parent_kn, const char *name, umode_t mode)
 	 * that @cgrp->kn is always accessible.
 	 */
 	kernfs_get(kn);
-
 	ret = cgroup_kn_set_ugid(kn);
 	if (ret)
 		goto out_destroy;
@@ -5806,6 +5861,9 @@ int cgroup_mkdir(struct kernfs_node *parent_kn, const char *name, umode_t mode)
 	ret = cgroup_apply_control_enable(cgrp);
 	if (ret)
 		goto out_destroy;
+
+	if (cgroup_need_mbuf(cgrp))
+		cgrp->mbuf = RUE_CALL_PTR(MBUF, mbuf_slot_alloc, cgrp);
 
 	TRACE_CGROUP_PATH(mkdir, cgrp);
 
@@ -5988,6 +6046,9 @@ static int cgroup_destroy_locked(struct cgroup *cgrp)
 	cgroup1_check_for_release(parent);
 
 	cgroup_bpf_offline(cgrp);
+
+	if (cgrp->mbuf)
+		RUE_CALL_VOID(MBUF, mbuf_free, cgrp);
 
 	/* put the base reference */
 	percpu_ref_kill(&cgrp->self.refcnt);

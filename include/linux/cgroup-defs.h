@@ -294,6 +294,17 @@ struct cgroup_base_stat {
 	struct task_cputime cputime;
 };
 
+struct mbuf_slot;
+
+struct rue_mbuf_ops {
+	struct mbuf_slot *(*mbuf_slot_alloc)(struct cgroup *cg);
+	void (*mbuf_free)(struct cgroup *cg);
+	int (*cgroup_mbuf_show)(struct seq_file *sf, void *v);
+	void *(*cgroup_mbuf_start)(struct seq_file *sf, loff_t *ppos);
+	void *(*cgroup_mbuf_next)(struct seq_file *sf, void *v, loff_t *ppos);
+	void (*cgroup_mbuf_stop)(struct seq_file *sf, void *v);
+};
+
 /*
  * rstat - cgroup scalable recursive statistics.  Accounting is done
  * per-cpu in cgroup_rstat_cpu which is then lazily propagated up the
@@ -501,6 +512,9 @@ struct cgroup {
 
 	/* Used to store internal freezer state */
 	struct cgroup_freezer_state freezer;
+
+	/* cgroup log subsys*/
+	struct mbuf_slot *mbuf;
 
 	KABI_RESERVE(1);
 	KABI_RESERVE(2);
