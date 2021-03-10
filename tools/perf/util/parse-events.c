@@ -342,6 +342,9 @@ __add_event(struct list_head *list, int *idx,
 			       cpu_list ? perf_cpu_map__new(cpu_list) : NULL;
 
 	event_attr_init(attr);
+	if (pmu && attr->type == PERF_TYPE_RAW)
+		perf_pmu__warn_invalid_config(pmu, attr->config, name);
+
 
 	evsel = evsel__new_idx(attr, *idx);
 	if (!evsel)
