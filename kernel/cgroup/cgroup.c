@@ -184,6 +184,9 @@ static u16 cgrp_dfl_threaded_ss_mask;
 LIST_HEAD(cgroup_roots);
 static int cgroup_root_count;
 
+int sysctl_qos_mbuf_enable;
+EXPORT_SYMBOL_GPL(sysctl_qos_mbuf_enable);
+
 /* hierarchy ID allocation and mapping, protected by cgroup_mutex */
 static DEFINE_IDR(cgroup_hierarchy_idr);
 
@@ -5862,7 +5865,7 @@ int cgroup_mkdir(struct kernfs_node *parent_kn, const char *name, umode_t mode)
 	if (ret)
 		goto out_destroy;
 
-	if (cgroup_need_mbuf(cgrp))
+	if (sysctl_qos_mbuf_enable && cgroup_on_dfl(cgrp) && cgroup_need_mbuf(cgrp))
 		cgrp->mbuf = RUE_CALL_PTR(MBUF, mbuf_slot_alloc, cgrp);
 
 	TRACE_CGROUP_PATH(mkdir, cgrp);

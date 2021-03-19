@@ -156,6 +156,9 @@ static int twenty = 20;
 #endif
 
 extern int sysctl_min_epoll_wait_time;
+#ifdef CONFIG_CGROUPS
+extern int sysctl_qos_mbuf_enable;
+#endif
 
 /* Constants used for minimum and  maximum */
 #ifdef CONFIG_LOCKUP_DETECTOR
@@ -1649,6 +1652,17 @@ static struct ctl_table kern_table[] = {
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= SYSCTL_ONE,
 	},
+#ifdef CONFIG_CGROUPS
+	{
+		.procname	= "qos_mbuf_enable",
+		.data		= &sysctl_qos_mbuf_enable,
+		.maxlen		= sizeof(int),
+		.mode		= 0600,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
+#endif
 #if defined(CONFIG_MEMCG) && defined(CONFIG_BLK_CGROUP)
 	{
 		.procname	= "allow_memcg_migrate_ignore_blkio_bind",
