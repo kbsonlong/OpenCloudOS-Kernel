@@ -51,6 +51,7 @@
 #include <linux/io.h>
 #include <linux/lockdep.h>
 #include <linux/kthread.h>
+#include <linux/proc_fs.h>
 
 #include <asm/processor.h>
 #include <asm/ioctl.h>
@@ -4412,6 +4413,113 @@ static void check_processor_compat(void *rtn)
 	*(int *)rtn = kvm_arch_check_processor_compat();
 }
 
+static int kvmmmu_limit_nr_proc_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "%d\n", kvm_mmu_limit_nr);
+	return 0; 
+}
+
+static int kvmmmu_limit_nr_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, kvmmmu_limit_nr_proc_show, NULL);
+}
+
+static ssize_t kvmmmu_limit_nr_proc_write(struct file *file, const char __user *buf,
+		size_t count, loff_t *ppos)
+{
+	char str[16] = {0};
+	if (count > 1) {
+		int value;
+		int size = min((int)count - 1, 10);
+
+		if (copy_from_user(str, buf, size))
+			goto out;
+		
+		if (!kstrtoint(str, 10, &value)) {
+			if (value < 0)
+				value = 0;
+			kvm_mmu_limit_nr = value;
+		}
+	}
+
+out:
+	return count;
+}
+
+static const struct file_operations kvmmmu_limit_nr_proc_fops = {
+	.open		= kvmmmu_limit_nr_proc_open,
+	.read		= seq_read,
+	.write		= kvmmmu_limit_nr_proc_write,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
+static int kvmmmu_reclaim_try_times_proc_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "%d\n", kvm_mmu_reclaim_try_times);
+	return 0; 
+}
+
+static int kvmmmu_reclaim_try_times_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, kvmmmu_reclaim_try_times_proc_show, NULL);
+}
+
+static const struct file_operations kvmmmu_reclaim_try_times_proc_fops = {
+	.open		= kvmmmu_reclaim_try_times_proc_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
+static int kvmmmu_reclaim_times_proc_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "%d\n", kvm_mmu_reclaim_times);
+	return 0; 
+}
+
+static int kvmmmu_reclaim_times_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, kvmmmu_reclaim_times_proc_show, NULL);
+}
+
+static const struct file_operations kvmmmu_reclaim_times_proc_fops = {
+	.open		= kvmmmu_reclaim_times_proc_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
+
+void kvm_proc_interface_uninit(void)
+{
+	remove_proc_entry("kvm_control/kvmmmu_reclaim_times", NULL);
+	remove_proc_entry("kvm_control/kvmmmu_reclaim_try_times", NULL);
+	remove_proc_entry("kvm_control/kvmmmu_limit_nr", NULL);
+	remove_proc_entry("kvm_control", NULL);
+}
+
+int kvm_proc_interface_init(void)
+{
+	int ret = -ENOMEM;
+	if (!proc_mkdir("kvm_control", NULL))
+		goto err;
+
+	if (!proc_create("kvm_control/kvmmmu_limit_nr", 0, NULL, &kvmmmu_limit_nr_proc_fops))
+		goto err;
+
+	if (!proc_create("kvm_control/kvmmmu_reclaim_try_times", 0, NULL, &kvmmmu_reclaim_try_times_proc_fops))
+		goto err;
+
+	if (!proc_create("kvm_control/kvmmmu_reclaim_times", 0, NULL, &kvmmmu_reclaim_times_proc_fops))
+		goto err;
+
+	return 0;
+err:
+	kvm_proc_interface_uninit();
+	return ret;
+}
+
+
 int kvm_init(void *opaque, unsigned vcpu_size, unsigned vcpu_align,
 		  struct module *module)
 {
@@ -4492,6 +4600,9 @@ int kvm_init(void *opaque, unsigned vcpu_size, unsigned vcpu_align,
 	r = kvm_vfio_ops_init();
 	WARN_ON(r);
 
+	if (kvm_proc_interface_init())
+		pr_err("kvm: create kvm proc control interface failed\n");
+
 	return 0;
 
 out_unreg:
@@ -4530,6 +4641,7 @@ void kvm_exit(void)
 	kvm_irqfd_exit();
 	free_cpumask_var(cpus_hardware_enabled);
 	kvm_vfio_ops_exit();
+	kvm_proc_interface_uninit();
 }
 EXPORT_SYMBOL_GPL(kvm_exit);
 

@@ -1245,6 +1245,10 @@ extern unsigned int halt_poll_ns_grow;
 extern unsigned int halt_poll_ns_grow_start;
 extern unsigned int halt_poll_ns_shrink;
 
+extern u32 kvm_mmu_limit_nr;
+extern u32 kvm_mmu_reclaim_try_times;
+extern u32 kvm_mmu_reclaim_times;
+
 struct kvm_device {
 	struct kvm_device_ops *ops;
 	struct kvm *kvm;
