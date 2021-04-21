@@ -707,13 +707,11 @@ static void blkcg_dkstats_seqf_dummy(struct blkcg *blkcg, struct hd_struct *hd,
 {
 	char buf[BDEVNAME_SIZE];
 	seq_printf(seqf, "%4d %7d %s %lu %lu %lu "
-		   "%u %lu %lu %lu %u %u %u %u %u %u %u %u %u %u\n",
+		   "%u %lu %lu %lu %u %u %u %u %u %u %u %u\n",
 		   MAJOR(part_devt(hd)), MINOR(part_devt(hd)),
 		   disk_name(part_to_disk(hd), hd->partno, buf),
 		   0UL, 0UL, 0UL, 0U, 0UL, 0UL, 0UL, 0U, 0U, 0U,
-		   0U, 0U, 0U, 0U, 0U,
-		   jiffies_to_msecs(part_stat_read(hd, io_ticks)),
-		   jiffies_to_msecs(part_stat_read(hd, time_in_queue)));
+		   0U, 0U, 0U, 0U, 0U);
 }
 
 static void blkcg_dkstats_seqf_print(struct blkcg *blkcg, struct hd_struct *hd,
@@ -724,7 +722,7 @@ static void blkcg_dkstats_seqf_print(struct blkcg *blkcg, struct hd_struct *hd,
 	unsigned long wr_nsecs = blkcg_part_stat_read(blkcg, hd, nsecs[WRITE]);
 
 	seq_printf(seqf, "%4d %7d %s %lu %lu %lu "
-		   "%u %lu %lu %lu %u %u %u %u %u %u %u %u %u %u\n",
+		   "%u %lu %lu %lu %u %u %u %u %u %u %u %u\n",
 		   MAJOR(part_devt(hd)), MINOR(part_devt(hd)),
 		   disk_name(part_to_disk(hd), hd->partno, buf),
 		   blkcg_part_stat_read(blkcg, hd, ios[READ]),
@@ -735,10 +733,8 @@ static void blkcg_dkstats_seqf_print(struct blkcg *blkcg, struct hd_struct *hd,
 		   blkcg_part_stat_read(blkcg, hd, merges[WRITE]),
 		   blkcg_part_stat_read(blkcg, hd, sectors[WRITE]),
 		   (unsigned int)(wr_nsecs / 1000000), 0U,
-		   (unsigned int)((rd_nsecs + wr_nsecs) / 1000000),
-		   0U, 0U, 0U, 0U, 0U,
 		   jiffies_to_msecs(part_stat_read(hd, io_ticks)),
-		   jiffies_to_msecs(part_stat_read(hd, time_in_queue)));
+		   0U, 0U, 0U, 0U, 0U);
 }
 
 static int blkcg_dkstats_show_partion(struct blkcg *blkcg, struct gendisk *gd,
