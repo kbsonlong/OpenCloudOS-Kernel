@@ -6,6 +6,7 @@
  * either single bfq queues (associated with processes) or groups of
  * bfq queues (associated with cgroups).
  */
+#include <linux/rue.h>
 #include "bfq-iosched.h"
 
 /**
@@ -164,6 +165,46 @@ struct bfq_group *bfq_bfqq_to_bfqg(struct bfq_queue *bfqq)
 	return bfq_entity_to_bfqg(group_entity);
 }
 
+static void bfq_expire_in_serv_for_prio(struct bfq_entity *entity)
+{
+	struct bfq_sched_data *sd = entity->sched_data;
+	struct bfq_group *bfqg;
+	struct bfq_data *bfqd;
+
+	bfqg = container_of(sd, struct bfq_group, sched_data);
+	bfqd = bfqg->bfqd;
+
+	if (likely(!bfqd->better_fairness || !rue_io_enabled()))
+		return;
+
+	if (bfqd->in_service_queue) {
+		struct bfq_entity *next;
+
+		/*
+		 * Traverse the upper-level scheduling domain for
+		 * prio preemption, and expire in_service_queue
+		 * if necessary.
+		 */
+		entity = &bfqd->in_service_queue->entity;
+		for_each_entity(entity) {
+			sd = entity->sched_data;
+			next = sd->next_in_service;
+
+			if (!next)
+				continue;
+
+			/*
+			 * Expire bfqq, if next_in_serv belongs to
+			 * a higher class.
+			 */
+			if (bfq_class_idx(next) < bfq_class_idx(entity)) {
+				bfq_mark_bfqq_prio_expire(bfqd->in_service_queue);
+				break;
+			}
+		}
+	}
+}
+
 /*
  * Returns true if this budget changes may let next_in_service->parent
  * become the next_in_service entity for its parent entity.
@@ -245,6 +286,10 @@ static bool bfq_no_longer_next_in_service(struct bfq_entity *entity)
 struct bfq_group *bfq_bfqq_to_bfqg(struct bfq_queue *bfqq)
 {
 	return bfqq->bfqd->root_group;
+}
+
+static void bfq_expire_in_serv_for_prio(struct bfq_entity *entity)
+{
 }
 
 static bool bfq_update_parent_budget(struct bfq_entity *next_in_service)
@@ -1169,6 +1214,7 @@ static void bfq_activate_requeue_entity(struct bfq_entity *entity,
 					bool non_blocking_wait_rq,
 					bool requeue, bool expiration)
 {
+	struct bfq_entity *new_entity = entity;
 	struct bfq_sched_data *sd;
 
 	for_each_entity(entity) {
@@ -1179,6 +1225,15 @@ static void bfq_activate_requeue_entity(struct bfq_entity *entity,
 		    !requeue)
 			break;
 	}
+
+	/*
+	 * Expire in_service_queue, if a task belongs to higher class
+	 * is added to the upper-level scheduling domain, we should
+	 * initiate a new schedule. But here is just to mark bfqq
+	 * prio_expire, the real schedule occurs in
+	 * bfq_dispatch_rq_from_bfqq().
+	 */
+	bfq_expire_in_serv_for_prio(new_entity);
 }
 
 /**

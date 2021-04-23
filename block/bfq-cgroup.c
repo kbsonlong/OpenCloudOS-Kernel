@@ -287,7 +287,7 @@ struct blkcg_gq *bfqg_to_blkg(struct bfq_group *bfqg)
 	return pd_to_blkg(&bfqg->pd);
 }
 
-static struct bfq_group *blkg_to_bfqg(struct blkcg_gq *blkg)
+struct bfq_group *blkg_to_bfqg(struct blkcg_gq *blkg)
 {
 	return pd_to_bfqg(blkg_to_pd(blkg, &blkcg_policy_bfq));
 }
@@ -630,6 +630,8 @@ void bfq_bfqq_move(struct bfq_data *bfqd, struct bfq_queue *bfqq,
 		   struct bfq_group *bfqg)
 {
 	struct bfq_entity *entity = &bfqq->entity;
+	struct bfq_group *old_bfqg = bfqq_group(bfqq);
+	unsigned int queued;
 
 	/*
 	 * oom_bfqq is not allowed to move, oom_bfqq will hold ref to root_group
@@ -637,6 +639,11 @@ void bfq_bfqq_move(struct bfq_data *bfqd, struct bfq_queue *bfqq,
 	 */
 	if (bfqq == &bfqd->oom_bfqq)
 		return;
+
+	queued = bfqq->queued[0] + bfqq->queued[1];
+	old_bfqg->queued -= queued;
+	bfqg->queued += queued;
+
 	/*
 	 * Get extra reference to prevent bfqq from being freed in
 	 * next possible expire or deactivate.

@@ -151,6 +151,7 @@ BFQ_BFQQ_FNS(busy);
 BFQ_BFQQ_FNS(wait_request);
 BFQ_BFQQ_FNS(non_blocking_wait_rq);
 BFQ_BFQQ_FNS(fifo_expire);
+BFQ_BFQQ_FNS(prio_expire);
 BFQ_BFQQ_FNS(has_short_ttime);
 BFQ_BFQQ_FNS(sync);
 BFQ_BFQQ_FNS(IO_bound);
@@ -566,6 +567,37 @@ static void bfq_limit_depth(unsigned int op, struct blk_mq_alloc_data *data)
 
 	data->shallow_depth =
 		bfqd->word_depths[!!bfqd->wr_busy_queues][op_is_sync(op)];
+
+#ifdef CONFIG_BFQ_GROUP_IOSCHED
+	if (unlikely(bfqd->better_fairness && rue_io_enabled())) {
+		unsigned int min = bfqd->min_shallow_depth;
+		struct blkcg_gq *blkg = data->blkg ?: data->q->root_blkg;
+		struct bfq_group *bfqg = blkg_to_bfqg(blkg);
+		struct bfq_group *in_srv_bfqg = NULL;
+
+		if (bfqd->in_service_queue)
+			in_srv_bfqg = bfqq_group(bfqd->in_service_queue);
+
+		if (bfqg == in_srv_bfqg) {
+			/* The backlog of serving group less than 50% Tags */
+			if (bfqg->queued > (data->q->nr_requests >> 1))
+				data->shallow_depth = min;
+		} else {
+			u32 depth = (data->shallow_depth * 7) >> 3;
+
+			/* The backlog of all pending group less than ~88%
+			 * Tags, so that we can always ensure that the
+			 * serving group always has available tags, which
+			 * can alleviate the priority inversion problem.
+			 */
+			data->shallow_depth = max(min, depth);
+
+			/* The backlog of pending group less than ~12% Tags */
+			if (bfqg->queued > (data->q->nr_requests >> 3))
+				data->shallow_depth = min;
+		}
+	}
+#endif
 
 	bfq_log(bfqd, "[%s] wr_busy %d sync %d depth %u",
 			__func__, bfqd->wr_busy_queues, op_is_sync(op),
@@ -1471,7 +1503,17 @@ static bool bfq_bfqq_update_budg_for_activation(struct bfq_data *bfqd,
 						struct bfq_queue *bfqq,
 						bool arrived_in_time)
 {
+	struct bfq_queue *in_srv_bfqq = bfqd->in_service_queue;
 	struct bfq_entity *entity = &bfqq->entity;
+	bool preempt = true;
+
+	/*
+	 * In order to better control the Qos of each group, only
+	 * bfqq under the same group is allowed to preempt.
+	 */
+	if (unlikely(bfqd->better_fairness) && in_srv_bfqq &&
+	    bfqq_group(in_srv_bfqq) != bfqq_group(bfqq))
+		preempt = false;
 
 	/*
 	 * In the next compound condition, we check also whether there
@@ -1481,7 +1523,7 @@ static bool bfq_bfqq_update_budg_for_activation(struct bfq_data *bfqd,
 	 * service. This would only cause useless overhead.
 	 */
 	if (bfq_bfqq_non_blocking_wait_rq(bfqq) && arrived_in_time &&
-	    bfq_bfqq_budget_left(bfqq) > 0) {
+	    bfq_bfqq_budget_left(bfqq) > 0 && preempt) {
 		/*
 		 * We do not clear the flag non_blocking_wait_rq here, as
 		 * the latter is used in bfq_activate_bfqq to signal
@@ -1814,7 +1856,8 @@ static void bfq_bfqq_handle_idle_busy_switch(struct bfq_data *bfqd,
 	if (bfqd->in_service_queue &&
 	    ((bfqq_wants_to_preempt &&
 	      bfqq->wr_coeff >= bfqd->in_service_queue->wr_coeff) ||
-	     bfq_bfqq_higher_class_or_weight(bfqq, bfqd->in_service_queue)) &&
+	     bfq_bfqq_higher_class_or_weight(bfqq, bfqd->in_service_queue) ||
+	     bfq_bfqq_prio_expire(bfqd->in_service_queue)) &&
 	    next_queue_may_preempt(bfqd))
 		bfq_bfqq_expire(bfqd, bfqd->in_service_queue,
 				false, BFQQE_PREEMPTED);
@@ -1886,9 +1929,31 @@ static void bfq_reset_inject_limit(struct bfq_data *bfqd,
 	bfqq->decrease_time_jif = jiffies;
 }
 
+static bool bfq_bfqq_may_inject(struct bfq_queue *bfqq,
+				struct bfq_queue *new_bfqq)
+{
+	struct bfq_data *bfqd = bfqq->bfqd;
+
+	if (unlikely(bfqd->better_fairness && rue_io_enabled())) {
+		/*
+		 * In addition to throughput, better_fairness also pays
+		 * attention to Qos. In the container scenario, in order
+		 * to ensure the Qos of each group we only allow tasks
+		 * of the same class in the same group to be injected.
+		 */
+		if (bfqq_group(bfqq) != bfqq_group(new_bfqq))
+			return false;
+
+		if (bfqq->ioprio_class != new_bfqq->ioprio_class)
+			return false;
+	}
+	return true;
+}
+
 static void bfq_add_request(struct request *rq)
 {
 	struct bfq_queue *bfqq = RQ_BFQQ(rq);
+	struct bfq_group *bfqg = bfqq_group(bfqq);
 	struct bfq_data *bfqd = bfqq->bfqd;
 	struct request *next_rq, *prev;
 	unsigned int old_wr_coeff = bfqq->wr_coeff;
@@ -1896,6 +1961,7 @@ static void bfq_add_request(struct request *rq)
 
 	bfq_log_bfqq(bfqd, bfqq, "add_request %d", rq_is_sync(rq));
 	bfqq->queued[rq_is_sync(rq)]++;
+	bfqg->queued++;
 	bfqd->queued++;
 
 	if (RB_EMPTY_ROOT(&bfqq->sort_list) && bfq_bfqq_sync(bfqq)) {
@@ -1955,8 +2021,8 @@ static void bfq_add_request(struct request *rq)
 		 */
 		if (bfqd->last_completed_rq_bfqq &&
 		    !bfq_bfqq_has_short_ttime(bfqq) &&
-		    ktime_get_ns() - bfqd->last_completion <
-		    200 * NSEC_PER_USEC) {
+		    ktime_get_ns() - bfqd->last_completion < 200 * NSEC_PER_USEC &&
+		    bfq_bfqq_may_inject(bfqq, bfqd->last_completed_rq_bfqq)) {
 			if (bfqd->last_completed_rq_bfqq != bfqq &&
 			    bfqd->last_completed_rq_bfqq !=
 			    bfqq->waker_bfqq) {
@@ -2178,6 +2244,7 @@ static void bfq_remove_request(struct request_queue *q,
 			       struct request *rq)
 {
 	struct bfq_queue *bfqq = RQ_BFQQ(rq);
+	struct bfq_group *bfqg = bfqq_group(bfqq);
 	struct bfq_data *bfqd = bfqq->bfqd;
 	const int sync = rq_is_sync(rq);
 
@@ -2189,6 +2256,7 @@ static void bfq_remove_request(struct request_queue *q,
 	if (rq->queuelist.prev != &rq->queuelist)
 		list_del_init(&rq->queuelist);
 	bfqq->queued[sync]--;
+	bfqg->queued--;
 	bfqd->queued--;
 	elv_rb_del(&bfqq->sort_list, rq);
 
@@ -2603,6 +2671,9 @@ static bool bfq_may_be_close_cooperator(struct bfq_queue *bfqq,
 	if (!bfq_bfqq_sync(bfqq) || !bfq_bfqq_sync(new_bfqq))
 		return false;
 
+	if (!bfq_bfqq_may_inject(bfqq, new_bfqq))
+		return false;
+
 	return true;
 }
 
@@ -2941,6 +3012,7 @@ static void __bfq_set_in_service_queue(struct bfq_data *bfqd,
 {
 	if (bfqq) {
 		bfq_clear_bfqq_fifo_expire(bfqq);
+		bfq_clear_bfqq_prio_expire(bfqq);
 
 		bfqd->budgets_assigned = (bfqd->budgets_assigned * 7 + 256) / 8;
 
@@ -4239,6 +4311,20 @@ static bool bfq_better_to_idle(struct bfq_queue *bfqq)
 		return true;
 
 	/*
+	 * In better_fairness mode, we also put emphasis on Qos. Allow idle
+	 * for async queue we can ensure better isolation of buffer IO.
+	 */
+	if (unlikely(bfqd->better_fairness && rue_io_enabled())) {
+		if (bfqd->bfq_slice_idle == 0 || bfq_class_idle(bfqq))
+			return false;
+
+		if (bfqq_group(bfqq)->active_entities)
+			return false;
+
+		return true;
+	}
+
+	/*
 	 * Idling is performed only if slice_idle > 0. In addition, we
 	 * do not idle if
 	 * (a) bfqq is async
@@ -4368,6 +4454,9 @@ bfq_choose_bfqq_for_injection(struct bfq_data *bfqd)
 				limit = min_t(unsigned int, 1, limit);
 			else
 				limit = in_serv_bfqq->inject_limit;
+
+			if (!bfq_bfqq_may_inject(in_serv_bfqq, bfqq))
+				continue;
 
 			if (bfqd->rq_in_driver < limit) {
 				bfqd->rqs_injected = true;
@@ -4544,9 +4633,10 @@ check_queue:
 		 * happen to be served only after other queues.
 		 */
 		if (async_bfqq &&
+		    !(bfqd->better_fairness && bfq_class_rt(bfqq)) &&
 		    icq_to_bic(async_bfqq->next_rq->elv.icq) == bfqq->bic &&
 		    bfq_serv_to_charge(async_bfqq->next_rq, async_bfqq) <=
-		    bfq_bfqq_budget_left(async_bfqq))
+			    bfq_bfqq_budget_left(async_bfqq))
 			bfqq = bfqq->bic->bfqq[0];
 		else if (bfq_bfqq_has_waker(bfqq) &&
 			   bfq_bfqq_busy(bfqq->waker_bfqq) &&
@@ -6398,6 +6488,7 @@ static unsigned int bfq_update_depths(struct bfq_data *bfqd,
 		for (j = 0; j < 2; j++)
 			min_shallow = min(min_shallow, bfqd->word_depths[i][j]);
 
+	bfqd->min_shallow_depth = min_shallow;
 	return min_shallow;
 }
 
@@ -6646,6 +6737,7 @@ SHOW_FUNCTION(bfq_slice_idle_show, bfqd->bfq_slice_idle, 2);
 SHOW_FUNCTION(bfq_max_budget_show, bfqd->bfq_user_max_budget, 0);
 SHOW_FUNCTION(bfq_timeout_sync_show, bfqd->bfq_timeout, 1);
 SHOW_FUNCTION(bfq_strict_guarantees_show, bfqd->strict_guarantees, 0);
+SHOW_FUNCTION(bfq_better_fairness_show, bfqd->better_fairness, 0);
 SHOW_FUNCTION(bfq_low_latency_show, bfqd->low_latency, 0);
 #undef SHOW_FUNCTION
 
@@ -6787,6 +6879,28 @@ static ssize_t bfq_strict_guarantees_store(struct elevator_queue *e,
 	return count;
 }
 
+static ssize_t bfq_better_fairness_store(struct elevator_queue *e,
+					 const char *page, size_t count)
+{
+	struct bfq_data *bfqd = e->elevator_data;
+	unsigned long __data;
+	int ret;
+
+	ret = bfq_var_store(&__data, (page));
+	if (ret)
+		return ret;
+
+	if (__data > 1)
+		__data = 1;
+
+	if (!rue_io_enabled() && __data)
+		return -EPERM;
+
+	bfqd->better_fairness = __data;
+
+	return count;
+}
+
 static ssize_t bfq_low_latency_store(struct elevator_queue *e,
 				     const char *page, size_t count)
 {
@@ -6820,6 +6934,7 @@ static struct elv_fs_entry bfq_attrs[] = {
 	BFQ_ATTR(max_budget),
 	BFQ_ATTR(timeout_sync),
 	BFQ_ATTR(strict_guarantees),
+	BFQ_ATTR(better_fairness),
 	BFQ_ATTR(low_latency),
 	__ATTR_NULL
 };
