@@ -161,6 +161,10 @@ extern int sysctl_min_epoll_wait_time;
 static int sixty = 60;
 #endif
 
+#if defined(CONFIG_MEMCG) && defined(CONFIG_BLK_CGROUP)
+extern unsigned int sysctl_allow_memcg_migrate_ignore_blkio_bind __read_mostly;
+#endif
+
 static int __maybe_unused neg_one = -1;
 static int __maybe_unused two = 2;
 static int __maybe_unused four = 4;
@@ -1615,6 +1619,17 @@ static struct ctl_table kern_table[] = {
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= SYSCTL_ONE,
 	},
+#if defined(CONFIG_MEMCG) && defined(CONFIG_BLK_CGROUP)
+	{
+		.procname	= "allow_memcg_migrate_ignore_blkio_bind",
+		.data		= &sysctl_allow_memcg_migrate_ignore_blkio_bind,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
+#endif
 	{ }
 };
 
