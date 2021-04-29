@@ -55,6 +55,11 @@ struct blkcg_dkstats {
 	struct rcu_head			rcu_head;
 };
 
+struct blkcg_dkstats_block {
+	char				disk_name[DISK_NAME_LEN];
+	struct list_head		list_node;
+};
+
 struct blkcg_gq;
 
 struct blkcg {
@@ -75,6 +80,7 @@ struct blkcg {
 	/* disk_stats for per blkcg */
 	unsigned int			dkstats_on;
 	struct list_head		dkstats_list;
+	struct list_head		dkstats_block_list;
 	struct blkcg_dkstats		*dkstats_hint;
 };
 

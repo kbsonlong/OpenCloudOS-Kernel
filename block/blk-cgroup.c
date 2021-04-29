@@ -721,6 +721,13 @@ static void blkcg_dkstats_seqf_print(struct blkcg *blkcg, struct hd_struct *hd,
 	unsigned long rd_nsecs = blkcg_part_stat_read(blkcg, hd, nsecs[READ]);
 	unsigned long wr_nsecs = blkcg_part_stat_read(blkcg, hd, nsecs[WRITE]);
 
+	/* hidded inactive disks for this cgroup */
+	if (!blkcg_part_stat_read(blkcg, hd, ios[READ]) &&
+	    !blkcg_part_stat_read(blkcg, hd, ios[WRITE])) {
+		blkcg_dkstats_seqf_dummy(blkcg, hd, seqf);
+		return;
+	}
+
 	seq_printf(seqf, "%4d %7d %s %lu %lu %lu "
 		   "%u %lu %lu %lu %u %u %u %u %u %u %u %u\n",
 		   MAJOR(part_devt(hd)), MINOR(part_devt(hd)),
@@ -737,24 +744,89 @@ static void blkcg_dkstats_seqf_print(struct blkcg *blkcg, struct hd_struct *hd,
 		   0U, 0U, 0U, 0U, 0U);
 }
 
+static void blkcg_dkstats_block_free_all(struct blkcg *blkcg)
+{
+	struct blkcg_dkstats_block *db, *nb;
+
+	/* The caller need to hold the blkcg->lock */
+	list_for_each_entry_safe(db, nb, &blkcg->dkstats_block_list, list_node) {
+		list_del(&db->list_node);
+		kfree(db);
+	}
+}
+
+static void blkcg_dkstats_unblock(struct blkcg *blkcg, const char *name)
+{
+	struct blkcg_dkstats_block *block;
+
+	/* The caller need to hold the blkcg->lock */
+	list_for_each_entry(block, &blkcg->dkstats_block_list, list_node) {
+		if (!strncmp(block->disk_name, name, DISK_NAME_LEN)) {
+			list_del(&block->list_node);
+			kfree(block);
+			break;
+		}
+	}
+}
+
+static int blkcg_dkstats_should_block(struct blkcg *blkcg, const char *name)
+{
+	struct blkcg_dkstats_block *block;
+	int ret = 0;
+
+	spin_lock_irq(&blkcg->lock);
+	list_for_each_entry(block, &blkcg->dkstats_block_list, list_node) {
+		if (!strncmp(block->disk_name, name, DISK_NAME_LEN)) {
+			ret = 1;
+			break;
+		}
+	}
+	spin_unlock_irq(&blkcg->lock);
+	return ret;
+}
+
+static int blkcg_dkstats_verify_disk(const char *name)
+{
+	struct class_dev_iter iter;
+	struct device *dev;
+	int ret = 0;
+
+	class_dev_iter_init(&iter, &block_class, NULL, &disk_type);
+	while ((dev = class_dev_iter_next(&iter))) {
+		struct gendisk *disk = dev_to_disk(dev);
+
+		if (!strncmp(name, disk->disk_name, DISK_NAME_LEN)) {
+			ret = 1;
+			break;
+		}
+	}
+	class_dev_iter_exit(&iter);
+	return ret;
+}
+
 static int blkcg_dkstats_show_partion(struct blkcg *blkcg, struct gendisk *gd,
 				      struct seq_file *seqf)
 {
 	struct disk_part_iter piter;
 	struct hd_struct *part;
 
+	if (blkcg_dkstats_should_block(blkcg, gd->disk_name))
+		return 0;
+
 	disk_part_iter_init(&piter, gd, DISK_PITER_INCL_EMPTY_PART0);
 	while ((part = disk_part_iter_next(&piter))) {
 		struct blkcg_dkstats *ds;
+		int found = 0;
 
 		spin_lock_irq(&blkcg->lock);
 		list_for_each_entry(ds, &blkcg->dkstats_list, list_node) {
 			if (ds->part == part) {
 				blkcg_dkstats_seqf_print(blkcg, part, seqf);
+				found = 1;
 				break;
 			}
 		}
-		if (ds->part != part)
+		if (!found)
 			blkcg_dkstats_seqf_dummy(blkcg, part, seqf);
 
 		spin_unlock_irq(&blkcg->lock);
@@ -764,18 +836,77 @@ static int blkcg_dkstats_show_partion(struct blkcg *blkcg, struct gendisk *gd,
 	return 0;
 }
 
-static int blkcg_dkstats_enable(struct cgroup_subsys_state *css,
-				struct cftype *cftype, u64 val)
+static ssize_t blkcg_dkstats_write(struct kernfs_open_file *of,
+				   char *buf, size_t nbytes, loff_t off)
 {
-	struct blkcg *blkcg = css_to_blkcg(css);
+	struct blkcg *blkcg = css_to_blkcg(of_css(of));
+	struct blkcg_dkstats_block *block = NULL;
 	struct blkcg_dkstats *ds;
+	unsigned long val;
+	const char *name;
+	int ret = 0;
+
+	buf = strstrip(buf);
+	name = buf + 1;
+
+	/* block or unblock disks from diskstats*/
+	if (buf[0] == '-' || buf[0] == '+') {
+		if (!blkcg->dkstats_on)
+			return nbytes;
+
+		if (strnlen(name, DISK_NAME_LEN) > DISK_NAME_LEN - 1) {
+			ret = -EINVAL;
+			goto out;
+		}
+
+		if (!blkcg_dkstats_verify_disk(name)) {
+			ret = -ENODEV;
+			goto out;
+		}
+
+		/* this disk whether has not been blocked */
+		if (buf[0] == '+' && !blkcg_dkstats_should_block(blkcg, name))
+			goto out;
+
+		/* this disk whether has been blocked */
+		if (buf[0] == '-' && blkcg_dkstats_should_block(blkcg, name))
+			goto out;
+
+		if (buf[0] == '-') {
+			block = kzalloc(sizeof(*block), GFP_KERNEL);
+			if (!block) {
+				ret = -ENOMEM;
+				goto out;
+			}
+
+			strncpy(block->disk_name, name, DISK_NAME_LEN - 1);
+			INIT_LIST_HEAD(&block->list_node);
+		}
+	} else if (!isdigit(buf[0])) {
+		ret = -EINVAL;
+		goto out;
+	} else
+		val = simple_strtoul(buf, NULL, 0);
 
 	mutex_lock(&blkcg_pol_mutex);
 	spin_lock_irq(&blkcg->lock);
 
+	if (buf[0] == '-') {
+		list_add(&block->list_node, &blkcg->dkstats_block_list);
+		goto unlock;
+	}
+
+	if (buf[0] == '+') {
+		blkcg_dkstats_unblock(blkcg, name);
+		goto unlock;
+	}
+
 	if (blkcg->dkstats_on) {
 		blkcg->dkstats_on = val;
-		goto out;
+
+		if (!val)
+			blkcg_dkstats_block_free_all(blkcg);
+		goto unlock;
 	}
 
 	list_for_each_entry(ds, &blkcg->dkstats_list, list_node) {
@@ -793,10 +924,11 @@ static int blkcg_dkstats_enable(struct cgroup_subsys_state *css,
 	}
 	blkcg->dkstats_on = val;
 
- out:
+ unlock:
 	spin_unlock_irq(&blkcg->lock);
 	mutex_unlock(&blkcg_pol_mutex);
-	return 0;
+ out:
+	return ret ?: nbytes;
 }
 
 static int blkcg_dkstats_show(struct seq_file *sf, void *v)
@@ -1366,7 +1498,7 @@ static struct cftype blkcg_legacy_files[] = {
 	},
 	{
 		.name = "diskstats",
-		.write_u64 = blkcg_dkstats_enable,
+		.write = blkcg_dkstats_write,
 		.seq_show = blkcg_dkstats_show,
 	},
 	{ }	/* terminate */
@@ -1410,6 +1542,9 @@ static void blkcg_css_offline(struct cgroup_subsys_state *css)
 	blkcg->dkstats_hint = NULL;
 	list_for_each_entry_safe(ds, ns, &blkcg->dkstats_list, list_node)
 		blkcg_dkstats_free(ds);
+
+	blkcg_dkstats_block_free_all(blkcg);
+
 	spin_unlock_irq(&blkcg->lock);
 
 	/* this prevents anyone from attaching or migrating to this blkcg */
@@ -1526,6 +1661,7 @@ blkcg_css_alloc(struct cgroup_subsys_state *parent_css)
 	INIT_RADIX_TREE(&blkcg->blkg_tree, GFP_NOWAIT | __GFP_NOWARN);
 	INIT_HLIST_HEAD(&blkcg->blkg_list);
 	INIT_LIST_HEAD(&blkcg->dkstats_list);
+	INIT_LIST_HEAD(&blkcg->dkstats_block_list);
 #ifdef CONFIG_CGROUP_WRITEBACK
 	INIT_LIST_HEAD(&blkcg->cgwb_list);
 	refcount_set(&blkcg->cgwb_refcnt, 1);
