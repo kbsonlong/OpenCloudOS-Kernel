@@ -22,6 +22,7 @@ struct perf_data {
 	bool			 is_pipe;
 	bool			 is_dir;
 	bool			 force;
+	bool			 in_place_update;
 	enum perf_data_mode	 mode;
 
 	struct {
