@@ -61,6 +61,7 @@
 #ifdef CONFIG_NUMA_AWARE_SPINLOCKS
 #include <asm/qspinlock.h>
 #endif
+#include <asm/sigframe.h>
 
 #include "cpu.h"
 
@@ -1379,6 +1380,8 @@ static void __init early_identify_cpu(struct cpuinfo_x86 *c)
 	cpu_set_bug_bits(c);
 
 	fpu__init_system(c);
+
+	init_sigframe_size();
 
 #ifdef CONFIG_X86_32
 	/*
