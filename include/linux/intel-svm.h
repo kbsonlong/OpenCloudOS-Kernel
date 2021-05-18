@@ -15,9 +15,7 @@
 #define SVM_REQ_PRIV	(1<<0)
 
 /* Page Request Queue depth */
-#define PRQ_ORDER	2
-#define PRQ_RING_MASK	((0x1000 << PRQ_ORDER) - 0x20)
-#define PRQ_DEPTH	((0x1000 << PRQ_ORDER) >> 5)
+#define PRQ_RING_MASK	((0x1000 << prq_size_page_order) - 0x20)
 
 /*
  * The SVM_FLAG_SUPERVISOR_MODE flag requests a PASID which can be used only
