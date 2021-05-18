@@ -33,3 +33,4 @@ x86-specific Documentation
    x86_64/index
    sgx
    sva
+   elf_auxvec
