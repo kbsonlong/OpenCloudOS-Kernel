@@ -936,7 +936,7 @@ static u64 kvm_host_cr4_reserved_bits(struct cpuinfo_x86 *c)
 		reserved_bits |= X86_CR4_PKE;
 
 	if (!cpu_has(c, X86_FEATURE_LA57) &&
-	    !(cpuid_ecx(0x7) & bit(X86_FEATURE_LA57)))
+	    !(cpuid_ecx(0x7) & feature_bit(LA57)))
 		reserved_bits |= X86_CR4_LA57;
 
 	if (!cpu_has(c, X86_FEATURE_UMIP) && !kvm_x86_ops->umip_emulated())
