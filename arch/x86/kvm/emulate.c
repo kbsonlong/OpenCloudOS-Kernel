@@ -26,6 +26,7 @@
 #include <asm/debugreg.h>
 #include <asm/nospec-branch.h>
 
+#include "cpuid.h"
 #include "x86.h"
 #include "tss.h"
 #include "mmu.h"
