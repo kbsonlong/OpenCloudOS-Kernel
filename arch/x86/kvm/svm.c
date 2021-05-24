@@ -6047,11 +6047,6 @@ static bool svm_xsaves_supported(void)
 	return false;
 }
 
-static bool svm_umip_emulated(void)
-{
-	return false;
-}
-
 static bool svm_pt_supported(void)
 {
 	return false;
@@ -7352,7 +7347,6 @@ static struct kvm_x86_ops svm_x86_ops __ro_after_init = {
 	.rdtscp_supported = svm_rdtscp_supported,
 	.mpx_supported = svm_mpx_supported,
 	.xsaves_supported = svm_xsaves_supported,
-	.umip_emulated = svm_umip_emulated,
 	.pt_supported = svm_pt_supported,
 
 	.set_supported_cpuid = svm_set_supported_cpuid,
