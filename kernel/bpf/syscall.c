@@ -1799,6 +1799,11 @@ static int bpf_prog_load(union bpf_attr *attr, union bpf_attr __user *uattr)
 	if (err)
 		goto free_prog;
 
+	strncpy(prog->aux->comm, current->comm, sizeof(prog->aux->comm));
+	if (current->real_parent)
+		strncpy(prog->aux->parent_comm, current->real_parent->comm,
+			sizeof(prog->aux->parent_comm));
+
 	/* run eBPF verifier */
 	err = bpf_check(&prog, attr, uattr);
 	if (err < 0)
@@ -2435,6 +2440,9 @@ static int bpf_prog_get_info_by_fd(struct file *file,
 
 	memcpy(info.tag, prog->tag, sizeof(prog->tag));
 	memcpy(info.name, prog->aux->name, sizeof(prog->aux->name));
+	memcpy(info.comm, prog->aux->comm, sizeof(prog->aux->comm));
+	memcpy(info.parent_comm, prog->aux->parent_comm,
+	       sizeof(prog->aux->parent_comm));
 
 	ulen = info.nr_map_ids;
 	info.nr_map_ids = prog->aux->used_map_cnt;
