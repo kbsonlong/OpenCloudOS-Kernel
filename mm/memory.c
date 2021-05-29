@@ -4325,6 +4325,73 @@ int follow_pte(struct mm_struct *mm, unsigned long address,
 }
 EXPORT_SYMBOL_GPL(follow_pte);
 
+int follow_pte_pud_lockless(struct mm_struct *mm, unsigned long address,
+			    pte_t *ptep, pmd_t *pmdp, pud_t *pudp)
+{
+	pgd_t *pgd, pgdval;
+	p4d_t *p4d, p4dval;
+	pud_t *pud, pudval;
+	pmd_t *pmd, pmdval;
+	pte_t *pte, pteval;
+
+	pgd = pgd_offset(mm, address);
+	pgdval = *pgd;
+	if (pgd_none(pgdval) || unlikely(pgd_bad(pgdval)))
+		goto out;
+
+	p4d = p4d_offset(&pgdval, address);
+	p4dval = *p4d;
+	if (p4d_none(p4dval) || unlikely(p4d_bad(p4dval)))
+		goto out;
+
+	pud = pud_offset(&p4dval, address);
+	pudval = *pud;
+	if (!pud_present(pudval))
+		goto out;
+	BUG_ON(pud_trans_huge(pudval));
+
+	if (pud_huge(pudval)) {
+		if (!pudp)
+			goto out;
+
+		*pudp = pudval;
+		return 0;
+	}
+
+	if (pud_none(pudval) || unlikely(pud_bad(pudval)))
+		goto out;
+
+	pmd = pmd_offset(&pudval, address);
+	pmdval = *pmd;
+	if (!pmd_present(pmdval))
+		goto out;
+	BUG_ON(pmd_trans_huge(pmdval));
+
+	if (pmd_huge(pmdval)) {
+		if (!pmdp)
+			goto out;
+
+		*pmdp = pmdval;
+		return 0;
+	}
+
+	if (pmd_none(pmdval) || unlikely(pmd_bad(pmdval)))
+		goto out;
+
+	pte = pte_offset_map(&pmdval, address);
+	if (!pte)
+		goto out;
+	pteval = *pte;
+	pte_unmap(pte);
+	if (!pte_present(pteval))
+		goto out;
+	*ptep = pteval;
+	return 0;
+out:
+	return -EINVAL;
+}
+EXPORT_SYMBOL(follow_pte_pud_lockless);
+
 /**
  * follow_pfn - look up PFN at a user virtual address
  * @vma: memory mapping
