@@ -948,6 +948,7 @@ static void bfq_pd_offline(struct blkg_policy_data *pd)
 	__bfq_deactivate_entity(entity, false);
 
 put_async_queues:
+	bfq_put_share_queues(bfqd, bfqg);
 	bfq_put_async_queues(bfqd, bfqg);
 	bfqg->online = false;
 
@@ -971,6 +972,18 @@ void bfq_end_wr_async(struct bfq_data *bfqd)
 		bfq_end_wr_async_queues(bfqd, bfqg);
 	}
 	bfq_end_wr_async_queues(bfqd, bfqd->root_group);
+}
+
+void bfq_end_wr_share(struct bfq_data *bfqd)
+{
+	struct blkcg_gq *blkg;
+
+	list_for_each_entry(blkg, &bfqd->queue->blkg_list, q_node) {
+		struct bfq_group *bfqg = blkg_to_bfqg(blkg);
+
+		bfq_end_wr_share_queues(bfqd, bfqg);
+	}
+	bfq_end_wr_share_queues(bfqd, bfqd->root_group);
 }
 
 static int bfq_io_show_weight_legacy(struct seq_file *sf, void *v)
@@ -1520,6 +1533,10 @@ void bfq_bic_update_cgroup(struct bfq_io_cq *bic, struct bio *bio) {}
 void bfq_end_wr_async(struct bfq_data *bfqd)
 {
 	bfq_end_wr_async_queues(bfqd, bfqd->root_group);
+}
+
+void bfq_end_wr_share(struct bfq_data *bfqd)
+{
 }
 
 struct bfq_group *bfq_bio_bfqg(struct bfq_data *bfqd, struct bio *bio)

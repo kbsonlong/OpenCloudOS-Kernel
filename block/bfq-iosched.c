@@ -439,7 +439,8 @@ unsigned short bfq_entity_class(struct bfq_entity *entity)
 
 	if (rue_io_enabled()) {
 		bfqg = bfqq ? bfqq_group(bfqq) : bfq_entity_to_bfqg(entity);
-		class = bfqg->ioprio_class;
+		if (bfqg)
+			class = bfqg->ioprio_class;
 	}
 #endif
 
@@ -1858,6 +1859,7 @@ static void bfq_bfqq_handle_idle_busy_switch(struct bfq_data *bfqd,
 	      bfqq->wr_coeff >= bfqd->in_service_queue->wr_coeff) ||
 	     bfq_bfqq_higher_class_or_weight(bfqq, bfqd->in_service_queue) ||
 	     bfq_bfqq_prio_expire(bfqd->in_service_queue)) &&
+	    bfqq->entity.parent == bfqd->in_service_queue->entity.parent &&
 	    next_queue_may_preempt(bfqd))
 		bfq_bfqq_expire(bfqd, bfqd->in_service_queue,
 				false, BFQQE_PREEMPTED);
@@ -2477,6 +2479,20 @@ void bfq_end_wr_async_queues(struct bfq_data *bfqd,
 		bfq_bfqq_end_wr(bfqg->async_idle_bfqq);
 }
 
+void bfq_end_wr_share_queues(struct bfq_data *bfqd, struct bfq_group *bfqg)
+{
+#ifdef CONFIG_BFQ_GROUP_IOSCHED
+	int i, j;
+
+	for (i = 0; i < 2; i++)
+		for (j = 0; j < IOPRIO_BE_NR; j++)
+			if (bfqg->share_bfqq[i][j])
+				bfq_bfqq_end_wr(bfqg->share_bfqq[i][j]);
+	if (bfqg->share_idle_bfqq)
+		bfq_bfqq_end_wr(bfqg->share_idle_bfqq);
+#endif
+}
+
 static void bfq_end_wr(struct bfq_data *bfqd)
 {
 	struct bfq_queue *bfqq;
@@ -2488,6 +2504,7 @@ static void bfq_end_wr(struct bfq_data *bfqd)
 	list_for_each_entry(bfqq, &bfqd->idle_list, bfqq_list)
 		bfq_bfqq_end_wr(bfqq);
 	bfq_end_wr_async(bfqd);
+	bfq_end_wr_share(bfqd);
 
 	spin_unlock_irq(&bfqd->lock);
 }
@@ -2677,6 +2694,63 @@ static bool bfq_may_be_close_cooperator(struct bfq_queue *bfqq,
 	return true;
 }
 
+static void bfq_init_bfqq(struct bfq_data *bfqd, struct bfq_queue *bfqq,
+			  struct bfq_io_cq *bic, pid_t pid, int is_sync);
+
+static struct bfq_queue *bfq_share_queue_prio(struct bfq_data *bfqd,
+					      struct bfq_group *bfqg,
+					      struct bfq_io_cq *bic)
+{
+#ifdef CONFIG_BFQ_GROUP_IOSCHED
+	int ioprio = IOPRIO_PRIO_DATA(bic->ioprio);
+	int ioprio_class = IOPRIO_PRIO_CLASS(bic->ioprio);
+	struct bfq_queue **share_bfqq;
+	struct bfq_queue *bfqq;
+
+	switch (ioprio_class) {
+	case IOPRIO_CLASS_RT:
+		share_bfqq = &bfqg->share_bfqq[0][ioprio];
+		break;
+	case IOPRIO_CLASS_NONE:
+		ioprio = IOPRIO_NORM;
+		/* fall through */
+	case IOPRIO_CLASS_BE:
+		share_bfqq = &bfqg->share_bfqq[1][ioprio];
+		break;
+	case IOPRIO_CLASS_IDLE:
+		share_bfqq = &bfqg->share_idle_bfqq;
+		break;
+	default:
+		return NULL;
+	}
+
+	if (*share_bfqq)
+		return *share_bfqq;
+
+	bfqq = kmem_cache_alloc_node(bfq_pool,
+				     GFP_NOWAIT | __GFP_ZERO | __GFP_NOWARN,
+				     bfqd->queue->node);
+
+	if (bfqq) {
+		bfq_init_bfqq(bfqd, bfqq, bic, current->pid, true);
+		bfq_init_entity(&bfqq->entity, bfqg);
+		bfq_log_bfqq(bfqd, bfqq, "allocated");
+	} else
+		return NULL;
+
+	*share_bfqq = bfqq;
+
+	/*
+	 * Pin the queue now that it's allocated, scheduler exit will
+	 * prune it.
+	 */
+	bfqq->ref++;
+	return bfqq;
+#else
+	return NULL;
+#endif
+}
+
 /*
  * Attempt to schedule a merge of bfqq with the currently in-service
  * queue or with a close queue among the scheduled queues.  Return
@@ -2702,10 +2776,29 @@ bfq_setup_cooperator(struct bfq_data *bfqd, struct bfq_queue *bfqq,
 		     void *io_struct, bool request)
 {
 	struct bfq_queue *in_service_bfqq, *new_bfqq;
+	struct bfq_group *bfqg = bfqq_group(bfqq);
 
 	/* if a merge has already been setup, then proceed with that first */
 	if (bfqq->new_bfqq)
 		return bfqq->new_bfqq;
+
+	if (unlikely(bfqd->group_share && rue_io_enabled()) &&
+	    !(!bfq_bfqq_sync(bfqq) || bfqg == bfqd->root_group || !bfqq->bic)) {
+		struct bfq_queue *share_queue;
+
+		if (bfqq->new_bfqq)
+			return bfqq->new_bfqq;
+
+		if (!io_struct)
+			return NULL;
+
+		share_queue = bfq_share_queue_prio(bfqd, bfqg, bfqq->bic);
+		if (!share_queue)
+			return NULL;
+
+		new_bfqq = bfq_setup_merge(bfqq, share_queue);
+		return new_bfqq;
+	}
 
 	/*
 	 * Do not perform queue merging if the device is non
@@ -4310,19 +4403,9 @@ static bool bfq_better_to_idle(struct bfq_queue *bfqq)
 	if (unlikely(bfqd->strict_guarantees))
 		return true;
 
-	/*
-	 * In better_fairness mode, we also put emphasis on Qos. Allow idle
-	 * for async queue we can ensure better isolation of buffer IO.
-	 */
-	if (unlikely(bfqd->better_fairness && rue_io_enabled())) {
-		if (bfqd->bfq_slice_idle == 0 || bfq_class_idle(bfqq))
-			return false;
-
-		if (bfqq_group(bfqq)->active_entities)
-			return false;
-
-		return true;
-	}
+	if (likely(!bfqd->better_fairness || !rue_io_enabled()) &&
+	    !bfq_bfqq_sync(bfqq))
+		return false;
 
 	/*
 	 * Idling is performed only if slice_idle > 0. In addition, we
@@ -4332,8 +4415,7 @@ static bool bfq_better_to_idle(struct bfq_queue *bfqq)
 	 * not idle because we want to minimize the bandwidth that
 	 * queues in this class can steal to higher-priority queues
 	 */
-	if (bfqd->bfq_slice_idle == 0 || !bfq_bfqq_sync(bfqq) ||
-	   bfq_class_idle(bfqq))
+	if (bfqd->bfq_slice_idle == 0 || bfq_class_idle(bfqq))
 		return false;
 
 	idling_boosts_thr_with_no_issue =
@@ -5211,18 +5293,19 @@ static void bfq_init_bfqq(struct bfq_data *bfqd, struct bfq_queue *bfqq,
 		bfq_set_next_ioprio_data(bfqq, bic);
 
 	if (is_sync) {
-		/*
-		 * No need to mark as has_short_ttime if in
-		 * idle_class, because no device idling is performed
-		 * for queues in idle class
-		 */
-		if (!bfq_class_idle(bfqq))
-			/* tentatively mark as has_short_ttime */
-			bfq_mark_bfqq_has_short_ttime(bfqq);
 		bfq_mark_bfqq_sync(bfqq);
 		bfq_mark_bfqq_just_created(bfqq);
 	} else
 		bfq_clear_bfqq_sync(bfqq);
+
+	/*
+	 * No need to mark as has_short_ttime if in
+	 * idle_class, because no device idling is performed
+	 * for queues in idle class
+	 */
+	if (!bfq_class_idle(bfqq))
+		/* tentatively mark as has_short_ttime */
+		bfq_mark_bfqq_has_short_ttime(bfqq);
 
 	/* set end request to minus infinity from now */
 	bfqq->ttime.last_end_request = ktime_get_ns() + 1;
@@ -5369,8 +5452,7 @@ static void bfq_update_has_short_ttime(struct bfq_data *bfqd,
 	 * idle io prio class, or if bfq_slice_idle is zero, because
 	 * no device idling is performed for bfqq in this case.
 	 */
-	if (!bfq_bfqq_sync(bfqq) || bfq_class_idle(bfqq) ||
-	    bfqd->bfq_slice_idle == 0)
+	if (bfq_class_idle(bfqq) || bfqd->bfq_slice_idle == 0)
 		return;
 
 	/* Idle window just restored, statistics are meaningless. */
@@ -6444,6 +6526,19 @@ void bfq_put_async_queues(struct bfq_data *bfqd, struct bfq_group *bfqg)
 	__bfq_put_async_bfqq(bfqd, &bfqg->async_idle_bfqq);
 }
 
+void bfq_put_share_queues(struct bfq_data *bfqd, struct bfq_group *bfqg)
+{
+#ifdef CONFIG_BFQ_GROUP_IOSCHED
+	int i, j;
+
+	for (i = 0; i < 2; i++)
+		for (j = 0; j < IOPRIO_BE_NR; j++)
+			__bfq_put_async_bfqq(bfqd, &bfqg->share_bfqq[i][j]);
+
+	__bfq_put_async_bfqq(bfqd, &bfqg->share_idle_bfqq);
+#endif
+}
+
 /*
  * See the comments on bfq_limit_depth for the purpose of
  * the depths set in the function. Return minimum shallow depth we'll use.
@@ -6529,6 +6624,7 @@ static void bfq_exit_queue(struct elevator_queue *e)
 	blkcg_deactivate_policy(bfqd->queue, &blkcg_policy_bfq);
 #else
 	spin_lock_irq(&bfqd->lock);
+	bfq_put_share_queues(bfqd, bfqd->root_group);
 	bfq_put_async_queues(bfqd, bfqd->root_group);
 	kfree(bfqd->root_group);
 	spin_unlock_irq(&bfqd->lock);
@@ -6738,6 +6834,7 @@ SHOW_FUNCTION(bfq_max_budget_show, bfqd->bfq_user_max_budget, 0);
 SHOW_FUNCTION(bfq_timeout_sync_show, bfqd->bfq_timeout, 1);
 SHOW_FUNCTION(bfq_strict_guarantees_show, bfqd->strict_guarantees, 0);
 SHOW_FUNCTION(bfq_better_fairness_show, bfqd->better_fairness, 0);
+SHOW_FUNCTION(bfq_group_share_show, bfqd->group_share, 0);
 SHOW_FUNCTION(bfq_low_latency_show, bfqd->low_latency, 0);
 #undef SHOW_FUNCTION
 
@@ -6901,6 +6998,28 @@ static ssize_t bfq_better_fairness_store(struct elevator_queue *e,
 	return count;
 }
 
+static ssize_t bfq_group_share_store(struct elevator_queue *e, const char *page,
+				     size_t count)
+{
+	struct bfq_data *bfqd = e->elevator_data;
+	unsigned long __data;
+	int ret;
+
+	ret = bfq_var_store(&__data, (page));
+	if (ret)
+		return ret;
+
+	if (__data > 1)
+		__data = 1;
+
+	if (!rue_io_enabled() && __data)
+		return -EPERM;
+
+	bfqd->group_share = __data;
+
+	return count;
+}
+
 static ssize_t bfq_low_latency_store(struct elevator_queue *e,
 				     const char *page, size_t count)
 {
@@ -6935,6 +7054,7 @@ static struct elv_fs_entry bfq_attrs[] = {
 	BFQ_ATTR(timeout_sync),
 	BFQ_ATTR(strict_guarantees),
 	BFQ_ATTR(better_fairness),
+	BFQ_ATTR(group_share),
 	BFQ_ATTR(low_latency),
 	__ATTR_NULL
 };

@@ -668,6 +668,21 @@ struct bfq_data {
 	bool better_fairness;
 
 	/*
+	 * If there are a large number of tasks in bfq_group doing
+	 * IO at the same time, then it may cause bfq_bfqq_expire()
+	 * to be called a large number of times. This operation cost
+	 * is relatively high. At the same time, because start_time
+	 * is constantly updated, this will also make the isolation
+	 * effect worse. There is no better solution for the time
+	 * being, here is an attempt to merge the sync_queue inside
+	 * bfq_group (non-root_group), so as to reduce the call of
+	 * bfq_bfqq_expire(). This may not be a very good method, so
+	 * a switch group_share was added for this. When group_share
+	 * is 1, the sync queue will be merged.
+	 */
+	bool group_share;
+
+	/*
 	 * Last time at which a queue entered the current burst of
 	 * queues being activated shortly after each other; for more
 	 * details about this and the following parameters related to
@@ -925,6 +940,9 @@ struct bfq_group {
 
 	struct bfq_data *bfqd;
 
+	struct bfq_queue *share_bfqq[2][IOPRIO_BE_NR];
+	struct bfq_queue *share_idle_bfqq;
+
 	struct bfq_queue *async_bfqq[2][IOPRIO_BE_NR];
 	struct bfq_queue *async_idle_bfqq;
 
@@ -980,8 +998,10 @@ void bfq_bfqq_expire(struct bfq_data *bfqd, struct bfq_queue *bfqq,
 void bfq_put_queue(struct bfq_queue *bfqq);
 void bfq_put_cooperator(struct bfq_queue *bfqq);
 void bfq_end_wr_async_queues(struct bfq_data *bfqd, struct bfq_group *bfqg);
+void bfq_end_wr_share_queues(struct bfq_data *bfqd, struct bfq_group *bfqg);
 void bfq_release_process_ref(struct bfq_data *bfqd, struct bfq_queue *bfqq);
 void bfq_schedule_dispatch(struct bfq_data *bfqd);
+void bfq_put_share_queues(struct bfq_data *bfqd, struct bfq_group *bfqg);
 void bfq_put_async_queues(struct bfq_data *bfqd, struct bfq_group *bfqg);
 
 /* ------------ end of main algorithm interface -------------- */
@@ -1005,6 +1025,7 @@ void bfq_bfqq_move(struct bfq_data *bfqd, struct bfq_queue *bfqq,
 void bfq_init_entity(struct bfq_entity *entity, struct bfq_group *bfqg);
 void bfq_bic_update_cgroup(struct bfq_io_cq *bic, struct bio *bio);
 void bfq_end_wr_async(struct bfq_data *bfqd);
+void bfq_end_wr_share(struct bfq_data *bfqd);
 struct bfq_group *blkg_to_bfqg(struct blkcg_gq *blkg);
 struct bfq_group_data *blkcg_to_bfqgd(struct blkcg *blkcg);
 struct bfq_group *bfq_bio_bfqg(struct bfq_data *bfqd, struct bio *bio);
