@@ -1183,16 +1183,35 @@ config BT_SCHED
 
           Note better used for tasks that does not care about responsiveness.
 
-config BT_BANDWIDTH
-	bool "CPU bandwidth provisioning for SCHED_BT"
+choice
+	prompt "BT bandwidth control strategy"
 	depends on BT_SCHED
-	default n
+        help
+	  Now we have implemented two different strategies for controlling
+	  cpu bandwidth.
+
+	  Note these two strategies are exclusive for each other, we should
+	  only select one at a time.
+
+config BT_SHARE_CFS_BANDWIDTH
+	bool "Implement bandwidth control of BT based on cfs_bandwidth"
+	depends on CFS_BANDWIDTH
+	help
+	  This option allows users to define CPU bandwidth rates (limits) for
+	  tasks running within the bt group scheduler.  Groups with no limit
+	  set are considered to be unconstrained and will run with no
+	  restriction.
+
+config BT_BANDWIDTH
+	bool "Implement percpu bandwidth control for SCHED_BT"
 	help
 	  Allow user to control cpu bandwidth on a per-runqueue basic for
 	  SCHED_BT tasks.
 
 	  When enabled, users can specify period and total bandwidth for
 	  SCHED_BT via sysctl interfaces.
+
+endchoice
 
 config HT_ISOLATE
 	bool "Hyper-Threading isolate"

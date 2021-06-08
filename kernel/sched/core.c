@@ -7844,6 +7844,9 @@ static int tg_set_cfs_bandwidth(struct task_group *tg, u64 period, u64 quota)
 	cfs_b->period = ns_to_ktime(period);
 	cfs_b->quota = quota;
 
+#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
+	__refill_cfs_bandwidth_runtime_bt(cfs_b);
+#endif
 	__refill_cfs_bandwidth_runtime(cfs_b);
 
 	/* Restart the period timer (if active) to handle new period expiry: */
@@ -7854,15 +7857,23 @@ static int tg_set_cfs_bandwidth(struct task_group *tg, u64 period, u64 quota)
 
 	for_each_online_cpu(i) {
 		struct cfs_rq *cfs_rq = tg->cfs_rq[i];
+#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
+		struct bt_rq *bt_rq = tg->bt_rq[i];
+#endif
 		struct rq *rq = cfs_rq->rq;
 		struct rq_flags rf;
 
 		rq_lock_irq(rq, &rf);
 		cfs_rq->runtime_enabled = runtime_enabled;
 		cfs_rq->runtime_remaining = 0;
-
 		if (cfs_rq->throttled)
 			unthrottle_cfs_rq(cfs_rq);
+#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
+		bt_rq->runtime_enabled = runtime_enabled;
+		bt_rq->runtime_remaining = 0;
+		if (bt_rq->throttled)
+			unthrottle_bt_rq_share(bt_rq);
+#endif
 		rq_unlock_irq(rq, &rf);
 	}
 	if (runtime_was_enabled && !runtime_enabled)

@@ -395,6 +395,12 @@ struct cfs_bandwidth {
 	int			nr_throttled;
 	u64			throttled_time;
 #endif
+#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
+	u64			runtime_bt;
+	struct list_head	throttled_bt_rq;
+	u8			idle_bt;
+	u8			distribute_running_bt;
+#endif
 #ifdef CONFIG_ARM64
 } ____cacheline_aligned;
 #else
@@ -715,6 +721,13 @@ struct bt_rq {
 	raw_spinlock_t bt_runtime_lock;
 	u64 throttled_clock, throttled_clock_task;
 	u64 throttled_clock_task_time;
+#endif
+#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
+	int runtime_enabled;
+	s64 runtime_remaining;
+	u64 throttled_clock_bt;
+	int throttled;
+	struct list_head throttled_list;
 #endif
 #ifdef CONFIG_SMP
 	/*
@@ -2176,6 +2189,17 @@ extern void init_rt_bandwidth(struct rt_bandwidth *rt_b, u64 period, u64 runtime
 extern struct bt_bandwidth def_bt_bandwidth;
 extern void init_bt_bandwidth(struct bt_bandwidth *bt_b, u64 period,
 			      u64 runtime);
+#endif
+
+#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
+extern void do_sched_bt_slack_timer(struct cfs_bandwidth *cfs_b);
+extern int do_sched_bt_period_timer_share(struct cfs_bandwidth *cfs_b,
+					  unsigned long flags);
+extern void __refill_cfs_bandwidth_runtime_bt(struct cfs_bandwidth *cfs_b);
+extern void unthrottle_bt_rq_share(struct bt_rq *bt_rq);
+extern void start_cfs_slack_bandwidth(struct cfs_bandwidth *cfs_b);
+extern int runtime_refresh_within(struct cfs_bandwidth *cfs_b, u64 min_expire);
+extern bool cfs_bandwidth_used(void);
 #endif
 
 extern struct dl_bandwidth def_dl_bandwidth;

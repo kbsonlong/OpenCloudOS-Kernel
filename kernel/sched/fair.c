@@ -3944,7 +3944,7 @@ static inline void check_schedstat_required(void)
 #endif
 }
 
-static inline bool cfs_bandwidth_used(void);
+bool cfs_bandwidth_used(void);
 
 /*
  * MIGRATION
@@ -4342,7 +4342,7 @@ entity_tick(struct cfs_rq *cfs_rq, struct sched_entity *curr, int queued)
 #ifdef CONFIG_JUMP_LABEL
 static struct static_key __cfs_bandwidth_used;
 
-static inline bool cfs_bandwidth_used(void)
+bool cfs_bandwidth_used(void)
 {
 	return static_key_false(&__cfs_bandwidth_used);
 }
@@ -4357,7 +4357,7 @@ void cfs_bandwidth_usage_dec(void)
 	static_key_slow_dec_cpuslocked(&__cfs_bandwidth_used);
 }
 #else /* CONFIG_JUMP_LABEL */
-static bool cfs_bandwidth_used(void)
+bool cfs_bandwidth_used(void)
 {
 	return true;
 }
@@ -4804,7 +4804,7 @@ static const u64 cfs_bandwidth_slack_period = 5 * NSEC_PER_MSEC;
  * hrtimer base being cleared by hrtimer_start. In the case of
  * migrate_hrtimers, base is never cleared, so we are fine.
  */
-static int runtime_refresh_within(struct cfs_bandwidth *cfs_b, u64 min_expire)
+int runtime_refresh_within(struct cfs_bandwidth *cfs_b, u64 min_expire)
 {
 	struct hrtimer *refresh_timer = &cfs_b->period_timer;
 	s64 remaining;
@@ -4821,7 +4821,7 @@ static int runtime_refresh_within(struct cfs_bandwidth *cfs_b, u64 min_expire)
 	return 0;
 }
 
-static void start_cfs_slack_bandwidth(struct cfs_bandwidth *cfs_b)
+void start_cfs_slack_bandwidth(struct cfs_bandwidth *cfs_b)
 {
 	u64 min_left = cfs_bandwidth_slack_period + min_bandwidth_expiration;
 
@@ -4981,7 +4981,9 @@ static enum hrtimer_restart sched_cfs_slack_timer(struct hrtimer *timer)
 		container_of(timer, struct cfs_bandwidth, slack_timer);
 
 	do_sched_cfs_slack_timer(cfs_b);
-
+#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
+	do_sched_bt_slack_timer(cfs_b);
+#endif
 	return HRTIMER_NORESTART;
 }
 
@@ -5001,8 +5003,17 @@ static enum hrtimer_restart sched_cfs_period_timer(struct hrtimer *timer)
 		overrun = hrtimer_forward_now(timer, cfs_b->period);
 		if (!overrun)
 			break;
-
+#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
+		/*
+		 * The processing function of bt needs to be called first,
+		 * because the * cfs_b->runtime of cfs needs to be used in
+		 * __refill_cfs_bandwidth_runtime_bt
+		 */
+		idle = do_sched_bt_period_timer_share(cfs_b, flags);
+		idle &= do_sched_cfs_period_timer(cfs_b, overrun, flags);
+#else
 		idle = do_sched_cfs_period_timer(cfs_b, overrun, flags);
+#endif
 
 		if (++count > 3) {
 			u64 new, old = ktime_to_ns(cfs_b->period);
@@ -5055,6 +5066,11 @@ void init_cfs_bandwidth(struct cfs_bandwidth *cfs_b)
 	cfs_b->slack_timer.function = sched_cfs_slack_timer;
 	cfs_b->distribute_running = 0;
 	cfs_b->slack_started = false;
+#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
+	cfs_b->runtime_bt = 0;
+	INIT_LIST_HEAD(&cfs_b->throttled_bt_rq);
+	cfs_b->distribute_running_bt = 0;
+#endif
 }
 
 static void init_cfs_rq_runtime(struct cfs_rq *cfs_rq)
@@ -5144,7 +5160,7 @@ static void __maybe_unused unthrottle_offline_cfs_rqs(struct rq *rq)
 
 #else /* CONFIG_CFS_BANDWIDTH */
 
-static inline bool cfs_bandwidth_used(void)
+bool cfs_bandwidth_used(void)
 {
 	return false;
 }
