@@ -397,6 +397,11 @@ static int min_extfrag_threshold;
 static int max_extfrag_threshold = 1000;
 #endif
 
+#ifdef CONFIG_BT_SCHED
+static unsigned int min_sched_bt_lb_ms = 64;
+static unsigned int max_sched_bt_lb_ms = 1024;
+#endif
+
 static struct ctl_table kern_table[] = {
 #ifdef CONFIG_RPS
 	{
@@ -560,6 +565,27 @@ static struct ctl_table kern_table[] = {
 		.mode		= 0644,
 		.proc_handler	= sched_rr_handler,
 	},
+#ifdef CONFIG_BT_SCHED
+	{
+		.procname	= "sched_bt_load_balance_interval_min_ms",
+		.data		= &sysctl_sched_bt_load_balance_interval_min_ms,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &min_sched_bt_lb_ms,
+		.extra2		= &max_sched_bt_lb_ms,
+	},
+	{
+		.procname	= "sched_bt_load_balance_interval_max_ms",
+		.data		= &sysctl_sched_bt_load_balance_interval_max_ms,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &min_sched_bt_lb_ms,
+		.extra2		= &max_sched_bt_lb_ms,
+	},
+#endif
+
 #ifdef CONFIG_UCLAMP_TASK
 	{
 		.procname	= "sched_util_clamp_min",

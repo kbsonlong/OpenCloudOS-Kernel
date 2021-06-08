@@ -15,6 +15,8 @@
 #include "sched.h"
 #include "fair.h"
 
+static int idle_balance_bt(struct rq *rq, struct rq_flags *rf);
+
 const struct sched_class bt_sched_class;
 
 static inline struct task_struct *bt_task_of(struct sched_bt_entity *bt_se)
@@ -289,7 +291,7 @@ static void account_bt_entity_dequeue(struct bt_rq *bt_rq,
 	bt_rq->nr_running--;
 }
 
-static void place_bt_entity(struct bt_rq *bt_rq, struct sched_bt_entity *se,
+void place_bt_entity(struct bt_rq *bt_rq, struct sched_bt_entity *se,
 			    int initial)
 {
 	u64 vruntime = bt_rq->min_vruntime;
@@ -476,6 +478,7 @@ static void enqueue_task_bt(struct rq *rq, struct task_struct *p, int flags)
 
 	rq->bt_nr_running++;
 	add_nr_running(rq, 1);
+	list_add(&se->group_node, &rq_of_bt_rq(bt_rq)->bt_tasks);
 }
 
 static void dequeue_task_bt(struct rq *rq, struct task_struct *p, int flags)
@@ -489,6 +492,7 @@ static void dequeue_task_bt(struct rq *rq, struct task_struct *p, int flags)
 
 	sub_nr_running(rq, 1);
 	rq->bt_nr_running--;
+	list_del_init(&se->group_node);
 }
 
 #ifdef CONFIG_SMP
@@ -600,11 +604,22 @@ pick_next_task_bt(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
 	struct task_struct *p;
 	struct bt_rq *bt_rq;
 	struct sched_bt_entity *se;
+	int new_tasks;
 
 	bt_rq = &rq->bt;
 
-	if (!bt_rq->nr_running)
+	if (!bt_rq->nr_running) {
+		if (!rf)
+			return NULL;
+
+		new_tasks = idle_balance_bt(rq, rf);
+		if (new_tasks < 0)
+			return RETRY_TASK;
+		if (new_tasks == 0)
+			return NULL;
+
 		return NULL;
+	}
 	if (prev)
 		put_prev_task(rq, prev);
 
@@ -727,7 +742,10 @@ static void switched_to_bt(struct rq *rq, struct task_struct *p)
 static int balance_bt(struct rq *rq, struct task_struct *prev,
 		      struct rq_flags *rf)
 {
-	return 1;
+	if (rq->bt_nr_running)
+		return 1;
+
+	return idle_balance_bt(rq, rf) != 0;
 }
 
 /* Account for a task changing its policy or group.
@@ -771,6 +789,189 @@ static void yield_task_bt(struct rq *rq)
 {
 }
 
+#define BT_WEIGHT 10
+#define CFS_WEIGHT 1000
+#define BT_INTERVAL_FACTOR 32
+unsigned int sysctl_sched_bt_load_balance_interval_min_ms = 64;
+unsigned int sysctl_sched_bt_load_balance_interval_max_ms = 1024;
+
+static u64 get_balance_load(struct rq *rq)
+{
+	return rq->cfs.h_nr_running * CFS_WEIGHT +
+		rq->bt.h_nr_running * BT_WEIGHT;
+}
+
+struct rq *find_busiest_rq(struct rq *this_rq, struct cpumask *mask)
+{
+	int cpu, this_cpu = cpu_of(this_rq), busiest_cpu = -1;
+	u64 load, busiest_load = 0;
+	struct rq *rq;
+
+	for_each_cpu(cpu, mask) {
+		rq = cpu_rq(cpu);
+		if (cpu != this_cpu && rq->bt.h_nr_running > 0) {
+			load = get_balance_load(rq);
+			if (load > busiest_load) {
+				busiest_load = load;
+				busiest_cpu = cpu;
+			}
+		}
+	}
+
+	if (busiest_cpu != -1)
+		return cpu_rq(busiest_cpu);
+	else
+		return NULL;
+}
+
+static int can_migrate_bt(struct rq *dst_rq, struct rq *src_rq,
+			  struct task_struct *p)
+{
+	if (!cpumask_test_cpu(dst_rq->cpu, p->cpus_ptr) ||
+			task_running(src_rq, p))
+		return 0;
+	return 1;
+}
+
+int load_balance_bt(struct rq *this_rq, struct cpumask *mask)
+{
+	unsigned long flags;
+	int this_cpu = cpu_of(this_rq);
+	struct list_head *tasks;
+	unsigned int loop, loop_max;
+	struct rq *src_rq;
+	u64 this_load, busiest_load;
+	struct task_struct *p;
+	int ld_moved = 0;
+	struct cpumask cpus;
+
+	cpumask_and(&cpus, mask, cpu_active_mask);
+	src_rq = find_busiest_rq(this_rq, &cpus);
+	if (src_rq == NULL)
+		goto out;
+
+	this_load = get_balance_load(this_rq);
+	busiest_load = get_balance_load(src_rq);
+	if (this_load >= busiest_load)
+		goto out;
+
+	local_irq_save(flags);
+	double_rq_lock(this_rq, src_rq);
+	tasks = &src_rq->bt_tasks;
+
+	loop_max = src_rq->bt.h_nr_running;
+	loop = 0;
+	while (!list_empty(tasks)) {
+		loop++;
+		if (loop > loop_max)
+			goto unlock;
+
+		p = list_last_entry(tasks, struct task_struct, bt.group_node);
+		if (can_migrate_bt(this_rq, src_rq, p)) {
+			deactivate_task(src_rq, p, 0);
+			set_task_cpu(p, this_cpu);
+			activate_task(this_rq, p, 0);
+			ld_moved++;
+			this_load = get_balance_load(this_rq);
+			busiest_load = get_balance_load(src_rq);
+			if (this_load >= busiest_load)
+				goto unlock;
+		} else {
+			list_move(&p->bt.group_node, tasks);
+		}
+	}
+
+unlock:
+		double_rq_unlock(this_rq, src_rq);
+		local_irq_restore(flags);
+out:
+	return ld_moved;
+}
+
+static unsigned long get_sd_balance_interval_bt(struct cpumask *mask)
+{
+	unsigned long interval = cpumask_weight(mask) * BT_INTERVAL_FACTOR;
+
+	interval = clamp(interval,
+		(unsigned long)sysctl_sched_bt_load_balance_interval_min_ms,
+		(unsigned long)sysctl_sched_bt_load_balance_interval_max_ms);
+	interval = msecs_to_jiffies(interval);
+
+	return interval;
+}
+
+static void rebalance_domains_bt(struct rq *rq)
+{
+	struct sched_domain *sd;
+	int cpu = cpu_of(rq);
+	struct cpumask *mask;
+	unsigned long interval;
+
+	if (rq->nr_running > rq->bt_nr_running)
+		return;
+
+	rcu_read_lock();
+	for_each_domain(cpu, sd) {
+		mask = sched_domain_span(sd);
+		interval = get_sd_balance_interval_bt(mask);
+		if (time_after_eq(jiffies, sd->last_balance_bt + interval)) {
+			load_balance_bt(rq, mask);
+			sd->last_balance_bt = jiffies;
+		}
+	}
+	rcu_read_unlock();
+	rq->last_balance_bt = jiffies;
+}
+
+static __latent_entropy void run_rebalance_domains_bt(struct softirq_action *h)
+{
+	struct rq *this_rq = this_rq();
+
+	rebalance_domains_bt(this_rq);
+}
+
+void trigger_load_balance_bt(struct rq *rq)
+{
+	unsigned long interval;
+	struct bt_rq *bt_rq;
+
+	bt_rq = &rq->bt;
+
+	interval = msecs_to_jiffies(
+			sysctl_sched_bt_load_balance_interval_min_ms);
+	if (time_after_eq(jiffies, rq->last_balance_bt + interval))
+		raise_softirq(SCHED_SOFTIRQ_BT);
+}
+
+static int
+idle_balance_bt(struct rq *rq, struct rq_flags *rf)
+{
+	int this_cpu = cpu_of(rq);
+	struct sched_domain *sd;
+	int ret;
+
+	if (!cpu_active(this_cpu))
+		return 0;
+
+	rq_unpin_lock(rq, rf);
+	raw_spin_unlock(&rq->lock);
+	rcu_read_lock();
+	for_each_domain(this_cpu, sd) {
+		if (load_balance_bt(rq, sched_domain_span(sd)))
+			break;
+	}
+	rcu_read_unlock();
+	raw_spin_lock(&rq->lock);
+	if (RQ_CFS_NR_RUNNING(rq))
+		ret = -1;
+	else
+		ret = rq->bt_nr_running;
+	rq_repin_lock(rq, rf);
+
+	return ret;
+}
+
+
 /*
  * All the scheduling class methods:
  */
@@ -802,3 +1003,12 @@ const struct sched_class bt_sched_class = {
 	.get_rr_interval	= get_rr_interval_bt,
 	.update_curr		= update_curr_cb_bt,
 };
+
+__init void init_sched_bt_class(void)
+{
+#ifdef CONFIG_SMP
+	open_softirq(SCHED_SOFTIRQ_BT, run_rebalance_domains_bt);
+#endif
+}
+
+

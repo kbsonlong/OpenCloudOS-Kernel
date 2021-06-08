@@ -2810,6 +2810,7 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
 	p->bt.sum_exec_runtime		= 0;
 	p->bt.prev_sum_exec_runtime	= 0;
 	p->bt.vruntime			= 0;
+	INIT_LIST_HEAD(&p->bt.group_node);
 #endif
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
@@ -3746,6 +3747,9 @@ void scheduler_tick(void)
 #ifdef CONFIG_SMP
 	rq->idle_balance = idle_bt_cpu(cpu);
 	trigger_load_balance(rq);
+#ifdef CONFIG_BT_SCHED
+	trigger_load_balance_bt(rq);
+#endif
 #endif
 }
 
@@ -4068,8 +4072,12 @@ pick_next_task(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
 			goto restart;
 
 #ifdef CONFIG_BT_SCHED
-		if (!p)
+		if (!p) {
 			p = bt_sched_class.pick_next_task(rq, prev, rf);
+			if (unlikely(p == RETRY_TASK))
+				goto restart;
+		}
+
 #endif
 		/* Assumes fair_sched_class->next == idle_sched_class */
 		if (unlikely(!p))
@@ -6896,6 +6904,9 @@ void __init sched_init(void)
 		rq->balance_callback = NULL;
 		rq->active_balance = 0;
 		rq->next_balance = jiffies;
+#ifdef CONFIG_BT_SCHED
+		rq->last_balance_bt = jiffies;
+#endif
 		rq->push_cpu = 0;
 		rq->cpu = i;
 		rq->online = 0;
@@ -6904,6 +6915,9 @@ void __init sched_init(void)
 		rq->max_idle_balance_cost = sysctl_sched_migration_cost;
 
 		INIT_LIST_HEAD(&rq->cfs_tasks);
+#ifdef CONFIG_BT_SCHED
+		INIT_LIST_HEAD(&rq->bt_tasks);
+#endif
 
 		rq_attach_root(rq, &def_root_domain);
 #ifdef CONFIG_NO_HZ_COMMON
@@ -6938,6 +6952,9 @@ void __init sched_init(void)
 	idle_thread_set_boot_cpu();
 #endif
 	init_sched_fair_class();
+#ifdef CONFIG_BT_SCHED
+	init_sched_bt_class();
+#endif
 
 	init_schedstats();
 

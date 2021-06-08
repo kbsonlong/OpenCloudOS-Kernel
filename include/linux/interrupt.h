@@ -529,6 +529,9 @@ enum
 	HRTIMER_SOFTIRQ, /* Unused, but kept as tools rely on the
 			    numbering. Sigh! */
 	RCU_SOFTIRQ,    /* Preferable RCU should always be the last softirq */
+#ifdef CONFIG_BT_SCHED
+	SCHED_SOFTIRQ_BT,
+#endif
 
 	NR_SOFTIRQS
 };

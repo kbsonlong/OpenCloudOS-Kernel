@@ -70,6 +70,11 @@ extern unsigned int sysctl_sched_cfs_bandwidth_slice;
 extern unsigned int sysctl_sched_autogroup_enabled;
 #endif
 
+#ifdef CONFIG_BT_SCHED
+extern unsigned int sysctl_sched_bt_load_balance_interval_min_ms;
+extern unsigned int sysctl_sched_bt_load_balance_interval_max_ms;
+#endif
+
 extern int sysctl_sched_rr_timeslice;
 extern int sched_rr_timeslice;
 
