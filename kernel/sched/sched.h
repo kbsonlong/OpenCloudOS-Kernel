@@ -2498,6 +2498,13 @@ extern void init_dl_rq(struct dl_rq *dl_rq);
 extern void init_bt_rq(struct bt_rq *bt_rq);
 #endif
 
+#ifdef CONFIG_SCHED_DEBUG
+#ifdef CONFIG_BT_SCHED
+extern void print_bt_stats(struct seq_file *m, int cpu);
+extern void print_bt_rq(struct seq_file *m, int cpu, struct bt_rq *bt_rq);
+#endif
+#endif
+
 extern void cfs_bandwidth_usage_inc(void);
 extern void cfs_bandwidth_usage_dec(void);
 

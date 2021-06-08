@@ -138,6 +138,10 @@ static inline struct task_struct *bt_task_of(struct sched_bt_entity *bt)
 #define for_each_sched_bt_entity(se) \
 	for (; se; se = se->parent)
 
+#define for_each_leaf_bt_rq_safe(rq, bt_rq, pos)			\
+	list_for_each_entry_safe(bt_rq, pos, &rq->leaf_bt_rq_list,	\
+				 leaf_bt_rq_list)
+
 static inline struct bt_rq *task_bt_rq(struct task_struct *p)
 {
 	return p->bt.bt_rq;
@@ -260,6 +264,9 @@ static inline struct rq *rq_of_bt_rq(struct bt_rq *bt_rq)
 
 #define for_each_sched_bt_entity(bt) \
 		for (; bt; bt = NULL)
+
+#define for_each_leaf_bt_rq_safe(rq, bt_rq, pos)	\
+	for (bt_rq = &rq->bt, pos = NULL; bt_rq; bt_rq = pos)
 
 static inline struct bt_rq *task_bt_rq(struct task_struct *p)
 {
@@ -2553,6 +2560,18 @@ __init void init_sched_bt_class(void)
 	open_softirq(SCHED_SOFTIRQ_BT, run_rebalance_domains_bt);
 #endif
 }
+
+#ifdef CONFIG_SCHED_DEBUG
+void print_bt_stats(struct seq_file *m, int cpu)
+{
+	struct bt_rq *bt_rq, *pos;
+
+	rcu_read_lock();
+	for_each_leaf_bt_rq_safe(cpu_rq(cpu), bt_rq, pos)
+		print_bt_rq(m, cpu, bt_rq);
+	rcu_read_unlock();
+}
+#endif
 
 #ifdef CONFIG_BT_BANDWIDTH
 static int offline_proc_show(struct seq_file *m, void *v)

@@ -578,6 +578,27 @@ void print_cfs_rq(struct seq_file *m, int cpu, struct cfs_rq *cfs_rq)
 #endif
 }
 
+#ifdef CONFIG_BT_SCHED
+void print_bt_rq(struct seq_file *m, int cpu, struct bt_rq *bt_rq)
+{
+
+#ifdef CONFIG_BT_GROUP_SCHED
+	SEQ_printf(m, "\n");
+	SEQ_printf_task_group_path(m, bt_rq->tg, "bt_rq[%d]:%s\n", cpu);
+#else
+	SEQ_printf(m, "\n");
+	SEQ_printf(m, "bt_rq[%d]:\n", cpu);
+#endif
+	SEQ_printf(m, "  .%-30s: %d\n", "bt_nr_running", bt_rq->nr_running);
+	SEQ_printf(m, "  .%-30s: %ld\n", "load", bt_rq->load.weight);
+
+#ifdef CONFIG_BT_BANDWIDTH
+	SEQ_printf(m, "  .%-30s: %d\n", "throttled",
+			bt_rq->bt_throttled);
+#endif
+}
+#endif
+
 void print_rt_rq(struct seq_file *m, int cpu, struct rt_rq *rt_rq)
 {
 #ifdef CONFIG_RT_GROUP_SCHED
@@ -686,6 +707,9 @@ do {									\
 #undef P
 
 	print_cfs_stats(m, cpu);
+#ifdef CONFIG_BT_SCHED
+	print_bt_stats(m, cpu);
+#endif
 	print_rt_stats(m, cpu);
 	print_dl_stats(m, cpu);
 
