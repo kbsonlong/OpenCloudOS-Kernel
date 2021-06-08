@@ -60,6 +60,9 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(block_unplug);
 
 DEFINE_IDA(blk_queue_ida);
 
+unsigned int sysctl_io_qos_enabled;
+EXPORT_SYMBOL(sysctl_io_qos_enabled);
+
 /*
  * For queue allocation
  */

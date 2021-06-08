@@ -1925,4 +1925,5 @@ static inline bool bdev_ramdisk(struct block_device *bdev)
 }
 #endif
 
+extern unsigned int sysctl_io_qos_enabled;
 #endif
