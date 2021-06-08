@@ -2968,6 +2968,11 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
 {
 	unsigned long flags;
 
+#ifdef CONFIG_BT_SCHED
+	if (!sysctl_cpu_qos && task_has_bt_policy(p))
+		return -EINVAL;
+#endif
+
 	__sched_fork(clone_flags, p);
 	/*
 	 * We mark the process as NEW here. This guarantees that
@@ -3762,7 +3767,8 @@ void scheduler_tick(void)
 	rq->idle_balance = idle_bt_cpu(cpu);
 	trigger_load_balance(rq);
 #ifdef CONFIG_BT_SCHED
-	trigger_load_balance_bt(rq);
+	if (sysctl_cpu_qos)
+		trigger_load_balance_bt(rq);
 #endif
 #endif
 }
@@ -4995,7 +5001,7 @@ static bool check_same_owner(struct task_struct *p)
 	return match;
 }
 
-static int __sched_setscheduler(struct task_struct *p,
+int __sched_setscheduler(struct task_struct *p,
 				const struct sched_attr *attr,
 				bool user, bool pi)
 {
@@ -5012,6 +5018,10 @@ static int __sched_setscheduler(struct task_struct *p,
 	/* The pi code expects interrupts enabled */
 	BUG_ON(pi && in_interrupt());
 recheck:
+#ifdef CONFIG_BT_SCHED
+	if (!sysctl_cpu_qos && bt_policy(attr->sched_policy))
+		return -EINVAL;
+#endif
 	/* Double check policy once rq lock held: */
 	if (policy < 0) {
 		reset_on_fork = p->sched_reset_on_fork;
@@ -5348,6 +5358,27 @@ do_sched_setscheduler(pid_t pid, int policy, struct sched_param __user *param)
 	rcu_read_unlock();
 
 	if (likely(p)) {
+#ifdef CONFIG_BT_GROUP_SCHED
+		struct task_group *tg;
+
+		rcu_read_lock();
+		tg = container_of(task_css(p, cpu_cgrp_id),
+				  struct task_group, css);
+		if (tg->parent && tg->offline && policy != SCHED_BT &&
+		    policy != SCHED_RR && policy != SCHED_FIFO) {
+			rcu_read_unlock();
+			put_task_struct(p);
+			return retval;
+		}
+
+		if (tg->parent && !tg->offline && policy == SCHED_BT) {
+			rcu_read_unlock();
+			put_task_struct(p);
+			return retval;
+		}
+		rcu_read_unlock();
+#endif
+
 		retval = sched_setscheduler(p, policy, &lparam);
 		put_task_struct(p);
 	}
@@ -7319,6 +7350,31 @@ static void sched_change_group(struct task_struct *tsk, int type)
 			  struct task_group, css);
 	tg = autogroup_task_group(tsk, tg);
 	tsk->sched_task_group = tg;
+#ifdef CONFIG_BT_GROUP_SCHED
+	if (sysctl_cpu_qos) {
+		/* No need to re-setcheduler when fork or exit a task */
+		if (!rt_task(tsk) && !(tsk->flags & PF_EXITING) &&
+		    (type != TASK_SET_GROUP) && !task_group_is_autogroup(tg) &&
+		    (tg != &root_task_group)) {
+			struct rq *rq = task_rq(tsk);
+			struct sched_attr attr = {
+				.sched_priority = 0,
+			};
+
+			if (tg->offline) {
+				attr.sched_nice =
+					PRIO_TO_BT_NICE(tsk->static_prio);
+				attr.sched_policy = SCHED_BT;
+			} else {
+				attr.sched_nice =
+					PRIO_TO_NICE(tsk->static_prio);
+				attr.sched_policy = SCHED_NORMAL;
+			}
+
+			__setscheduler(rq, tsk, &attr, 0);
+		}
+	}
+#endif
 
 #if defined(CONFIG_FAIR_GROUP_SCHED) || defined(CONFIG_BT_GROUP_SCHED)
 	if (tsk->sched_class->task_change_group)
@@ -7389,6 +7445,9 @@ cpu_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 	tg = sched_create_group(parent);
 	if (IS_ERR(tg))
 		return ERR_PTR(-ENOMEM);
+#ifdef CONFIG_BT_GROUP_SCHED
+	tg->offline = parent->offline;
+#endif
 
 	return &tg->css;
 }
@@ -7957,6 +8016,64 @@ static int cpu_cfs_stat_show(struct seq_file *sf, void *v)
 #endif /* CONFIG_FAIR_GROUP_SCHED */
 
 #ifdef CONFIG_BT_GROUP_SCHED
+static int cpu_offline_write_u64(struct cgroup_subsys_state *css,
+				 struct cftype *cftype, u64 val)
+{
+	struct css_task_iter it;
+	struct task_struct *tsk;
+	struct task_group *tg;
+	struct sched_param param;
+	int policy;
+	int ret = 0;
+	static DEFINE_MUTEX(bt_mutex);
+
+	mutex_lock(&bt_mutex);
+	tg = css_tg(css);
+	if (!tg->se[0]) {
+		ret = -EPERM;
+		goto out;
+	}
+
+	if (val > 1) {
+		ret = -ERANGE;
+		goto out;
+	}
+	if (!sysctl_cpu_qos && val) {
+		ret = -EPERM;
+		goto out;
+	}
+
+	if (tg->offline == val)
+		goto out;
+
+	tg->offline = val;
+
+	if (tg->offline)
+		policy = SCHED_BT;
+	else if (tg->offline == 0)
+		policy = SCHED_NORMAL;
+
+	param.sched_priority = 0;
+	css_task_iter_start(css, 0, &it);
+	while ((tsk = css_task_iter_next(&it))) {
+		if (!rt_task(tsk))
+			ret = sched_setscheduler(tsk, policy, &param);
+	}
+	css_task_iter_end(&it);
+
+out:
+	mutex_unlock(&bt_mutex);
+	return ret;
+}
+
+static u64 cpu_offline_read_u64(struct cgroup_subsys_state *css,
+				struct cftype *cft)
+{
+	struct task_group *tg = css_tg(css);
+
+	return tg->offline;
+}
+
 static int cpu_bt_shares_write_u64(struct cgroup_subsys_state *css,
 				   struct cftype *cftype, u64 shareval)
 {
@@ -8014,6 +8131,12 @@ static struct cftype cpu_legacy_files[] = {
 		.read_u64 = cpu_bt_shares_read_u64,
 		.write_u64 = cpu_bt_shares_write_u64,
 	},
+	{
+		.name = "offline",
+		.read_u64 = cpu_offline_read_u64,
+		.write_u64 = cpu_offline_write_u64,
+	},
+
 #endif
 #ifdef CONFIG_CFS_BANDWIDTH
 	{
@@ -8232,6 +8355,51 @@ static int __maybe_unused cpu_period_quota_parse(char *buf,
 
 	return 0;
 }
+#ifdef CONFIG_BT_GROUP_SCHED
+
+int cpu_cgroup_notify_prio_change(struct cgroup_subsys_state *css,
+                               u16 old_prio, u16 new_prio)
+{
+	struct task_group *tg;
+	struct css_task_iter it;
+	struct task_struct *tsk;
+	int policy;
+	struct sched_param param;
+	int tg_offline_old;
+
+	if (!sysctl_cpu_qos)
+		goto done;
+
+	/*
+	 * CPU subsys not attached yet
+	 */
+	if (css == NULL)
+		goto done;
+
+	tg = css_tg(css);
+	tg_offline_old = tg->offline;
+	if (new_prio == CGROUP_BT_PRIORITY) {
+		policy = SCHED_BT;
+		tg->offline = 1;
+	} else if (new_prio < CGROUP_BT_PRIORITY) {
+		policy = SCHED_NORMAL;
+		tg->offline = 0;
+	}
+
+	if (tg->offline == tg_offline_old)
+		goto done;
+
+	param.sched_priority = 0;
+	css_task_iter_start(css, 0, &it);
+	while ((tsk = css_task_iter_next(&it)))
+		if (!rt_task(tsk))
+			sched_setscheduler(tsk, policy, &param);
+	css_task_iter_end(&it);
+
+done:
+	return 0;
+}
+#endif
 
 #ifdef CONFIG_CFS_BANDWIDTH
 static int cpu_max_show(struct seq_file *sf, void *v)
@@ -8317,6 +8485,9 @@ struct cgroup_subsys cpu_cgrp_subsys = {
 	.css_released	= cpu_cgroup_css_released,
 	.css_free	= cpu_cgroup_css_free,
 	.css_extra_stat_show = cpu_extra_stat_show,
+#ifdef CONFIG_BT_GROUP_SCHED
+	.css_priority_change = cpu_cgroup_notify_prio_change,
+#endif
 	.fork		= cpu_cgroup_fork,
 	.can_attach	= cpu_cgroup_can_attach,
 	.attach		= cpu_cgroup_attach,

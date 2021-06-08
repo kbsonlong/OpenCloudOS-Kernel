@@ -427,7 +427,8 @@ struct task_group {
 	struct bt_rq		**bt_rq;
 	unsigned long		bt_shares;
 
-	atomic64_t bt_load_avg;
+	atomic64_t		bt_load_avg;
+	int			offline;
 #endif
 
 #ifdef CONFIG_RT_GROUP_SCHED
@@ -486,6 +487,7 @@ struct task_group {
 #define ROOT_TASK_GROUP_BT_LOAD	NICE_0_LOAD
 #define MIN_BT_SHARES		(1UL <<  1)
 #define MAX_BT_SHARES		(1UL << 18)
+#define CGROUP_BT_PRIORITY 7
 #endif
 
 typedef int (*tg_visitor)(struct task_group *, void *);
@@ -529,6 +531,7 @@ extern void unregister_bt_sched_group(struct task_group *tg);
 extern void init_tg_bt_entry(struct task_group *tg, struct bt_rq *bt_rq,
 			     struct sched_bt_entity *se, int cpu,
 			     struct sched_bt_entity *parent);
+extern int sched_bt_can_attach(struct task_group *tg, struct task_struct *tsk);
 #endif
 
 #ifdef CONFIG_BT_GROUP_SCHED
@@ -710,7 +713,6 @@ struct bt_rq {
 	u64 throttled_clock_task_time;
 #endif
 #ifdef CONFIG_SMP
-#ifdef CONFIG_BT_GROUP_SCHED
 	/*
 	 * BT Load tracking
 	 */
@@ -718,6 +720,7 @@ struct bt_rq {
 	u64 runnable_load_sum;
 	unsigned long runnable_load_avg;
 
+#ifdef CONFIG_BT_GROUP_SCHED
 	unsigned long tg_load_avg_contrib;
 #endif /* CONFIG_BT_GROUP_SCHED */
 	atomic_long_t removed_load_avg, removed_util_avg;

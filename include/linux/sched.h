@@ -283,10 +283,14 @@ extern struct root_domain def_root_domain;
 extern struct mutex sched_domains_mutex;
 #endif
 
+extern int __sched_setscheduler(struct task_struct *p,
+				const struct sched_attr *attr,
+				bool user, bool pi);
 #ifdef CONFIG_BT_SCHED
 #define TASK_SUM_EXEC_RUNTIME(tsk)                                             \
 	(unsigned long long)((tsk)->se.sum_exec_runtime +                      \
 			     (tsk)->bt.sum_exec_runtime)
+struct cgroup;
 #else
 #define TASK_SUM_EXEC_RUNTIME(tsk)                                             \
 	(unsigned long long)((tsk)->se.sum_exec_runtime)

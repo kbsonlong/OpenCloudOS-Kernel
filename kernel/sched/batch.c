@@ -18,6 +18,7 @@
 static int idle_balance_bt(struct rq *rq, struct rq_flags *rf);
 
 const struct sched_class bt_sched_class;
+unsigned int sysctl_cpu_qos;
 
 #ifdef CONFIG_BT_BANDWIDTH
 struct bt_bandwidth def_bt_bandwidth;
@@ -26,6 +27,89 @@ void *bt_cpu_control_set;
 int max_offline_rate = 100;
 int min_offline_rate = 5;
 #endif
+
+static int rollback_to_normal(void)
+{
+	struct task_struct *p, *g;
+	int ret = 0;
+	struct sched_attr attr = {
+		.sched_policy = SCHED_NORMAL,
+	};
+
+#ifdef CONFIG_BT_GROUP_SCHED
+	struct task_struct *tsk;
+	struct task_group *tg;
+	struct cgroup_subsys_state *css;
+	struct css_task_iter it;
+#endif
+
+	read_lock(&tasklist_lock);
+	for_each_process_thread(g, p) {
+		if (p->flags & PF_KTHREAD)
+			continue;
+		if (task_has_bt_policy(p)) {
+#ifdef CONFIG_BT_GROUP_SCHED
+			tg = p->sched_task_group;
+			css = &tg->css;
+			if (tg != &root_task_group && tg->offline) {
+				tg->offline = 0;
+				css_task_iter_start(css, 0, &it);
+				while ((tsk = css_task_iter_next(&it))) {
+					if (!rt_task(tsk)) {
+						ret = __sched_setscheduler(
+							tsk, &attr, false,
+							false);
+						if (ret)
+							pr_err("task:%d change to normal failed\n",
+							       p->pid);
+					}
+				}
+				css_task_iter_end(&it);
+			} else if (tg == &root_task_group) {
+				ret = __sched_setscheduler(p, &attr, false,
+							   false);
+				if (ret)
+					pr_err("task:%d change to normal failed\n",
+					       p->pid);
+			}
+#else /* !CONFIG_BT_GROUP_SCHED */
+			ret = __sched_setscheduler(p, &attr, false, false);
+			if (ret)
+				pr_err("task:%d change to normal failed\n", p->pid);
+#endif /* CONFIG_BT_GROUP_SCHED */
+		}
+	}
+
+	read_unlock(&tasklist_lock);
+
+	return ret;
+}
+
+int sched_bt_disable_handler(struct ctl_table *table, int write,
+		void __user *buffer, size_t *lenp,
+		loff_t *ppos)
+{
+	int ret;
+	static DEFINE_MUTEX(mutex_disable);
+
+	mutex_lock(&mutex_disable);
+
+	ret = proc_dointvec_minmax(table, write, buffer, lenp, ppos);
+	if (!ret && write) {
+		switch (sysctl_cpu_qos) {
+		case 0:
+			pr_info("Disable BT scheduler\n");
+			ret = rollback_to_normal();
+			break;
+		case 1:
+			pr_info("Enable BT scheduler\n");
+			break;
+		}
+	}
+	mutex_unlock(&mutex_disable);
+
+	return ret;
+}
 
 /**************************************************************
  * BT operations on generic schedulable entities:
@@ -500,8 +584,10 @@ int sched_bt_handler(struct ctl_table *table, int write, void __user *buffer,
 	return ret;
 }
 
-static void account_bt_rq_runtime(struct bt_rq *bt_rq, unsigned long delta_exec)
+static void account_bt_rq_runtime(struct bt_rq *bt_rq,
+		unsigned long delta_exec)
 {
+
 	raw_spin_lock(&bt_rq->bt_runtime_lock);
 	bt_rq->bt_time += delta_exec;
 	if (sched_bt_runtime_exceeded(bt_rq) && likely(bt_rq->curr))
@@ -1771,7 +1857,7 @@ pick_next_task_bt(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
 	bt_rq = &rq->bt;
 
 	if (!bt_rq->nr_running) {
-		if (!rf)
+		if (!sysctl_cpu_qos || !rf)
 			return NULL;
 
 		new_tasks = idle_balance_bt(rq, rf);
@@ -1779,8 +1865,6 @@ pick_next_task_bt(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
 			return RETRY_TASK;
 		if (new_tasks == 0)
 			return NULL;
-
-		return NULL;
 	}
 
 #ifdef CONFIG_BT_BANDWIDTH

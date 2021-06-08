@@ -576,6 +576,15 @@ static struct ctl_table kern_table[] = {
 	},
 #ifdef CONFIG_BT_SCHED
 	{
+		.procname	= "cpu_qos",
+		.data		= &sysctl_cpu_qos,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= sched_bt_disable_handler,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
+	{
 		.procname	= "sched_bt_load_balance_interval_min_ms",
 		.data		= &sysctl_sched_bt_load_balance_interval_min_ms,
 		.maxlen		= sizeof(unsigned int),
