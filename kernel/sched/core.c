@@ -3014,11 +3014,21 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
 	else if (rt_prio(p->prio))
 		p->sched_class = &rt_sched_class;
 #ifdef CONFIG_BT_SCHED
-	else if (bt_prio(p->prio))
+	else if (bt_prio(p->prio)) {
+		p->normal_prio = p->static_prio = p->prio;
+		p->policy = SCHED_BT;
 		p->sched_class = &bt_sched_class;
+		set_bt_load_weight(p);
+	}
 #endif
-	else
+	else {
+#ifdef CONFIG_BT_SCHED
+		p->normal_prio = p->static_prio = p->prio;
+		p->policy = SCHED_NORMAL;
+		set_load_weight(p, false);
+#endif
 		p->sched_class = &fair_sched_class;
+	}
 
 	init_entity_runnable_average(&p->se);
 
@@ -7276,6 +7286,9 @@ struct task_group *sched_create_group(struct task_group *parent)
 
 	alloc_uclamp_sched_group(tg, parent);
 
+#ifdef CONFIG_BT_GROUP_SCHED
+	mutex_init(&tg->offline_mutex);
+#endif
 	return tg;
 
 err:
@@ -8025,14 +8038,12 @@ static int cpu_offline_write_u64(struct cgroup_subsys_state *css,
 	struct sched_param param;
 	int policy;
 	int ret = 0;
-	static DEFINE_MUTEX(bt_mutex);
 
-	mutex_lock(&bt_mutex);
 	tg = css_tg(css);
-	if (!tg->se[0]) {
-		ret = -EPERM;
-		goto out;
-	}
+	if (!tg->se[0])
+		return -EINVAL;
+
+	mutex_lock(&tg->offline_mutex);
 
 	if (val > 1) {
 		ret = -ERANGE;
@@ -8062,7 +8073,7 @@ static int cpu_offline_write_u64(struct cgroup_subsys_state *css,
 	css_task_iter_end(&it);
 
 out:
-	mutex_unlock(&bt_mutex);
+	mutex_unlock(&tg->offline_mutex);
 	return ret;
 }
 

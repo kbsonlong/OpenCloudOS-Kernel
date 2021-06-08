@@ -429,6 +429,7 @@ struct task_group {
 
 	atomic64_t		bt_load_avg;
 	int			offline;
+	struct mutex		offline_mutex;
 #endif
 
 #ifdef CONFIG_RT_GROUP_SCHED
