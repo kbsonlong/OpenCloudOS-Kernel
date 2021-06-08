@@ -1183,6 +1183,17 @@ config BT_SCHED
 
           Note better used for tasks that does not care about responsiveness.
 
+config BT_BANDWIDTH
+	bool "CPU bandwidth provisioning for SCHED_BT"
+	depends on BT_SCHED
+	default n
+	help
+	  Allow user to control cpu bandwidth on a per-runqueue basic for
+	  SCHED_BT tasks.
+
+	  When enabled, users can specify period and total bandwidth for
+	  SCHED_BT via sysctl interfaces.
+
 config SCHED_AUTOGROUP
 	bool "Automatic process group scheduling"
 	select CGROUPS

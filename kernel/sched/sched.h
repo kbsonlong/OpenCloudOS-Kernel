@@ -523,13 +523,18 @@ extern void unthrottle_cfs_rq(struct cfs_rq *cfs_rq);
 extern void free_bt_sched_group(struct task_group *tg);
 extern int alloc_bt_sched_group(struct task_group *tg,
 				struct task_group *parent);
-extern void online_bt_sched_group(struct task_group *tg);
 extern int sched_group_set_bt_shares(struct task_group *tg,
 				     unsigned long shares);
 extern void unregister_bt_sched_group(struct task_group *tg);
 extern void init_tg_bt_entry(struct task_group *tg, struct bt_rq *bt_rq,
 			     struct sched_bt_entity *se, int cpu,
 			     struct sched_bt_entity *parent);
+#endif
+
+#ifdef CONFIG_BT_GROUP_SCHED
+#ifdef CONFIG_BT_BANDWIDTH
+extern void online_bt_sched_group(struct task_group *tg);
+#endif
 #endif
 
 extern void free_rt_sched_group(struct task_group *tg);
@@ -672,6 +677,17 @@ struct cfs_rq {
 };
 #endif
 
+#ifdef CONFIG_BT_BANDWIDTH
+struct bt_bandwidth {
+	raw_spinlock_t  bt_runtime_lock;
+	ktime_t		bt_period;
+	u64		bt_runtime;
+	struct hrtimer  bt_period_timer;
+	int		timer_active;
+	unsigned int    bt_period_active;
+};
+#endif
+
 #ifdef CONFIG_BT_SCHED
 struct bt_rq {
 	struct load_weight load;
@@ -685,7 +701,14 @@ struct bt_rq {
 	struct rb_root tasks_timeline;
 	struct rb_node *rb_leftmost;
 	struct sched_bt_entity *curr;
-
+#ifdef CONFIG_BT_BANDWIDTH
+	int bt_throttled;
+	u64 bt_time;
+	u64 bt_runtime;
+	raw_spinlock_t bt_runtime_lock;
+	u64 throttled_clock, throttled_clock_task;
+	u64 throttled_clock_task_time;
+#endif
 #ifdef CONFIG_SMP
 #ifdef CONFIG_BT_GROUP_SCHED
 	/*
@@ -1820,6 +1843,13 @@ static inline u64 global_rt_runtime(void)
 	return (u64)sysctl_sched_rt_runtime * NSEC_PER_USEC;
 }
 
+#ifdef CONFIG_BT_BANDWIDTH
+static inline u64 global_bt_period(void)
+{
+	return (u64)sysctl_sched_bt_period * NSEC_PER_USEC;
+}
+#endif
+
 static inline int task_current(struct rq *rq, struct task_struct *p)
 {
 	return rq->curr == p;
@@ -2130,6 +2160,12 @@ extern void resched_cpu(int cpu);
 
 extern struct rt_bandwidth def_rt_bandwidth;
 extern void init_rt_bandwidth(struct rt_bandwidth *rt_b, u64 period, u64 runtime);
+
+#ifdef CONFIG_BT_BANDWIDTH
+extern struct bt_bandwidth def_bt_bandwidth;
+extern void init_bt_bandwidth(struct bt_bandwidth *bt_b, u64 period,
+			      u64 runtime);
+#endif
 
 extern struct dl_bandwidth def_dl_bandwidth;
 extern void init_dl_bandwidth(struct dl_bandwidth *dl_b, u64 period, u64 runtime);

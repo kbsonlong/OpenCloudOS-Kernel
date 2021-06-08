@@ -558,6 +558,15 @@ static struct ctl_table kern_table[] = {
 		.mode		= 0644,
 		.proc_handler	= sched_rt_handler,
 	},
+#ifdef CONFIG_BT_BANDWIDTH
+	{
+		.procname	= "sched_bt_period_us",
+		.data		= &sysctl_sched_bt_period,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= sched_bt_handler,
+	},
+#endif
 	{
 		.procname	= "sched_rr_timeslice_ms",
 		.data		= &sysctl_sched_rr_timeslice,

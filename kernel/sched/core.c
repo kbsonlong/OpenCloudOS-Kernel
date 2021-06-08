@@ -72,6 +72,10 @@ __read_mostly int scheduler_running;
  */
 int sysctl_sched_rt_runtime = 950000;
 
+#ifdef CONFIG_BT_BANDWIDTH
+unsigned int sysctl_sched_bt_period = 1000000;
+#endif
+
 /*
  * __task_rq_lock - lock the rq @p resides on.
  */
@@ -6852,6 +6856,10 @@ void __init sched_init(void)
 
 	init_rt_bandwidth(&def_rt_bandwidth, global_rt_period(), global_rt_runtime());
 	init_dl_bandwidth(&def_dl_bandwidth, global_rt_period(), global_rt_runtime());
+#ifdef CONFIG_BT_BANDWIDTH
+	init_bt_bandwidth(&def_bt_bandwidth, global_bt_period(),
+			  global_bt_period());
+#endif
 
 #ifdef CONFIG_SMP
 	init_defrootdomain();
@@ -6919,6 +6927,9 @@ void __init sched_init(void)
 #endif /* CONFIG_BT_GROUP_SCHED */
 
 		rq->rt.rt_runtime = def_rt_bandwidth.rt_runtime;
+#ifdef CONFIG_BT_BANDWIDTH
+		rq->bt.bt_runtime = def_bt_bandwidth.bt_runtime;
+#endif
 #ifdef CONFIG_RT_GROUP_SCHED
 		init_tg_rt_entry(&root_task_group, &rq->rt, NULL, i, NULL);
 #endif
@@ -7258,8 +7269,10 @@ void sched_online_group(struct task_group *tg, struct task_group *parent)
 
 	online_fair_sched_group(tg);
 
-#ifdef CONFIG_BT_SCHED
+#ifdef CONFIG_BT_GROUP_SCHED
+#ifdef CONFIG_BT_BANDWIDTH
 	online_bt_sched_group(tg);
+#endif
 #endif
 }
 

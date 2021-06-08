@@ -19,6 +19,14 @@ static int idle_balance_bt(struct rq *rq, struct rq_flags *rf);
 
 const struct sched_class bt_sched_class;
 
+#ifdef CONFIG_BT_BANDWIDTH
+struct bt_bandwidth def_bt_bandwidth;
+void *bt_cpu_control_set;
+
+int max_offline_rate = 100;
+int min_offline_rate = 5;
+#endif
+
 /**************************************************************
  * BT operations on generic schedulable entities:
  */
@@ -115,8 +123,7 @@ static inline int depth_bt(struct sched_bt_entity *se)
 {
 	int depth = 0;
 
-	for_each_sched_bt_entity(se)
-		depth++;
+	for_each_sched_bt_entity(se) depth++;
 
 	return depth;
 }
@@ -215,13 +222,307 @@ static inline void find_matching_bt(struct sched_bt_entity **se,
 }
 #endif /* CONFIG_BT_GROUP_SCHED */
 
-/* FIXME: update this interface after BT throttle supported */
+#ifdef CONFIG_BT_BANDWIDTH
+static int do_sched_bt_period_timer(struct bt_bandwidth *bt_b, int overrun);
+struct bt_bandwidth def_bt_bandwidth;
+
+static enum hrtimer_restart sched_bt_period_timer(struct hrtimer *timer)
+{
+	struct bt_bandwidth *bt_b =
+		container_of(timer, struct bt_bandwidth, bt_period_timer);
+	int idle = 0;
+	int overrun;
+
+	raw_spin_lock(&bt_b->bt_runtime_lock);
+	for (;;) {
+		overrun = hrtimer_forward_now(timer, bt_b->bt_period);
+		if (!overrun)
+			break;
+
+		raw_spin_unlock(&bt_b->bt_runtime_lock);
+		idle = do_sched_bt_period_timer(bt_b, overrun);
+		raw_spin_lock(&bt_b->bt_runtime_lock);
+	}
+	if (idle)
+		bt_b->bt_period_active = 0;
+	raw_spin_unlock(&bt_b->bt_runtime_lock);
+
+	return idle ? HRTIMER_NORESTART : HRTIMER_RESTART;
+}
+
+void init_bt_bandwidth(struct bt_bandwidth *bt_b, u64 period, u64 runtime)
+{
+	bt_b->bt_period = ns_to_ktime(period);
+	bt_b->bt_runtime = runtime;
+	bt_b->timer_active = 0;
+
+	raw_spin_lock_init(&bt_b->bt_runtime_lock);
+
+	hrtimer_init(&bt_b->bt_period_timer, CLOCK_MONOTONIC,
+		     HRTIMER_MODE_REL_HARD);
+	bt_b->bt_period_timer.function = sched_bt_period_timer;
+}
+
+static void start_bt_bandwidth(struct bt_bandwidth *bt_b)
+{
+	raw_spin_lock(&bt_b->bt_runtime_lock);
+	if (!bt_b->bt_period_active) {
+		bt_b->bt_period_active = 1;
+		bt_b->timer_active = 1;
+		hrtimer_forward_now(&bt_b->bt_period_timer, ns_to_ktime(0));
+		hrtimer_start_expires(&bt_b->bt_period_timer,
+				      HRTIMER_MODE_ABS_PINNED_HARD);
+	}
+	raw_spin_unlock(&bt_b->bt_runtime_lock);
+}
+
+static inline u64 sched_bt_runtime(struct bt_rq *bt_rq)
+{
+	return bt_rq->bt_runtime;
+}
+
+static inline u64 sched_bt_period(struct bt_rq *bt_rq)
+{
+	return ktime_to_ns(def_bt_bandwidth.bt_period);
+}
+
+#define for_each_bt_rq(bt_rq, iter, rq)                                        \
+	for ((void)iter, bt_rq = &rq->bt; bt_rq; bt_rq = NULL)
+
+static inline int bt_rq_throttled(struct bt_rq *bt_rq)
+{
+	return bt_rq->bt_throttled;
+}
+
+static inline void sched_bt_rq_enqueue(struct bt_rq *bt_rq)
+{
+	struct rq *rq = rq_of_bt_rq(bt_rq);
+
+	if (rq->curr == rq->idle && rq->bt_nr_running)
+		resched_curr(rq);
+}
+
+static inline const struct cpumask *sched_bt_period_mask(void)
+{
+	return cpu_online_mask;
+}
+
+static inline struct bt_rq *sched_bt_period_bt_rq(struct bt_bandwidth *bt_b,
+						  int cpu)
+{
+	return &cpu_rq(cpu)->bt;
+}
+
+static inline struct bt_bandwidth *sched_bt_bandwidth(struct bt_rq *bt_rq)
+{
+	return &def_bt_bandwidth;
+}
+
+static void throttle_bt_rq(struct bt_rq *bt_rq)
+{
+	struct rq *rq = rq_of_bt_rq(bt_rq);
+	long task_delta;
+
+	task_delta = bt_rq->h_nr_running;
+
+	rq->nr_running -= task_delta;
+	rq->bt_nr_running -= task_delta;
+
+	bt_rq->bt_throttled = 1;
+	bt_rq->throttled_clock = rq->clock;
+	bt_rq->throttled_clock_task = rq->clock_task;
+}
+
+void unthrottle_bt_rq(struct bt_rq *bt_rq)
+{
+	struct rq *rq = rq_of_bt_rq(bt_rq);
+	long task_delta;
+
+	bt_rq->bt_throttled = 0;
+	bt_rq->throttled_clock_task_time +=
+		rq->clock_task - bt_rq->throttled_clock_task;
+	task_delta = bt_rq->h_nr_running;
+	rq->nr_running += task_delta;
+	rq->bt_nr_running += task_delta;
+}
+
+static void __disable_bt_runtime(struct rq *rq)
+{
+	struct bt_rq *iter;
+	struct bt_rq *bt_rq;
+
+	if (unlikely(!scheduler_running))
+		return;
+
+	for_each_bt_rq(bt_rq, iter, rq) {
+		raw_spin_lock(&bt_rq->bt_runtime_lock);
+		if (bt_rq->bt_throttled)
+			unthrottle_bt_rq(bt_rq);
+		bt_rq->bt_runtime = RUNTIME_INF;
+		bt_rq->bt_throttled = 0;
+		raw_spin_unlock(&bt_rq->bt_runtime_lock);
+	}
+}
+
+static void __enable_bt_runtime(struct rq *rq)
+{
+	int cpu = cpu_of(rq);
+	struct br_rq *iter;
+	struct bt_rq *bt_rq;
+
+	if (unlikely(!scheduler_running))
+		return;
+
+	for_each_bt_rq(bt_rq, iter, rq) {
+		struct bt_bandwidth *bt_b = sched_bt_bandwidth(bt_rq);
+		unsigned long percent = 100;
+
+		raw_spin_lock(&bt_b->bt_runtime_lock);
+		raw_spin_lock(&bt_rq->bt_runtime_lock);
+		bt_rq->bt_runtime = bt_b->bt_runtime;
+		bt_rq->bt_time = 0;
+		bt_rq->bt_throttled = 0;
+		if (bt_cpu_control_set)
+			percent = (*((unsigned long *)bt_cpu_control_set + cpu));
+		bt_rq->bt_runtime = (u64)sysctl_sched_bt_period * NSEC_PER_USEC * percent / 100;
+		raw_spin_unlock(&bt_rq->bt_runtime_lock);
+		raw_spin_unlock(&bt_b->bt_runtime_lock);
+	}
+}
+
+static int do_sched_bt_period_timer(struct bt_bandwidth *bt_b, int overrun)
+{
+	int i, idle = 1;
+	const struct cpumask *span;
+
+	span = sched_bt_period_mask();
+
+	for_each_cpu(i, span) {
+		int enqueue = 0;
+		struct bt_rq *bt_rq = sched_bt_period_bt_rq(bt_b, i);
+		struct rq *rq = rq_of_bt_rq(bt_rq);
+
+		raw_spin_lock(&rq->lock);
+		if (bt_rq->bt_time) {
+			u64 runtime;
+			raw_spin_lock(&bt_rq->bt_runtime_lock);
+			runtime = bt_rq->bt_runtime;
+			bt_rq->bt_time = 0;
+			if (bt_rq->bt_throttled) {
+				enqueue = 1;
+				unthrottle_bt_rq(bt_rq);
+				if (bt_rq->nr_running && rq->curr == rq->idle)
+					rq_clock_cancel_skipupdate(rq);
+			}
+			if (bt_rq->bt_time || bt_rq->nr_running)
+				idle = 0;
+			raw_spin_unlock(&bt_rq->bt_runtime_lock);
+		} else if (bt_rq->nr_running) {
+			idle = 0;
+			if (!bt_rq_throttled(bt_rq))
+				enqueue = 1;
+		}
+
+		if (enqueue)
+			sched_bt_rq_enqueue(bt_rq);
+		raw_spin_unlock(&rq->lock);
+	}
+
+	if (idle)
+		bt_b->timer_active = 0;
+
+	return idle;
+}
+
+static int sched_bt_runtime_exceeded(struct bt_rq *bt_rq)
+{
+	u64 runtime = sched_bt_runtime(bt_rq);
+
+	if (bt_rq->bt_throttled)
+		return bt_rq_throttled(bt_rq);
+
+	if (runtime >= sched_bt_period(bt_rq))
+		return 0;
+
+	if (runtime == RUNTIME_INF)
+		return 0;
+
+	if (bt_rq->bt_time > runtime) {
+		struct bt_bandwidth *bt_b = sched_bt_bandwidth(bt_rq);
+
+		throttle_bt_rq(bt_rq);
+
+		if (bt_rq_throttled(bt_rq)) {
+			if (!bt_b->timer_active)
+				start_bt_bandwidth(bt_b);
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
+static void sched_bt_rq_runtime_constraints(void)
+{
+	int i;
+	unsigned long percent, flags;
+
+	if (!bt_cpu_control_set)
+		return;
+
+	raw_spin_lock_irqsave(&def_bt_bandwidth.bt_runtime_lock, flags);
+	for_each_online_cpu(i) {
+		struct bt_rq *bt_rq = &cpu_rq(i)->bt;
+		raw_spin_lock(&bt_rq->bt_runtime_lock);
+		percent = *((unsigned long *)bt_cpu_control_set + i);
+		bt_rq->bt_runtime = (u64)sysctl_sched_bt_period * NSEC_PER_USEC * percent / 100;
+		raw_spin_unlock(&bt_rq->bt_runtime_lock);
+	}
+	raw_spin_unlock_irqrestore(&def_bt_bandwidth.bt_runtime_lock, flags);
+
+}
+
+int sched_bt_handler(struct ctl_table *table, int write, void __user *buffer,
+		     size_t *lenp, loff_t *ppos)
+{
+	int ret;
+	static DEFINE_MUTEX(mutex);
+
+	mutex_lock(&mutex);
+
+	ret = proc_dointvec(table, write, buffer, lenp, ppos);
+	if (!ret && write) {
+		def_bt_bandwidth.bt_period =
+			ns_to_ktime(global_bt_period());
+		sched_bt_rq_runtime_constraints();
+	}
+	mutex_unlock(&mutex);
+	return ret;
+}
+
+static void account_bt_rq_runtime(struct bt_rq *bt_rq, unsigned long delta_exec)
+{
+	raw_spin_lock(&bt_rq->bt_runtime_lock);
+	bt_rq->bt_time += delta_exec;
+	if (sched_bt_runtime_exceeded(bt_rq) && likely(bt_rq->curr))
+		resched_curr(rq_of_bt_rq(bt_rq));
+	raw_spin_unlock(&bt_rq->bt_runtime_lock);
+}
+#endif
+
 /* rq->task_clock normalized against any time this bt_rq has spent throttled */
 static inline u64 bt_rq_clock_task(struct bt_rq *bt_rq)
 {
 	struct rq *rq = rq_of_bt_rq(bt_rq);
 
+#ifdef CONFIG_BT_BANDWIDTH
+	if (unlikely(bt_rq_throttled(bt_rq)))
+		return bt_rq->throttled_clock_task;
+
+	return rq->clock_task - bt_rq->throttled_clock_task_time;
+#else
 	return rq->clock_task;
+#endif
 }
 
 /**************************************************************
@@ -523,6 +824,9 @@ static void update_curr_bt(struct bt_rq *bt_rq)
 		trace_sched_stat_runtime(curtask, delta_exec, curr->vruntime);
 		cpuacct_charge(curtask, delta_exec);
 	}
+#ifdef CONFIG_BT_BANDWIDTH
+	account_bt_rq_runtime(bt_rq, delta_exec);
+#endif
 }
 
 static void update_curr_cb_bt(struct rq *rq)
@@ -1103,6 +1407,10 @@ static void enqueue_bt_entity(struct bt_rq *bt_rq, struct sched_bt_entity *se,
 
 	if (bt_rq->nr_running == 1)
 		list_add_leaf_bt_rq(bt_rq);
+
+#ifdef CONFIG_BT_BANDWIDTH
+	start_bt_bandwidth(&def_bt_bandwidth);
+#endif
 }
 
 static void dequeue_bt_entity(struct bt_rq *bt_rq, struct sched_bt_entity *se,
@@ -1242,6 +1550,10 @@ static void enqueue_task_bt(struct rq *rq, struct task_struct *p, int flags)
 			break;
 		bt_rq = bt_rq_of(se);
 		enqueue_bt_entity(bt_rq, se, flags);
+#ifdef CONFIG_BT_BANDWIDTH
+		if (bt_rq_throttled(bt_rq))
+			break;
+#endif
 
 		bt_rq->h_nr_running++;
 
@@ -1251,6 +1563,10 @@ static void enqueue_task_bt(struct rq *rq, struct task_struct *p, int flags)
 	for_each_sched_bt_entity(se) {
 		bt_rq = bt_rq_of(se);
 		bt_rq->h_nr_running++;
+#ifdef CONFIG_BT_BANDWIDTH
+		if (bt_rq_throttled(bt_rq))
+			break;
+#endif
 
 		update_bt_load_avg(se, 1);
 		update_bt_shares(bt_rq);
@@ -1273,7 +1589,10 @@ static void dequeue_task_bt(struct rq *rq, struct task_struct *p, int flags)
 	for_each_sched_bt_entity(se) {
 		bt_rq = bt_rq_of(se);
 		dequeue_bt_entity(bt_rq, se, flags);
-
+#ifdef CONFIG_BT_BANDWIDTH
+		if (bt_rq_throttled(bt_rq))
+			break;
+#endif
 		bt_rq->h_nr_running--;
 
 		/* Don't dequeue parent if it has other entities besides us */
@@ -1288,7 +1607,10 @@ static void dequeue_task_bt(struct rq *rq, struct task_struct *p, int flags)
 	for_each_sched_bt_entity(se) {
 		bt_rq = bt_rq_of(se);
 		bt_rq->h_nr_running--;
-
+#ifdef CONFIG_BT_BANDWIDTH
+		if (bt_rq_throttled(bt_rq))
+			break;
+#endif
 		update_bt_load_avg(se, 1);
 		update_bt_shares(bt_rq);
 	}
@@ -1460,6 +1782,11 @@ pick_next_task_bt(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
 
 		return NULL;
 	}
+
+#ifdef CONFIG_BT_BANDWIDTH
+	if (bt_rq_throttled(bt_rq))
+		return NULL;
+#endif
 	if (prev)
 		put_prev_task(rq, prev);
 
@@ -1491,10 +1818,16 @@ static void put_prev_task_bt(struct rq *rq, struct task_struct *prev)
 #ifdef CONFIG_SMP
 static void rq_online_bt(struct rq *rq)
 {
+#ifdef CONFIG_BT_BANDWIDTH
+	__enable_bt_runtime(rq);
+#endif
 }
 
 static void rq_offline_bt(struct rq *rq)
 {
+#ifdef CONFIG_BT_BANDWIDTH
+	__disable_bt_runtime(rq);
+#endif
 }
 #endif /* CONFIG_SMP */
 
@@ -1631,8 +1964,9 @@ static void set_next_task_bt(struct rq *rq, struct task_struct *p, bool first)
 		struct bt_rq *bt_rq = bt_rq_of(se);
 
 		set_next_bt_entity(bt_rq, se);
-		/* FIXME: shall we account bt_rq runtime here? */
-		//account_bt_rq_runtime(bt_rq, 0);
+#ifdef CONFIG_BT_BANDWIDTH
+		account_bt_rq_runtime(bt_rq, 0);
+#endif
 	}
 }
 
@@ -1642,6 +1976,13 @@ void init_bt_rq(struct bt_rq *bt_rq)
 	bt_rq->min_vruntime = (u64)(-(1LL << 20));
 #ifndef CONFIG_64BIT
 	bt_rq->min_vruntime_copy = bt_rq->min_vruntime;
+#endif
+
+#ifdef CONFIG_BT_BANDWIDTH
+	bt_rq->bt_time = 0;
+	bt_rq->bt_throttled = 0;
+	bt_rq->bt_runtime = RUNTIME_INF;
+	raw_spin_lock_init(&bt_rq->bt_runtime_lock);
 #endif
 
 #ifdef CONFIG_SMP
@@ -1734,10 +2075,36 @@ err:
 	return 0;
 }
 
+#ifdef CONFIG_BT_BANDWIDTH
+static void sync_throttle_bt(struct task_group *tg, int cpu)
+{
+	struct bt_rq *pbt_rq;
+
+	if (!tg->parent)
+		return;
+
+	pbt_rq = tg->parent->bt_rq[cpu];
+
+	pbt_rq->throttled_clock_task = cpu_rq(cpu)->clock_task;
+}
+
+
 void online_bt_sched_group(struct task_group *tg)
 {
-	/* FIXME: do throttle check here */
+	struct sched_bt_entity *se;
+	struct rq *rq;
+	int i;
+
+	for_each_possible_cpu(i) {
+		rq = cpu_rq(i);
+		se = tg->bt[i];
+
+		raw_spin_lock_irq(&rq->lock);
+		sync_throttle_bt(tg, i);
+		raw_spin_unlock_irq(&rq->lock);
+	}
 }
+#endif
 
 void unregister_bt_sched_group(struct task_group *tg)
 {
@@ -1987,7 +2354,10 @@ static void rebalance_domains_bt(struct rq *rq)
 
 	if (rq->nr_running > rq->bt_nr_running)
 		return;
-
+#ifdef CONFIG_BT_BANDWIDTH
+	if (rq->bt.bt_throttled)
+		return;
+#endif
 	rcu_read_lock();
 	for_each_domain(cpu, sd) {
 		mask = sched_domain_span(sd);
@@ -2015,6 +2385,10 @@ void trigger_load_balance_bt(struct rq *rq)
 
 	bt_rq = &rq->bt;
 
+#ifdef CONFIG_BT_BANDWIDTH
+	if (bt_rq_throttled(bt_rq))
+		return;
+#endif
 	interval = msecs_to_jiffies(
 			sysctl_sched_bt_load_balance_interval_min_ms);
 	if (time_after_eq(jiffies, rq->last_balance_bt + interval))
@@ -2096,4 +2470,85 @@ __init void init_sched_bt_class(void)
 #endif
 }
 
+#ifdef CONFIG_BT_BANDWIDTH
+static int offline_proc_show(struct seq_file *m, void *v)
+{
+	unsigned long *n = (unsigned long *)m->private;
 
+	seq_printf(m, "%lu\n", *n);
+	return 0;
+}
+
+static int offline_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, offline_proc_show, PDE_DATA(inode));
+}
+
+#define OFFLINE_NUMBUF 8
+static ssize_t offline_proc_write(struct file *file, const char __user *ubuf,
+				  size_t cnt, loff_t *ppos)
+{
+	unsigned long *start = (unsigned long *)bt_cpu_control_set;
+	unsigned long *to = (unsigned long *)PDE_DATA(file_inode(file));
+	char buffer[OFFLINE_NUMBUF];
+	int cpn, cpu = to - start;
+	struct bt_rq *bt_rq;
+	unsigned long tmp, flags;
+
+	if (!cpu_online(cpu))
+		return -EINVAL;
+
+	cpn = min_t(int, OFFLINE_NUMBUF, cnt);
+	if (copy_from_user(buffer, ubuf, cpn))
+		return -EFAULT;
+
+	buffer[cpn - 1] = '\0';
+	if (kstrtoul(buffer, 0, &tmp) || tmp > max_offline_rate
+			|| tmp < min_offline_rate)
+		return -EINVAL;
+
+	*to = tmp;
+	bt_rq = &cpu_rq(cpu)->bt;
+
+	raw_spin_lock_irqsave(&bt_rq->bt_runtime_lock, flags);
+	bt_rq->bt_runtime = (u64)sysctl_sched_bt_period * NSEC_PER_USEC *
+		tmp / 100;
+	raw_spin_unlock_irqrestore(&bt_rq->bt_runtime_lock, flags);
+
+	return cnt;
+}
+
+static const struct proc_ops info_fops = {
+	.proc_open           = offline_proc_open,
+	.proc_read           = seq_read,
+	.proc_write          = offline_proc_write,
+	.proc_lseek          = seq_lseek,
+	.proc_release        = single_release,
+};
+
+void init_offline_cpu_control(void)
+{
+	int i, nr = num_online_cpus();
+	char buffer[20] = "offline";
+	struct proc_dir_entry *dir;
+
+	dir = proc_mkdir(buffer, NULL);
+
+	if (!dir)
+		return;
+
+	bt_cpu_control_set = kmalloc_array(nr, sizeof(unsigned long),
+			GFP_KERNEL);
+
+	if (!bt_cpu_control_set)
+		return;
+
+	for (i = 0; i < nr; i++) {
+		sprintf(buffer, "%s%d", "cpu", i);
+		proc_create_data(
+			buffer, 0400, dir, &info_fops,
+			(void *)((unsigned long *)bt_cpu_control_set + i));
+		(*((unsigned long *)bt_cpu_control_set + i)) = 100;
+	}
+}
+#endif
