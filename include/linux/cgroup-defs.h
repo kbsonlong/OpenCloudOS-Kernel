@@ -107,6 +107,10 @@ enum {
 	CFTYPE_DEBUG		= (1 << 5),	/* create when cgroup_debug */
 	CFTYPE_PRESSURE		= (1 << 6),	/* only if pressure feature is enabled */
 
+#ifdef CONFIG_BT_SCHED
+	CFTYPE_BT_SHARES        = (1 << 7),     /* BT-sched shares */
+#endif
+
 	/* internal flags, do not use outside cgroup core proper */
 	__CFTYPE_ONLY_ON_DFL	= (1 << 16),	/* only on default hierarchy */
 	__CFTYPE_NOT_ON_DFL	= (1 << 17),	/* not on default hierarchy */

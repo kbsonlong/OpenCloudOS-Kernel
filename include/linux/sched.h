@@ -292,6 +292,9 @@ extern struct mutex sched_domains_mutex;
 	(unsigned long long)((tsk)->se.sum_exec_runtime)
 #endif
 
+#define SCHED_LOAD_SHIFT        10
+#define SCHED_LOAD_SCALE        (1L << SCHED_LOAD_SHIFT)
+
 struct sched_info {
 #ifdef CONFIG_SCHED_INFO
 	/* Cumulative counters: */
@@ -423,6 +426,15 @@ struct sched_avg {
 	struct util_est			util_est;
 } ____cacheline_aligned;
 
+struct sched_avg_bt {
+	u64                     last_update_time;
+	u64                     load_sum;
+	u32                     util_sum;
+	u32                     period_contrib;
+	unsigned long           load_avg;
+	unsigned long           util_avg;
+};
+
 struct sched_statistics {
 #ifdef CONFIG_SCHEDSTATS
 	u64				wait_start;
@@ -512,6 +524,17 @@ struct sched_bt_entity {
 	u64                     sum_exec_runtime;
 	u64                     vruntime;
 	u64                     prev_sum_exec_runtime;
+
+#ifdef CONFIG_BT_GROUP_SCHED
+	int			depth;
+	struct sched_bt_entity	*parent;
+	struct bt_rq		*bt_rq;
+	struct bt_rq		*bt_my_q;
+#endif
+
+#ifdef CONFIG_SMP
+	struct sched_avg_bt	bt_avg;
+#endif
 };
 #endif
 

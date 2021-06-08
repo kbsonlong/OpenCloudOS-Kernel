@@ -909,6 +909,18 @@ config RT_GROUP_SCHED
 	  realtime bandwidth for them.
 	  See Documentation/scheduler/sched-rt-group.rst for more information.
 
+config BT_GROUP_SCHED
+	bool "Group scheduling for SCHED_BT"
+	depends on CGROUP_SCHED && BT_SCHED
+	default CGROUP_SCHED
+	help
+	  Enable group scheduling for SCHED_BT, which works most likey with
+	  SCHED_FAIR but with augmented features that is used to achieve better
+	  isolation between SCHED_BT and SCHED_FAIR.
+
+	  There are new cgroup interfaces added for you to set a cgroup as
+	  a  SCHED_BT group.
+
 endif #CGROUP_SCHED
 
 config UCLAMP_TASK_GROUP

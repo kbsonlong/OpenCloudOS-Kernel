@@ -19,6 +19,142 @@ static int idle_balance_bt(struct rq *rq, struct rq_flags *rf);
 
 const struct sched_class bt_sched_class;
 
+/**************************************************************
+ * BT operations on generic schedulable entities:
+ */
+
+#ifdef CONFIG_BT_GROUP_SCHED
+
+/* cpu runqueue to which this cfs_rq is attached */
+static inline struct rq *rq_of_bt_rq(struct bt_rq *bt_rq)
+{
+	return bt_rq->rq;
+}
+
+/* An entity is a task if it doesn't "own" a runqueue */
+#define bt_entity_is_task(se) (!se->bt_my_q)
+
+static inline struct task_struct *bt_task_of(struct sched_bt_entity *bt)
+{
+#ifdef CONFIG_SCHED_DEBUG
+	WARN_ON_ONCE(!bt_entity_is_task(bt));
+#endif
+	return container_of(bt, struct task_struct, bt);
+}
+
+/* Walk up scheduling entities hierarchy */
+#define for_each_sched_bt_entity(se) \
+	for (; se; se = se->parent)
+
+static inline struct bt_rq *task_bt_rq(struct task_struct *p)
+{
+	return p->bt.bt_rq;
+}
+
+/* runqueue on which this entity is (to be) queued */
+static inline struct bt_rq *bt_rq_of(struct sched_bt_entity *se)
+{
+	return se->bt_rq;
+}
+
+/* runqueue "owned" by this group */
+static inline struct bt_rq *group_bt_rq(struct sched_bt_entity *grp)
+{
+	return grp->bt_my_q;
+}
+
+static inline void list_add_leaf_bt_rq(struct bt_rq *bt_rq)
+{
+	if (!bt_rq->on_list) {
+		/*
+		 * Ensure we either appear before our parent (if already
+		 * enqueued) or force our parent to appear after us when it is
+		 * enqueued.  The fact that we always enqueue bottom-up
+		 * reduces this to two cases.
+		 */
+		if (bt_rq->tg->parent &&
+		    bt_rq->tg->parent->bt_rq[cpu_of(rq_of_bt_rq(bt_rq))]
+			    ->on_list) {
+			list_add_rcu(&bt_rq->leaf_bt_rq_list,
+				     &rq_of_bt_rq(bt_rq)->leaf_bt_rq_list);
+		} else {
+			list_add_tail_rcu(&bt_rq->leaf_bt_rq_list,
+					  &rq_of_bt_rq(bt_rq)->leaf_bt_rq_list);
+		}
+
+		bt_rq->on_list = 1;
+	}
+}
+
+static inline void list_del_leaf_bt_rq(struct bt_rq *bt_rq)
+{
+	if (bt_rq->on_list) {
+		list_del_rcu(&bt_rq->leaf_bt_rq_list);
+		bt_rq->on_list = 0;
+	}
+}
+
+/* Do the two (enqueued) entities belong to the same group ? */
+static inline int bt_is_same_group(struct sched_bt_entity *se,
+				   struct sched_bt_entity *pse)
+{
+	if (se->bt_rq == pse->bt_rq)
+		return 1;
+
+	return 0;
+}
+
+static inline struct sched_bt_entity *
+parent_bt_entity(struct sched_bt_entity *se)
+{
+	return se->parent;
+}
+
+/* return depth at which a sched entity is present in the hierarchy */
+static inline int depth_bt(struct sched_bt_entity *se)
+{
+	int depth = 0;
+
+	for_each_sched_bt_entity(se)
+		depth++;
+
+	return depth;
+}
+
+static void find_matching_bt(struct sched_bt_entity **se,
+			     struct sched_bt_entity **pse)
+{
+	int se_depth, pse_depth;
+
+	/*
+	 * preemption test can be made between sibling entities who are in the
+	 * same cfs_rq i.e who have a common parent. Walk up the hierarchy of
+	 * both tasks until we find their ancestors who are siblings of common
+	 * parent.
+	 */
+
+	/* First walk up until both entities are at same depth */
+	se_depth = depth_bt(*se);
+	pse_depth = depth_bt(*pse);
+
+	while (se_depth > pse_depth) {
+		se_depth--;
+		*se = parent_bt_entity(*se);
+	}
+
+	while (pse_depth > se_depth) {
+		pse_depth--;
+		*pse = parent_bt_entity(*pse);
+	}
+
+	while (!bt_is_same_group(*se, *pse)) {
+		*se = parent_bt_entity(*se);
+		*pse = parent_bt_entity(*pse);
+	}
+}
+
+#else /* !CONFIG_BT_GROUP_SCHED */
+
 static inline struct task_struct *bt_task_of(struct sched_bt_entity *bt_se)
 {
 	return container_of(bt_se, struct task_struct, bt);
@@ -47,10 +183,45 @@ static inline struct bt_rq *bt_rq_of(struct sched_bt_entity *bt_se)
 	return &rq->bt;
 }
 
+/* runqueue "owned" by this group */
+static inline struct bt_rq *group_bt_rq(struct sched_bt_entity *grp)
+{
+	return NULL;
+}
+
+static inline void list_add_leaf_bt_rq(struct bt_rq *bt_rq)
+{
+}
+
+static inline void list_del_leaf_bt_rq(struct bt_rq *bt_rq)
+{
+}
+
+static inline int bt_is_same_group(struct sched_bt_entity *se,
+				   struct sched_bt_entity *pse)
+{
+	return 1;
+}
+
 static inline struct sched_bt_entity *
 parent_bt_entity(struct sched_bt_entity *bt)
 {
 	return NULL;
+}
+
+static inline void find_matching_bt(struct sched_bt_entity **se,
+				    struct sched_bt_entity **pse)
+{
+}
+#endif /* CONFIG_BT_GROUP_SCHED */
+
+/* FIXME: update this interface after BT throttle supported */
+/* rq->task_clock normalized against any time this bt_rq has spent throttled */
+static inline u64 bt_rq_clock_task(struct bt_rq *bt_rq)
+{
+	struct rq *rq = rq_of_bt_rq(bt_rq);
+
+	return rq->clock_task;
 }
 
 /**************************************************************
@@ -198,6 +369,102 @@ static u64 sched_bt_vslice(struct bt_rq *bt_rq, struct sched_bt_entity *se)
 	return calc_delta_bt(sched_bt_slice(bt_rq, se), se);
 }
 
+#ifdef CONFIG_SMP
+/*
+ * We choose a half-life close to 1 scheduling period.
+ * Note: The tables below are dependent on this value.
+ */
+#define BT_LOAD_AVG_PERIOD	32
+#define BT_LOAD_AVG_MAX		47742   /* maximum possible load avg */
+/* number of full periods to produce LOAD_MAX_AVG */
+#define BT_LOAD_AVG_MAX_N	345
+
+/*
+ * Give new sched_bt_entity start runnable values to heavy its
+ * load in infant time
+ */
+void init_bt_entity_runnable_average(struct sched_bt_entity *se)
+{
+	struct sched_avg_bt *sa = &se->bt_avg;
+
+	sa->last_update_time = 0;
+	/*
+	 * sched_avg's period_contrib should be strictly less then 1024, so
+	 * we give it 1023 to make sure it is almost a period (1024us), and
+	 * will definitely be update (after enqueue).
+	 */
+	sa->period_contrib = 1023;
+	sa->load_avg = scale_load_down(se->load.weight);
+	sa->load_sum = sa->load_avg * BT_LOAD_AVG_MAX;
+
+	/*
+	 * At this point, util_avg won't be used in select_task_rq_fair anyway
+	 */
+	sa->util_avg = 0;
+	sa->util_sum = 0;
+	/*
+	 * when this task enqueue'ed, it will contribute to its cfs_rq's
+	 * load_avg
+	 */
+}
+
+/*
+ * With new tasks being created, their initial util_avgs are extrapolated
+ * based on the bt_rq's current util_avg:
+ *
+ *   util_avg = bt_rq->util_avg / (bt_rq->load_avg + 1) * se.load.weight
+ *
+ * However, in many cases, the above util_avg does not give a desired
+ * value. Moreover, the sum of the util_avgs may be divergent, such
+ * as when the series is a harmonic series.
+ *
+ * To solve this problem, we also cap the util_avg of successive tasks to
+ * only 1/2 of the left utilization budget:
+ *
+ *   util_avg_cap = (1024 - bt_rq->avg.util_avg) / 2^n
+ *
+ * where n denotes the nth task.
+ *
+ * For example, a simplest series from the beginning would be like:
+ *
+ *  task  util_avg: 512, 256, 128,  64,  32,   16,    8, ...
+ * cfs_rq util_avg: 512, 768, 896, 960, 992, 1008, 1016, ...
+ *
+ * Finally, that extrapolated util_avg is clamped to the cap (util_avg_cap)
+ * if util_avg > util_avg_cap.
+ */
+void post_init_bt_entity_util_avg(struct sched_bt_entity *se)
+{
+	struct bt_rq *bt_rq = bt_rq_of(se);
+	struct sched_avg_bt *sa = &se->bt_avg;
+	long cap = (long)(scale_load_down(SCHED_CAPACITY_SCALE) -
+			  bt_rq->avg.util_avg) /
+		   2;
+
+	if (cap > 0) {
+		if (bt_rq->avg.util_avg != 0) {
+			sa->util_avg = bt_rq->avg.util_avg * se->load.weight;
+			sa->util_avg /= (bt_rq->avg.load_avg + 1);
+
+			if (sa->util_avg > cap)
+				sa->util_avg = cap;
+		} else {
+			sa->util_avg = cap;
+		}
+		sa->util_sum = sa->util_avg * BT_LOAD_AVG_MAX;
+	}
+}
+
+#else /* !CONFIG_SMP */
+void init_bt_entity_runnable_average(struct sched_bt_entity *se)
+{
+}
+
+void post_init_bt_entity_util_avg(struct sched_bt_entity *se)
+{
+}
+#endif /* CONFIG_SMP */
+
 static unsigned long wakeup_gran_bt(struct sched_bt_entity *curr,
 				    struct sched_bt_entity *se)
 {
@@ -280,6 +547,14 @@ static void account_bt_entity_enqueue(struct bt_rq *bt_rq,
 {
 	update_load_add(&bt_rq->load, se->load.weight);
 
+	if (!parent_bt_entity(se))
+		update_load_add(&rq_of_bt_rq(bt_rq)->bt_load, se->load.weight);
+
+#ifdef CONFIG_SMP
+	if (bt_entity_is_task(se))
+		list_add_tail(&se->group_node, &rq_of_bt_rq(bt_rq)->bt_tasks);
+#endif
+
 	bt_rq->nr_running++;
 }
 
@@ -288,8 +563,478 @@ static void account_bt_entity_dequeue(struct bt_rq *bt_rq,
 {
 	update_load_sub(&bt_rq->load, se->load.weight);
 
+	if (!parent_bt_entity(se))
+		update_load_sub(&rq_of_bt_rq(bt_rq)->bt_load, se->load.weight);
+
+#ifdef CONFIG_SMP
+	if (bt_entity_is_task(se))
+		list_del_init(&se->group_node);
+#endif
+
 	bt_rq->nr_running--;
 }
+
+#ifdef CONFIG_BT_GROUP_SCHED
+#ifdef CONFIG_SMP
+static inline long calc_tg_weight_bt(struct task_group *tg, struct bt_rq *bt_rq)
+{
+	long tg_weight;
+
+	/*
+	 * Use this CPU's real-time load instead of the last load contribution
+	 * as the updating of the contribution is delayed, and we will use the
+	 * the real-time load to calc the share. See update_tg_load_avg().
+	 */
+	tg_weight = atomic64_read(&tg->bt_load_avg);
+	tg_weight -= bt_rq->tg_load_avg_contrib;
+	tg_weight += bt_rq->load.weight;
+
+	return tg_weight;
+}
+
+static long calc_bt_shares(struct bt_rq *bt_rq, struct task_group *tg)
+{
+	long tg_weight, load, shares;
+
+	tg_weight = calc_tg_weight_bt(tg, bt_rq);
+	load = bt_rq->load.weight;
+
+	shares = (tg->bt_shares * load);
+	if (tg_weight)
+		shares /= tg_weight;
+
+	if (shares < MIN_BT_SHARES)
+		shares = MIN_BT_SHARES;
+	if (shares > tg->bt_shares)
+		shares = tg->bt_shares;
+
+	return shares;
+}
+#else /* CONFIG_SMP */
+static inline long calc_bt_shares(struct bt_rq *bt_rq, struct task_group *tg)
+{
+	return tg->bt_shares;
+}
+#endif /* CONFIG_SMP */
+
+static void reweight_bt_entity(struct bt_rq *bt_rq, struct sched_bt_entity *se,
+			       unsigned long weight)
+{
+	if (se->on_rq) {
+		/* commit outstanding execution time */
+		if (bt_rq->curr == se)
+			update_curr_bt(bt_rq);
+		account_bt_entity_dequeue(bt_rq, se);
+	}
+
+	update_load_set(&se->load, weight);
+
+	if (se->on_rq)
+		account_bt_entity_enqueue(bt_rq, se);
+}
+
+static void update_bt_shares(struct bt_rq *bt_rq)
+{
+	struct task_group *tg;
+	struct sched_bt_entity *se;
+	long shares;
+
+	tg = bt_rq->tg;
+	se = tg->bt[cpu_of(rq_of_bt_rq(bt_rq))];
+	if (!se)
+		return;
+#ifndef CONFIG_SMP
+	if (likely(se->load.weight == tg->bt_shares))
+		return;
+#endif
+	shares = calc_bt_shares(bt_rq, tg);
+
+	reweight_bt_entity(bt_rq_of(se), se, shares);
+}
+#else /* CONFIG_BT_GROUP_SCHED */
+static inline void update_bt_shares(struct bt_rq *bt_rq)
+{
+}
+#endif /* CONFIG_BT_GROUP_SCHED */
+
+#if defined(CONFIG_SMP) && defined(CONFIG_BT_GROUP_SCHED)
+/* Precomputed fixed inverse multiplies for multiplication by y^n */
+static const u32 bt_runnable_avg_yN_inv[] = {
+	0xffffffff, 0xfa83b2da, 0xf5257d14, 0xefe4b99a, 0xeac0c6e6, 0xe5b906e6,
+	0xe0ccdeeb, 0xdbfbb796, 0xd744fcc9, 0xd2a81d91, 0xce248c14, 0xc9b9bd85,
+	0xc5672a10, 0xc12c4cc9, 0xbd08a39e, 0xb8fbaf46, 0xb504f333, 0xb123f581,
+	0xad583ee9, 0xa9a15ab4, 0xa5fed6a9, 0xa2704302, 0x9ef5325f, 0x9b8d39b9,
+	0x9837f050, 0x94f4efa8, 0x91c3d373, 0x8ea4398a, 0x8b95c1e3, 0x88980e80,
+	0x85aac367, 0x82cd8698,
+};
+
+/*
+ * Precomputed \Sum y^k { 1<=k<=n }.  These are floor(true_value) to prevent
+ * over-estimates when re-combining.
+ */
+static const u32 bt_runnable_avg_yN_sum[] = {
+	0, 1002, 1982, 2941, 3880, 4798, 5697, 6576, 7437, 8279, 9103,
+	9909, 10698, 11470, 12226, 12966, 13690, 14398, 15091, 15769,
+	16433, 17082, 17718, 18340, 18949, 19545, 20128, 20698, 21256,
+	21802, 22336, 22859, 23371,
+};
+
+/*
+ * Approximate:
+ *   val * y^n,    where y^32 ~= 0.5 (~1 scheduling period)
+ */
+static __always_inline u64 decay_bt_load(u64 val, u64 n)
+{
+	unsigned int local_n;
+
+	if (!n)
+		return val;
+	else if (unlikely(n > BT_LOAD_AVG_PERIOD * 63))
+		return 0;
+
+	/* after bounds checking we can collapse to 32-bit */
+	local_n = n;
+
+	/*
+	 * As y^PERIOD = 1/2, we can combine
+	 *    y^n = 1/2^(n/PERIOD) * k^(n%PERIOD)
+	 * With a look-up table which covers k^n (n<PERIOD)
+	 *
+	 * To achieve constant time decay_load.
+	 */
+	if (unlikely(local_n >= BT_LOAD_AVG_PERIOD)) {
+		val >>= local_n / BT_LOAD_AVG_PERIOD;
+		local_n %= BT_LOAD_AVG_PERIOD;
+	}
+
+	val *= bt_runnable_avg_yN_inv[local_n];
+	/* We don't use SRR here since we always want to round down. */
+	return val >> 32;
+}
+
+/*
+ * For updates fully spanning n periods, the contribution to runnable
+ * average will be: \Sum 1024*y^n
+ *
+ * We can compute this reasonably efficiently by combining:
+ *   y^PERIOD = 1/2 with precomputed \Sum 1024*y^n {for  n <PERIOD}
+ */
+static u32 __compute_runnable_contrib_bt(u64 n)
+{
+	u32 contrib = 0;
+
+	if (likely(n <= BT_LOAD_AVG_PERIOD))
+		return bt_runnable_avg_yN_sum[n];
+	else if (unlikely(n >= BT_LOAD_AVG_MAX_N))
+		return BT_LOAD_AVG_MAX;
+
+	/* Compute \Sum k^n combining precomputed values for k^i, \Sum k^j */
+	do {
+		contrib /= 2; /* y^LOAD_AVG_PERIOD = 1/2 */
+		contrib += bt_runnable_avg_yN_sum[BT_LOAD_AVG_PERIOD];
+
+		n -= BT_LOAD_AVG_PERIOD;
+	} while (n > BT_LOAD_AVG_PERIOD);
+
+	contrib = decay_bt_load(contrib, n);
+	return contrib + bt_runnable_avg_yN_sum[n];
+}
+
+static __always_inline int
+__update_bt_load_avg(u64 now, struct sched_avg_bt *sa, unsigned long weight,
+		     int running, struct bt_rq *bt_rq)
+{
+	u64 delta, periods;
+	u32 contrib;
+	int delta_w, decayed = 0;
+
+	delta = now - sa->last_update_time;
+	/*
+	 * This should only happen when time goes backwards, which it
+	 * unfortunately does during sched clock init when we swap over to TSC.
+	 */
+	if ((s64)delta < 0) {
+		sa->last_update_time = now;
+		return 0;
+	}
+
+	/*
+	 * Use 1024ns as the unit of measurement since it's a reasonable
+	 * approximation of 1us and fast to compute.
+	 */
+	delta >>= 10;
+	if (!delta)
+		return 0;
+	sa->last_update_time = now;
+
+	/* delta_w is the amount already accumulated against our next period */
+	delta_w = sa->period_contrib;
+	if (delta + delta_w >= 1024) {
+		decayed = 1;
+
+		/*
+		 * how much left for next period will start over,
+		 * we don't know yet
+		 */
+		sa->period_contrib = 0;
+
+		/*
+		 * Now that we know we're crossing a period boundary, figure
+		 * out how much from delta we need to complete the current
+		 * period and accrue it.
+		 */
+		delta_w = 1024 - delta_w;
+		if (weight) {
+			sa->load_sum += weight * delta_w;
+			if (bt_rq)
+				bt_rq->runnable_load_sum += weight * delta_w;
+		}
+		if (running)
+			sa->util_sum += delta_w;
+
+		delta -= delta_w;
+
+		/* Figure out how many additional periods this update spans */
+		periods = delta / 1024;
+		delta %= 1024;
+
+		sa->load_sum = decay_bt_load(sa->load_sum, periods + 1);
+		if (bt_rq) {
+			bt_rq->runnable_load_sum = decay_bt_load(
+				bt_rq->runnable_load_sum, periods + 1);
+		}
+		sa->util_sum = decay_bt_load((u64)(sa->util_sum), periods + 1);
+
+		/* Efficiently calculate \sum (1..n_period) 1024*y^i */
+		contrib = __compute_runnable_contrib_bt(periods);
+		if (weight) {
+			sa->load_sum += weight * contrib;
+			if (bt_rq)
+				bt_rq->runnable_load_sum += weight * contrib;
+		}
+		if (running)
+			sa->util_sum += contrib;
+	}
+
+	/* Remainder of delta accrued against u_0` */
+	if (weight) {
+		sa->load_sum += weight * delta;
+		if (bt_rq)
+			bt_rq->runnable_load_sum += weight * delta;
+	}
+	if (running)
+		sa->util_sum += delta;
+
+	sa->period_contrib += delta;
+	if (decayed) {
+		sa->load_avg = div_u64(sa->load_sum, BT_LOAD_AVG_MAX);
+		if (bt_rq) {
+			bt_rq->runnable_load_avg = div_u64(
+				bt_rq->runnable_load_sum, BT_LOAD_AVG_MAX);
+		}
+		sa->util_avg = (sa->util_sum << SCHED_CAPACITY_SHIFT) /
+			       BT_LOAD_AVG_MAX;
+	}
+	return decayed;
+}
+
+#ifdef CONFIG_BT_GROUP_SCHED
+static inline void update_tg_bt_load_avg(struct bt_rq *bt_rq, int force)
+{
+	long delta = bt_rq->avg.load_avg - bt_rq->tg_load_avg_contrib;
+
+	if (force || abs(delta) > bt_rq->tg_load_avg_contrib / 64) {
+		atomic_long_add(delta, &bt_rq->tg->bt_load_avg);
+		bt_rq->tg_load_avg_contrib = bt_rq->avg.load_avg;
+	}
+}
+#else /* !CONFIG_BT_GROUP_SCHED */
+static inline void update_tg_bt_load_avg(struct bt_rq *bt_rq, int force)
+{
+}
+#endif /* CONFIG_BT_GROUP_SCHED */
+
+#define sub_positive(_ptr, _val)                                               \
+	do {                                                                   \
+		typeof(_ptr) ptr = (_ptr);                                     \
+		typeof(*ptr) val = (_val);                                     \
+		typeof(*ptr) res, var = READ_ONCE(*ptr);                       \
+		res = var - val;                                               \
+		if (res > var)                                                 \
+			res = 0;                                               \
+		WRITE_ONCE(*ptr, res);                                         \
+	} while (0)
+
+/* Group cfs_rq's load_avg is used for task_h_load and update_bt_share */
+static inline int update_bt_rq_load_avg(u64 now, struct bt_rq *bt_rq)
+{
+	struct sched_avg_bt *sa = &bt_rq->avg;
+	int decayed, removed = 0;
+
+	if (atomic_long_read(&bt_rq->removed_load_avg)) {
+		long r = atomic_long_xchg(&bt_rq->removed_load_avg, 0);
+
+		sub_positive(&sa->load_avg, r);
+		sub_positive(&sa->load_sum, r * BT_LOAD_AVG_MAX);
+		removed = 1;
+	}
+	if (atomic_long_read(&bt_rq->removed_util_avg)) {
+		long r = atomic_long_xchg(&bt_rq->removed_util_avg, 0);
+
+		sub_positive(&sa->util_avg, r);
+		sub_positive(&sa->util_sum,
+			     ((r * BT_LOAD_AVG_MAX) >> SCHED_LOAD_SHIFT));
+	}
+
+	decayed = __update_bt_load_avg(now, sa,
+				       scale_load_down(bt_rq->load.weight),
+				       bt_rq->curr != NULL, bt_rq);
+
+#ifndef CONFIG_64BIT
+	smp_wmb();
+	bt_rq->load_last_update_time_copy = sa->last_update_time;
+#endif
+	return decayed || removed;
+}
+
+/* Update task and its bt_rq load average */
+static inline void update_bt_load_avg(struct sched_bt_entity *se, int update_tg)
+{
+	struct bt_rq *bt_rq = bt_rq_of(se);
+	u64 now = bt_rq_clock_task(bt_rq);
+
+	__update_bt_load_avg(now, &se->bt_avg,
+			     se->on_rq * scale_load_down(se->load.weight),
+			     bt_rq->curr == se, NULL);
+	if (update_bt_rq_load_avg(now, bt_rq) && update_tg)
+		update_tg_bt_load_avg(bt_rq, 0);
+}
+
+/* Add the load generated by se into bt_rq's load average */
+static inline void enqueue_bt_entity_load_avg(struct bt_rq *bt_rq,
+					      struct sched_bt_entity *se)
+{
+	struct sched_avg_bt *sa = &se->bt_avg;
+	u64 now = bt_rq_clock_task(bt_rq);
+	int migrated = 0, decayed;
+
+	if (sa->last_update_time == 0) {
+		sa->last_update_time = now;
+		migrated = 1;
+	} else {
+		__update_bt_load_avg(
+			now, sa, se->on_rq * scale_load_down(se->load.weight),
+			bt_rq->curr == se, NULL);
+	}
+
+	decayed = update_bt_rq_load_avg(now, bt_rq);
+	bt_rq->runnable_load_avg += sa->load_avg;
+	bt_rq->runnable_load_sum += sa->load_sum;
+
+	if (migrated) {
+		bt_rq->avg.load_avg += sa->load_avg;
+		bt_rq->avg.load_sum += sa->load_sum;
+		bt_rq->avg.util_avg += sa->util_avg;
+		bt_rq->avg.util_sum += sa->util_sum;
+	}
+
+	if (decayed || migrated)
+		update_tg_bt_load_avg(bt_rq, 0);
+}
+
+/*
+ * Remove the runnable load generated by se from bt_rq's runnable
+ * load average
+ */
+static inline void dequeue_bt_entity_load_avg(struct bt_rq *bt_rq,
+					      struct sched_bt_entity *se)
+{
+	update_bt_load_avg(se, 1);
+
+	bt_rq->runnable_load_avg =
+		max_t(long, bt_rq->runnable_load_avg - se->bt_avg.load_avg, 0);
+	bt_rq->runnable_load_sum =
+		max_t(s64, bt_rq->runnable_load_sum - se->bt_avg.load_sum, 0);
+}
+
+#ifndef CONFIG_64BIT
+static inline u64 bt_rq_last_update_time(struct bt_rq *bt_rq)
+{
+	u64 last_update_time_copy;
+	u64 last_update_time;
+
+	do {
+		last_update_time_copy = bt_rq->load_last_update_time_copy;
+		smp_rmb();
+		last_update_time = bt_rq->avg.last_update_time;
+	} while (last_update_time != last_update_time_copy);
+
+	return last_update_time;
+}
+#else /* !CONFIG_64BIT */
+static inline u64 bt_rq_last_update_time(struct bt_rq *bt_rq)
+{
+	return bt_rq->avg.last_update_time;
+}
+#endif /* CONFIG_64BIT */
+
+/*
+ * Task first catches up with bt_rq, and then subtract
+ * itself from the bt_rq (task must be off the queue now).
+ */
+void remove_bt_entity_load_avg(struct sched_bt_entity *se)
+{
+	struct bt_rq *bt_rq = bt_rq_of(se);
+	u64 last_update_time;
+
+	/*
+	 * Newly created task or never used group entity should not be removed
+	 * from its (source) bt_rq
+	 */
+	if (se->bt_avg.last_update_time == 0)
+		return;
+
+	last_update_time = bt_rq_last_update_time(bt_rq);
+
+	__update_bt_load_avg(last_update_time, &se->bt_avg, 0, 0, NULL);
+	atomic_long_add(se->bt_avg.load_avg, &bt_rq->removed_load_avg);
+	atomic_long_add(se->bt_avg.util_avg, &bt_rq->removed_util_avg);
+}
+
+/*
+ * Update the rq's load with the elapsed running time before entering
+ * idle. if the last scheduled task is not a BT task, idle_enter will
+ * be the only way to update the runnable statistic.
+ */
+void idle_enter_bt(struct rq *this_rq)
+{
+}
+
+/*
+ * Update the rq's load with the elapsed idle time before a task is
+ * scheduled. if the newly scheduled task is not a BT task, idle_exit will
+ * be the only way to update the runnable statistic.
+ */
+void idle_exit_bt(struct rq *this_rq)
+{
+}
+
+#else
+static inline void update_bt_load_avg(struct sched_bt_entity *se, int update_tg)
+{
+}
+static inline void enqueue_bt_entity_load_avg(struct bt_rq *bt_rq,
+					      struct sched_bt_entity *se)
+{
+}
+static inline void remove_bt_entity_load_avg(struct sched_bt_entity *se)
+{
+}
+static inline void dequeue_bt_entity_load_avg(struct bt_rq *bt_rq,
+					      struct sched_bt_entity *se)
+{
+}
+#endif
 
 void place_bt_entity(struct bt_rq *bt_rq, struct sched_bt_entity *se,
 			    int initial)
@@ -326,25 +1071,38 @@ void place_bt_entity(struct bt_rq *bt_rq, struct sched_bt_entity *se,
 static void enqueue_bt_entity(struct bt_rq *bt_rq, struct sched_bt_entity *se,
 			      int flags)
 {
+	bool renorm = !(flags & ENQUEUE_WAKEUP) || (flags & ENQUEUE_MIGRATED);
+	bool curr = bt_rq->curr == se;
+
 	/*
 	 * Update the normalized vruntime before updating min_vruntime
 	 * through callig update_curr().
 	 */
-	if (!(flags & ENQUEUE_WAKEUP) || (flags & ENQUEUE_MIGRATED))
+	if (renorm && curr)
 		se->vruntime += bt_rq->min_vruntime;
 
 	/*
 	 * Update run-time statistics of the 'current'.
 	 */
 	update_curr_bt(bt_rq);
+	enqueue_bt_entity_load_avg(bt_rq, se);
+
+	if (renorm && !curr)
+		se->vruntime += bt_rq->min_vruntime;
+
 	account_bt_entity_enqueue(bt_rq, se);
+	update_bt_shares(bt_rq);
 
 	if (flags & ENQUEUE_WAKEUP)
 		place_bt_entity(bt_rq, se, 0);
 
-	if (se != bt_rq->curr)
+	if (!curr)
 		__enqueue_bt_entity(bt_rq, se);
+
 	se->on_rq = 1;
+
+	if (bt_rq->nr_running == 1)
+		list_add_leaf_bt_rq(bt_rq);
 }
 
 static void dequeue_bt_entity(struct bt_rq *bt_rq, struct sched_bt_entity *se,
@@ -354,6 +1112,7 @@ static void dequeue_bt_entity(struct bt_rq *bt_rq, struct sched_bt_entity *se,
 	 * Update run-time statistics of the 'current'.
 	 */
 	update_curr_bt(bt_rq);
+	update_bt_load_avg(se, 1);
 
 	if (se != bt_rq->curr)
 		__dequeue_bt_entity(bt_rq, se);
@@ -368,7 +1127,9 @@ static void dequeue_bt_entity(struct bt_rq *bt_rq, struct sched_bt_entity *se,
 	if (!(flags & DEQUEUE_SLEEP))
 		se->vruntime -= bt_rq->min_vruntime;
 
-	update_bt_min_vruntime(bt_rq);
+	if ((flags & (DEQUEUE_SAVE | DEQUEUE_MOVE)) != DEQUEUE_SAVE)
+		update_bt_min_vruntime(bt_rq);
+	update_bt_shares(bt_rq);
 }
 
 /*
@@ -416,6 +1177,7 @@ static void set_next_bt_entity(struct bt_rq *bt_rq, struct sched_bt_entity *se)
 		 * runqueue.
 		 */
 		__dequeue_bt_entity(bt_rq, se);
+		update_bt_load_avg(se, 1);
 	}
 
 	update_stats_curr_start_bt(bt_rq, se);
@@ -435,8 +1197,10 @@ static void put_prev_bt_entity(struct bt_rq *bt_rq,
 	if (prev->on_rq)
 		update_curr_bt(bt_rq);
 
-	if (prev->on_rq)
+	if (prev->on_rq) {
 		__enqueue_bt_entity(bt_rq, prev);
+		update_bt_load_avg(prev, 0);
+	}
 
 	bt_rq->curr = NULL;
 }
@@ -448,6 +1212,10 @@ static void bt_entity_tick(struct bt_rq *bt_rq, struct sched_bt_entity *curr,
 	 * Update run-time statistics of the 'current'.
 	 */
 	update_curr_bt(bt_rq);
+
+	/* Ensure that runnable average is periodically updated */
+	update_bt_load_avg(curr, 1);
+	update_bt_shares(bt_rq);
 
 #ifdef CONFIG_SCHED_HRTICK
 	/*
@@ -469,16 +1237,32 @@ static void enqueue_task_bt(struct rq *rq, struct task_struct *p, int flags)
 	struct bt_rq *bt_rq;
 	struct sched_bt_entity *se = &p->bt;
 
-	if (se->on_rq)
-		return;
+	for_each_sched_bt_entity(se) {
+		if (se->on_rq)
+			break;
+		bt_rq = bt_rq_of(se);
+		enqueue_bt_entity(bt_rq, se, flags);
 
-	bt_rq = bt_rq_of(se);
-	enqueue_bt_entity(bt_rq, se, flags);
-	bt_rq->h_nr_running++;
+		bt_rq->h_nr_running++;
 
-	rq->bt_nr_running++;
-	add_nr_running(rq, 1);
-	list_add(&se->group_node, &rq_of_bt_rq(bt_rq)->bt_tasks);
+		flags = ENQUEUE_WAKEUP;
+	}
+
+	for_each_sched_bt_entity(se) {
+		bt_rq = bt_rq_of(se);
+		bt_rq->h_nr_running++;
+
+		update_bt_load_avg(se, 1);
+		update_bt_shares(bt_rq);
+	}
+
+	if (!se) {
+		if (!rq->bt_nr_running)
+			rq->bt_blocked_clock = rq_clock(rq);
+
+		rq->bt_nr_running++;
+		add_nr_running(rq, 1);
+	}
 }
 
 static void dequeue_task_bt(struct rq *rq, struct task_struct *p, int flags)
@@ -486,13 +1270,36 @@ static void dequeue_task_bt(struct rq *rq, struct task_struct *p, int flags)
 	struct bt_rq *bt_rq;
 	struct sched_bt_entity *se = &p->bt;
 
-	bt_rq = bt_rq_of(se);
-	dequeue_bt_entity(bt_rq, se, flags);
-	bt_rq->h_nr_running--;
+	for_each_sched_bt_entity(se) {
+		bt_rq = bt_rq_of(se);
+		dequeue_bt_entity(bt_rq, se, flags);
 
-	sub_nr_running(rq, 1);
-	rq->bt_nr_running--;
-	list_del_init(&se->group_node);
+		bt_rq->h_nr_running--;
+
+		/* Don't dequeue parent if it has other entities besides us */
+		if (bt_rq->load.weight) {
+			/* avoid re-evaluating load for this entity */
+			se = parent_bt_entity(se);
+			break;
+		}
+		flags |= DEQUEUE_SLEEP;
+	}
+
+	for_each_sched_bt_entity(se) {
+		bt_rq = bt_rq_of(se);
+		bt_rq->h_nr_running--;
+
+		update_bt_load_avg(se, 1);
+		update_bt_shares(bt_rq);
+	}
+
+	if (!se) {
+		sub_nr_running(rq, 1);
+		rq->bt_nr_running--;
+
+		if (!rq->bt_nr_running)
+			rq->bt_blocked_clock = 0;
+	}
 }
 
 #ifdef CONFIG_SMP
@@ -571,6 +1378,38 @@ static int select_task_rq_bt(struct task_struct *p, int prev_cpu, int sd_flag,
 
 	return new_cpu;
 }
+
+#ifdef CONFIG_BT_GROUP_SCHED
+/*
+ * Called immediately before a task is migrated to a new cpu; task_cpu(p) and
+ * cfs_rq_of(p) references at time of call are still valid and identify the
+ * previous cpu.  However, the caller only guarantees p->pi_lock is held; no
+ * other assumptions, including the state of rq->lock, should be made.
+ */
+static void migrate_task_rq_bt(struct task_struct *p, int new_cpu)
+{
+	/*
+	 * We are supposed to update the task to "current" time,
+	 * then its up to date and ready to go to new CPU/cfs_rq.
+	 * But we have difficulty in getting what current time is,
+	 * so simply throw away the out-of-date time. This will
+	 * result in the wakee task is less decayed, but giving
+	 * the wakee more load sounds not bad.
+	 */
+	remove_bt_entity_load_avg(&p->bt);
+
+	/* Tell new CPU we are migrated */
+	p->bt.bt_avg.last_update_time = 0;
+
+	/* We have migrated, no longer consider this task hot */
+	p->bt.exec_start = 0;
+}
+#endif /* CONFIG_BT_GROUP_SCHED */
+
+static void task_dead_bt(struct task_struct *p)
+{
+	remove_bt_entity_load_avg(&p->bt);
+}
 #endif
 
 /*
@@ -588,6 +1427,7 @@ static void check_preempt_wakeup_bt(struct rq *rq, struct task_struct *p,
 	if (test_tsk_need_resched(curr))
 		return;
 
+	find_matching_bt(&se, &pse);
 	update_curr_bt(bt_rq_of(se));
 	WARN_ON_ONCE(!pse);
 	if (wakeup_preempt_bt_entity(se, pse) == 1)
@@ -623,8 +1463,12 @@ pick_next_task_bt(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
 	if (prev)
 		put_prev_task(rq, prev);
 
-	se = pick_next_bt_entity(bt_rq);
-	set_next_bt_entity(bt_rq, se);
+	do {
+		se = pick_next_bt_entity(bt_rq);
+		set_next_bt_entity(bt_rq, se);
+		bt_rq = group_bt_rq(se);
+	} while (bt_rq);
+
 	p = bt_task_of(se);
 
 	return p;
@@ -638,8 +1482,10 @@ static void put_prev_task_bt(struct rq *rq, struct task_struct *prev)
 	struct sched_bt_entity *se = &prev->bt;
 	struct bt_rq *bt_rq;
 
-	bt_rq = bt_rq_of(se);
-	put_prev_bt_entity(bt_rq, se);
+	for_each_sched_bt_entity(se) {
+		bt_rq = bt_rq_of(se);
+		put_prev_bt_entity(bt_rq, se);
+	}
 }
 
 #ifdef CONFIG_SMP
@@ -660,8 +1506,10 @@ static void task_tick_bt(struct rq *rq, struct task_struct *curr, int queued)
 	struct bt_rq *bt_rq;
 	struct sched_bt_entity *se = &curr->bt;
 
-	bt_rq = bt_rq_of(se);
-	bt_entity_tick(bt_rq, se, queued);
+	for_each_sched_bt_entity(se) {
+		bt_rq = bt_rq_of(se);
+		bt_entity_tick(bt_rq, se, queued);
+	}
 }
 
 /*
@@ -725,6 +1573,18 @@ static void switched_from_bt(struct rq *rq, struct task_struct *p)
 		place_bt_entity(bt_rq, se, 0);
 		se->vruntime -= bt_rq->min_vruntime;
 	}
+
+#if defined(CONFIG_BT_GROUP_SCHED) && defined(CONFIG_SMP)
+	/* Catch up with the cfs_rq and remove our load when we leave */
+	__update_bt_load_avg(bt_rq->avg.last_update_time, &se->bt_avg,
+			     se->on_rq * scale_load_down(se->load.weight),
+			     bt_rq->curr == se, NULL);
+
+	sub_positive(&bt_rq->avg.load_avg, se->bt_avg.load_avg);
+	sub_positive(&bt_rq->avg.load_sum, se->bt_avg.load_sum);
+	sub_positive(&bt_rq->avg.util_avg, se->bt_avg.util_avg);
+	sub_positive(&bt_rq->avg.util_sum, se->bt_avg.util_sum);
+#endif
 }
 
 static void switched_to_bt(struct rq *rq, struct task_struct *p)
@@ -750,15 +1610,30 @@ static int balance_bt(struct rq *rq, struct task_struct *prev,
 
 /* Account for a task changing its policy or group.
  *
- * This routine is mostly called to set cfs_rq->curr field when a task
+ * This routine is mostly called to set bt_rq->curr field when a task
  * migrates between groups/classes.
  */
 static void set_next_task_bt(struct rq *rq, struct task_struct *p, bool first)
 {
 	struct sched_bt_entity *se = &p->bt;
-	struct bt_rq *bt_rq = bt_rq_of(se);
 
-	set_next_bt_entity(bt_rq, se);
+#ifdef CONFIG_SMP
+	if (task_on_rq_queued(p)) {
+		/*
+		 * Move the next running task to the front of the list, so our
+		 * bt_tasks list becomes MRU one.
+		 */
+		list_move(&se->group_node, &rq->bt_tasks);
+	}
+#endif
+
+	for_each_sched_bt_entity(se) {
+		struct bt_rq *bt_rq = bt_rq_of(se);
+
+		set_next_bt_entity(bt_rq, se);
+		/* FIXME: shall we account bt_rq runtime here? */
+		//account_bt_rq_runtime(bt_rq, 0);
+	}
 }
 
 void init_bt_rq(struct bt_rq *bt_rq)
@@ -768,7 +1643,210 @@ void init_bt_rq(struct bt_rq *bt_rq)
 #ifndef CONFIG_64BIT
 	bt_rq->min_vruntime_copy = bt_rq->min_vruntime;
 #endif
+
+#ifdef CONFIG_SMP
+	atomic_long_set(&bt_rq->removed_load_avg, 0);
+	atomic_long_set(&bt_rq->removed_util_avg, 0);
+#endif
 }
+
+#ifdef CONFIG_BT_GROUP_SCHED
+static void task_change_group_bt(struct task_struct *p, int on_rq)
+{
+	struct bt_rq *bt_rq;
+
+	if (!on_rq && (!p->bt.sum_exec_runtime || p->state == TASK_WAKING))
+		on_rq = 1;
+
+	if (!on_rq)
+		p->bt.vruntime -= bt_rq_of(&p->bt)->min_vruntime;
+	set_task_rq(p, task_cpu(p));
+	if (!on_rq) {
+		bt_rq = bt_rq_of(&p->bt);
+		p->bt.vruntime += bt_rq->min_vruntime;
+
+#ifdef CONFIG_SMP
+		/* Virtually synchronize task with its new cfs_rq */
+		p->bt.bt_avg.last_update_time = bt_rq->avg.last_update_time;
+		bt_rq->avg.load_avg += p->bt.bt_avg.load_avg;
+		bt_rq->avg.load_sum += p->bt.bt_avg.load_sum;
+		bt_rq->avg.util_avg += p->bt.bt_avg.util_avg;
+		bt_rq->avg.util_sum += p->bt.bt_avg.util_sum;
+#endif
+	}
+}
+
+void free_bt_sched_group(struct task_group *tg)
+{
+	int i;
+
+	for_each_possible_cpu(i) {
+		if (tg->bt_rq)
+			kfree(tg->bt_rq[i]);
+		if (tg->bt) {
+			if (likely(tg->bt[i]))
+				remove_bt_entity_load_avg(tg->bt[i]);
+			kfree(tg->bt[i]);
+		}
+	}
+
+	kfree(tg->bt_rq);
+	kfree(tg->bt);
+}
+
+int alloc_bt_sched_group(struct task_group *tg, struct task_group *parent)
+{
+	struct bt_rq *bt_rq;
+	struct sched_bt_entity *se;
+	int i;
+
+	tg->bt_rq = kcalloc(nr_cpu_ids, sizeof(bt_rq), GFP_KERNEL);
+	if (!tg->bt_rq)
+		goto err;
+	tg->bt = kcalloc(nr_cpu_ids, sizeof(se), GFP_KERNEL);
+	if (!tg->bt)
+		goto err;
+
+	tg->bt_shares = NICE_0_LOAD;
+
+	for_each_possible_cpu(i) {
+		bt_rq = kzalloc_node(sizeof(struct bt_rq),
+				GFP_KERNEL, cpu_to_node(i));
+		if (!bt_rq)
+			goto err;
+
+		se = kzalloc_node(sizeof(struct sched_bt_entity),
+				GFP_KERNEL, cpu_to_node(i));
+		if (!se)
+			goto err_free_rq;
+
+		init_bt_rq(bt_rq);
+		init_tg_bt_entry(tg, bt_rq, se, i, parent->bt[i]);
+		init_bt_entity_runnable_average(se);
+		post_init_bt_entity_util_avg(se);
+	}
+
+	return 1;
+
+err_free_rq:
+	kfree(bt_rq);
+err:
+	return 0;
+}
+
+void online_bt_sched_group(struct task_group *tg)
+{
+	/* FIXME: do throttle check here */
+}
+
+void unregister_bt_sched_group(struct task_group *tg)
+{
+	unsigned long flags;
+	struct rq *rq;
+	int cpu;
+
+	for_each_possible_cpu(cpu) {
+		if (tg->bt[cpu])
+			remove_bt_entity_load_avg(tg->bt[cpu]);
+
+		/*
+		 * Only empty task groups can be destroyed; so we can
+		 * speculatively check on_list without danger of it
+		 * being re-added.
+		 */
+		if (!tg->bt_rq[cpu]->on_list)
+			continue;
+
+		rq = cpu_rq(cpu);
+
+		raw_spin_lock_irqsave(&rq->lock, flags);
+		list_del_leaf_bt_rq(tg->bt_rq[cpu]);
+		raw_spin_unlock_irqrestore(&rq->lock, flags);
+	}
+}
+
+void init_tg_bt_entry(struct task_group *tg, struct bt_rq *bt_rq,
+		      struct sched_bt_entity *se, int cpu,
+		      struct sched_bt_entity *parent)
+{
+	struct rq *rq = cpu_rq(cpu);
+
+	bt_rq->tg = tg;
+	bt_rq->rq = rq;
+
+	tg->bt_rq[cpu] = bt_rq;
+	tg->bt[cpu] = se;
+
+	/* se could be NULL for root_task_group */
+	if (!se)
+		return;
+
+	if (!parent) {
+		se->bt_rq = &rq->bt;
+		se->depth = 0;
+	} else {
+		se->bt_rq = parent->bt_my_q;
+		se->depth = parent->depth + 1;
+	}
+
+	se->bt_my_q = bt_rq;
+	/* guarantee group entities always have weight */
+	update_load_set(&se->load, NICE_0_LOAD);
+	se->parent = parent;
+}
+
+static DEFINE_MUTEX(bt_shares_mutex);
+
+int sched_group_set_bt_shares(struct task_group *tg, unsigned long shares)
+{
+	int i;
+	unsigned long flags;
+
+	/*
+	 * We can't change the weight of the root cgroup.
+	 */
+	if (!tg->bt[0])
+		return -EINVAL;
+
+	shares = clamp(shares, scale_load(MIN_BT_SHARES),
+		       scale_load(MAX_BT_SHARES));
+
+	mutex_lock(&bt_shares_mutex);
+	if (tg->bt_shares == shares)
+		goto done;
+
+	tg->bt_shares = shares;
+	for_each_possible_cpu(i) {
+		struct rq *rq = cpu_rq(i);
+		struct sched_bt_entity *se;
+
+		se = tg->bt[i];
+		/* Propagate contribution to hierarchy */
+		raw_spin_lock_irqsave(&rq->lock, flags);
+		for_each_sched_bt_entity(se) update_bt_shares(group_bt_rq(se));
+		raw_spin_unlock_irqrestore(&rq->lock, flags);
+	}
+
+done:
+	mutex_unlock(&bt_shares_mutex);
+	return 0;
+}
+#else /* !CONFIG_BT_GROUP_SCHED */
+
+void free_bt_sched_group(struct task_group *tg)
+{
+}
+
+int alloc_bt_sched_group(struct task_group *tg, struct task_group *parent)
+{
+	return 1;
+}
+
+void unregister_bt_sched_group(struct task_group *tg)
+{
+}
+
+#endif /* CONFIG_BT_GROUP_SCHED */
 
 static unsigned int get_rr_interval_bt(struct rq *rq, struct task_struct *task)
 {
@@ -989,8 +2067,12 @@ const struct sched_class bt_sched_class = {
 #ifdef CONFIG_SMP
 	.balance		= balance_bt,
 	.select_task_rq		= select_task_rq_bt,
+#ifdef CONFIG_BT_GROUP_SCHED
+	.migrate_task_rq	= migrate_task_rq_bt,
+#endif
 	.rq_online		= rq_online_bt,
 	.rq_offline		= rq_offline_bt,
+	.task_dead              = task_dead_bt,
 	.set_cpus_allowed	= set_cpus_allowed_common,
 #endif
 	.task_tick		= task_tick_bt,
@@ -1002,6 +2084,9 @@ const struct sched_class bt_sched_class = {
 
 	.get_rr_interval	= get_rr_interval_bt,
 	.update_curr		= update_curr_cb_bt,
+#ifdef CONFIG_BT_GROUP_SCHED
+	.task_change_group      = task_change_group_bt,
+#endif
 };
 
 __init void init_sched_bt_class(void)
