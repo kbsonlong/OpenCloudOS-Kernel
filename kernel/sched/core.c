@@ -7960,6 +7960,36 @@ static int cpu_cfs_period_write_u64(struct cgroup_subsys_state *css,
 	return tg_set_cfs_period(css_tg(css), cfs_period_us);
 }
 
+#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
+static int tg_set_bt_suppress_percent(struct task_group *tg,
+				      long bt_suppress_percent)
+{
+	if (bt_suppress_percent < 0 || bt_suppress_percent > 100)
+		return -EINVAL;
+	tg->cfs_bandwidth.bt_suppress_percent = bt_suppress_percent;
+	return 0;
+}
+
+static int cpu_bt_suppress_percent_write_u64(struct cgroup_subsys_state *css,
+					     struct cftype *cftype,
+					     u64 bt_suppress_percent)
+{
+	return tg_set_bt_suppress_percent(css_tg(css), bt_suppress_percent);
+}
+
+static long tg_get_bt_suppress_percent(struct task_group *tg)
+{
+	return tg->cfs_bandwidth.bt_suppress_percent;
+}
+
+static u64 cpu_bt_suppress_percent_read_u64(struct cgroup_subsys_state *css,
+					    struct cftype *cft)
+{
+	return tg_get_bt_suppress_percent(css_tg(css));
+}
+
+#endif
+
 struct cfs_schedulable_data {
 	struct task_group *tg;
 	u64 period, quota;
@@ -8267,6 +8297,13 @@ static struct cftype cpu_legacy_files[] = {
 	{
 		.name = "stat",
 		.seq_show = cpu_cfs_stat_show,
+	},
+#endif
+#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
+	{
+		.name = "bt_suppress_percent",
+		.read_u64 = cpu_bt_suppress_percent_read_u64,
+		.write_u64 = cpu_bt_suppress_percent_write_u64,
 	},
 #endif
 #ifdef CONFIG_RT_GROUP_SCHED

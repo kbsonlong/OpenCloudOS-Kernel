@@ -532,17 +532,27 @@ static void check_enqueue_throttle_bt(struct bt_rq *bt_rq)
 
 void __refill_cfs_bandwidth_runtime_bt(struct cfs_bandwidth *cfs_b)
 {
+	u64 bt_press_quota;
+	s64 surplus;
+
 	if (cfs_b->quota != RUNTIME_INF) {
+		cfs_b->runtime_bt += cfs_b->runtime;
 		/*
 		 * BT uses the remaining bandwidth of cfs as its bandwidth to
 		 * ensure that the total amount does not exceed the limit
 		 * for a long time
 		 */
-		cfs_b->runtime_bt += cfs_b->runtime;
+		bt_press_quota =
+			cfs_b->quota * cfs_b->bt_suppress_percent / 100;
+		surplus = bt_press_quota - cfs_b->quota + cfs_b->runtime;
+
+		if (surplus > 0)
+			cfs_b->runtime_bt += surplus;
+
 		if (cfs_b->runtime_bt < 0)
 			cfs_b->runtime_bt = 0;
-		if (cfs_b->runtime_bt > cfs_b->quota)
-			cfs_b->runtime_bt = cfs_b->quota;
+		if (cfs_b->runtime_bt > bt_press_quota)
+			cfs_b->runtime_bt = bt_press_quota;
 	}
 }
 

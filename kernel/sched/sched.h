@@ -397,6 +397,7 @@ struct cfs_bandwidth {
 #endif
 #ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
 	u64			runtime_bt;
+	u64			bt_suppress_percent;
 	struct list_head	throttled_bt_rq;
 	u8			idle_bt;
 	u8			distribute_running_bt;

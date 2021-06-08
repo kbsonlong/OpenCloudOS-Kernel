@@ -5070,6 +5070,7 @@ void init_cfs_bandwidth(struct cfs_bandwidth *cfs_b)
 	cfs_b->runtime_bt = 0;
 	INIT_LIST_HEAD(&cfs_b->throttled_bt_rq);
 	cfs_b->distribute_running_bt = 0;
+	cfs_b->bt_suppress_percent = 100;
 #endif
 }
 
