@@ -22,6 +22,7 @@
 #include <linux/sched/numa_balancing.h>
 #include <linux/sched/prio.h>
 #include <linux/sched/rt.h>
+#include <linux/sched/batch.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/smt.h>
 #include <linux/sched/stat.h>
@@ -131,6 +132,14 @@ extern long calc_load_fold_active(struct rq *this_rq, long adjust);
 # define scale_load_down(w)	(w)
 #endif
 
+
+#ifdef CONFIG_BT_SCHED
+#define NICE_TO_BT_PRIO(nice)  (MAX_RT_PRIO + (nice) + 20 + 40)
+#define PRIO_TO_BT_NICE(prio)  ((prio) - MAX_RT_PRIO - 20 - 40)
+#define TASK_BT_NICE(p)		PRIO_TO_BT_NICE((p)->static_prio)
+#endif
+
+
 /*
  * Task weight (visible to users) and its load (invisible to users) have
  * independent resolution, but they should be well calibrated. We use
@@ -154,6 +163,27 @@ extern long calc_load_fold_active(struct rq *this_rq, long adjust);
  */
 #define RUNTIME_INF		((u64)~0ULL)
 
+#ifdef CONFIG_BT_SCHED
+static inline int bt_policy(int policy)
+{
+	if (policy == SCHED_BT)
+		return 1;
+	return 0;
+}
+
+static inline int task_has_bt_policy(struct task_struct *p)
+{
+	return bt_policy(p->policy);
+}
+
+#define RQ_CFS_NR_RUNNING(rq)	\
+	((rq)->nr_running - (rq)->bt_nr_running)
+#else
+
+#define RQ_CFS_NR_RUNNING(rq)	\
+	((rq)->nr_running)
+#endif
+
 static inline int idle_policy(int policy)
 {
 	return policy == SCHED_IDLE;
@@ -175,6 +205,9 @@ static inline int dl_policy(int policy)
 static inline bool valid_policy(int policy)
 {
 	return idle_policy(policy) || fair_policy(policy) ||
+#ifdef	CONFIG_BT_SCHED
+		bt_policy(policy) ||
+#endif
 		rt_policy(policy) || dl_policy(policy);
 }
 
@@ -335,6 +368,9 @@ extern bool dl_cpu_busy(unsigned int cpu);
 
 struct cfs_rq;
 struct rt_rq;
+#ifdef CONFIG_BT_SCHED
+struct bt_rq;
+#endif
 
 extern struct list_head task_groups;
 
@@ -601,6 +637,22 @@ struct cfs_rq {
 #ifdef CONFIG_ARM64
 } ____cacheline_aligned;
 #else
+};
+#endif
+
+#ifdef CONFIG_BT_SCHED
+struct bt_rq {
+	struct load_weight load;
+	unsigned int nr_running, h_nr_running;
+
+	u64 min_vruntime;
+#ifndef CONFIG_64BIT
+	u64 min_vruntime_copy;
+#endif
+
+	struct rb_root tasks_timeline;
+	struct rb_node *rb_leftmost;
+	struct sched_bt_entity *curr;
 };
 #endif
 
@@ -899,6 +951,9 @@ struct rq {
 	 * remote CPUs use both these fields when doing load calculation.
 	 */
 	unsigned int		nr_running;
+#ifdef	CONFIG_BT_SCHED
+	unsigned int		bt_nr_running;
+#endif
 #ifdef CONFIG_NUMA_BALANCING
 	unsigned int		nr_numa_running;
 	unsigned int		nr_preferred_running;
@@ -925,6 +980,9 @@ struct rq {
 #endif
 
 	struct cfs_rq		cfs;
+#ifdef	CONFIG_BT_SCHED
+	struct bt_rq		bt;
+#endif
 	struct rt_rq		rt;
 	struct dl_rq		dl;
 
@@ -1713,6 +1771,24 @@ static inline int task_on_rq_migrating(struct task_struct *p)
 #define WF_FORK			0x02		/* Child wakeup after fork */
 #define WF_MIGRATED		0x4		/* Internal use, task got migrated */
 
+static inline void update_load_add(struct load_weight *lw, unsigned long inc)
+{
+	lw->weight += inc;
+	lw->inv_weight = 0;
+}
+
+static inline void update_load_sub(struct load_weight *lw, unsigned long dec)
+{
+	lw->weight -= dec;
+	lw->inv_weight = 0;
+}
+
+static inline void update_load_set(struct load_weight *lw, unsigned long w)
+{
+	lw->weight = w;
+	lw->inv_weight = 0;
+}
+
 /*
  * To aid in avoiding the subversion of "niceness" due to uneven distribution
  * of tasks with abnormal "nice" values across CPUs the contribution that
@@ -1877,6 +1953,9 @@ extern const struct sched_class dl_sched_class;
 extern const struct sched_class rt_sched_class;
 extern const struct sched_class fair_sched_class;
 extern const struct sched_class idle_sched_class;
+#ifdef CONFIG_BT_SCHED
+extern const struct sched_class bt_sched_class;
+#endif
 
 static inline bool sched_stop_runnable(struct rq *rq)
 {
@@ -2000,12 +2079,14 @@ static inline void sched_update_tick_dependency(struct rq *rq) { }
 
 static inline void add_nr_running(struct rq *rq, unsigned count)
 {
-	unsigned prev_nr = rq->nr_running;
+#ifdef CONFIG_SMP
+	unsigned int prev_nr = RQ_CFS_NR_RUNNING(rq);
+#endif
 
-	rq->nr_running = prev_nr + count;
+	rq->nr_running += count;
 
 #ifdef CONFIG_SMP
-	if (prev_nr < 2 && rq->nr_running >= 2) {
+	if (prev_nr < 2 && RQ_CFS_NR_RUNNING(rq) >= 2) {
 		if (!READ_ONCE(rq->rd->overload))
 			WRITE_ONCE(rq->rd->overload, 1);
 	}
@@ -2272,6 +2353,9 @@ print_numa_stats(struct seq_file *m, int node, unsigned long tsf,
 extern void init_cfs_rq(struct cfs_rq *cfs_rq);
 extern void init_rt_rq(struct rt_rq *rt_rq);
 extern void init_dl_rq(struct dl_rq *dl_rq);
+#ifdef CONFIG_BT_SCHED
+extern void init_bt_rq(struct bt_rq *bt_rq);
+#endif
 
 extern void cfs_bandwidth_usage_inc(void);
 extern void cfs_bandwidth_usage_dec(void);

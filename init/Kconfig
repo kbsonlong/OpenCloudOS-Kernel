@@ -1161,6 +1161,16 @@ config CHECKPOINT_RESTORE
 
 	  If unsure, say N here.
 
+config BT_SCHED
+	bool "offline sched class"
+	default n
+	help
+          Allow user to create offline tasks which are prioritized below CFS
+          tasks so as to maximize machine utilities without incuring negative
+          impact on the higher priority workloads.
+
+          Note better used for tasks that does not care about responsiveness.
+
 config SCHED_AUTOGROUP
 	bool "Automatic process group scheduling"
 	select CGROUPS

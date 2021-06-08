@@ -771,6 +771,17 @@ static void set_load_weight(struct task_struct *p, bool update_load)
 	}
 }
 
+#ifdef CONFIG_BT_SCHED
+static void set_bt_load_weight(struct task_struct *p)
+{
+	int prio = p->static_prio - MIN_BT_PRIO;
+	struct load_weight *load = &p->bt.load;
+
+	load->weight = scale_load(sched_prio_to_weight[prio]);
+	load->inv_weight = sched_prio_to_wmult[prio];
+}
+#endif
+
 #ifdef CONFIG_UCLAMP_TASK
 /*
  * Serializes updates of utilization clamp values
@@ -2793,6 +2804,14 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
 	p->se.vruntime			= 0;
 	INIT_LIST_HEAD(&p->se.group_node);
 
+#ifdef CONFIG_BT_SCHED
+	p->bt.on_rq			= 0;
+	p->bt.exec_start		= 0;
+	p->bt.sum_exec_runtime		= 0;
+	p->bt.prev_sum_exec_runtime	= 0;
+	p->bt.vruntime			= 0;
+#endif
+
 #ifdef CONFIG_FAIR_GROUP_SCHED
 	p->se.cfs_rq			= NULL;
 #endif
@@ -2982,6 +3001,10 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
 		return -EAGAIN;
 	else if (rt_prio(p->prio))
 		p->sched_class = &rt_sched_class;
+#ifdef CONFIG_BT_SCHED
+	else if (bt_prio(p->prio))
+		p->sched_class = &bt_sched_class;
+#endif
 	else
 		p->sched_class = &fair_sched_class;
 
@@ -3677,7 +3700,7 @@ unsigned long long task_sched_runtime(struct task_struct *p)
 	 * been accounted, so we're correct here as well.
 	 */
 	if (!p->on_cpu || !task_on_rq_queued(p))
-		return p->se.sum_exec_runtime;
+		return TASK_SUM_EXEC_RUNTIME(p);
 #endif
 
 	rq = task_rq_lock(p, &rf);
@@ -3691,7 +3714,7 @@ unsigned long long task_sched_runtime(struct task_struct *p)
 		update_rq_clock(rq);
 		p->sched_class->update_curr(rq);
 	}
-	ns = p->se.sum_exec_runtime;
+	ns = TASK_SUM_EXEC_RUNTIME(p);
 	task_rq_unlock(rq, p, &rf);
 
 	return ns;
@@ -3721,7 +3744,7 @@ void scheduler_tick(void)
 	perf_event_task_tick();
 
 #ifdef CONFIG_SMP
-	rq->idle_balance = idle_cpu(cpu);
+	rq->idle_balance = idle_bt_cpu(cpu);
 	trigger_load_balance(rq);
 #endif
 }
@@ -4029,14 +4052,25 @@ pick_next_task(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
 	 * higher scheduling class, because otherwise those loose the
 	 * opportunity to pull in more work from other CPUs.
 	 */
+#ifdef CONFIG_BT_SCHED
+	if (likely((prev->sched_class == &idle_sched_class ||
+		    prev->sched_class == &bt_sched_class ||
+		    prev->sched_class == &fair_sched_class) &&
+		   (rq->nr_running - rq->bt_nr_running) ==
+			   rq->cfs.h_nr_running)) {
+#else
 	if (likely((prev->sched_class == &idle_sched_class ||
 		    prev->sched_class == &fair_sched_class) &&
 		   rq->nr_running == rq->cfs.h_nr_running)) {
-
+#endif
 		p = fair_sched_class.pick_next_task(rq, prev, rf);
 		if (unlikely(p == RETRY_TASK))
 			goto restart;
 
+#ifdef CONFIG_BT_SCHED
+		if (!p)
+			p = bt_sched_class.pick_next_task(rq, prev, rf);
+#endif
 		/* Assumes fair_sched_class->next == idle_sched_class */
 		if (unlikely(!p))
 			p = idle_sched_class.pick_next_task(rq, prev, rf);
@@ -4581,6 +4615,14 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
 		if (oldprio < prio)
 			queue_flag |= ENQUEUE_HEAD;
 		p->sched_class = &rt_sched_class;
+#ifdef CONFIG_BT_SCHED
+	} else if (bt_prio(prio)) {
+		if (dl_prio(oldprio))
+			p->dl.pi_se = &p->dl;
+		if (rt_prio(oldprio))
+			p->rt.timeout = 0;
+		p->sched_class = &bt_sched_class;
+#endif
 	} else {
 		if (dl_prio(oldprio))
 			p->dl.pi_se = &p->dl;
@@ -4645,8 +4687,16 @@ void set_user_nice(struct task_struct *p, long nice)
 	if (running)
 		put_prev_task(rq, p);
 
-	p->static_prio = NICE_TO_PRIO(nice);
-	set_load_weight(p, true);
+#ifdef CONFIG_BT_SCHED
+	if (task_has_bt_policy(p)) {
+		p->static_prio = NICE_TO_BT_PRIO(nice);
+		set_bt_load_weight(p);
+	} else
+#endif
+	{
+		p->static_prio = NICE_TO_PRIO(nice);
+		set_load_weight(p, true);
+	}
 	old_prio = p->prio;
 	p->prio = effective_prio(p);
 	delta = p->prio - old_prio;
@@ -4729,6 +4779,48 @@ int task_prio(const struct task_struct *p)
 	return p->prio - MAX_RT_PRIO;
 }
 
+inline int task_nice(const struct task_struct *p)
+{
+#ifdef CONFIG_BT_SCHED
+	int task_nice = 0;
+
+	if (bt_prio(p->static_prio))
+		task_nice = TASK_BT_NICE(p);
+	else
+		task_nice = PRIO_TO_NICE((p)->static_prio);
+
+	return task_nice;
+#else
+	return PRIO_TO_NICE((p)->static_prio);
+#endif
+}
+EXPORT_SYMBOL(task_nice);
+
+int idle_bt_cpu(int cpu)
+{
+	struct rq *rq = cpu_rq(cpu);
+
+#ifdef CONFIG_BT_SCHED
+	if (rq->curr != rq->idle && !bt_prio(rq->curr->prio))
+#else
+	if (rq->curr != rq->idle)
+#endif
+		return 0;
+
+#ifdef CONFIG_BT_SCHED
+	if (rq->nr_running - rq->bt_nr_running)
+#else
+	if (rq->nr_running)
+#endif
+		return 0;
+
+#ifdef CONFIG_SMP
+	if (!llist_empty(&rq->wake_list))
+		return 0;
+#endif
+	return 1;
+}
+
 /**
  * idle_cpu - is a given CPU idle currently?
  * @cpu: the processor in question.
@@ -4761,7 +4853,7 @@ int idle_cpu(int cpu)
  */
 int available_idle_cpu(int cpu)
 {
-	if (!idle_cpu(cpu))
+	if (!idle_bt_cpu(cpu))
 		return 0;
 
 	if (vcpu_is_preempted(cpu))
@@ -4813,6 +4905,15 @@ static void __setscheduler_params(struct task_struct *p,
 	else if (fair_policy(policy))
 		p->static_prio = NICE_TO_PRIO(attr->sched_nice);
 
+#ifdef CONFIG_BT_SCHED
+	if (unlikely(policy == SCHED_BT)) {
+		bt_prio_adjust_pos(&p->static_prio);
+		set_bt_load_weight(p);
+	} else if (policy == SCHED_NORMAL || policy == SCHED_BATCH ||
+		   policy == SCHED_IDLE) {
+		bt_prio_adjust_neg(&p->static_prio);
+	}
+#endif
 	/*
 	 * __sched_setscheduler() ensures attr->sched_priority == 0 when
 	 * !rt_policy. Always setting this ensures that things like
@@ -4848,6 +4949,10 @@ static void __setscheduler(struct rq *rq, struct task_struct *p,
 		p->sched_class = &dl_sched_class;
 	else if (rt_prio(p->prio))
 		p->sched_class = &rt_sched_class;
+#ifdef CONFIG_BT_SCHED
+	else if (bt_prio(p->prio))
+		p->sched_class = &bt_sched_class;
+#endif
 	else
 		p->sched_class = &fair_sched_class;
 }
@@ -6143,6 +6248,9 @@ void init_idle(struct task_struct *idle, int cpu)
 
 	idle->state = TASK_RUNNING;
 	idle->se.exec_start = sched_clock();
+#ifdef CONFIG_BT_SCHED
+	idle->bt.exec_start = idle->se.exec_start;
+#endif
 	idle->flags |= PF_IDLE;
 
 	kasan_unpoison_task_stack(idle);
@@ -6741,6 +6849,10 @@ void __init sched_init(void)
 		rq = cpu_rq(i);
 		raw_spin_lock_init(&rq->lock);
 		rq->nr_running = 0;
+#ifdef CONFIG_BT_SCHED
+		rq->bt_nr_running = 0;
+		init_bt_rq(&rq->bt);
+#endif
 		rq->calc_load_active = 0;
 		rq->calc_load_update = jiffies + LOAD_FREQ;
 		init_cfs_rq(&rq->cfs);
@@ -6956,6 +7068,9 @@ void normalize_rt_tasks(void)
 			continue;
 
 		p->se.exec_start = 0;
+#ifdef CONFIG_BT_SCHED
+		p->bt.exec_start = 0;
+#endif
 		schedstat_set(p->se.statistics.wait_start,  0);
 		schedstat_set(p->se.statistics.sleep_start, 0);
 		schedstat_set(p->se.statistics.block_start, 0);
