@@ -906,11 +906,25 @@ void proc_sched_show_task(struct task_struct *p, struct pid_namespace *ns,
 	SEQ_printf(m, "%-45s:%14Ld.%06ld\n", #F, SPLIT_NS((long long)p->F))
 #define PN_SCHEDSTAT(F) \
 	SEQ_printf(m, "%-45s:%14Ld.%06ld\n", #F, SPLIT_NS((long long)schedstat_val(p->F)))
+#ifdef CONFIG_BT_SCHED
+	if (!task_has_bt_policy(p)) {
+		PN(se.exec_start);
+		PN(se.vruntime);
+	} else {
+		SEQ_printf(m, "%-45s:%14Ld.%06ld\n", "se.exec_start",
+			   SPLIT_NS((long long)p->bt.exec_start));
+		SEQ_printf(m, "%-45s:%14Ld.%06ld\n", "se.vruntime",
+			   SPLIT_NS((long long)p->bt.vruntime));
+	}
+	SEQ_printf(m, "%-45s:%14Ld.%06ld\n", "se.sum_exec_runtime",
+		   SPLIT_NS((long long)(p->se.sum_exec_runtime +
+					p->bt.sum_exec_runtime)));
+#else
 
 	PN(se.exec_start);
 	PN(se.vruntime);
 	PN(se.sum_exec_runtime);
-
+#endif
 	nr_switches = p->nvcsw + p->nivcsw;
 
 	P(se.nr_migrations);

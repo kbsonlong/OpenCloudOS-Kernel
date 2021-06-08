@@ -105,7 +105,14 @@ static inline void task_group_account_field(struct task_struct *p, int index,
 	 *
 	 */
 	__this_cpu_add(kernel_cpustat.cpustat[index], tmp);
+#ifdef CONFIG_BT_SCHED
+	if (p->sched_class == &bt_sched_class) {
+		int bt_index = index + CPUTIME_BT_USER - CPUTIME_USER;
 
+		__this_cpu_add(kernel_cpustat.cpustat[bt_index], tmp);
+		__this_cpu_add(kernel_cpustat.cpustat[CPUTIME_BT], tmp);
+	}
+#endif
 	cgroup_account_cputime_field(p, index, tmp);
 }
 
