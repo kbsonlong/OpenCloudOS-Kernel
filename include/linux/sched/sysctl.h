@@ -75,6 +75,7 @@ extern unsigned int sysctl_sched_autogroup_enabled;
 #endif
 
 #ifdef CONFIG_BT_SCHED
+extern unsigned int sysctl_idle_balance_bt_cost;
 extern unsigned int sysctl_sched_bt_load_balance_interval_min_ms;
 extern unsigned int sysctl_sched_bt_load_balance_interval_max_ms;
 extern int sched_bt_disable_handler(struct ctl_table *table, int write,

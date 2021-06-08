@@ -5818,16 +5818,17 @@ find_idlest_group_cpu(struct sched_group *group, struct task_struct *p, int this
 				 * of any idle timestamp.
 				 */
 				min_exit_latency = idle->exit_latency;
-				latest_idle_timestamp = rq->idle_stamp;
+				latest_idle_timestamp = rq->idle_bt_stamp;
 				shallowest_idle_cpu = i;
-			} else if ((!idle || idle->exit_latency == min_exit_latency) &&
-				   rq->idle_stamp > latest_idle_timestamp) {
+			} else if ((!idle ||
+				    idle->exit_latency == min_exit_latency) &&
+				   rq->idle_bt_stamp > latest_idle_timestamp) {
 				/*
 				 * If equal or no active idle state, then
 				 * the most recently idled CPU might have
 				 * a warmer cache.
 				 */
-				latest_idle_timestamp = rq->idle_stamp;
+				latest_idle_timestamp = rq->idle_bt_stamp;
 				shallowest_idle_cpu = i;
 			}
 		} else if (shallowest_idle_cpu == -1 && si_cpu == -1) {
@@ -6056,7 +6057,7 @@ static int select_idle_cpu(struct task_struct *p, struct sched_domain *sd, int t
 	 * Due to large variance we need a large fuzz factor; hackbench in
 	 * particularly is sensitive here.
 	 */
-	avg_idle = this_rq()->avg_idle / 512;
+	avg_idle = this_rq()->avg_idle_bt / 512;
 	avg_cost = this_sd->avg_scan_cost + 1;
 
 	if (sched_feat(SIS_AVG_CPU) && avg_idle < avg_cost)
@@ -9862,7 +9863,7 @@ static void nohz_newidle_balance(struct rq *this_rq)
 		return;
 
 	/* Will wake up very soon. No time for doing anything else*/
-	if (this_rq->avg_idle < sysctl_sched_migration_cost)
+	if (this_rq->avg_idle_bt < sysctl_sched_migration_cost)
 		return;
 
 	/* Don't need to update blocked load of idle CPUs*/
@@ -9910,7 +9911,7 @@ int newidle_balance(struct rq *this_rq, struct rq_flags *rf)
 	 * We must set idle_stamp _before_ calling idle_balance(), such that we
 	 * measure the duration of idle_balance() as idle time.
 	 */
-	this_rq->idle_stamp = rq_clock(this_rq);
+	this_rq->idle_bt_stamp = rq_clock(this_rq);
 
 	/*
 	 * Do not pull tasks towards !active CPUs...
@@ -9926,9 +9927,8 @@ int newidle_balance(struct rq *this_rq, struct rq_flags *rf)
 	 */
 	rq_unpin_lock(this_rq, rf);
 
-	if (this_rq->avg_idle < sysctl_sched_migration_cost ||
+	if (this_rq->avg_idle_bt < sysctl_sched_migration_cost ||
 	    !READ_ONCE(this_rq->rd->overload)) {
-
 		rcu_read_lock();
 		sd = rcu_dereference_check_sched_domain(this_rq->sd);
 		if (sd)
@@ -9951,7 +9951,8 @@ int newidle_balance(struct rq *this_rq, struct rq_flags *rf)
 		if (!(sd->flags & SD_LOAD_BALANCE))
 			continue;
 
-		if (this_rq->avg_idle < curr_cost + sd->max_newidle_lb_cost) {
+		if (this_rq->avg_idle_bt <
+		    curr_cost + sd->max_newidle_lb_cost) {
 			update_next_balance(sd, &next_balance);
 			break;
 		}
@@ -10004,7 +10005,7 @@ out:
 		pulled_task = -1;
 
 	if (pulled_task)
-		this_rq->idle_stamp = 0;
+		this_rq->idle_bt_stamp = 0;
 
 	rq_repin_lock(this_rq, rf);
 

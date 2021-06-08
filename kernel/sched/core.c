@@ -2330,6 +2330,15 @@ ttwu_stat(struct task_struct *p, int cpu, int wake_flags)
 		__schedstat_inc(p->se.statistics.nr_wakeups_sync);
 }
 
+static inline int task_is_bt(struct task_struct *p)
+{
+#ifdef CONFIG_BT_SCHED
+	if (p->sched_class == &bt_sched_class)
+		return 1;
+#endif
+	return 0;
+}
+
 /*
  * Mark the task runnable and perform wakeup-preemption.
  */
@@ -2351,9 +2360,21 @@ static void ttwu_do_wakeup(struct rq *rq, struct task_struct *p, int wake_flags,
 		rq_repin_lock(rq, rf);
 	}
 
+	if (!task_is_bt(p) && rq->idle_bt_stamp) {
+		u64 delta = rq_clock(rq) - rq->idle_bt_stamp;
+		u64 max = 2 * rq->max_idle_balance_cost;
+
+		update_avg(&rq->avg_idle_bt, delta);
+
+		if (rq->avg_idle_bt > max)
+			rq->avg_idle_bt = max;
+
+		rq->idle_bt_stamp = 0;
+	}
+#ifdef CONFIG_BT_SCHED
 	if (rq->idle_stamp) {
 		u64 delta = rq_clock(rq) - rq->idle_stamp;
-		u64 max = 2*rq->max_idle_balance_cost;
+		u64 max = 2 * sysctl_idle_balance_bt_cost;
 
 		update_avg(&rq->avg_idle, delta);
 
@@ -2362,6 +2383,7 @@ static void ttwu_do_wakeup(struct rq *rq, struct task_struct *p, int wake_flags,
 
 		rq->idle_stamp = 0;
 	}
+#endif
 #endif
 }
 
@@ -7010,8 +7032,12 @@ void __init sched_init(void)
 		rq->push_cpu = 0;
 		rq->cpu = i;
 		rq->online = 0;
+		rq->idle_bt_stamp = 0;
+		rq->avg_idle_bt = 2 * sysctl_sched_migration_cost;
+#ifdef CONFIG_BT_SCHED
 		rq->idle_stamp = 0;
-		rq->avg_idle = 2*sysctl_sched_migration_cost;
+		rq->avg_idle = 2 * sysctl_idle_balance_bt_cost;
+#endif
 		rq->max_idle_balance_cost = sysctl_sched_migration_cost;
 
 		INIT_LIST_HEAD(&rq->cfs_tasks);

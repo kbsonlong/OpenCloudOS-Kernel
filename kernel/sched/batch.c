@@ -20,6 +20,7 @@ static int idle_balance_bt(struct rq *rq, struct rq_flags *rf);
 
 const struct sched_class bt_sched_class;
 unsigned int sysctl_cpu_qos;
+unsigned int sysctl_idle_balance_bt_cost = 300000UL;
 
 #ifdef CONFIG_BT_BANDWIDTH
 struct bt_bandwidth def_bt_bandwidth;
@@ -2890,9 +2891,10 @@ static u64 get_balance_load(struct rq *rq)
 		rq->bt.h_nr_running * BT_WEIGHT;
 }
 
-struct rq *find_busiest_rq(struct rq *this_rq, struct cpumask *mask)
+struct rq *find_busiest_rq(struct rq *this_rq, struct sched_domain *sd,
+			   struct cpumask *mask)
 {
-	int cpu, this_cpu = cpu_of(this_rq), busiest_cpu = -1;
+	int cpu, this_cpu = cpu_of(this_rq), busiest_cpu = -1, overload = 0;
 	u64 load, busiest_load = 0;
 	struct rq *rq;
 
@@ -2905,6 +2907,15 @@ struct rq *find_busiest_rq(struct rq *this_rq, struct cpumask *mask)
 				busiest_cpu = cpu;
 			}
 		}
+
+		if (rq->bt_nr_running > 1)
+			overload = 1;
+	}
+
+	if (!sd->parent) {
+		struct root_domain *rd = this_rq->rd;
+
+		WRITE_ONCE(rd->overload_bt, overload);
 	}
 
 	if (busiest_cpu != -1)
@@ -2922,7 +2933,8 @@ static int can_migrate_bt(struct rq *dst_rq, struct rq *src_rq,
 	return 1;
 }
 
-int load_balance_bt(struct rq *this_rq, struct cpumask *mask)
+int load_balance_bt(struct rq *this_rq, struct sched_domain *sd,
+			   struct cpumask *mask)
 {
 	unsigned long flags;
 	int this_cpu = cpu_of(this_rq);
@@ -2935,7 +2947,7 @@ int load_balance_bt(struct rq *this_rq, struct cpumask *mask)
 	struct cpumask cpus;
 
 	cpumask_and(&cpus, mask, cpu_active_mask);
-	src_rq = find_busiest_rq(this_rq, &cpus);
+	src_rq = find_busiest_rq(this_rq, sd, &cpus);
 	if (src_rq == NULL)
 		goto out;
 
@@ -3007,7 +3019,7 @@ static void rebalance_domains_bt(struct rq *rq)
 		mask = sched_domain_span(sd);
 		interval = get_sd_balance_interval_bt(mask);
 		if (time_after_eq(jiffies, sd->last_balance_bt + interval)) {
-			load_balance_bt(rq, mask);
+			load_balance_bt(rq, sd, mask);
 			sd->last_balance_bt = jiffies;
 		}
 	}
@@ -3044,7 +3056,13 @@ idle_balance_bt(struct rq *rq, struct rq_flags *rf)
 {
 	int this_cpu = cpu_of(rq);
 	struct sched_domain *sd;
-	int ret;
+	int ret, pulled_task = 0;
+
+	rq->idle_stamp = rq_clock(rq);
+
+	if (rq->avg_idle < sysctl_idle_balance_bt_cost ||
+	    !READ_ONCE(rq->rd->overload_bt))
+		return 0;
 
 	if (!cpu_active(this_cpu))
 		return 0;
@@ -3056,8 +3074,11 @@ idle_balance_bt(struct rq *rq, struct rq_flags *rf)
 	raw_spin_unlock(&rq->lock);
 	rcu_read_lock();
 	for_each_domain(this_cpu, sd) {
-		if (load_balance_bt(rq, sched_domain_span(sd)))
+		pulled_task = load_balance_bt(rq, sd, sched_domain_span(sd));
+		if (pulled_task) {
+			rq->idle_stamp = 0;
 			break;
+		}
 	}
 	rcu_read_unlock();
 	raw_spin_lock(&rq->lock);

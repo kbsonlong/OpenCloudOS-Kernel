@@ -691,7 +691,7 @@ do {									\
 
 #ifdef CONFIG_SMP
 #define P64(n) SEQ_printf(m, "  .%-30s: %Ld\n", #n, rq->n);
-	P64(avg_idle);
+	P64(avg_idle_bt);
 	P64(max_idle_balance_cost);
 #undef P64
 #endif

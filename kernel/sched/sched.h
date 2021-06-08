@@ -931,6 +931,9 @@ struct root_domain {
 	 * - Running task is misfit
 	 */
 	int			overload;
+#ifdef CONFIG_BT_SCHED
+	int			overload_bt;
+#endif
 
 	/* Indicate one or more cpus over-utilized (tipping point) */
 	int			overutilized;
@@ -1170,8 +1173,12 @@ struct rq {
 #ifdef CONFIG_HAVE_SCHED_AVG_IRQ
 	struct sched_avg	avg_irq;
 #endif
+	u64			idle_bt_stamp;
+	u64			avg_idle_bt;
+#ifdef CONFIG_BT_SCHED
 	u64			idle_stamp;
 	u64			avg_idle;
+#endif
 
 	/* This is used to determine avg_idle's max value */
 	u64			max_idle_balance_cost;
@@ -2263,6 +2270,13 @@ static inline void add_nr_running(struct rq *rq, unsigned count)
 		if (!READ_ONCE(rq->rd->overload))
 			WRITE_ONCE(rq->rd->overload, 1);
 	}
+
+#ifdef CONFIG_BT_SCHED
+	if (rq->bt_nr_running >= 2) {
+		if (!READ_ONCE(rq->rd->overload_bt))
+			WRITE_ONCE(rq->rd->overload_bt, 1);
+	}
+#endif
 #endif
 
 	sched_update_tick_dependency(rq);
