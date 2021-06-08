@@ -419,6 +419,9 @@ struct task_group {
 	 * will also be accessed at each tick.
 	 */
 	atomic_long_t		load_avg ____cacheline_aligned;
+#ifdef CONFIG_HT_ISOLATE
+	int			ht_sensi_type;
+#endif
 #endif
 #endif
 
@@ -1050,6 +1053,10 @@ struct rq {
 	unsigned long		last_load_update_tick;
 	unsigned long		last_blocked_load_update_tick;
 	unsigned int		has_blocked_load;
+#ifdef CONFIG_HT_ISOLATE
+	int			core_curr_stat;
+	int			ht_sensi_type;
+#endif
 #endif /* CONFIG_SMP */
 	unsigned int		nohz_tick_stopped;
 	atomic_t nohz_flags;

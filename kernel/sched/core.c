@@ -20,6 +20,10 @@
 
 #include "pelt.h"
 
+#ifdef CONFIG_HT_ISOLATE
+#include "ht_isolate.h"
+#endif
+
 #define CREATE_TRACE_POINTS
 #include <trace/events/sched.h>
 
@@ -4237,6 +4241,20 @@ static void __sched notrace __schedule(bool preempt)
 	clear_tsk_need_resched(prev);
 	clear_preempt_need_resched();
 
+#ifdef CONFIG_HT_ISOLATE
+	rq->ht_sensi_type = next->ht_sensi_type;
+	if (next->sched_class == &idle_sched_class) {
+		rq->core_curr_stat = HT_IDLE_RUN;
+		kick_sibling_offline_run();
+	} else if (next->sched_class == &bt_sched_class) {
+		rq->core_curr_stat = HT_OFFLINE_RUN;
+		kick_sibling_offline_run();
+	} else {
+		rq->core_curr_stat = HT_ONLINE_RUN;
+		kick_sibling_offline_task();
+	}
+#endif
+
 	if (likely(prev != next)) {
 		rq->nr_switches++;
 		/*
@@ -6931,6 +6949,10 @@ void __init sched_init(void)
 		rq->bt_nr_running = 0;
 		init_bt_rq(&rq->bt);
 #endif
+#ifdef CONFIG_HT_ISOLATE
+		rq->core_curr_stat = HT_INITIAL_RUN;
+		rq->ht_sensi_type = HT_TOLERATE_TYPE;
+#endif
 		rq->calc_load_active = 0;
 		rq->calc_load_update = jiffies + LOAD_FREQ;
 		init_cfs_rq(&rq->cfs);
@@ -7364,6 +7386,9 @@ static void sched_change_group(struct task_struct *tsk, int type)
 			  struct task_group, css);
 	tg = autogroup_task_group(tsk, tg);
 	tsk->sched_task_group = tg;
+#ifdef CONFIG_HT_ISOLATE
+	tsk->ht_sensi_type = tg->ht_sensi_type;
+#endif
 #ifdef CONFIG_BT_GROUP_SCHED
 	if (sysctl_cpu_qos) {
 		/* No need to re-setcheduler when fork or exit a task */
@@ -7462,7 +7487,9 @@ cpu_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 #ifdef CONFIG_BT_GROUP_SCHED
 	tg->offline = parent->offline;
 #endif
-
+#ifdef CONFIG_HT_ISOLATE
+	tg->ht_sensi_type = parent->ht_sensi_type;
+#endif
 	return &tg->css;
 }
 
@@ -8129,6 +8156,63 @@ static u64 cpu_rt_period_read_uint(struct cgroup_subsys_state *css,
 }
 #endif /* CONFIG_RT_GROUP_SCHED */
 
+#ifdef CONFIG_HT_ISOLATE
+static u64 cpu_core_tag_read_u64(struct cgroup_subsys_state *css,
+				 struct cftype *cft)
+{
+	struct task_group *tg = css_tg(css);
+
+	return tg->ht_sensi_type;
+}
+
+struct write_core_tag {
+	struct cgroup_subsys_state *css;
+	int val;
+};
+
+static int __sched_write_tag(void *data)
+{
+	struct write_core_tag *tag = (struct write_core_tag *)data;
+	struct cgroup_subsys_state *css = tag->css;
+	int val = tag->val;
+	struct task_group *tg = css_tg(tag->css);
+	struct css_task_iter it;
+	struct task_struct *p;
+
+	tg->ht_sensi_type = val;
+
+	css_task_iter_start(css, 0, &it);
+	while ((p = css_task_iter_next(&it)))
+		p->ht_sensi_type = tg->ht_sensi_type;
+	css_task_iter_end(&it);
+	return 0;
+}
+
+static int cpu_core_tag_write_u64(struct cgroup_subsys_state *css,
+				  struct cftype *cft, u64 val)
+{
+	struct task_group *tg = css_tg(css);
+	struct write_core_tag wtag;
+
+	if (!sysctl_cpu_qos || !sysctl_ht_isolate)
+		return -EINVAL;
+
+	if (val > HT_SYS_JUDG_TYPE || val < HT_TOLERATE_TYPE)
+		return -ERANGE;
+
+	if (!static_branch_likely(&sched_smt_present))
+		return -EINVAL;
+
+	if (tg->ht_sensi_type == val)
+		return 0;
+
+	wtag.css = css;
+	wtag.val = val;
+	stop_machine(__sched_write_tag, (void *)&wtag, NULL);
+	return 0;
+}
+#endif
+
 static struct cftype cpu_legacy_files[] = {
 #ifdef CONFIG_FAIR_GROUP_SCHED
 	{
@@ -8149,6 +8233,14 @@ static struct cftype cpu_legacy_files[] = {
 		.write_u64 = cpu_offline_write_u64,
 	},
 
+#endif
+#ifdef CONFIG_HT_ISOLATE
+	{
+		.name = "ht_sensi_type",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.read_u64 = cpu_core_tag_read_u64,
+		.write_u64 = cpu_core_tag_write_u64,
+	},
 #endif
 #ifdef CONFIG_CFS_BANDWIDTH
 	{
@@ -8192,7 +8284,7 @@ static struct cftype cpu_legacy_files[] = {
 		.write = cpu_uclamp_max_write,
 	},
 #endif
-	{ }	/* Terminate */
+	{} /* Terminate */
 };
 
 static int cpu_extra_stat_show(struct seq_file *sf,
@@ -8474,6 +8566,14 @@ static struct cftype cpu_files[] = {
 		.write_s64 = cpu_bt_weight_nice_write_s64,
 	},
 #endif
+#ifdef CONFIG_HT_ISOLATE
+	{
+		.name = "ht_sensi_type",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.read_u64 = cpu_core_tag_read_u64,
+		.write_u64 = cpu_core_tag_write_u64,
+	},
+#endif
 #ifdef CONFIG_UCLAMP_TASK_GROUP
 	{
 		.name = "uclamp.min",
@@ -8488,7 +8588,7 @@ static struct cftype cpu_files[] = {
 		.write = cpu_uclamp_max_write,
 	},
 #endif
-	{ }	/* terminate */
+	{} /* terminate */
 };
 
 struct cgroup_subsys cpu_cgrp_subsys = {

@@ -740,6 +740,9 @@ struct task_struct {
 	 */
 	int				recent_used_cpu;
 	int				wake_cpu;
+#ifdef CONFIG_HT_ISOLATE
+	int				ht_sensi_type;
+#endif
 #endif
 	int				on_rq;
 

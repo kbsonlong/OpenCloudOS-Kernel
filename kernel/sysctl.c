@@ -118,6 +118,9 @@ extern int core_uses_pid;
 extern char core_pattern[];
 extern unsigned int core_pipe_limit;
 #endif
+#ifdef CONFIG_HT_ISOLATE
+extern int sysctl_ht_isolate;
+#endif
 extern int pid_max;
 extern int pid_max_min, pid_max_max;
 extern int percpu_pagelist_fraction;
@@ -602,6 +605,17 @@ static struct ctl_table kern_table[] = {
 		.extra1		= &min_sched_bt_lb_ms,
 		.extra2		= &max_sched_bt_lb_ms,
 	},
+#ifdef CONFIG_HT_ISOLATE
+	{
+		.procname	= "cpu_qos_ht_isolate",
+		.data		= &sysctl_ht_isolate,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
+#endif
 #endif
 
 #ifdef CONFIG_UCLAMP_TASK

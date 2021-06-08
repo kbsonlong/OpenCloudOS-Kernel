@@ -1194,6 +1194,17 @@ config BT_BANDWIDTH
 	  When enabled, users can specify period and total bandwidth for
 	  SCHED_BT via sysctl interfaces.
 
+config HT_ISOLATE
+	bool "Hyper-Threading isolate"
+	depends on (SCHED_SMT && BT_GROUP_SCHED)
+	default n
+	help
+	  Eliminate the performance degradation of the process on the cpu
+	  due to the impact of the process on hyperthreading
+
+	  When enabled, users can mark a scheduling group as hyperthreading
+	  sensitive via the newly exported cpu cgroup controller interface.
+
 config SCHED_AUTOGROUP
 	bool "Automatic process group scheduling"
 	select CGROUPS

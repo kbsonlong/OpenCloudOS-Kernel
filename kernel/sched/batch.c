@@ -14,6 +14,7 @@
 #include <trace/events/sched.h>
 #include "sched.h"
 #include "fair.h"
+#include "ht_isolate.h"
 
 static int idle_balance_bt(struct rq *rq, struct rq_flags *rf);
 
@@ -1763,7 +1764,8 @@ static int select_idle_cpu(struct task_struct *p, int target)
 
 			for_each_cpu(i, sched_group_span(sg)) {
 				if (idle_cpu_bt(i) &&
-				    cpumask_test_cpu(i, p->cpus_ptr)) {
+				    cpumask_test_cpu(i, p->cpus_ptr) &&
+				    !sensitive_running_on_sibling(i)) {
 					target = i;
 					goto done;
 				}
@@ -1861,6 +1863,10 @@ pick_next_task_bt(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
 	struct sched_bt_entity *se;
 	int new_tasks;
 
+#ifdef CONFIG_HT_ISOLATE
+	if (sensitive_running_on_sibling(smp_processor_id()))
+		return NULL;
+#endif
 	bt_rq = &rq->bt;
 
 	if (!bt_rq->nr_running) {
@@ -1889,6 +1895,12 @@ pick_next_task_bt(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
 
 	p = bt_task_of(se);
 
+#ifdef CONFIG_HT_ISOLATE
+	if (sensitive_running_on_sibling(smp_processor_id())) {
+		put_prev_task(rq, p);
+		return NULL;
+	}
+#endif
 	return p;
 }
 
@@ -2495,7 +2507,10 @@ idle_balance_bt(struct rq *rq, struct rq_flags *rf)
 
 	if (!cpu_active(this_cpu))
 		return 0;
-
+#ifdef CONFIG_HT_ISOLATE
+	if (sensitive_running_on_sibling(smp_processor_id()))
+		return 0;
+#endif
 	rq_unpin_lock(rq, rf);
 	raw_spin_unlock(&rq->lock);
 	rcu_read_lock();
