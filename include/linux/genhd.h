@@ -18,6 +18,7 @@
 #include <linux/uuid.h>
 #include <linux/blk_types.h>
 #include <asm/local.h>
+#include <linux/kabi.h>
 
 #ifdef CONFIG_BLOCK
 
@@ -131,6 +132,12 @@ struct hd_struct {
 	struct disk_stats dkstats;
 #endif
 	struct percpu_ref ref;
+
+	KABI_RESERVE(1);
+	KABI_RESERVE(2);
+	KABI_RESERVE(3);
+	KABI_RESERVE(4);
+
 	struct rcu_work rcu_work;
 };
 
@@ -176,6 +183,9 @@ struct blk_integrity {
 	unsigned char				tuple_size;
 	unsigned char				interval_exp;
 	unsigned char				tag_size;
+
+	KABI_RESERVE(1);
+	KABI_RESERVE(2);
 };
 
 #endif	/* CONFIG_BLK_DEV_INTEGRITY */
@@ -220,6 +230,11 @@ struct gendisk {
 	int node_id;
 	struct badblocks *bb;
 	struct lockdep_map lockdep_map;
+
+	KABI_RESERVE(1);
+	KABI_RESERVE(2);
+	KABI_RESERVE(3);
+	KABI_RESERVE(4);
 };
 
 static inline struct gendisk *part_to_disk(struct hd_struct *part)
