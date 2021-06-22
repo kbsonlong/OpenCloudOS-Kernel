@@ -489,6 +489,7 @@ void account_cfs_rq_runtime(struct cfs_rq *cfs_rq, u64 delta_exec);
 static inline int entity_before(struct sched_entity *a,
 				struct sched_entity *b)
 {
+	WARN_ON_ONCE(a == b);
 	return (s64)(a->vruntime - b->vruntime) < 0;
 }
 
