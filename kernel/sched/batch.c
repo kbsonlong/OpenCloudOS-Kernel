@@ -2426,12 +2426,6 @@ simple:
 
 	p = bt_task_of(se);
 
-#ifdef CONFIG_HT_ISOLATE
-	if (sensitive_running_on_sibling(smp_processor_id())) {
-		put_prev_task(rq, p);
-		return NULL;
-	}
-#endif
 	return p;
 }
 
