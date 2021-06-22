@@ -8626,6 +8626,14 @@ static struct cftype cpu_files[] = {
 		.write = cpu_max_write,
 	},
 #endif
+#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
+	{
+		.name = "bt_suppress_percent",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.read_u64 = cpu_bt_suppress_percent_read_u64,
+		.write_u64 = cpu_bt_suppress_percent_write_u64,
+	},
+#endif
 #ifdef CONFIG_BT_GROUP_SCHED
 	{
 		.name = "bt_weight",
