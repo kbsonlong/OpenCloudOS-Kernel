@@ -305,9 +305,6 @@ static int __fpu_restore_sig(void __user *buf, void __user *buf_fx,
 			user_xfeatures = fx_sw_user.xfeatures;
 		}
 	}
-
-	if ((unsigned long)buf_fx % 64)
-		fx_only = 1;
 	
 	if (!ia32_fxstate) {
 		/*
