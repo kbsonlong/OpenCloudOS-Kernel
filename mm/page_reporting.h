@@ -11,11 +11,10 @@
 #include <linux/scatterlist.h>
 #include <linux/jump_label.h>
 
-#define PAGE_REPORTING_MIN_ORDER	(MAX_ORDER-2)
-
 #ifdef CONFIG_PAGE_REPORTING
 extern int page_reporting_enabled;
 DECLARE_STATIC_KEY_FALSE(sysctl_page_reporting_enable);
+extern unsigned int page_reporting_order;
 void __page_reporting_notify(void);
 
 static inline bool page_reported(struct page *page)
@@ -43,7 +42,7 @@ static inline void page_reporting_notify_free(unsigned int order)
 		return;
 
 	/* Determine if we have crossed reporting threshold */
-	if (order < PAGE_REPORTING_MIN_ORDER)
+	if (order < page_reporting_order)
 		return;
 
 	/* This will add a few cycles, but should be called infrequently */
