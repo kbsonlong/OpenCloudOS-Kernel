@@ -6552,6 +6552,12 @@ static void calc_load_migrate(struct rq *rq)
 	long delta = calc_load_fold_active(rq, 1);
 	if (delta)
 		atomic_long_add(delta, &calc_load_tasks);
+
+#ifdef CONFIG_BT_SCHED
+	delta = calc_bt_load_fold_active(rq, 0);
+	if (delta)
+		atomic_long_add(delta, &calc_bt_load_tasks);
+#endif
 }
 
 static struct task_struct *__pick_migrate_task(struct rq *rq)
