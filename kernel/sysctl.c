@@ -403,6 +403,7 @@ static int max_extfrag_threshold = 1000;
 #ifdef CONFIG_BT_SCHED
 static unsigned int min_sched_bt_lb_ms = 64;
 static unsigned int max_sched_bt_lb_ms = 1024;
+extern int sysctl_remove_bt_load;
 #endif
 
 static struct ctl_table kern_table[] = {
@@ -611,6 +612,15 @@ static struct ctl_table kern_table[] = {
 		.maxlen = sizeof(unsigned int),
 		.mode = 0644,
 		.proc_handler = proc_dointvec,
+	},
+	{
+		.procname	= "cpu_qos_remove_bt_load",
+		.data		= &sysctl_remove_bt_load,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
 	},
 #ifdef CONFIG_HT_ISOLATE
 	{

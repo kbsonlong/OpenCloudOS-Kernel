@@ -57,6 +57,7 @@
 
 /* Variables and functions for calc_load */
 #ifdef CONFIG_BT_SCHED
+int sysctl_remove_bt_load;
 atomic_long_t calc_bt_load_tasks;
 unsigned long bt_avenrun[3];
 EXPORT_SYMBOL(bt_avenrun); /* should be removed */
@@ -76,9 +77,22 @@ EXPORT_SYMBOL(avenrun); /* should be removed */
  */
 void get_avenrun(unsigned long *loads, unsigned long offset, int shift)
 {
-	loads[0] = (avenrun[0] + offset) << shift;
-	loads[1] = (avenrun[1] + offset) << shift;
-	loads[2] = (avenrun[2] + offset) << shift;
+	unsigned long avnrun[3];
+
+	avnrun[0] = avenrun[0];
+	avnrun[1] = avenrun[1];
+	avnrun[2] = avenrun[2];
+
+#ifdef CONFIG_BT_SCHED
+	if (sysctl_remove_bt_load) {
+		avnrun[0] = avnrun[0] - bt_avenrun[0];
+		avnrun[1] = avnrun[1] - bt_avenrun[1];
+		avnrun[2] = avnrun[2] - bt_avenrun[2];
+	}
+#endif
+	loads[0] = (avnrun[0] + offset) << shift;
+	loads[1] = (avnrun[1] + offset) << shift;
+	loads[2] = (avnrun[2] + offset) << shift;
 }
 
 long calc_load_fold_active(struct rq *this_rq, long adjust)
@@ -97,6 +111,13 @@ long calc_load_fold_active(struct rq *this_rq, long adjust)
 }
 
 #ifdef CONFIG_BT_SCHED
+void get_bt_avenrun(unsigned long *loads, unsigned long offset, int shift)
+{
+	loads[0] = (bt_avenrun[0] + offset) << shift;
+	loads[1] = (bt_avenrun[1] + offset) << shift;
+	loads[2] = (bt_avenrun[2] + offset) << shift;
+}
+
 long calc_bt_load_fold_active(struct rq *this_rq, long adjust)
 {
 	long nr_active, delta = 0;

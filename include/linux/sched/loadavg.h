@@ -14,6 +14,8 @@
  */
 #ifdef CONFIG_BT_SCHED
 extern unsigned long bt_avenrun[];	/* BT Load averages */
+extern void get_bt_avenrun(unsigned long *loads, unsigned long offset,
+			   int shift);
 #endif
 extern unsigned long avenrun[];		/* Load averages */
 extern void get_avenrun(unsigned long *loads, unsigned long offset, int shift);
