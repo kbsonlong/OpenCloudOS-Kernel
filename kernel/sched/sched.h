@@ -706,6 +706,7 @@ struct bt_bandwidth {
 struct bt_rq {
 	struct load_weight load;
 	unsigned int nr_running, h_nr_running;
+	unsigned long nr_uninterruptible;
 
 	u64 min_vruntime;
 #ifndef CONFIG_64BIT

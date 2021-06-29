@@ -1436,8 +1436,15 @@ void activate_task(struct rq *rq, struct task_struct *p, int flags)
 	if (task_on_rq_migrating(p))
 		flags |= ENQUEUE_MIGRATED;
 
-	if (task_contributes_to_load(p))
+	if (task_contributes_to_load(p)) {
 		rq->nr_uninterruptible--;
+#ifdef CONFIG_BT_SCHED
+		if (unlikely(p->nflags & TNF_SCHED_BT)) {
+			p->nflags &= ~TNF_SCHED_BT;
+			rq->bt.nr_uninterruptible--;
+		}
+#endif
+	}
 
 	enqueue_task(rq, p, flags);
 
@@ -1448,8 +1455,15 @@ void deactivate_task(struct rq *rq, struct task_struct *p, int flags)
 {
 	p->on_rq = (flags & DEQUEUE_SLEEP) ? 0 : TASK_ON_RQ_MIGRATING;
 
-	if (task_contributes_to_load(p))
+	if (task_contributes_to_load(p)) {
 		rq->nr_uninterruptible++;
+#ifdef CONFIG_BT_SCHED
+		if (unlikely(p->sched_class == &bt_sched_class)) {
+			p->nflags |= TNF_SCHED_BT;
+			rq->bt.nr_uninterruptible++;
+		}
+#endif
+	}
 
 	dequeue_task(rq, p, flags);
 }
@@ -2396,8 +2410,15 @@ ttwu_do_activate(struct rq *rq, struct task_struct *p, int wake_flags,
 	lockdep_assert_held(&rq->lock);
 
 #ifdef CONFIG_SMP
-	if (p->sched_contributes_to_load)
+	if (p->sched_contributes_to_load) {
 		rq->nr_uninterruptible--;
+#ifdef CONFIG_BT_SCHED
+		if (unlikely(p->nflags & TNF_SCHED_BT)) {
+			p->nflags &= ~TNF_SCHED_BT;
+			rq->bt.nr_uninterruptible--;
+		}
+#endif
+	}
 
 	if (wake_flags & WF_MIGRATED)
 		en_flags |= ENQUEUE_MIGRATED;
