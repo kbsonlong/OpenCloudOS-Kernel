@@ -398,7 +398,7 @@ static void throttle_bt_rq_share(struct bt_rq *bt_rq)
 				  &cfs_b->throttled_bt_rq);
 
 	if (empty)
-		start_cfs_bandwidth(cfs_b);
+		start_cfs_bandwidth(cfs_b, 1);
 
 	raw_spin_unlock(&cfs_b->lock);
 }
@@ -477,7 +477,7 @@ static int assign_bt_rq_runtime(struct bt_rq *bt_rq)
 	if (cfs_b->quota == RUNTIME_INF)
 		amount = min_amount;
 	else {
-		start_cfs_bandwidth(cfs_b);
+		start_cfs_bandwidth(cfs_b, 0);
 
 		if (cfs_b->runtime_bt > 0) {
 			amount = min(cfs_b->runtime_bt, min_amount);
