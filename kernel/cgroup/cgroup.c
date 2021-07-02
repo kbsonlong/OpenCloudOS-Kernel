@@ -3922,6 +3922,22 @@ bool cgroup_psi_enabled(void)
 
 #endif /* CONFIG_PSI */
 
+#ifdef CONFIG_CGROUP_SLI
+static int cgroup_sli_memory_show(struct seq_file *seq, void *v)
+{
+	struct cgroup *cgroup = seq_css(seq)->cgroup;
+
+	return RUE_CALL_INT(SLI, sli_memlat_stat_show, seq, cgroup);
+}
+
+static int cgroup_sli_cpu_show(struct seq_file *seq, void *v)
+{
+	struct cgroup *cgroup = seq_css(seq)->cgroup;
+
+	return RUE_CALL_INT(SLI, sli_schedlat_stat_show, seq, cgroup);
+}
+#endif
+
 void *cgroup_mbuf_start(struct seq_file *s, loff_t *pos)
 {
 	return RUE_CALL_PTR(MBUF, cgroup_mbuf_start, s, pos);
@@ -5385,6 +5401,18 @@ static struct cftype cgroup_base_files[] = {
 		.seq_next = cgroup_mbuf_next,
 		.seq_stop = cgroup_mbuf_stop,
 	},
+#ifdef CONFIG_CGROUP_SLI
+	{
+		.name = "sli.memory",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = cgroup_sli_memory_show,
+	},
+	{
+		.name = "sli.cpu",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = cgroup_sli_cpu_show,
+	},
+#endif
 	{ }	/* terminate */
 };
 
@@ -5446,6 +5474,9 @@ static void css_free_rwork_fn(struct work_struct *work)
 			cgroup_put(cgroup_parent(cgrp));
 			kernfs_put(cgrp->kn);
 			psi_cgroup_free(cgrp);
+#ifdef CONFIG_CGROUP_SLI
+			RUE_CALL_VOID(SLI, sli_cgroup_free, cgrp);
+#endif
 			if (cgroup_on_dfl(cgrp))
 				cgroup_rstat_exit(cgrp);
 			kfree(cgrp);
@@ -5709,9 +5740,15 @@ static struct cgroup *cgroup_create(struct cgroup *parent)
 	if (ret)
 		goto out_idr_free;
 
-	ret = cgroup_bpf_inherit(cgrp);
+#ifdef CONFIG_CGROUP_SLI
+	ret = RUE_CALL_INT(SLI, sli_cgroup_alloc, cgrp);
 	if (ret)
 		goto out_psi_free;
+#endif
+
+	ret = cgroup_bpf_inherit(cgrp);
+	if (ret)
+		goto out_sli_free;
 
 	/*
 	 * New cgroup inherits effective freeze counter, and
@@ -5777,7 +5814,11 @@ static struct cgroup *cgroup_create(struct cgroup *parent)
 
 	return cgrp;
 
+out_sli_free:
+#ifdef CONFIG_CGROUP_SLI
+	RUE_CALL_VOID(SLI, sli_cgroup_free, cgrp);
 out_psi_free:
+#endif
 	psi_cgroup_free(cgrp);
 out_idr_free:
 	cgroup_idr_remove(&root->cgroup_idr, cgrp->id);

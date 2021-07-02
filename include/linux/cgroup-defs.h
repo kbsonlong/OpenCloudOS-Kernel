@@ -305,6 +305,42 @@ struct rue_mbuf_ops {
 	void (*cgroup_mbuf_stop)(struct seq_file *sf, void *v);
 };
 
+#ifdef CONFIG_CGROUP_SLI
+enum sli_memlat_stat_item {
+	MEM_LAT_GLOBAL_DIRECT_RECLAIM,	/* global direct reclaim latency */
+	MEM_LAT_MEMCG_DIRECT_RECLAIM,	/* memcg direct reclaim latency */
+	MEM_LAT_DIRECT_COMPACT,		/* direct compact latency */
+	MEM_LAT_GLOBAL_DIRECT_SWAPOUT,	/* global direct swapout latency */
+	MEM_LAT_MEMCG_DIRECT_SWAPOUT,	/* memcg direct swapout latency */
+	MEM_LAT_DIRECT_SWAPIN,		/* direct swapin latency */
+	MEM_LAT_STAT_NR,
+};
+
+enum sli_schedlat_stat_item {
+	SCHEDLAT_WAIT,
+	SCHEDLAT_BLOCK,
+	SCHEDLAT_IOBLOCK,
+	SCHEDLAT_SLEEP,
+	SCHEDLAT_RUNDELAY,
+	SCHEDLAT_LONGSYS,
+	SCHEDLAT_STAT_NR
+};
+
+struct rue_sli_ops {
+	int  (*sli_cgroup_alloc)(struct cgroup *cgroup);
+	void (*sli_cgroup_free)(struct cgroup *cgroup);
+	void (*sli_memlat_stat_start)(u64 *start);
+	void (*sli_memlat_stat_end)(enum sli_memlat_stat_item sidx, u64 start);
+	int  (*sli_memlat_stat_show)(struct seq_file *m, struct cgroup *cgrp);
+	void (*sli_schedlat_stat)(struct task_struct *task, enum sli_schedlat_stat_item sidx, u64 delta);
+	int  (*sli_schedlat_stat_show)(struct seq_file *m, struct cgroup *cgrp);
+	void (*sli_schedlat_syscall_enter)(struct task_struct *task);
+	void (*sli_schedlat_syscall_exit)(struct task_struct *task, unsigned long n);
+	void (*sli_schedlat_syscall_schedout)(struct task_struct *task);
+	void (*sli_schedlat_syscall_schedin)(struct task_struct *task);
+};
+#endif
+
 /*
  * rstat - cgroup scalable recursive statistics.  Accounting is done
  * per-cpu in cgroup_rstat_cpu which is then lazily propagated up the
@@ -515,6 +551,14 @@ struct cgroup {
 
 	/* cgroup log subsys*/
 	struct mbuf_slot *mbuf;
+
+#ifdef CONFIG_CGROUP_SLI
+	/* memory latency stat */
+	struct sli_memlat_stat __percpu *sli_memlat_stat_percpu;
+
+	/* sched latency stat */
+	struct sli_schedlat_stat __percpu *sli_schedlat_stat_percpu;
+#endif
 
 	KABI_RESERVE(1);
 	KABI_RESERVE(2);

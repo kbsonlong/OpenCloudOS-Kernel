@@ -28,6 +28,10 @@ struct rue_ops {
 #endif
 
 	struct rue_mbuf_ops *mbuf;
+
+#ifdef CONFIG_CGROUP_SLI
+	struct rue_sli_ops *sli;
+#endif
 };
 
 #ifdef CONFIG_BT_SCHED
@@ -64,6 +68,10 @@ int try_unregister_rue_ops(void);
 #endif
 
 #define RUE_MBUF_FUNC(ops, func) ops->mbuf->func  /* RUE Mbuf OPs */
+
+#ifdef CONFIG_CGROUP_SLI
+#define RUE_SLI_FUNC(ops, func) ops->sli->func  /* RUE SLI OPs */
+#endif
 
 #define RUE_FUNC(subsys, ops, func) RUE_##subsys##_FUNC(ops, func)
 

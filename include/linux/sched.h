@@ -317,6 +317,16 @@ struct sched_info {
 	/* When were we last queued to run? */
 	unsigned long long		last_queued;
 
+#ifdef CONFIG_CGROUP_SLI
+	/* Are we in syscall? */
+	unsigned long			in_syscall;
+
+	/* Timestamps of syscall beginning */
+	unsigned long long		syscall_start;
+
+	/* syscall running time */
+	unsigned long long		syscall_exec_time;
+#endif
 #endif /* CONFIG_SCHED_INFO */
 #ifdef CONFIG_ARM64
 } ____cacheline_aligned;
