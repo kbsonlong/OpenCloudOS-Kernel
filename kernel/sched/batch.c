@@ -545,7 +545,14 @@ void __refill_cfs_bandwidth_runtime_bt(struct cfs_bandwidth *cfs_b)
 		 */
 		bt_press_quota =
 			cfs_b->quota * cfs_b->bt_suppress_percent / 100;
-		surplus = bt_press_quota - cfs_b->quota + cfs_b->runtime;
+
+		if (!sysctl_sched_cfs_bw_burst_enabled)
+			surplus =
+				bt_press_quota - cfs_b->quota + cfs_b->runtime;
+		else
+			surplus = bt_press_quota -
+				  cfs_b->runtime_at_period_start +
+				  cfs_b->runtime;
 
 		if (surplus > 0)
 			cfs_b->runtime_bt += surplus;
