@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
+#include <linux/rue.h>
 
 #ifdef CONFIG_SCHEDSTATS
 
@@ -185,8 +186,11 @@ static void sched_info_arrive(struct rq *rq, struct task_struct *t)
 	t->sched_info.run_delay += delta;
 	t->sched_info.last_arrival = now;
 	t->sched_info.pcount++;
-
 	rq_sched_info_arrive(rq, delta);
+#ifdef CONFIG_CGROUP_SLI
+	RUE_CALL_VOID(SLI, sli_schedlat_stat, t, SCHEDLAT_RUNDELAY, delta);
+	RUE_CALL_VOID(SLI, sli_schedlat_syscall_schedin, t);
+#endif
 }
 
 /*
@@ -218,6 +222,10 @@ static inline void sched_info_depart(struct rq *rq, struct task_struct *t)
 
 	if (t->state == TASK_RUNNING)
 		sched_info_queued(rq, t);
+
+#ifdef CONFIG_CGROUP_SLI
+	RUE_CALL_VOID(SLI, sli_schedlat_syscall_schedout, t);
+#endif
 }
 
 /*
