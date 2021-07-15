@@ -987,6 +987,8 @@ static inline void cgroup_bpf_put(struct cgroup *cgrp) {}
 #endif /* CONFIG_CGROUP_BPF */
 ssize_t cgroup_priority(struct cgroup_subsys_state *css);
 
+struct cgroup *get_cgroup_from_task(struct task_struct *task);
+
 void *cgroup_mbuf_start(struct seq_file *s, loff_t *pos);
 void *cgroup_mbuf_next(struct seq_file *s, void *v, loff_t *pos);
 void cgroup_mbuf_stop(struct seq_file *s, void *v);
