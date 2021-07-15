@@ -5815,7 +5815,7 @@ static inline bool cgroup_need_mbuf(struct cgroup *cgrp)
 			return true;
 #endif
 	} else {
-#if IS_ENABLED(CONFIG_CGROUP_NET_CLASSID)
+#if IS_ENABLED(CONFIG_CGROUP_CPUACCT)
 		if (cgroup_css(cgrp, cgroup_subsys[cpuacct_cgrp_id]))
 			return true;
 #endif
