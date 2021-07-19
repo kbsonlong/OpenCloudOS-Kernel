@@ -7089,6 +7089,17 @@ static int memory_oom_group_show(struct seq_file *m, void *v);
 static ssize_t memory_oom_group_write(struct kernfs_open_file *of,
 				      char *buf, size_t nbytes, loff_t off);
 
+#ifdef CONFIG_CGROUP_SLI
+static int mem_cgroup_sli_show(struct seq_file *m, void *v)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_seq(m);
+	struct cgroup *cgrp;
+	cgrp = memcg->css.cgroup;
+
+	return RUE_CALL_INT(SLI, sli_memlat_stat_show, m, cgrp);
+}
+#endif
+
 static struct cftype mem_cgroup_legacy_files[] = {
 	{
 		.name = "latency_histogram",
@@ -7332,6 +7343,13 @@ static struct cftype mem_cgroup_legacy_files[] = {
 		.release = cgroup_pressure_release,
 	},
 #endif /* CONFIG_PSI */
+#ifdef CONFIG_CGROUP_SLI
+	{
+		.name = "sli",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = mem_cgroup_sli_show,
+	},
+#endif
 	{ },	/* terminate */
 };
 

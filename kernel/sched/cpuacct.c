@@ -6,6 +6,7 @@
  * (balbir@in.ibm.com).
  */
 #include "sched.h"
+#include <linux/rue.h>
 
 /* Time spent by the tasks of the CPU accounting group executing in ... */
 enum cpuacct_stat_index {
@@ -356,6 +357,15 @@ static int cpuacct_uptime_show(struct seq_file *sf, void *v)
 	return cpuacct_uptime_show_comm(sf, v, ca);
 }
 
+#ifdef CONFIG_CGROUP_SLI
+static int cpuacct_sli_show(struct seq_file *sf, void *v)
+{
+	struct cgroup *cgrp = seq_css(sf)->cgroup;
+
+	return RUE_CALL_INT(SLI, sli_schedlat_stat_show, sf, cgrp);
+}
+#endif
+
 static struct cftype files[] = {
 	{
 		.name = "usage",
@@ -411,6 +421,13 @@ static struct cftype files[] = {
 		.seq_next = cgroup_mbuf_next,
 		.seq_stop = cgroup_mbuf_stop,
 	},
+#ifdef CONFIG_CGROUP_SLI
+	{
+		.name = "sli",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = cpuacct_sli_show,
+	},
+#endif
 	{ }	/* terminate */
 };
 
