@@ -19,6 +19,7 @@
 #include "../smpboot.h"
 
 #include "pelt.h"
+#include <linux/rue.h>
 
 #ifdef CONFIG_HT_ISOLATE
 #include "ht_isolate.h"
@@ -3824,8 +3825,14 @@ void scheduler_tick(void)
 
 	update_rq_clock(rq);
 	curr->sched_class->task_tick(rq, curr, 0);
+#ifdef CONFIG_CGROUP_SLI
+	RUE_CALL_VOID(SLI, sli_check_longsys, curr);
+#endif
 	calc_global_load_tick(rq);
 
+#ifdef CONFIG_CGROUP_SLI
+	RUE_CALL_VOID(SLI, sli_check_longsys, curr);
+#endif
 	rq_unlock(rq, &rf);
 
 	perf_event_task_tick();
@@ -3916,6 +3923,9 @@ static void sched_tick_remote(struct work_struct *work)
 	curr->sched_class->task_tick(rq, curr, 0);
 
 	calc_load_nohz_remote(rq);
+#ifdef CONFIG_CGROUP_SLI
+	RUE_CALL_VOID(SLI, sli_check_longsys, curr);
+#endif
 out_unlock:
 	rq_unlock_irq(rq, &rf);
 out_requeue:

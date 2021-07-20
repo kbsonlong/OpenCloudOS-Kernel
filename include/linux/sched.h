@@ -318,14 +318,14 @@ struct sched_info {
 	unsigned long long		last_queued;
 
 #ifdef CONFIG_CGROUP_SLI
-	/* Are we in syscall? */
-	unsigned long			in_syscall;
+	/* The count of task switch */
+	unsigned long			task_switch;
 
-	/* Timestamps of syscall beginning */
-	unsigned long long		syscall_start;
+	/* Timestamps of task that was running in the kernel space */
+	unsigned long			kernel_exec_start;
 
-	/* syscall running time */
-	unsigned long long		syscall_exec_time;
+	/* Userspace execution time of process */
+	unsigned long			utime;
 #endif
 #endif /* CONFIG_SCHED_INFO */
 #ifdef CONFIG_ARM64

@@ -288,13 +288,7 @@ __visible void do_syscall_64(unsigned long nr, struct pt_regs *regs)
 
 	if (likely(nr < NR_syscalls)) {
 		nr = array_index_nospec(nr, NR_syscalls);
-#ifdef CONFIG_CGROUP_SLI
-		RUE_CALL_VOID(SLI, sli_schedlat_syscall_enter, current);
-#endif
 		regs->ax = sys_call_table[nr](regs);
-#ifdef CONFIG_CGROUP_SLI
-		RUE_CALL_VOID(SLI, sli_schedlat_syscall_exit, current, nr);
-#endif
 #ifdef CONFIG_X86_X32_ABI
 	} else if (likely((nr & __X32_SYSCALL_BIT) &&
 			  (nr & ~__X32_SYSCALL_BIT) < X32_NR_syscalls)) {

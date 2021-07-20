@@ -322,7 +322,7 @@ enum sli_schedlat_stat_item {
 	SCHEDLAT_IOBLOCK,
 	SCHEDLAT_SLEEP,
 	SCHEDLAT_RUNDELAY,
-	SCHEDLAT_LONGSYSCALL,
+	SCHEDLAT_LONGSYS,
 	SCHEDLAT_STAT_NR
 };
 
@@ -333,11 +333,9 @@ struct rue_sli_ops {
 	void (*sli_memlat_stat_end)(enum sli_memlat_stat_item sidx, u64 start);
 	int  (*sli_memlat_stat_show)(struct seq_file *m, struct cgroup *cgrp);
 	void (*sli_schedlat_stat)(struct task_struct *task, enum sli_schedlat_stat_item sidx, u64 delta);
+	void (*sli_schedlat_rundelay)(struct task_struct *task, struct task_struct *prev, u64 delta);
 	int  (*sli_schedlat_stat_show)(struct seq_file *m, struct cgroup *cgrp);
-	void (*sli_schedlat_syscall_enter)(struct task_struct *task);
-	void (*sli_schedlat_syscall_exit)(struct task_struct *task, unsigned long n);
-	void (*sli_schedlat_syscall_schedout)(struct task_struct *task);
-	void (*sli_schedlat_syscall_schedin)(struct task_struct *task);
+	void (*sli_check_longsys)(struct task_struct *tsk);
 };
 #endif
 
