@@ -2506,6 +2506,28 @@ static int acct_stack_growth(struct vm_area_struct *vma,
 	return 0;
 }
 
+void vma_simulate_notifier_init(struct vma_simulate_notifier *notifier,
+	enum simulate_result (*vma_simulate)(struct vm_area_struct *vma,
+					     unsigned long addr,
+					     unsigned long reg))
+{
+	INIT_HLIST_NODE(&notifier->link);
+	notifier->vma_simulate = vma_simulate;
+}
+EXPORT_SYMBOL_GPL(vma_simulate_notifier_init);
+
+void vma_simulate_notifier_register(struct vm_area_struct *vma, struct vma_simulate_notifier *notifier)
+{
+	hlist_add_head(&notifier->link, &vma->vma_simulate_notifiers);
+}
+EXPORT_SYMBOL_GPL(vma_simulate_notifier_register);
+
+void vma_simulate_notifier_unregister(struct vma_simulate_notifier *notifier)
+{
+	hlist_del(&notifier->link);
+}
+EXPORT_SYMBOL_GPL(vma_simulate_notifier_unregister);
+
 #if defined(CONFIG_STACK_GROWSUP) || defined(CONFIG_IA64)
 /*
  * PA-RISC uses this for its stack; IA64 for its Register Backing Store.

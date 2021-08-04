@@ -30,9 +30,32 @@
 #include <asm/desc.h>			/* store_idt(), ...		*/
 #include <asm/cpu_entry_area.h>		/* exception stack		*/
 #include <asm/vdso.h>			/* fixup_vdso_exception()	*/
+#include <asm/insn.h>
 
 #define CREATE_TRACE_POINTS
 #include <asm/trace/exceptions.h>
+
+/* The register table based on modrm-reg index */
+static int modrm_reg[] = {
+	offsetof(struct pt_regs, ax),
+	offsetof(struct pt_regs, cx),
+	offsetof(struct pt_regs, dx),
+	offsetof(struct pt_regs, bx),
+	offsetof(struct pt_regs, sp),
+	offsetof(struct pt_regs, bp),
+	offsetof(struct pt_regs, si),
+	offsetof(struct pt_regs, di),
+	offsetof(struct pt_regs, r8),
+	offsetof(struct pt_regs, r9),
+	offsetof(struct pt_regs, r10),
+	offsetof(struct pt_regs, r11),
+	offsetof(struct pt_regs, r12),
+	offsetof(struct pt_regs, r13),
+	offsetof(struct pt_regs, r14),
+	offsetof(struct pt_regs, r15),
+};
+
+extern int sysctl_gpu_qos;
 
 /*
  * Returns 0 if mmiotrace is disabled, or if the fault is not
@@ -1320,6 +1343,74 @@ do_kern_addr_fault(struct pt_regs *regs, unsigned long hw_error_code,
 }
 NOKPROBE_SYMBOL(do_kern_addr_fault);
 
+/* Only 0x89-mov is supported, all other will return error */
+static int insn_decode(struct insn *insn, struct vm_area_struct *vma, struct pt_regs *regs,
+		       unsigned long address)
+{
+	int offset, reg, add = 0;
+	unsigned long data;
+	enum simulate_result ret = SIMULATE_FAILD;
+	struct vma_simulate_notifier *notifier;
+
+	if (insn->opcode.bytes[0] != 0x89)
+		return -1;
+
+	/* Extension of ModR/M reg field */
+	if (insn->prefixes.bytes[0] & 4)
+		add = 8;
+
+	reg = (insn->modrm.bytes[0] >> 3) & 7;
+	offset = modrm_reg[reg + add];
+	data = *(unsigned long *)((void *)regs + offset);
+
+	hlist_for_each_entry(notifier, &vma->vma_simulate_notifiers, link) {
+		ret = notifier->vma_simulate(vma, address, data);
+		if (ret != SIMULATE_CONTINUE)
+			break;
+	}
+
+	return ret;
+}
+
+/* Simulate the write operation for the special vma. */
+vm_fault_t handle_simulate_fault(struct vm_area_struct *vma, unsigned long address,
+				 struct pt_regs *regs)
+{
+	int ret;
+	const void __user *from = (void __user *)regs->ip;
+	unsigned char buf[MAX_INSN_SIZE];
+	struct insn insn;
+
+	/*
+	 * Copy the data from userspace may cause the pagefault nesting, so we use
+	 * copy_from_user_nmi to disable pagefault to avoid pagefault nesting problem.
+	 */
+	ret = copy_from_user_nmi(buf, from, MAX_INSN_SIZE);
+	if (ret)
+		return VM_FAULT_SIGBUS;
+
+	/* Always be x86_64 */
+	insn_init(&insn, buf, MAX_INSN_SIZE, 1);
+	insn_get_length(&insn);
+
+	/* Make sure there was not a problem decoding the instruction and getting the length. */
+	if (!insn.length)
+		return VM_FAULT_SIGBUS;
+
+	ret = insn_decode(&insn, vma, regs, address);
+
+	/* Retry to execute this instruction */
+	if (unlikely(ret == SIMULATE_RETRY))
+		return 0;
+
+	if (unlikely(ret))
+		return VM_FAULT_SIGBUS;
+
+	/* Skip the instruction that caused the pagefault */
+	regs->ip += insn.length;
+	return 0;
+}
+
 /* Handle faults in the user portion of the address space */
 static inline
 void do_user_addr_fault(struct pt_regs *regs,
@@ -1487,6 +1578,16 @@ retry:
 good_area:
 	if (unlikely(access_error(hw_error_code, vma))) {
 		bad_area_access_error(regs, hw_error_code, address, vma);
+		return;
+	}
+
+	/* Simulate the write operation for special MMIO */
+	if (sysctl_gpu_qos && (vma->vm_flags & VM_WRITE_SIMULATE)) {
+		fault = handle_simulate_fault(vma, address, regs);
+		up_read(&mm->mmap_sem);
+		if (unlikely(fault & VM_FAULT_ERROR))
+			mm_fault_error(regs, hw_error_code, address, fault);
+
 		return;
 	}
 
