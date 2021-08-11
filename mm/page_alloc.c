@@ -4916,7 +4916,7 @@ __alloc_pages_nodemask(gfp_t gfp_mask, unsigned int order, int preferred_nid,
 							nodemask_t *nodemask)
 {
 #ifdef CONFIG_MEMCG
-	long alloc_entry_time = 0;
+	unsigned long long alloc_entry_time;
 	u64 start_ns;
 	u64 delta;
 	int delta_log;
@@ -4947,7 +4947,7 @@ __alloc_pages_nodemask(gfp_t gfp_mask, unsigned int order, int preferred_nid,
 	memcg = mem_cgroup_from_task(current);
 	if (sysctl_vm_memory_qos && (system_state != SYSTEM_BOOTING) &&
 	    memcg && memcg->latency > 0)
-		alloc_entry_time = ktime_to_ns(ktime_get());
+		alloc_entry_time = local_clock();
 	if (sysctl_vm_memory_qos && vm_memcg_latency_histogram && memcg)
 		start_ns = local_clock();
 	if (memcg)
@@ -5004,7 +5004,7 @@ out:
 	if (sysctl_vm_memory_qos && (system_state != SYSTEM_BOOTING) &&
 	    memcg && memcg->latency > 0) {
 		oc.memcg = memcg;
-		delta = ktime_to_ns(ktime_get()) - alloc_entry_time;
+		delta = local_clock() - alloc_entry_time;
 		if (delta > (memcg->latency * 1000))
 			mem_cgroup_priority_reclaim(&oc);
 	}

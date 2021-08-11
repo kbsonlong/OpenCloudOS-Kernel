@@ -364,6 +364,13 @@ static int cpuacct_sli_show(struct seq_file *sf, void *v)
 
 	return RUE_CALL_INT(SLI, sli_schedlat_stat_show, sf, cgrp);
 }
+
+static int cpuacct_sli_max_show(struct seq_file *sf, void *v)
+{
+	struct cgroup *cgrp = seq_css(sf)->cgroup;
+
+	return RUE_CALL_INT(SLI, sli_schedlat_max_show, sf, cgrp);
+}
 #endif
 
 static struct cftype files[] = {
@@ -426,6 +433,11 @@ static struct cftype files[] = {
 		.name = "sli",
 		.flags = CFTYPE_NOT_ON_ROOT,
 		.seq_show = cpuacct_sli_show,
+	},
+	{
+		.name = "sli_max",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = cpuacct_sli_max_show,
 	},
 #endif
 	{ }	/* terminate */
