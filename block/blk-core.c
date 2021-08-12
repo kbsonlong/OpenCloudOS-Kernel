@@ -1091,9 +1091,6 @@ blk_qc_t generic_make_request(struct bio *bio)
 	struct bio_list bio_list_on_stack[2];
 	blk_qc_t ret = BLK_QC_T_NONE;
 
-	if (!generic_make_request_checks(bio))
-		goto out;
-
 	/*
 	 * We only want one ->make_request_fn to be active at a time, else
 	 * stack usage with stacked devices could be a problem.  So use
@@ -1130,6 +1127,13 @@ blk_qc_t generic_make_request(struct bio *bio)
 		struct request_queue *q = bio->bi_disk->queue;
 		blk_mq_req_flags_t flags = bio->bi_opf & REQ_NOWAIT ?
 			BLK_MQ_REQ_NOWAIT : 0;
+
+		blk_queue_split(q, &bio);
+
+		if (!generic_make_request_checks(bio)) {
+			bio = bio_list_pop(&bio_list_on_stack[0]);
+			continue;
+		}
 
 		if (likely(blk_queue_enter(q, flags) == 0)) {
 			struct bio_list lower, same;

@@ -11,6 +11,7 @@
 #include <linux/bio.h>
 #include <linux/blktrace_api.h>
 #include <linux/blk-cgroup.h>
+#include <linux/rue.h>
 #include <linux/psi.h>
 #include "blk.h"
 
@@ -178,6 +179,9 @@ struct throtl_grp {
 	unsigned int bio_cnt; /* total bios */
 	unsigned int bad_bio_cnt; /* bios exceeding latency threshold */
 	unsigned long bio_cnt_reset_time;
+
+	atomic_t io_split_cnt[2];
+	atomic_t last_io_split_cnt[2];
 };
 
 /* We measure latency for request size from <= 4k to >= 1M */
@@ -241,6 +245,11 @@ static inline struct blkcg_gq *tg_to_blkg(struct throtl_grp *tg)
 	return pd_to_blkg(&tg->pd);
 }
 
+static inline bool throtl_hierarchy_enabled(void)
+{
+	return throtl_hierarchy && rue_io_enabled();
+}
+
 /**
  * sq_to_tg - return the throl_grp the specified service queue belongs to
  * @sq: the throtl_service_queue of interest
@@ -297,7 +306,7 @@ static uint64_t tg_bps_limit(struct throtl_grp *tg, int rw)
 	struct throtl_data *td;
 	uint64_t ret;
 
-	if ((throtl_hierarchy || cgroup_subsys_on_dfl(io_cgrp_subsys)) &&
+	if ((throtl_hierarchy_enabled() || cgroup_subsys_on_dfl(io_cgrp_subsys)) &&
 	    !blkg->parent)
 		return U64_MAX;
 
@@ -328,7 +337,7 @@ static unsigned int tg_iops_limit(struct throtl_grp *tg, int rw)
 	struct throtl_data *td;
 	unsigned int ret;
 
-	if ((throtl_hierarchy || cgroup_subsys_on_dfl(io_cgrp_subsys)) &&
+	if ((throtl_hierarchy_enabled() || cgroup_subsys_on_dfl(io_cgrp_subsys)) &&
 	    !blkg->parent)
 		return UINT_MAX;
 
@@ -540,7 +549,7 @@ static void throtl_pd_init(struct blkg_policy_data *pd)
 	 * regardless of the position of the group in the hierarchy.
 	 */
 	sq->parent_sq = &td->service_queue;
-	if ((throtl_hierarchy || cgroup_subsys_on_dfl(io_cgrp_subsys)) &&
+	if ((throtl_hierarchy_enabled() || cgroup_subsys_on_dfl(io_cgrp_subsys)) &&
 	    blkg->parent)
 		sq->parent_sq = &blkg_to_tg(blkg->parent)->service_queue;
 	tg->td = td;
@@ -767,6 +776,8 @@ static inline void throtl_start_new_slice_with_credit(struct throtl_grp *tg,
 	tg->bytes_disp[rw] = 0;
 	tg->io_disp[rw] = 0;
 
+	atomic_set(&tg->io_split_cnt[rw], 0);
+
 	/*
 	 * Previous slice has expired. We must have trimmed it after last
 	 * bio dispatch. That means since start of last slice, we never used
@@ -789,6 +800,9 @@ static inline void throtl_start_new_slice(struct throtl_grp *tg, bool rw)
 	tg->io_disp[rw] = 0;
 	tg->slice_start[rw] = jiffies;
 	tg->slice_end[rw] = jiffies + tg->td->throtl_slice;
+
+	atomic_set(&tg->io_split_cnt[rw], 0);
+
 	throtl_log(&tg->service_queue,
 		   "[%c] new slice start=%lu end=%lu jiffies=%lu",
 		   rw == READ ? 'R' : 'W', tg->slice_start[rw],
@@ -1020,6 +1034,9 @@ static bool tg_may_dispatch(struct throtl_grp *tg, struct bio *bio,
 			throtl_extend_slice(tg, rw,
 				jiffies + tg->td->throtl_slice);
 	}
+
+	if (tg_iops_limit(tg, rw) != UINT_MAX)
+		tg->io_disp[rw] += atomic_xchg(&tg->io_split_cnt[rw], 0);
 
 	if (tg_with_in_bps_limit(tg, bio, bps_limit, &bps_wait) &&
 	    tg_with_in_iops_limit(tg, bio, iops_limit, &iops_wait)) {
@@ -1406,9 +1423,9 @@ static void tg_conf_updated(struct throtl_grp *tg, bool global)
 
 		tg_update_has_rules(this_tg);
 		/* ignore root/second level */
-		if ((!throtl_hierarchy &&
-		     !cgroup_subsys_on_dfl(io_cgrp_subsys)) ||
-		     !blkg->parent || !blkg->parent->parent)
+		if ((!throtl_hierarchy_enabled() &&
+		    !cgroup_subsys_on_dfl(io_cgrp_subsys)) ||
+		    !blkg->parent || !blkg->parent->parent)
 			continue;
 		parent_tg = blkg_to_tg(blkg->parent);
 		/*
@@ -1506,6 +1523,40 @@ static u64 tg_read_buffered_write_bps(struct cgroup_subsys_state *css,
 	return 0;
 }
 
+static u64 tg_prfill_throttle_stat(struct seq_file *sf, struct blkg_policy_data *pd,
+			       int off)
+{
+	struct throtl_grp *tg = pd_to_tg(pd);
+	struct throtl_data *td = tg->td;
+	unsigned long read_slice = tg->slice_end[READ] - tg->slice_start[READ];
+	unsigned long write_slice = tg->slice_end[WRITE] - tg->slice_start[WRITE];
+
+	const char *dname = blkg_dev_name(pd->blkg);
+
+	if (!dname || !rue_io_enabled())
+		return 0;
+
+	seq_printf(sf, "%s limit_valid:[%d %d] limit_index=%d iops=%u/%u iops_low=%u/%u iops_max=%u/%u bio_queued=%u/%u slice=%lu/%lu io_disp=[%u/%u]\n",
+			dname,
+			td->limit_valid[0], td->limit_valid[1], td->limit_index,
+			tg_iops_limit(tg, READ), tg_iops_limit(tg, WRITE),
+			tg->iops[READ][LIMIT_LOW], tg->iops[WRITE][LIMIT_LOW],
+			tg->iops[READ][LIMIT_MAX], tg->iops[WRITE][LIMIT_MAX],
+			tg->service_queue.nr_queued[READ], tg->service_queue.nr_queued[WRITE],
+			read_slice, write_slice,
+			tg->io_disp[READ], tg->io_disp[WRITE]
+			);
+	return 0;
+}
+
+static int blkg_print_throttle_stat(struct seq_file *sf, void *v)
+{
+	blkcg_print_blkgs(sf, css_to_blkcg(seq_css(sf)), tg_prfill_throttle_stat,
+			  &blkcg_policy_throtl, seq_cft(sf)->private, false);
+	return 0;
+}
+
+
 static struct cftype throtl_legacy_files[] = {
 	{
 		.name = "throttle.read_bps_device",
@@ -1556,6 +1607,10 @@ static struct cftype throtl_legacy_files[] = {
 		.read_u64 = tg_read_buffered_write_bps,
 		.write_u64 = tg_set_buffered_write_bps,
 		.max_write_len = 256,
+	},
+	{
+		.name = "throttle.stat",
+		.seq_show = blkg_print_throttle_stat,
 	},
 #ifdef CONFIG_PSI
 	{
@@ -2051,12 +2106,14 @@ static void throtl_downgrade_check(struct throtl_grp *tg)
 	}
 
 	if (tg->iops[READ][LIMIT_LOW]) {
+		tg->last_io_disp[READ] += atomic_xchg(&tg->last_io_split_cnt[READ], 0);
 		iops = tg->last_io_disp[READ] * HZ / elapsed_time;
 		if (iops >= tg->iops[READ][LIMIT_LOW])
 			tg->last_low_overflow_time[READ] = now;
 	}
 
 	if (tg->iops[WRITE][LIMIT_LOW]) {
+		tg->last_io_disp[WRITE] += atomic_xchg(&tg->last_io_split_cnt[WRITE], 0);
 		iops = tg->last_io_disp[WRITE] * HZ / elapsed_time;
 		if (iops >= tg->iops[WRITE][LIMIT_LOW])
 			tg->last_low_overflow_time[WRITE] = now;
@@ -2170,6 +2227,25 @@ static inline void throtl_update_latency_buckets(struct throtl_data *td)
 {
 }
 #endif
+
+void blk_throtl_charge_bio_split(struct bio *bio)
+{
+	struct blkcg_gq *blkg = bio->bi_blkg;
+	struct throtl_grp *parent = blkg_to_tg(blkg);
+	struct throtl_service_queue *parent_sq;
+	bool rw = bio_data_dir(bio);
+
+	do {
+		if (!parent->has_rules[rw])
+			break;
+
+		atomic_inc(&parent->io_split_cnt[rw]);
+		atomic_inc(&parent->last_io_split_cnt[rw]);
+
+		parent_sq = parent->service_queue.parent_sq;
+		parent = sq_to_tg(parent_sq);
+	} while (parent);
+}
 
 bool blk_throtl_bio(struct request_queue *q, struct blkcg_gq *blkg,
 		    struct bio *bio)
