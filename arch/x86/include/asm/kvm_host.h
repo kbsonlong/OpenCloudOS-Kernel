@@ -650,7 +650,6 @@ struct kvm_vcpu_arch {
 	struct kvm_cpuid_entry2 cpuid_entries[KVM_MAX_CPUID_ENTRIES];
 
 	int maxphyaddr;
-	int max_tdp_level;
 
 	/* emulate context */
 
@@ -1468,8 +1467,8 @@ static inline struct kvm_mmu_page *page_header(hpa_t shadow_page)
 
 	return (struct kvm_mmu_page *)page_private(page);
 }
-void kvm_configure_mmu(bool enable_tdp, int tdp_max_root_level,
-		       int tdp_huge_page_level);
+void kvm_configure_mmu(bool enable_tdp, int tdp_forced_root_level,
+		       int tdp_max_root_level, int tdp_huge_page_level);
 
 static inline u16 kvm_read_ldt(void)
 {
