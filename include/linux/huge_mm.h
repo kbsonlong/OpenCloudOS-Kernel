@@ -91,6 +91,27 @@ extern bool is_vma_temporary_stack(struct vm_area_struct *vma);
 
 extern unsigned long transparent_hugepage_flags;
 
+#ifdef CONFIG_HUGETEXT
+#define hugetext_enabled()			\
+	(transparent_hugepage_flags &		\
+	 (1<<TRANSPARENT_HUGEPAGE_HUGETEXT_ENABLED_FLAG))
+
+extern unsigned long hugetext_get_unmapped_area(struct file *filp,
+		unsigned long addr, unsigned long len, unsigned long pgoff,
+		unsigned long flags);
+#else
+#define hugetext_enabled()	false
+
+static inline unsigned long hugetext_get_unmapped_area(struct file *filp,
+		unsigned long addr, unsigned long len, unsigned long pgoff,
+		unsigned long flags)
+{
+	BUILD_BUG();
+	return 0;
+}
+#endif /* CONFIG_HUGETEXT */
+
+
 /*
  * to be used on vmas which are known to support THP.
  * Use transparent_hugepage_enabled otherwise
@@ -115,6 +136,10 @@ static inline bool __transparent_hugepage_enabled(struct vm_area_struct *vma)
 	 * mapping size, will fail to enable
 	 */
 	if (vma_is_dax(vma))
+		return true;
+
+	if (hugetext_enabled() && vma_is_anonymous(vma)
+			&& (vma->vm_flags & VM_EXEC))
 		return true;
 
 	if (transparent_hugepage_flags &
@@ -147,26 +172,6 @@ static inline bool transhuge_vma_suitable(struct vm_area_struct *vma,
 	(transparent_hugepage_flags &					\
 	 (1<<TRANSPARENT_HUGEPAGE_USE_ZERO_PAGE_FLAG))
 
-#ifdef CONFIG_HUGETEXT
-#define hugetext_enabled()			\
-	(transparent_hugepage_flags &		\
-	 (1<<TRANSPARENT_HUGEPAGE_HUGETEXT_ENABLED_FLAG))
-
-extern unsigned long hugetext_get_unmapped_area(struct file *filp,
-		unsigned long addr, unsigned long len, unsigned long pgoff,
-		unsigned long flags);
-#else
-#define hugetext_enabled()	false
-
-static inline unsigned long hugetext_get_unmapped_area(struct file *filp,
-		unsigned long addr, unsigned long len, unsigned long pgoff,
-		unsigned long flags)
-{
-	BUILD_BUG();
-	return 0;
-}
-#endif /* CONFIG_HUGETEXT */
-
 static inline bool vma_is_hugetext(struct vm_area_struct *vma,
 				   unsigned long vm_flags)
 {
@@ -176,6 +181,9 @@ static inline bool vma_is_hugetext(struct vm_area_struct *vma,
 	if (vma->vm_file && !inode_is_open_for_write(vma->vm_file->f_inode))
 		return IS_ALIGNED((vma->vm_start >> PAGE_SHIFT) - vma->vm_pgoff,
 				HPAGE_PMD_NR);
+
+	if (vma_is_anonymous(vma))
+		return true;
 
 	return false;
 }
