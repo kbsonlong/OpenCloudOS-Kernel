@@ -382,6 +382,22 @@ static int prm_dump_raw_image(const u8 *data, int size)
 	return PRM_STS_OK;
 }
 
+#define	PRM_UPDATE_HANDLER_GUID	EFI_GUID(0xa13cdd48, 0xc822, 0x4913, 0xb0, 0xcf, 0x3c, 0xb4, 0x68, 0x23, 0xd3, 0x76)
+
+static int prm_parse_image(const u8 *data, int size)
+{
+	struct prm_handler_info *update_handler;
+	efi_guid_t update_handler_guid = PRM_UPDATE_HANDLER_GUID;
+
+	update_handler = find_prm_handler(&update_handler_guid);
+	if (!update_handler) {
+		pr_err("PRM: failed to find self update handler\n");
+		return PRM_STS_NFOUND;
+	}
+	pr_info("PRM: found self update handler\n");
+	return PRM_STS_OK;
+}
+
 static int prm_load_image(struct device *dev)
 {
 	const struct firmware *firmware;
@@ -400,6 +416,8 @@ static int prm_load_image(struct device *dev)
 		pr_err("PRM: dump raw image error\n");
 		goto load_out;
 	}
+
+	ret = prm_parse_image(firmware->data, firmware->size);
 
 load_out:
 	release_firmware(firmware);
