@@ -866,4 +866,6 @@ config EMM_ZRAM_CONF
 	help
 	  A place holder to Ensure required ZRAM configures are enabled.
 
+source "mm/damon/Kconfig"
+
 endmenu
