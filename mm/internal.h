@@ -88,6 +88,9 @@ extern unsigned long highest_memmap_pfn;
 extern int isolate_lru_page(struct page *page);
 extern void putback_lru_page(struct page *page);
 
+extern int __isolate_free_page(struct page *page, unsigned int  order);
+extern void __putback_isolated_page(struct page *page, unsigned int order, int mt);
+
 /*
  * in mm/rmap.c:
  */
