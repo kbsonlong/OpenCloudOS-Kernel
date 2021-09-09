@@ -6,7 +6,7 @@
 #include <linux/scatterlist.h>
 
 #define PAGE_REPORTING_CAPACITY		32
-extern int sysctl_page_reporting_enable;
+DECLARE_STATIC_KEY_FALSE(sysctl_page_reporting_enable);
 extern int page_reporting_enabled;
 struct page_reporting_dev_info {
 	/* function that alters pages to make them "reported" */

@@ -101,6 +101,10 @@
 #include <linux/nmi.h>
 #endif
 
+#ifdef CONFIG_PAGE_REPORTING
+#include <linux/page_reporting.h>
+#endif
+
 #if defined(CONFIG_SYSCTL)
 
 /* External variables not in a header file. */
@@ -1837,6 +1841,22 @@ static struct ctl_table vm_table[] = {
 		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= SYSCTL_ONE,
+	},
+#endif
+#ifdef CONFIG_PAGE_REPORTING
+	{
+		.procname	= "page_reporting_enable",
+		.data		= &sysctl_page_reporting_enable.key,
+		.maxlen		= sizeof(sysctl_page_reporting_enable),
+		.mode		= 0644,
+		.proc_handler	= proc_do_static_key,
+	},
+	{
+		.procname	= "page_reporting_supported",
+		.data		= &page_reporting_enabled,
+		.maxlen 	= sizeof(page_reporting_enabled),
+		.mode		= 0444,
+		.proc_handler	= proc_dointvec,
 	},
 #endif
 	{ }

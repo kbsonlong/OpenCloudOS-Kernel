@@ -15,6 +15,7 @@
 
 #ifdef CONFIG_PAGE_REPORTING
 extern int page_reporting_enabled;
+DECLARE_STATIC_KEY_FALSE(sysctl_page_reporting_enable);
 void __page_reporting_notify(void);
 
 static inline bool page_reported(struct page *page)
@@ -35,6 +36,9 @@ static inline bool page_reported(struct page *page)
 static inline void page_reporting_notify_free(unsigned int order)
 {
 	/* Called from hot path in __free_one_page() */
+	if (!static_branch_unlikely(&sysctl_page_reporting_enable))
+		return;
+
 	if (page_reporting_enabled <= 0)
 		return;
 

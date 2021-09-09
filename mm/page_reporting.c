@@ -12,6 +12,10 @@
 
 #define PAGE_REPORTING_DELAY	(2 * HZ)
 static struct page_reporting_dev_info __rcu *pr_dev_info __read_mostly;
+/*
+* Can be enabled by "echo 1 > /proc/sys/vm/page_reporting_enable"
+*/
+DEFINE_STATIC_KEY_FALSE(sysctl_page_reporting_enable);
 
 enum {
 	PAGE_REPORTING_IDLE = 0,
@@ -314,7 +318,8 @@ int page_reporting_register(struct page_reporting_dev_info *prdev)
 	INIT_DELAYED_WORK(&prdev->work, &page_reporting_process);
 
 	/* Begin initial flush of zones */
-	__page_reporting_request(prdev);
+	if (static_branch_unlikely(&sysctl_page_reporting_enable))
+		__page_reporting_request(prdev);
 
 	/* Assign device to allow notifications */
 	rcu_assign_pointer(pr_dev_info, prdev);
