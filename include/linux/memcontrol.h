@@ -335,6 +335,11 @@ struct mem_cgroup {
 	struct deferred_split deferred_split_queue;
 #endif
 
+	KABI_RESERVE(1);
+	KABI_RESERVE(2);
+	KABI_RESERVE(3);
+	KABI_RESERVE(4);
+
 	struct mem_cgroup_per_node *nodeinfo[0];
 	/* WARNING: nodeinfo must be the last member here */
 };

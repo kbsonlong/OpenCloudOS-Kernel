@@ -18,6 +18,11 @@
 struct cgroup_cls_state {
 	struct cgroup_subsys_state css;
 	u32 classid;
+
+	KABI_RESERVE(1);
+	KABI_RESERVE(2);
+	KABI_RESERVE(3);
+	KABI_RESERVE(4);
 };
 
 struct cgroup_cls_state *task_cls_state(struct task_struct *p);
