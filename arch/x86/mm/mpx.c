@@ -18,7 +18,7 @@
 #include <asm/mmu_context.h>
 #include <asm/mpx.h>
 #include <asm/processor.h>
-#include <asm/fpu/internal.h>
+#include <asm/fpu/xstate.h>
 
 #define CREATE_TRACE_POINTS
 #include <asm/trace/mpx.h>
