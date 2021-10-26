@@ -34,3 +34,4 @@ x86-specific Documentation
    sgx
    sva
    elf_auxvec
+   xstate
