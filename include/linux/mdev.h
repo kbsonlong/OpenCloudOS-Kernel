@@ -20,6 +20,7 @@ struct mdev_device {
 	struct mdev_type *type;
 	struct device *iommu_device;
 	void *iommu_fault_data;
+	void *iommu_domain;
 	bool active;
 };
 
@@ -70,6 +71,22 @@ static inline void mdev_set_iommu_fault_data(struct mdev_device *mdev, void *fau
 static inline void *mdev_get_iommu_fault_data(struct mdev_device *mdev)
 {
 	return mdev->iommu_fault_data;
+}
+
+/*
+ * Called by vfio iommu modules to save the iommu domain after a domain being
+ * attached to the mediated device. The vDCM (virtual device control module)
+ * could call mdev_get_iommu_domain() to retrieve an auxiliary domain attached
+ * to an mdev.
+ */
+static inline void mdev_set_iommu_domain(struct mdev_device *mdev, void *domain)
+{
+	mdev->iommu_domain = domain;
+}
+
+static inline void *mdev_get_iommu_domain(struct mdev_device *mdev)
+{
+	return mdev->iommu_domain;
 }
 
 /**
