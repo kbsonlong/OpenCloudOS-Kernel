@@ -251,6 +251,8 @@ copy_thread(unsigned long clone_flags, unsigned long usp,
 	childti->pcb.ksp = (unsigned long) childstack;
 	childti->pcb.flags = 1;	/* set FEN, clear everything else */
 
+	fpu_clone(p);
+
 	if (unlikely(p->flags & PF_KTHREAD)) {
 		/* kernel thread */
 		p->thread.pkru = pkru_get_init_value();
