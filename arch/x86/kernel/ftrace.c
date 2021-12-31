@@ -31,6 +31,7 @@
 #include <asm/ftrace.h>
 #include <asm/nops.h>
 #include <asm/text-patching.h>
+#include <asm/sync_core.h>
 
 #ifdef CONFIG_DYNAMIC_FTRACE
 
