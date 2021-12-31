@@ -15,6 +15,7 @@
 #include <linux/kallsyms.h>
 #include <linux/ptrace.h>
 #include "ttools.h"
+#include <asm/sync_core.h>
 
 #define TTOOLS_MINOR		254
 #define TTOOLS_VER		"2.0"
