@@ -345,6 +345,7 @@ void vcpu_set_msr(struct kvm_vm *vm, uint32_t vcpuid, uint64_t msr_index,
 
 uint32_t kvm_get_cpuid_max(void);
 void kvm_get_cpu_address_width(unsigned int *pa_bits, unsigned int *va_bits);
+void vm_xsave_req_perm(int bit);
 
 /*
  * Basic CPU control in CR0
