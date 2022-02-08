@@ -409,8 +409,9 @@ void sgx_encl_release(struct kref *ref)
 			entry->epc_page = NULL;
 		}
 
-		cond_resched();
 		kfree(entry);
+		/* Invoke scheduler to prevent soft lockups. */
+		cond_resched();
 	}
 
 	xa_destroy(&encl->page_array);
