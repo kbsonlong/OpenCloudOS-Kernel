@@ -3945,6 +3945,18 @@ static int cgroup_sli_max_show(struct seq_file *seq, void *v)
 	RUE_CALL_INT(SLI, sli_schedlat_max_show, seq, cgroup);
 	return RUE_CALL_INT(SLI, sli_memlat_max_show, seq, cgroup);
 }
+
+ssize_t cgroup_sli_control_write(struct kernfs_open_file *of, char *buf,
+				 size_t nbytes, loff_t off)
+{
+	return RUE_CALL_TYPE(SLI, sli_control_write, ssize_t, of, buf,
+			     nbytes, off);
+}
+
+int cgroup_sli_control_show(struct seq_file *sf, void *v)
+{
+	return RUE_CALL_INT(SLI, sli_control_show, sf, v);
+}
 #endif
 
 void *cgroup_mbuf_start(struct seq_file *s, loff_t *pos)
@@ -5426,6 +5438,11 @@ static struct cftype cgroup_base_files[] = {
 		.flags = CFTYPE_NOT_ON_ROOT,
 		.seq_show = cgroup_sli_max_show,
 	},
+	{
+		.name = "sli.control",
+		.write = cgroup_sli_control_write,
+		.seq_show = cgroup_sli_control_show,
+	},
 #endif
 	{ }	/* terminate */
 };
@@ -5754,15 +5771,9 @@ static struct cgroup *cgroup_create(struct cgroup *parent)
 	if (ret)
 		goto out_idr_free;
 
-#ifdef CONFIG_CGROUP_SLI
-	ret = RUE_CALL_INT(SLI, sli_cgroup_alloc, cgrp);
-	if (ret)
-		goto out_psi_free;
-#endif
-
 	ret = cgroup_bpf_inherit(cgrp);
 	if (ret)
-		goto out_sli_free;
+		goto out_psi_free;
 
 	/*
 	 * New cgroup inherits effective freeze counter, and
@@ -5828,11 +5839,7 @@ static struct cgroup *cgroup_create(struct cgroup *parent)
 
 	return cgrp;
 
-out_sli_free:
-#ifdef CONFIG_CGROUP_SLI
-	RUE_CALL_VOID(SLI, sli_cgroup_free, cgrp);
 out_psi_free:
-#endif
 	psi_cgroup_free(cgrp);
 out_idr_free:
 	cgroup_idr_remove(&root->cgroup_idr, cgrp->id);
@@ -5875,36 +5882,28 @@ fail:
  */
 static inline bool cgroup_need_mbuf(struct cgroup *cgrp)
 {
-	if (cgroup_on_dfl(cgrp)) {
-#if IS_ENABLED(CONFIG_CGROUP_SCHED)
-		if (cgroup_css(cgrp, cgroup_subsys[cpu_cgrp_id]))
-			return true;
-#endif
+	if (cgroup_on_dfl(cgrp))
+		return true;
 
-#if IS_ENABLED(CONFIG_BLK_CGROUP)
-		if (cgroup_css(cgrp, cgroup_subsys[io_cgrp_id]))
-			return true;
+#if IS_ENABLED(CONFIG_CGROUP_CPUACCT)
+	if (cgroup_css(cgrp, cgroup_subsys[cpuacct_cgrp_id]))
+		return true;
 #endif
 
 #if IS_ENABLED(CONFIG_MEMCG)
-		if (cgroup_css(cgrp, cgroup_subsys[memory_cgrp_id]))
-			return true;
+	if (cgroup_css(cgrp, cgroup_subsys[memory_cgrp_id]))
+		return true;
 #endif
-
-#if IS_ENABLED(CONFIG_CGROUP_NET_CLASSID)
-		if (cgroup_css(cgrp, cgroup_subsys[net_cls_cgrp_id]))
-			return true;
-#endif
-	} else {
-#if IS_ENABLED(CONFIG_CGROUP_CPUACCT)
-		if (cgroup_css(cgrp, cgroup_subsys[cpuacct_cgrp_id]))
-			return true;
-#endif
-	}
 
 	return false;
 }
 
+/* Wrap the mbuf and export to the include file */
+bool cgroup_need_sli(struct cgroup *cgrp)
+{
+	return cgroup_need_mbuf(cgrp);
+}
+EXPORT_SYMBOL_GPL(cgroup_need_sli);
 
 int cgroup_mkdir(struct kernfs_node *parent_kn, const char *name, umode_t mode)
 {
@@ -5955,6 +5954,12 @@ int cgroup_mkdir(struct kernfs_node *parent_kn, const char *name, umode_t mode)
 	ret = cgroup_apply_control_enable(cgrp);
 	if (ret)
 		goto out_destroy;
+
+#ifdef CONFIG_CGROUP_SLI
+	ret = RUE_CALL_INT(SLI, sli_cgroup_alloc, cgrp);
+	if (ret)
+		goto out_destroy;
+#endif
 
 	if (sysctl_qos_mbuf_enable && cgroup_need_mbuf(cgrp))
 		cgrp->mbuf = RUE_CALL_PTR(MBUF, mbuf_slot_alloc, cgrp);

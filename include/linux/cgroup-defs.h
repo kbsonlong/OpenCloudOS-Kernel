@@ -321,8 +321,8 @@ enum sli_schedlat_stat_item {
 	SCHEDLAT_BLOCK,
 	SCHEDLAT_IOBLOCK,
 	SCHEDLAT_SLEEP,
-	SCHEDLAT_RUNDELAY,
 	SCHEDLAT_LONGSYS,
+	SCHEDLAT_RUNDELAY,
 	SCHEDLAT_IRQTIME,
 	SCHEDLAT_STAT_NR
 };
@@ -338,6 +338,8 @@ struct rue_sli_ops {
 	void (*sli_schedlat_rundelay)(struct task_struct *task, struct task_struct *prev, u64 delta);
 	int  (*sli_schedlat_stat_show)(struct seq_file *m, struct cgroup *cgrp);
 	int  (*sli_schedlat_max_show)(struct seq_file *m, struct cgroup *cgrp);
+	ssize_t (*sli_control_write)(struct kernfs_open_file *of, char *buf, size_t nbytes, loff_t off);
+	int  (*sli_control_show)(struct seq_file *sf, void *v);
 	void (*sli_check_longsys)(struct task_struct *tsk);
 };
 #endif
@@ -559,6 +561,9 @@ struct cgroup {
 
 	/* sched latency stat */
 	struct sli_schedlat_stat __percpu *sli_schedlat_stat_percpu;
+
+	/* proactive event monitoring structure for cgroup */
+	struct sli_event_monitor *cgrp_event_monitor;
 #endif
 
 	KABI_RESERVE(1);

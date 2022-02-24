@@ -713,6 +713,16 @@ static inline union kernfs_node_id *cgroup_get_kernfs_id(struct cgroup *cgrp)
 
 void cgroup_path_from_kernfs_id(const union kernfs_node_id *id,
 					char *buf, size_t buflen);
+
+
+#ifdef CONFIG_CGROUP_SLI
+bool cgroup_need_sli(struct cgroup *cgrp);
+ssize_t cgroup_sli_control_write(struct kernfs_open_file *of, char *buf,
+			 size_t nbytes, loff_t off);
+int cgroup_sli_control_show(struct seq_file *sf, void *v);
+#endif
+
+
 #else /* !CONFIG_CGROUPS */
 
 struct cgroup_subsys_state;
