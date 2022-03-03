@@ -653,11 +653,12 @@ static inline int __do_cpuid_func(struct kvm_cpuid_array *array, u32 function)
 	case 0xd: {
 		int idx;
 		u64 supported = kvm_supported_xcr0();
+		u64 guest_perm = xstate_get_guest_group_perm();
 
-		entry->eax &= supported;
+		entry->eax &= supported & guest_perm;
 		entry->ebx = xstate_required_size(supported, false);
 		entry->ecx = entry->ebx;
-		entry->edx &= supported >> 32;
+		entry->edx &= (supported & guest_perm) >> 32;
 		if (!supported)
 			break;
 
