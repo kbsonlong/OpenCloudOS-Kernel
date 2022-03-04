@@ -217,7 +217,7 @@ void test_vmx_nested_state(struct kvm_vm *vm)
 	TEST_ASSERT(state->hdr.vmx.vmxon_pa == -1ull, "vmxon_pa must be -1ull.");
 	TEST_ASSERT(state->hdr.vmx.vmcs12_pa == -1ull, "vmcs_pa must be -1ull.");
 
-	free(state);
+	kvm_x86_state_cleanup(state);
 }
 
 int main(int argc, char *argv[])
