@@ -341,6 +341,8 @@ struct rue_sli_ops {
 	ssize_t (*sli_control_write)(struct kernfs_open_file *of, char *buf, size_t nbytes, loff_t off);
 	int  (*sli_control_show)(struct seq_file *sf, void *v);
 	void (*sli_check_longsys)(struct task_struct *tsk);
+
+	void (*sli_update_tick)(struct task_struct *tsk);
 };
 #endif
 

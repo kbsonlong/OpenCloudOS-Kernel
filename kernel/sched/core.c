@@ -3825,9 +3825,6 @@ void scheduler_tick(void)
 
 	update_rq_clock(rq);
 	curr->sched_class->task_tick(rq, curr, 0);
-#ifdef CONFIG_CGROUP_SLI
-	RUE_CALL_VOID(SLI, sli_check_longsys, curr);
-#endif
 	calc_global_load_tick(rq);
 
 #ifdef CONFIG_CGROUP_SLI
@@ -3844,6 +3841,10 @@ void scheduler_tick(void)
 	if (sysctl_cpu_qos)
 		trigger_load_balance_bt(rq);
 #endif
+#endif
+
+#ifdef CONFIG_CGROUP_SLI
+	RUE_CALL_VOID(SLI, sli_update_tick, curr);
 #endif
 }
 
@@ -3940,6 +3941,10 @@ out_requeue:
 	WARN_ON_ONCE(os == TICK_SCHED_REMOTE_OFFLINE);
 	if (os == TICK_SCHED_REMOTE_RUNNING)
 		queue_delayed_work(system_unbound_wq, dwork, HZ);
+
+#ifdef CONFIG_CGROUP_SLI
+	RUE_CALL_VOID(SLI, sli_update_tick, curr);
+#endif
 }
 
 static void sched_tick_start(int cpu)
