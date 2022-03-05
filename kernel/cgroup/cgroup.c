@@ -3957,6 +3957,36 @@ int cgroup_sli_control_show(struct seq_file *sf, void *v)
 {
 	return RUE_CALL_INT(SLI, sli_control_show, sf, v);
 }
+
+static int cgroup_sli_monitor_open(struct kernfs_open_file *of)
+{
+	return RUE_CALL_INT(SLI, sli_monitor_open, of);
+}
+
+static void *cgroup_sli_monitor_start(struct seq_file *s, loff_t *pos)
+{
+	return RUE_CALL_PTR(SLI, sli_monitor_start, s, pos);
+}
+
+static int cgroup_sli_monitor_show(struct seq_file *seq, void *v)
+{
+	return RUE_CALL_INT(SLI, sli_monitor_show, seq, v);
+}
+
+static void *cgroup_sli_monitor_next(struct seq_file *s, void *v, loff_t *pos)
+{
+	return RUE_CALL_PTR(SLI, sli_monitor_next, s, v, pos);
+}
+
+static void cgroup_sli_monitor_stop(struct seq_file *seq, void *v)
+{
+	RUE_CALL_VOID(SLI, sli_monitor_stop, seq, v);
+}
+
+static __poll_t cgroup_sli_monitor_poll(struct kernfs_open_file *of, poll_table *pt)
+{
+	return RUE_CALL_TYPE(SLI, sli_monitor_poll, __poll_t, of, pt);
+}
 #endif
 
 void *cgroup_mbuf_start(struct seq_file *s, loff_t *pos)
@@ -5443,6 +5473,16 @@ static struct cftype cgroup_base_files[] = {
 		.write = cgroup_sli_control_write,
 		.seq_show = cgroup_sli_control_show,
 	},
+	{
+		.name = "sli.monitor",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.open = cgroup_sli_monitor_open,
+		.seq_show = cgroup_sli_monitor_show,
+		.seq_start = cgroup_sli_monitor_start,
+		.seq_next = cgroup_sli_monitor_next,
+		.seq_stop = cgroup_sli_monitor_stop,
+		.poll = cgroup_sli_monitor_poll,
+	},
 #endif
 	{ }	/* terminate */
 };
@@ -5964,6 +6004,11 @@ int cgroup_mkdir(struct kernfs_node *parent_kn, const char *name, umode_t mode)
 	if (sysctl_qos_mbuf_enable && cgroup_need_mbuf(cgrp))
 		cgrp->mbuf = RUE_CALL_PTR(MBUF, mbuf_slot_alloc, cgrp);
 
+#ifdef CONFIG_CGROUP_SLI
+	if (cgroup_need_mbuf(cgrp))
+		cgrp->sctx = RUE_CALL_PTR(SLI, sctx_alloc);
+#endif
+
 	TRACE_CGROUP_PATH(mkdir, cgrp);
 
 	/* let's create and online css's */
@@ -6149,6 +6194,10 @@ static int cgroup_destroy_locked(struct cgroup *cgrp)
 	if (cgrp->mbuf)
 		RUE_CALL_VOID(MBUF, mbuf_free, cgrp);
 
+#ifdef CONFIG_CGROUP_SLI
+	if (cgrp->sctx)
+		RUE_CALL_VOID(SLI, sctx_free, cgrp);
+#endif
 	/* put the base reference */
 	percpu_ref_kill(&cgrp->self.refcnt);
 

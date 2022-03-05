@@ -21,6 +21,7 @@
 #include <linux/workqueue.h>
 #include <linux/bpf-cgroup.h>
 #include <linux/psi_types.h>
+#include <linux/poll.h>
 
 #ifdef CONFIG_CGROUPS
 
@@ -327,6 +328,8 @@ enum sli_schedlat_stat_item {
 	SCHEDLAT_STAT_NR
 };
 
+struct sli_notify_event;
+
 struct rue_sli_ops {
 	int  (*sli_cgroup_alloc)(struct cgroup *cgroup);
 	void (*sli_cgroup_free)(struct cgroup *cgroup);
@@ -343,6 +346,16 @@ struct rue_sli_ops {
 	void (*sli_check_longsys)(struct task_struct *tsk);
 
 	void (*sli_update_tick)(struct task_struct *tsk);
+	struct sli_notify_ctx *(*sctx_alloc)(void);
+	void (*sctx_free)(struct cgroup *cgrp);
+	int (*sli_monitor_open)(struct kernfs_open_file *of);
+	int (*sli_monitor_show)(struct seq_file *seq, void *v);
+	void *(*sli_monitor_start)(struct seq_file *s, loff_t *pos);
+	void *(*sli_monitor_next)(struct seq_file *s, void *v, loff_t *pos);
+	void (*sli_monitor_stop)(struct seq_file *seq, void *v);
+	__poll_t (*sli_monitor_poll)(struct kernfs_open_file *of, poll_table *pt);
+	int (*sli_event_add)(struct sli_notify_event *notify_event, u32 event_type, u32 levent, u32 count);
+	u32 (*sli_monitor_signal)(struct cgroup *cgrp, struct sli_notify_event *notify_event);
 };
 #endif
 
@@ -566,6 +579,9 @@ struct cgroup {
 
 	/* proactive event monitoring structure for cgroup */
 	struct sli_event_monitor *cgrp_event_monitor;
+
+	/* sli notify info */
+	struct sli_notify_ctx *sctx;
 #endif
 
 	KABI_RESERVE(1);
