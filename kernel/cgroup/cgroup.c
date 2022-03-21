@@ -3958,32 +3958,32 @@ int cgroup_sli_control_show(struct seq_file *sf, void *v)
 	return RUE_CALL_INT(SLI, sli_control_show, sf, v);
 }
 
-static int cgroup_sli_monitor_open(struct kernfs_open_file *of)
+int cgroup_sli_monitor_open(struct kernfs_open_file *of)
 {
 	return RUE_CALL_INT(SLI, sli_monitor_open, of);
 }
 
-static void *cgroup_sli_monitor_start(struct seq_file *s, loff_t *pos)
+void *cgroup_sli_monitor_start(struct seq_file *s, loff_t *pos)
 {
 	return RUE_CALL_PTR(SLI, sli_monitor_start, s, pos);
 }
 
-static int cgroup_sli_monitor_show(struct seq_file *seq, void *v)
+int cgroup_sli_monitor_show(struct seq_file *seq, void *v)
 {
 	return RUE_CALL_INT(SLI, sli_monitor_show, seq, v);
 }
 
-static void *cgroup_sli_monitor_next(struct seq_file *s, void *v, loff_t *pos)
+void *cgroup_sli_monitor_next(struct seq_file *s, void *v, loff_t *pos)
 {
 	return RUE_CALL_PTR(SLI, sli_monitor_next, s, v, pos);
 }
 
-static void cgroup_sli_monitor_stop(struct seq_file *seq, void *v)
+void cgroup_sli_monitor_stop(struct seq_file *seq, void *v)
 {
 	RUE_CALL_VOID(SLI, sli_monitor_stop, seq, v);
 }
 
-static __poll_t cgroup_sli_monitor_poll(struct kernfs_open_file *of, poll_table *pt)
+__poll_t cgroup_sli_monitor_poll(struct kernfs_open_file *of, poll_table *pt)
 {
 	return RUE_CALL_TYPE(SLI, sli_monitor_poll, __poll_t, of, pt);
 }
