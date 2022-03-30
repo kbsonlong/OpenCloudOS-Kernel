@@ -391,12 +391,6 @@ static void xen_teardown_msi_irqs(struct pci_dev *dev)
 	/* Free the IRQ's and the msidesc using the generic code. */
 	default_teardown_msi_irqs(dev);
 }
-
-static void xen_teardown_msi_irq(unsigned int irq)
-{
-	xen_destroy_irq(irq);
-}
-
 #endif
 
 int __init pci_xen_init(void)
@@ -416,7 +410,6 @@ int __init pci_xen_init(void)
 
 #ifdef CONFIG_PCI_MSI
 	x86_msi.setup_msi_irqs = xen_setup_msi_irqs;
-	x86_msi.teardown_msi_irq = xen_teardown_msi_irq;
 	x86_msi.teardown_msi_irqs = xen_teardown_msi_irqs;
 	pci_msi_ignore_mask = 1;
 #endif
@@ -441,7 +434,6 @@ void __init xen_msi_init(void)
 	}
 
 	x86_msi.setup_msi_irqs = xen_hvm_setup_msi_irqs;
-	x86_msi.teardown_msi_irq = xen_teardown_msi_irq;
 	/*
 	 * With XEN PIRQ/Eventchannels in use PCI/MSI[-X] masking is solely
 	 * controlled by the hypervisor.
@@ -481,7 +473,6 @@ int __init pci_xen_initial_domain(void)
 
 #ifdef CONFIG_PCI_MSI
 	x86_msi.setup_msi_irqs = xen_initdom_setup_msi_irqs;
-	x86_msi.teardown_msi_irq = xen_teardown_msi_irq;
 	x86_msi.restore_msi_irqs = xen_initdom_restore_msi_irqs;
 	pci_msi_ignore_mask = 1;
 #endif
