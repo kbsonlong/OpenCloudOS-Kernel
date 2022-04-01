@@ -7514,6 +7514,37 @@ static inline struct task_group *css_tg(struct cgroup_subsys_state *css)
 	return css ? container_of(css, struct task_group, css) : NULL;
 }
 
+int container_cpuquota_aware;
+#define cpu_quota_aware_enabled(tg) \
+    (tg && tg != &root_task_group && tg->cpuquota_aware)
+
+#ifdef CONFIG_CGROUPFS
+int cpu_get_max_cpus(struct task_struct *p)
+{
+	int max_cpus = INT_MAX;
+	struct task_group *tg = task_group(p);
+
+	if (!cpu_quota_aware_enabled(tg))
+		return max_cpus;
+
+	if (tg->cfs_bandwidth.quota == RUNTIME_INF)
+		return max_cpus;
+
+	max_cpus = DIV_ROUND_UP(tg->cfs_bandwidth.quota, tg->cfs_bandwidth.period);
+
+	return max_cpus;
+}
+EXPORT_SYMBOL_GPL(cpu_get_max_cpus);
+
+#else /* CONFIG_CGROUPFS */
+
+int cpu_get_max_cpus(struct task_struct *p)
+{
+	return INT_MAX;
+}
+
+#endif /* CONFIG_CGROUPFS */
+
 static struct cgroup_subsys_state *
 cpu_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 {
@@ -7534,6 +7565,7 @@ cpu_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 #ifdef CONFIG_HT_ISOLATE
 	tg->ht_sensi_type = parent->ht_sensi_type;
 #endif
+	tg->cpuquota_aware = container_cpuquota_aware;
 	return &tg->css;
 }
 
@@ -8356,8 +8388,32 @@ static int cpu_core_tag_write_u64(struct cgroup_subsys_state *css,
 }
 #endif
 
+#ifdef CONFIG_FAIR_GROUP_SCHED
+static u64 cpu_quota_aware_read_u64(struct cgroup_subsys_state *css,
+					struct cftype *cft)
+{
+	struct task_group *tg = css_tg(css);
+
+	return tg->cpuquota_aware;
+}
+static int cpu_quota_aware_write_u64(struct cgroup_subsys_state *css,
+					struct cftype *cft, u64 val)
+{
+	struct task_group *tg = css_tg(css);
+	tg->cpuquota_aware = !!val;
+	return 0;
+}
+
+#endif
+
 static struct cftype cpu_legacy_files[] = {
 #ifdef CONFIG_FAIR_GROUP_SCHED
+	{
+		.name = "quota_aware",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.read_u64 = cpu_quota_aware_read_u64,
+		.write_u64 = cpu_quota_aware_write_u64,
+	},
 	{
 		.name = "shares",
 		.read_u64 = cpu_shares_read_u64,

@@ -438,6 +438,9 @@ extern struct ctl_table firmware_config_table[];
     defined(CONFIG_ARCH_WANT_DEFAULT_TOPDOWN_MMAP_LAYOUT)
 int sysctl_legacy_va_layout;
 #endif
+#ifdef CONFIG_CGROUP_SCHED
+extern int container_cpuquota_aware;
+#endif
 
 /* The default sysctl tables: */
 
@@ -509,6 +512,15 @@ static struct ctl_table kern_table[] = {
 		.proc_handler   = proc_dointvec_minmax,
 		.extra1         = SYSCTL_ZERO,
 		.extra2         = SYSCTL_ONE,
+	},
+#endif
+#ifdef CONFIG_CGROUP_SCHED
+	{
+		.procname       = "container_cpuquota_aware",
+		.data           = &container_cpuquota_aware,
+		.maxlen         = sizeof(unsigned int),
+		.mode           = 0644,
+		.proc_handler   = proc_dointvec,
 	},
 #endif
 #ifdef CONFIG_PID_NS
