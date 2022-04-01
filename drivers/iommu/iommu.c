@@ -25,6 +25,7 @@
 #include <linux/property.h>
 #include <linux/fsl/mc.h>
 #include <linux/module.h>
+#include <linux/uaccess.h>
 #include <trace/events/iommu.h>
 
 static struct kset *iommu_group_kset;
