@@ -2572,9 +2572,8 @@ static u64 get_iowait_time(int cpu)
 }
 
 
-static int cpuset_cgroup_stat_show(struct seq_file *sf, void *v)
+static int cpuset_cgroup_stat_show_comm(struct seq_file *sf, void *v, struct cpuset *cs)
 {
-	struct cpuset *cs = css_cs(seq_css(sf));
 	int i, j;
 	u64 user, nice, system, idle, iowait, irq, softirq, steal;
 	u64 guest, guest_nice, n_ctx_switch, n_process, n_running, n_blocked;
@@ -2590,7 +2589,7 @@ static int cpuset_cgroup_stat_show(struct seq_file *sf, void *v)
 	guest = guest_nice = 0;
 	getboottime(&boottime);
 
-	is_top_cgrp = seq_css(sf)->parent == NULL ? true : false;
+	is_top_cgrp = !cs->css.parent ? true : false;
 
 	for_each_cpu(i, cs->cpus_allowed) {
 		user += kcpustat_cpu(i).cpustat[CPUTIME_USER];
@@ -2698,6 +2697,12 @@ static int cpuset_cgroup_stat_show(struct seq_file *sf, void *v)
 	return 0;
 }
 
+static int cpuset_cgroup_stat_show(struct seq_file *sf, void *v)
+{
+	struct cpuset *cs = css_cs(seq_css(sf));
+	return cpuset_cgroup_stat_show_comm(sf, v, cs);
+}
+
 #ifdef CONFIG_X86
 /*
  *	Get CPU information for use by the procfs.
@@ -2746,15 +2751,14 @@ static void show_cpuinfo_misc(struct seq_file *m, struct cpuinfo_x86 *c)
 }
 #endif
 
-static int cpuset_cgroup_cpuinfo_show(struct seq_file *sf, void *v)
+static int cpuset_cgroup_cpuinfo_show_comm(struct seq_file *sf, void *v, struct cpuset *cs)
 {
 	int i, j, k = 0;
-	struct cpuset *cs = css_cs(seq_css(sf));
 	struct cpuinfo_x86 *c;
 	unsigned int cpu;
 	bool is_top_cgrp;
 
-	if (!seq_css(sf)->parent)
+	if (!cs->css.parent)
 		is_top_cgrp = true;
 	else
 		is_top_cgrp = false;
@@ -2844,6 +2848,13 @@ static int cpuset_cgroup_cpuinfo_show(struct seq_file *sf, void *v)
 	}
 	return 0;
 }
+
+static int cpuset_cgroup_cpuinfo_show(struct seq_file *sf, void *v)
+{
+	struct cpuset *cs = css_cs(seq_css(sf));
+	return cpuset_cgroup_cpuinfo_show_comm(sf, v, cs);
+}
+
 #endif
 
 static int cpuset_cgroup_loadavg_show(struct seq_file *sf, void *v);
@@ -4076,9 +4087,8 @@ static unsigned long cpuset_nr_running(struct cpuset *cs)
 	return nr_running;
 }
 
-static int cpuset_cgroup_loadavg_show(struct seq_file *sf, void *v)
+static int cpuset_cgroup_loadavg_show_comm(struct seq_file *sf, void *v, struct cpuset *cs)
 {
-	struct cpuset *cs = css_cs(seq_css(sf));
 	unsigned long loads[3] = {0};
 	unsigned long offset = FIXED_1/200;
 	int shift = 0;
@@ -4097,4 +4107,10 @@ static int cpuset_cgroup_loadavg_show(struct seq_file *sf, void *v)
 			n_running, nr_threads,
 			idr_get_cursor(&task_active_pid_ns(current)->idr) - 1);
 	return 0;
+}
+
+static int cpuset_cgroup_loadavg_show(struct seq_file *sf, void *v)
+{
+	struct cpuset *cs = css_cs(seq_css(sf));
+	return cpuset_cgroup_loadavg_show_comm(sf, v, cs);
 }
