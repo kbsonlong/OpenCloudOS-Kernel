@@ -100,6 +100,7 @@ static int blk_mq_do_dispatch_sched(struct blk_mq_hw_ctx *hctx)
 {
 	struct request_queue *q = hctx->queue;
 	struct elevator_queue *e = q->elevator;
+	unsigned long end = jiffies + HZ;
 	LIST_HEAD(rq_list);
 	int ret = 0;
 
@@ -129,7 +130,15 @@ static int blk_mq_do_dispatch_sched(struct blk_mq_hw_ctx *hctx)
 		 * in blk_mq_dispatch_rq_list().
 		 */
 		list_add(&rq->queuelist, &rq_list);
-	} while (blk_mq_dispatch_rq_list(q, &rq_list, true));
+
+		if (!blk_mq_dispatch_rq_list(q, &rq_list, true))
+			break;
+
+		if (need_resched() || time_is_before_jiffies(end)) {
+			blk_mq_delay_run_hw_queue(hctx, 0);
+			break;
+		}
+	} while (true);
 
 	return ret;
 }
