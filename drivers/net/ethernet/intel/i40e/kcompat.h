@@ -2309,7 +2309,7 @@ static inline int pci_enable_pcie_error_reporting(struct pci_dev __always_unused
 	return 0;
 }
 #define pci_disable_pcie_error_reporting(dev) do {} while (0)
-#define pci_cleanup_aer_uncorrect_error_status(dev) do {} while (0)
+#define pci_aer_clear_nonfatal_status(dev) do {} while (0)
 
 void *_kc_kmemdup(const void *src, size_t len, unsigned gfp);
 #define kmemdup(src, len, gfp) _kc_kmemdup(src, len, gfp)
