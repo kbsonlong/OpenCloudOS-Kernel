@@ -1511,7 +1511,9 @@ static int iommu_group_alloc_default_domain(struct bus_type *bus,
 static int iommu_alloc_default_domain(struct iommu_group *group,
 				      struct device *dev)
 {
+#ifdef CONFIG_SMMU_BYPASS_DEV
 	const struct iommu_ops *ops = dev->bus->iommu_ops;
+#endif
 	unsigned int type = iommu_def_domain_type;
 
 	if (group->default_domain)
