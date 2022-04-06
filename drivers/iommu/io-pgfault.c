@@ -87,7 +87,7 @@ iopf_handle_single(struct iopf_fault *iopf)
 	if (IS_ERR_OR_NULL(mm))
 		return status;
 
-	mmap_read_lock(mm);
+	down_read(&mm->mmap_sem);
 
 	vma = find_extend_vma(mm, prm->addr);
 	if (!vma)
@@ -119,7 +119,7 @@ iopf_handle_single(struct iopf_fault *iopf)
 		IOMMU_PAGE_RESP_SUCCESS;
 
 out_put_mm:
-	mmap_read_unlock(mm);
+	up_read(&mm->mmap_sem);
 	mmput(mm);
 
 	return status;
