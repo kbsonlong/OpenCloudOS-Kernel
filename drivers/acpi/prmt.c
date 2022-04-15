@@ -312,10 +312,13 @@ static acpi_status acpi_platformrt_space_handler(u32 function,
 	switch (buffer->prm_cmd) {
 	case PRM_CMD_RUN_SERVICE:
 
+		mutex_lock(&prm_mutex);
 		handler = find_prm_handler(&buffer->handler_guid);
 		module = find_prm_module(&buffer->handler_guid);
-		if (!handler || !module)
+		if (!handler || !module) {
+			mutex_unlock(&prm_mutex);
 			goto invalid_guid;
+		}
 
 		ACPI_COPY_NAMESEG(context.signature, "PRMC");
 		context.revision = 0x0;
@@ -327,6 +330,7 @@ static acpi_status acpi_platformrt_space_handler(u32 function,
 		status = efi_call_virt_pointer(handler, handler_addr,
 					       handler->acpi_param_buffer_addr,
 					       &context);
+		mutex_unlock(&prm_mutex);
 		if (status == EFI_SUCCESS) {
 			buffer->prm_status = PRM_HANDLER_SUCCESS;
 		} else {
@@ -337,7 +341,6 @@ static acpi_status acpi_platformrt_space_handler(u32 function,
 
 	case PRM_CMD_START_TRANSACTION:
 
-		mutex_lock(&prm_mutex);
 		module = find_prm_module(&buffer->handler_guid);
 		if (!module)
 			goto invalid_guid;
@@ -358,7 +361,6 @@ static acpi_status acpi_platformrt_space_handler(u32 function,
 			buffer->prm_status = UPDATE_UNLOCK_WITHOUT_LOCK;
 		else
 			module->updatable = true;
-		mutex_unlock(&prm_mutex);
 		break;
 
 	default:
