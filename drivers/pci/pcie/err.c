@@ -173,9 +173,6 @@ void pcie_do_recovery(struct pci_dev *dev,
 	} else {
 		pci_walk_bus(bus, report_normal_detected, &status);
 	}
-	if (state == pci_channel_io_frozen &&
-	    reset_link(dev) != PCI_ERS_RESULT_RECOVERED)
-		goto failed;
 
 	if (status == PCI_ERS_RESULT_CAN_RECOVER) {
 		status = PCI_ERS_RESULT_RECOVERED;
