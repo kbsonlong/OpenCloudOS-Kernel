@@ -23,6 +23,8 @@
 #include <net/sock_reuseport.h>
 #include <net/addrconf.h>
 
+#define PORT_SCALE	100
+
 #if IS_ENABLED(CONFIG_IPV6)
 /* match_sk*_wildcard == true:  IPV6_ADDR_ANY equals to any IPv6 addresses
  *				if IPv6 only, and any IPv4 addresses
@@ -170,6 +172,91 @@ static int inet_csk_bind_conflict(const struct sock *sk,
 	return sk2 != NULL;
 }
 
+static struct inet_bind_hashbucket *
+__inet_csk_find_open_port(struct sock *sk, struct inet_bind_bucket **tb_ret, int *port_ret)
+{
+	struct inet_hashinfo *hinfo = sk->sk_prot->h.hashinfo;
+	int port = 0;
+	struct inet_bind_hashbucket *head;
+	struct net *net = sock_net(sk);
+	int i, low, high, orig_high, scale, attempt_half;
+	struct inet_bind_bucket *tb;
+	u32 remaining, offset;
+	int l3mdev;
+
+	l3mdev = inet_sk_bound_l3mdev(sk);
+	attempt_half = (sk->sk_reuse == SK_CAN_REUSE) ? 1 : 0;
+other_half_scan:
+	inet_get_local_port_range(net, &low, &high);
+	high++; /* [32768, 60999] -> [32768, 61000[ */
+	remaining = high - low;
+	orig_high = high;
+
+	/* __inet_hash_connect() favors the upper part of the ports
+	 * We do the opposite to not pollute connect() users.
+	 */
+	scale = net->ipv4.sysctl_ip_local_port_ratio;
+	remaining = remaining * (PORT_SCALE - scale) / PORT_SCALE;
+	high = low + remaining;
+
+	if (high - low < 4)
+		attempt_half = 0;
+	if (attempt_half) {
+		int half = low + (((high - low) >> 2) << 1);
+
+		if (attempt_half == 1)
+			high = half;
+		else
+			low = half;
+		remaining = high - low;
+	}
+
+other_part_scan:
+	if (likely(remaining > 0)) {
+		offset = prandom_u32() % remaining;
+		port = low + offset;
+	}
+	for (i = 0; i < remaining; i += 1, port += 1) {
+		if (unlikely(port >= high))
+			port -= remaining;
+		if (inet_is_local_reserved_port(net, port))
+			continue;
+		head = &hinfo->bhash[inet_bhashfn(net, port,
+						  hinfo->bhash_size)];
+		spin_lock_bh(&head->lock);
+		inet_bind_bucket_for_each(tb, &head->chain)
+			if (net_eq(ib_net(tb), net) && tb->l3mdev == l3mdev &&
+			    tb->port == port) {
+				if (!inet_csk_bind_conflict(sk, tb, false, false))
+					goto success;
+				goto next_port;
+			}
+		tb = NULL;
+		goto success;
+next_port:
+		spin_unlock_bh(&head->lock);
+		cond_resched();
+	}
+
+	if (attempt_half == 1) {
+		/* OK we now try the upper half of the range */
+		attempt_half = 2;
+		goto other_half_scan;
+	}
+
+	low = high;
+	high = orig_high;
+	remaining = high - low;
+	if (remaining > 0)
+		goto other_part_scan;
+
+	return NULL;
+success:
+	*port_ret = port;
+	*tb_ret = tb;
+	return head;
+}
+
 /*
  * Find an open port number for the socket.  Returns with the
  * inet_bind_hashbucket lock held.
@@ -181,10 +268,14 @@ inet_csk_find_open_port(struct sock *sk, struct inet_bind_bucket **tb_ret, int *
 	int port = 0;
 	struct inet_bind_hashbucket *head;
 	struct net *net = sock_net(sk);
-	int i, low, high, attempt_half;
+	int i, low, high, attempt_half, scale;
 	struct inet_bind_bucket *tb;
 	u32 remaining, offset;
 	int l3mdev;
+
+	scale = net->ipv4.sysctl_ip_local_port_ratio;
+	if (scale != 50)
+		return __inet_csk_find_open_port(sk, tb_ret, port_ret);
 
 	l3mdev = inet_sk_bound_l3mdev(sk);
 	attempt_half = (sk->sk_reuse == SK_CAN_REUSE) ? 1 : 0;
