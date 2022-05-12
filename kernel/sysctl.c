@@ -440,6 +440,9 @@ int sysctl_legacy_va_layout;
 #endif
 #ifdef CONFIG_CGROUP_SCHED
 extern int container_cpuquota_aware;
+extern int cgroupfs_stat_show_cpuacct_info;
+int cgroupfs_mounted;
+EXPORT_SYMBOL_GPL(cgroupfs_mounted);
 #endif
 
 /* The default sysctl tables: */
@@ -515,6 +518,20 @@ static struct ctl_table kern_table[] = {
 	},
 #endif
 #ifdef CONFIG_CGROUP_SCHED
+	{
+		.procname       = "cgroupfs_stat_show_cpuacct_info",
+		.data           = &cgroupfs_stat_show_cpuacct_info,
+		.maxlen         = sizeof(unsigned int),
+		.mode           = 0644,
+		.proc_handler   = proc_dointvec,
+	},
+	{
+		.procname       = "cgroupfs_mounted",
+		.data           = &cgroupfs_mounted,
+		.maxlen         = sizeof(unsigned int),
+		.mode           = 0444,
+		.proc_handler   = proc_dointvec,
+	},
 	{
 		.procname       = "container_cpuquota_aware",
 		.data           = &container_cpuquota_aware,

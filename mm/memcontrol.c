@@ -6641,8 +6641,16 @@ static int mem_cgroup_meminfo_read_comm(struct seq_file *m, void *v, struct mem_
 
 int mem_cgroupfs_meminfo_show(struct seq_file *m, void *v)
 {
-	struct mem_cgroup *memcg = mem_cgroup_from_task(current);
-	return mem_cgroup_meminfo_read_comm(m, v, memcg);
+	int ret;
+	struct cgroup_subsys_state *css;
+	struct mem_cgroup *memcg;
+
+	css = task_get_css(current, memory_cgrp_id);
+	memcg = mem_cgroup_from_css(css);
+	ret = mem_cgroup_meminfo_read_comm(m, v, memcg);
+	css_put(css);
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(mem_cgroupfs_meminfo_show);
 
@@ -7038,8 +7046,16 @@ static int mem_cgroup_page_cache_hit_show(struct seq_file *m, void *v)
 
 int mem_cgroupfs_vmstat_show(struct seq_file *m, void *v)
 {
-	struct mem_cgroup *memcg = mem_cgroup_from_task(current);
-	return mem_cgroup_vmstat_read_comm(m, v, memcg);
+	int ret;
+	struct cgroup_subsys_state *css;
+	struct mem_cgroup *memcg;
+
+	css = task_get_css(current, memory_cgrp_id);
+	memcg = mem_cgroup_from_css(css);
+	ret = mem_cgroup_vmstat_read_comm(m, v, memcg);
+	css_put(css);
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(mem_cgroupfs_vmstat_show);
 
