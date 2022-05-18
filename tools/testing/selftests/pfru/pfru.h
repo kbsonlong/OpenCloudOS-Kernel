@@ -37,6 +37,8 @@ static inline int valid_revid(int id)
 	return (id == REVID_1) || (id == REVID_2);
 }
 
+typedef unsigned int __u32;
+
 /* Capsule file payload header */
 struct payload_hdr {
 	__u32	sig;
