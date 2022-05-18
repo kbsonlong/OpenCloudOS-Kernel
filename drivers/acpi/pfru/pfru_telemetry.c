@@ -42,6 +42,7 @@ static int get_pfru_data_info(struct telem_data_info *data_info,
 	pf_telem_dev = get_pfru_telem_dev();
 	handle = ACPI_HANDLE(pf_telem_dev->dev);
 
+	memset(data_info, 0, sizeof(*data_info));
 	memset(&in_obj, 0, sizeof(in_obj));
 	memset(&in_buf, 0, sizeof(in_buf));
 	in_obj.type = ACPI_TYPE_PACKAGE;
