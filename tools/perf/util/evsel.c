@@ -932,6 +932,11 @@ void __weak arch_evsel__fixup_new_cycles(struct perf_event_attr *attr __maybe_un
 {
 }
 
+void __weak arch__post_evsel_config(struct evsel *evsel __maybe_unused,
+				    struct perf_event_attr *attr __maybe_unused)
+{
+}
+
 /*
  * The enable_on_exec/disabled value strategy:
  *
@@ -1201,6 +1206,8 @@ void perf_evsel__config(struct evsel *evsel, struct record_opts *opts,
 	 */
 	if (opts->initial_delay && is_dummy_event(evsel))
 		evsel__reset_sample_bit(evsel, BRANCH_STACK);
+
+	arch__post_evsel_config(evsel, attr);
 }
 
 int perf_evsel__set_filter(struct evsel *evsel, const char *filter)
