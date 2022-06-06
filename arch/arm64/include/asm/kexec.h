@@ -9,8 +9,6 @@
 #ifndef _ARM64_KEXEC_H
 #define _ARM64_KEXEC_H
 
-#define arm64_dma32_phys_limit	arm64_dma_phys_limit
-
 /* Maximum physical address we can use pages from */
 
 #define KEXEC_SOURCE_MEMORY_LIMIT (-1UL)
@@ -30,11 +28,7 @@
 /* 2M alignment for crash kernel regions */
 #define CRASH_ALIGN	SZ_2M
 
-#ifdef CONFIG_ZONE_DMA
 #define CRASH_ADDR_LOW_MAX	arm64_dma_phys_limit
-#else
-#define CRASH_ADDR_LOW_MAX	arm64_dma32_phys_limit
-#endif
 
 #define CRASH_ADDR_HIGH_MAX	MEMBLOCK_ALLOC_ACCESSIBLE
 
