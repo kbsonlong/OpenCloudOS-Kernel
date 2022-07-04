@@ -294,6 +294,7 @@ extern u64 host_xcr0;
 
 extern u64 kvm_supported_xcr0(void);
 
+extern u64 host_xss;
 extern u64 supported_xss;
 
 extern unsigned int min_timer_period_us;
