@@ -297,6 +297,11 @@ extern u64 kvm_supported_xcr0(void);
 extern u64 host_xss;
 extern u64 supported_xss;
 
+static inline bool kvm_pasid_supported(void)
+{
+	return supported_xss & XFEATURE_MASK_PASID;
+}
+
 extern unsigned int min_timer_period_us;
 
 extern bool enable_vmware_backdoor;

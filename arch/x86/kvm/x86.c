@@ -9603,6 +9603,9 @@ int kvm_arch_hardware_setup(void)
 	else
 		supported_xss &= host_xss;
 
+	if (!kvm_pasid_supported())
+		kvm_cpu_cap_clear(X86_FEATURE_ENQCMD);
+
 	cr4_reserved_bits = kvm_host_cr4_reserved_bits(&boot_cpu_data);
 
 	if (kvm_has_tsc_control) {
