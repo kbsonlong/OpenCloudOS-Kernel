@@ -346,6 +346,9 @@ struct iommu_ops {
 
 	int (*def_domain_type)(struct device *dev);
 
+	int (*set_hwdbm)(struct iommu_domain *domain, bool enable,
+			unsigned long iova, size_t size);
+
 	int (*sync_dirty_log)(struct iommu_domain *domain,
 			unsigned long iova, size_t size,
 			unsigned long *bitmap, unsigned long base_iova,
@@ -577,6 +580,9 @@ extern int iommu_page_response(struct iommu_domain *domain,
 
 extern int iommu_group_id(struct iommu_group *group);
 extern struct iommu_domain *iommu_group_default_domain(struct iommu_group *);
+
+extern int iommu_domain_set_hwdbm(struct iommu_domain *domain, bool enable,
+				  unsigned long iova, size_t size);
 
 extern int iommu_domain_get_attr(struct iommu_domain *domain, enum iommu_attr,
 				 void *data);
@@ -1004,6 +1010,14 @@ static inline int iommu_clear_dirty_log(struct iommu_domain *domain,
 					unsigned long pgshift)
 {
 	return -ENODEV;
+}
+
+static inline int iommu_domain_set_hwdbm(struct iommu_domain *domain,
+					 bool enable,
+					 unsigned long iova,
+					 size_t size)
+{
+	return -EINVAL;
 }
 
 static inline int  iommu_device_register(struct iommu_device *iommu)

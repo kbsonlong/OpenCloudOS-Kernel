@@ -3059,6 +3059,23 @@ static int __init iommu_init(void)
 }
 core_initcall(iommu_init);
 
+int iommu_domain_set_hwdbm(struct iommu_domain *domain, bool enable,
+			   unsigned long iova, size_t size)
+{
+	const struct iommu_ops *ops = domain->ops;
+	int ret = 0;
+
+	if (!ops || !ops->set_hwdbm) {
+		pr_err_ratelimited("Don't support set_hwdbm\n");
+		return -EINVAL;
+	}
+
+	ret = ops->set_hwdbm(domain, enable, iova, size);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(iommu_domain_set_hwdbm);
+
 int iommu_domain_get_attr(struct iommu_domain *domain,
 			  enum iommu_attr attr, void *data)
 {
