@@ -2761,15 +2761,14 @@ static int __init iommu_init(void)
 }
 core_initcall(iommu_init);
 
-int iommu_enable_nesting(struct iommu_domain *domain)
+int iommu_domain_get_attr(struct iommu_domain *domain,
+			  enum iommu_attr attr, void *data)
 {
-	if (domain->type != IOMMU_DOMAIN_UNMANAGED)
+	if (!domain->ops->domain_get_attr)
 		return -EINVAL;
-	if (!domain->ops->enable_nesting)
-		return -EINVAL;
-	return domain->ops->enable_nesting(domain);
+	return domain->ops->domain_get_attr(domain, attr, data);
 }
-EXPORT_SYMBOL_GPL(iommu_enable_nesting);
+EXPORT_SYMBOL_GPL(iommu_domain_get_attr);
 
 void iommu_get_resv_regions(struct device *dev, struct list_head *list)
 {
