@@ -477,7 +477,7 @@ flush_iotlb_all(struct intel_iommu *iommu, struct device *dev,
 }
 
 void intel_pasid_tear_down_entry(struct intel_iommu *iommu, struct device *dev,
-				 u32 pasid, bool fault_ignore)
+				 u32 pasid, bool fault_ignore, bool keep_pte)
 {
 	struct pasid_entry *pte;
 	u16 did;
@@ -488,7 +488,7 @@ void intel_pasid_tear_down_entry(struct intel_iommu *iommu, struct device *dev,
 	if (WARN_ON(!pte))
 		return;
 
-	if (!pasid_pte_is_present(pte))
+	if (!(pte->val[0] & PASID_PTE_PRESENT))
 		return;
 
 	did = pasid_get_domain_id(pte);
