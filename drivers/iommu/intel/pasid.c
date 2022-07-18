@@ -20,6 +20,7 @@
 #include <linux/spinlock.h>
 
 #include "pasid.h"
+#include "cap_audit.h"
 
 /*
  * Intel IOMMU system wide PASID name space:
@@ -418,6 +419,15 @@ pasid_set_eafe(struct pasid_entry *pe)
 	pasid_set_bits(&pe->val[2], 1 << 7, 1 << 7);
 }
 
+/*
+ * Setup Second Level Access/Dirty bit Enable field (Bit 9) of a
+ * scalable mode PASID entry.
+ */
+static inline void pasid_set_slade(struct pasid_entry *pe, bool value)
+{
+	pasid_set_bits(&pe->val[0], 1 << 9, value << 9);
+}
+
 static void
 pasid_cache_invalidation_with_pasid(struct intel_iommu *iommu,
 				    u16 did, u32 pasid)
@@ -684,6 +694,8 @@ int intel_pasid_setup_second_level(struct intel_iommu *iommu,
 	 */
 	if (pasid != PASID_RID2PASID)
 		pasid_set_sre(pte);
+	if (slad_support())
+		pasid_set_slade(pte, true);
 	pasid_set_present(pte);
 	pasid_flush_caches(iommu, pte, pasid, did);
 
@@ -705,10 +717,6 @@ int intel_pasid_setup_pass_through(struct intel_iommu *iommu,
 		dev_err(dev, "Failed to get pasid entry of PASID %d\n", pasid);
 		return -ENODEV;
 	}
-
-	/* Caller must ensure PASID entry is not in use. */
-	if (pasid_pte_is_present(pte))
-		return -EBUSY;
 
 	pasid_clear_entry(pte);
 	pasid_set_domain_id(pte, did);
@@ -893,6 +901,8 @@ int intel_pasid_setup_nested(struct intel_iommu *iommu, struct device *dev,
 	pasid_set_page_snoop(pte, !!ecap_smpwc(iommu->ecap));
 
 	pasid_set_translation_type(pte, PASID_ENTRY_PGTT_NESTED);
+	if (slad_support())
+		pasid_set_slade(pte, true);
 	pasid_set_present(pte);
 	pasid_flush_caches(iommu, pte, pasid, did);
 
