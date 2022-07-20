@@ -508,18 +508,22 @@ out:
 	return ret;
 }
 
-static int intel_svm_alloc_pasid(struct device *dev, struct mm_struct *mm,
-				 unsigned int flags)
+static void _load_pasid(void *unused)
 {
-	ioasid_t max_pasid = dev_is_pci(dev) ?
-			pci_max_pasids(to_pci_dev(dev)) : intel_pasid_max_id;
-
-	return iommu_sva_alloc_pasid(mm, PASID_MIN, max_pasid - 1);
+//	update_pasid();
 }
 
-static void intel_svm_free_pasid(struct mm_struct *mm)
+static void load_pasid(struct mm_struct *mm, u32 pasid)
 {
-	iommu_sva_free_pasid(mm);
+	mutex_lock(&mm->context.lock);
+
+	/* Synchronize with READ_ONCE in update_pasid(). */
+	smp_store_release(&mm->pasid, pasid);
+
+	/* Update PASID MSR on all CPUs running the mm's tasks. */
+	on_each_cpu_mask(mm_cpumask(mm), _load_pasid, NULL, true);
+
+	mutex_unlock(&mm->context.lock);
 }
 
 /* Caller must hold pasid_mutex, mm reference */
