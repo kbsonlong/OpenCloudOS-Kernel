@@ -5736,10 +5736,12 @@ intel_iommu_aux_get_pasid(struct iommu_domain *domain, struct device *dev)
 
 int domain_get_pasid(struct iommu_domain *domain, struct device *dev)
 {
+	struct dmar_domain *dmar_domain = to_dmar_domain(domain);
+
 	if (is_aux_domain(dev, domain))
 		return intel_iommu_aux_get_pasid(domain, dev);
 
-	return PASID_RID2PASID;
+	return dmar_domain->default_pasid;
 }
 
 static bool intel_iommu_is_attach_deferred(struct iommu_domain *domain,
