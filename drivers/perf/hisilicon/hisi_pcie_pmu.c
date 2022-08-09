@@ -125,8 +125,11 @@ static ssize_t hisi_pcie_event_sysfs_show(struct device *dev, struct device_attr
 		  .var = (void *)_format }                                     \
 	})[0].attr.attr)
 
-#define HISI_PCIE_PMU_EVENT_ATTR(_name, _id)			\
-	PMU_EVENT_ATTR_ID(_name, hisi_pcie_event_sysfs_show, _id)
+#define HISI_PCIE_PMU_EVENT_ATTR(_name, _id)						\
+	(&((struct perf_pmu_events_attr[]) {						\
+		{ .attr = __ATTR(_name, 0444, hisi_pcie_event_sysfs_show, NULL),	\
+		.id = _id, }								\
+	})[0].attr.attr)
 
 static ssize_t cpumask_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
