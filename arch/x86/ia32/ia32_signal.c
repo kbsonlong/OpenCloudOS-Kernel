@@ -94,7 +94,7 @@ static bool ia32_restore_sigcontext(struct pt_regs *regs,
 	 * normal case.
 	 */
 	reload_segments(&sc);
-	err = !fpu__restore_sig(compat_ptr(sc.fpstate), 1);
+	err = fpu__restore_sig(compat_ptr(sc.fpstate), 1);
 
 	force_iret();
 
