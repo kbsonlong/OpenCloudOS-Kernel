@@ -327,6 +327,8 @@ struct kvm_vmx {
 	spinlock_t pasid_lock;
 	struct notifier_block pasid_nb;
 	struct mm_struct *mm;
+	/* Posted Interrupt Descriptor (PID) table for IPI virtualization */
+	u64 *pid_table;
 };
 
 bool nested_vmx_allowed(struct kvm_vcpu *vcpu);
@@ -364,6 +366,8 @@ void vmx_update_host_rsp(struct vcpu_vmx *vmx, unsigned long host_rsp);
 
 #define POSTED_INTR_ON  0
 #define POSTED_INTR_SN  1
+
+#define PID_TABLE_ENTRY_VALID 1
 
 static inline bool pi_test_and_set_on(struct pi_desc *pi_desc)
 {
@@ -550,5 +554,10 @@ static inline bool vmx_has_waitpkg(struct vcpu_vmx *vmx)
 }
 
 void dump_vmcs(void);
+
+static inline bool vmx_can_use_ipiv(struct kvm_vcpu *vcpu)
+{
+	return  lapic_in_kernel(vcpu) && enable_ipiv;
+}
 
 #endif /* __KVM_X86_VMX_H */
