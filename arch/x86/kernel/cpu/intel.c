@@ -1204,9 +1204,12 @@ void switch_to_sld(unsigned long tifn)
 static const struct x86_cpu_id split_lock_cpu_ids[] __initconst = {
 	INTEL_CPU_FAM6(ICELAKE_X,		0),
 	INTEL_CPU_FAM6(ICELAKE_L,		0),
+	INTEL_CPU_FAM6(ICELAKE_D,		0),
 	INTEL_CPU_FAM6(ATOM_TREMONT,		1),
 	INTEL_CPU_FAM6(ATOM_TREMONT_D,		1),
 	INTEL_CPU_FAM6(ATOM_TREMONT_L,		1),
+	INTEL_CPU_FAM6(TIGERLAKE_L,		1),
+	INTEL_CPU_FAM6(TIGERLAKE,		1),
 	{}
 };
 
