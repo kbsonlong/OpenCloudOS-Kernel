@@ -1210,6 +1210,8 @@ static const struct x86_cpu_id split_lock_cpu_ids[] __initconst = {
 	INTEL_CPU_FAM6(ATOM_TREMONT_L,		1),
 	INTEL_CPU_FAM6(TIGERLAKE_L,		1),
 	INTEL_CPU_FAM6(TIGERLAKE,		1),
+	INTEL_CPU_FAM6(SAPPHIRERAPIDS_X,	1),
+	INTEL_CPU_FAM6(ALDERLAKE,		1),
 	{}
 };
 
