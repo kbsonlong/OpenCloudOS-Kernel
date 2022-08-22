@@ -817,6 +817,11 @@ dotraplinkage void do_debug(struct pt_regs *regs, long error_code)
 		set_tsk_thread_flag(tsk, TIF_SINGLESTEP);
 		regs->flags &= ~X86_EFLAGS_TF;
 	}
+
+	/* #DB for bus lock can only be triggered from userspace. */
+	if ((dr6 & DR_BUS_LOCK) && user_mode(regs))
+		handle_bus_lock(regs);
+
 	si_code = get_si_code(tsk->thread.debugreg6);
 	if (tsk->thread.debugreg6 & (DR_STEP | DR_TRAP_BITS) || user_icebp)
 		send_sigtrap(regs, error_code, si_code);
