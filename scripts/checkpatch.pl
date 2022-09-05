@@ -2285,6 +2285,8 @@ sub process {
 	our $clean = 1;
 	my $signoff = 0;
 	my $reviewed = 0;
+	my $tencentsign = 0;
+	my $tencentbackport = 0;
 	my $author = '';
 	my $authorsignoff = 0;
 	my $is_patch = 0;
@@ -2617,6 +2619,15 @@ sub process {
 		}
 		if ($line =~ /^\s*Reviewed-by:/i || $line =~ /^\s*Acked-by:/i) {
 			$reviewed++;
+		}
+		if ($line =~ /^\s*signed-off-by: .*tencent.com/i) {
+			$tencentsign++;
+		}
+		if ($line =~ /^(\s*)commit [0-9a-z].* [a-z].*/i ||
+			$line =~ /^(\s*)[a-z\[].* commit [0-9a-z].*/i ||
+			$line =~ /^(\s*)Upstream commit:/i) {
+			#WARN("NO", "get a reference, $line\n");
+			$tencentbackport++;
 		}
 
 # Check if MAINTAINERS is being updated.  If so, there's probably no need to
@@ -6718,6 +6729,12 @@ sub process {
 			WARN("NO_REVIEWED_SIGN_OFF",
 				"Missing Reviwed-by or Ached-by or Maintainer Signed-off: line(s)\n");
 		}
+		if ($author !~ /tencent/ && $tencentsign != 0 && $tencentbackport == 0) {
+			# It's a backport commit, needs a cid reference
+			WARN("NO_BACKPORT_REF",
+				"Missing backport reference 'commit xxx upstream' ?\n");
+		}
+
 	}
 
 	print report_dump();
