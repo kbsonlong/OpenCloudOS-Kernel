@@ -2284,6 +2284,7 @@ sub process {
 
 	our $clean = 1;
 	my $signoff = 0;
+	my $reviewed = 0;
 	my $author = '';
 	my $authorsignoff = 0;
 	my $is_patch = 0;
@@ -2613,6 +2614,9 @@ sub process {
 				    $authorsignoff = 1;
 				}
 			}
+		}
+		if ($line =~ /^\s*Reviewed-by:/i || $line =~ /^\s*Acked-by:/i) {
+			$reviewed++;
 		}
 
 # Check if MAINTAINERS is being updated.  If so, there's probably no need to
@@ -6709,6 +6713,10 @@ sub process {
 		} elsif (!$authorsignoff) {
 			WARN("NO_AUTHOR_SIGN_OFF",
 			     "Missing Signed-off-by: line by nominal patch author '$author'\n");
+		}
+		if ($reviewed == 0 && $signoff == 1) {
+			WARN("NO_REVIEWED_SIGN_OFF",
+				"Missing Reviwed-by or Ached-by or Maintainer Signed-off: line(s)\n");
 		}
 	}
 
