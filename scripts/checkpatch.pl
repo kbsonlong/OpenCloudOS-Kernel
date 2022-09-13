@@ -6727,7 +6727,7 @@ sub process {
 		}
 		if ($reviewed == 0 && $signoff == 1) {
 			WARN("NO_REVIEWED_SIGN_OFF",
-				"Missing Reviwed-by or Ached-by or Maintainer Signed-off: line(s)\n");
+				"Missing Reviewed-by or AcKed-by or Maintainer Signed-off: line(s)\n");
 		}
 		if ($author !~ /tencent/ && $tencentsign != 0 && $tencentbackport == 0) {
 			# It's a backport commit, needs a cid reference
