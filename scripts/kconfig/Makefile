@@ -104,6 +104,10 @@ configfiles=$(wildcard $(srctree)/kernel/configs/$@ $(srctree)/arch/$(SRCARCH)/c
 	$(Q)$(CONFIG_SHELL) $(srctree)/scripts/kconfig/merge_config.sh -m .config $(configfiles)
 	$(Q)$(MAKE) -f $(srctree)/Makefile olddefconfig
 
+PHONY += notkconfig
+notkconfig: notk.config
+	@:
+
 PHONY += kvmconfig
 kvmconfig: kvm_guest.config
 	@:
