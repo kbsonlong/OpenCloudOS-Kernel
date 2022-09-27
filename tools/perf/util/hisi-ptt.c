@@ -108,10 +108,8 @@ static int hisi_ptt_process_auxtrace_event(struct perf_session *session,
 		data_offset = 0;
 	} else {
 		data_offset = lseek(fd, 0, SEEK_CUR);
-		if (data_offset == -1) {
-			free(data);
+		if (data_offset == -1)
 			return -errno;
-		}
 	}
 
 	err = readn(fd, data, size);
@@ -123,15 +121,9 @@ static int hisi_ptt_process_auxtrace_event(struct perf_session *session,
 	if (dump_trace)
 		hisi_ptt_dump_event(ptt, data, size);
 
-	free(data);
 	return 0;
 }
 
-static int hisi_ptt_flush(struct perf_session *session __maybe_unused,
-			  struct perf_tool *tool __maybe_unused)
-{
-	return 0;
-}
 
 static void hisi_ptt_free_events(struct perf_session *session __maybe_unused)
 {
