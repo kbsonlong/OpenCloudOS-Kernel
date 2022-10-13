@@ -136,6 +136,10 @@ static inline bool dmi_get_date(int field, int *yearp, int *monthp, int *dayp)
 	return false;
 }
 static inline int dmi_get_bios_year(void) { return -ENXIO; }
+#ifdef CONFIG_ARM64
+static inline int dmi_name_in_processor_vendor(const char *str) { return 0; }
+static inline int dmi_name_in_socket_designation(const char *str) { return 0; }
+#endif
 static inline int dmi_name_in_vendors(const char *s) { return 0; }
 static inline int dmi_name_in_serial(const char *s) { return 0; }
 #define dmi_available 0
