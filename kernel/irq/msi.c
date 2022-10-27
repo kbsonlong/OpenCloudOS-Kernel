@@ -802,12 +802,15 @@ struct msi_domain_info *msi_get_domain_info(struct irq_domain *domain)
  * @dev: device to operate on
  * @nr: device-relative interrupt vector index (0-based).
  *
- * Return the nth dev_msi entry
+ * Return NULL or the nth dev_msi entry
  */
 static struct msi_desc *get_dev_msi_entry(struct device *dev, unsigned int nr)
 {
 	struct msi_desc *entry;
 	int i = 0;
+
+	if (list_empty(dev_to_dev_msi_list(dev)))
+		return NULL;
 
 	for_each_dev_msi_entry(entry, dev) {
 		if (i == nr)
@@ -824,11 +827,14 @@ static struct msi_desc *get_dev_msi_entry(struct device *dev, unsigned int nr)
  * @dev: device to operate on
  * @nr: device-relative interrupt vector index (0-based).
  *
- * Returns the Linux IRQ number of a device vector.
+ * Returns the Linux IRQ number of a device vector, or -1 if the
+ * entry is not found.
  */
 int dev_msi_irq_vector(struct device *dev, unsigned int nr)
 {
-	return get_dev_msi_entry(dev, nr)->irq;
+	struct msi_desc *entry = get_dev_msi_entry(dev, nr);
+
+	return entry ? entry->irq : -1;
 }
 EXPORT_SYMBOL_GPL(dev_msi_irq_vector);
 
@@ -837,11 +843,14 @@ EXPORT_SYMBOL_GPL(dev_msi_irq_vector);
  * @dev: device to operate on
  * @nr: device-relative interrupt vector index (0-based).
  *
- * Return the dev_msi hw IRQ number of a device vector.
+ * Return the dev_msi hw IRQ number of a device vector, or -1 if the
+ * entry is not found.
  */
 int dev_msi_hwirq(struct device *dev, unsigned int nr)
 {
-	return get_dev_msi_entry(dev, nr)->device_msi.hwirq;
+	struct msi_desc *entry = get_dev_msi_entry(dev, nr);
+
+	return entry ? entry->device_msi.hwirq : -1;
 }
 EXPORT_SYMBOL_GPL(dev_msi_hwirq);
 
