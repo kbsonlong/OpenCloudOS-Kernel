@@ -64,7 +64,7 @@ void vidxd_notify_revoked_handles (struct vdcm_idxd *vidxd)
 	u32 *intcause = (u32 *)(bar0 + IDXD_INTCAUSE_OFFSET);
 
 	*intcause |= IDXD_INTC_INT_HANDLE_REVOKED;
-	pr_info("informating guest about revoked handles\n");
+	pr_info("Signaling guest about revoked handles\n");
 	vidxd_send_interrupt(vidxd, 0);
 }
 

@@ -356,8 +356,8 @@ static void vidxd_source_prepare_for_migration(struct vdcm_idxd *vidxd)
 	for (i = 1; i < VIDXD_MAX_MSIX_VECS; i++) {
 		u32 ims_idx = dev_msi_hwirq(dev, i - 1);
 
-		/* Save the current handle in use */
-		pr_info("Saving handle %d at offset %x\n", ims_idx, offset);
+		/* Save active ims index, -1 means no entry is in use. */
+		pr_info("%s: saving handle %d at offset 0x%x\n", __func__, ims_idx, offset);
 		memcpy(data_ptr + offset, (u8 *)&ims_idx, sizeof(ims_idx));
 		offset += sizeof(ims_idx);
 	}
@@ -496,7 +496,6 @@ static unsigned int vidxd_dest_load_state(struct vdcm_idxd *vidxd)
 	//memcpy((u8 *)ims, data_ptr + offset, sizeof(vidxd->ims));
 	//offset += sizeof(vidxd->ims);
 
-	printk("Offset %x\n", offset);
 	return offset;
 }
 
@@ -522,15 +521,20 @@ static int vidxd_resume_ims_state (struct vdcm_idxd *vidxd,
 
 		memcpy((u8 *)&revoked_handle, data_ptr + *offset,
 					sizeof(revoked_handle));
-		*offset += sizeof(revoked_handle);
 
-		pr_info("%s: %d new handle %x old handle %x\n",
-				__func__, i, ims_idx, revoked_handle);
+		/* ims_idx == -1 means no handle is active. */
+		pr_info("%s: [%d] offset = 0x%x, new handle: %d, old handle: %d\n",
+				__func__, i, *offset, ims_idx, revoked_handle);
+
+		*offset += sizeof(revoked_handle);
 
 		if (revoked_handle != ims_idx) {
 			/* Int Handle Revoked */
 			*int_handle_revoked = true;
 		}
+
+		if (ims_idx < 0 || irq < 0)
+			return 0;
 
 		perm_val = *(u32 *)(bar0 + VIDXD_MSIX_PERM_OFFSET + i * 8);
 
@@ -547,7 +551,7 @@ static int vidxd_resume_ims_state (struct vdcm_idxd *vidxd,
 		auxval = ims_ctrl_pasid_aux(pasid, true);
 
 		rc = irq_set_auxdata(irq, IMS_AUXDATA_CONTROL_WORD, auxval);
-		pr_info("%s: auxval %x rc %d\n", __func__, auxval, rc);
+		pr_info("%s: auxval 0x%x rc %d\n", __func__, auxval, rc);
 		if (rc < 0) {
 			pr_info("set ims pasid failed rc %d\n", rc);
 			break;
