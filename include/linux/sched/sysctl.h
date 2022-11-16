@@ -31,6 +31,9 @@ extern unsigned int sysctl_cpu_qos_tick_gran;
 extern unsigned int sysctl_cpu_qos_tick_granularity;
 extern unsigned int sysctl_cpu_qos_latency_recoup;
 extern unsigned int sysctl_cpu_qos_recoup_granularity;
+#ifdef CONFIG_QOS_SCHED_DYNAMIC_AFFINITY
+extern int sysctl_sched_util_low_pct;
+#endif
 
 enum sched_tunable_scaling {
 	SCHED_TUNABLESCALING_NONE,

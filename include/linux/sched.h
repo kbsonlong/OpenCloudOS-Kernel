@@ -1442,8 +1442,16 @@ struct task_struct {
 	unsigned long is_coredump_mcs;
 #endif
 
+#if defined(CONFIG_QOS_SCHED_DYNAMIC_AFFINITY) && !defined(__GENKSYMS__)
+	KABI_USE(1, cpumask_t *prefer_cpus);
+#else
 	KABI_RESERVE(1);
+#endif
+#if defined(CONFIG_TASK_PLACEMENT_BY_CPU_RANGE) && !defined(__GENKSYMS__)
+	KABI_USE(2, const cpumask_t *select_cpus);
+#else
 	KABI_RESERVE(2);
+#endif
 	KABI_RESERVE(3);
 	KABI_RESERVE(4);
 
@@ -2172,6 +2180,14 @@ extern int sched_core_share_pid(unsigned int cmd, pid_t pid, enum pid_type type,
 #else
 static inline void sched_core_free(struct task_struct *tsk) { }
 static inline void sched_core_fork(struct task_struct *p) { }
+#endif
+
+#ifdef CONFIG_QOS_SCHED_DYNAMIC_AFFINITY
+int set_prefer_cpus_ptr(struct task_struct *p,
+			const struct cpumask *new_mask);
+int sched_prefer_cpus_fork(struct task_struct *p, struct cpumask *mask);
+void sched_prefer_cpus_free(struct task_struct *p);
+void dynamic_affinity_enable(void);
 #endif
 
 #endif
