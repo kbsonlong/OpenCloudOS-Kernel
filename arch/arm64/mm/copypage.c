@@ -34,3 +34,22 @@ void fast_copy_page_switched(const void *from, void *to)
 					(unsigned long)to);
 }
 EXPORT_SYMBOL_GPL(fast_copy_page_switched);
+
+#ifdef CONFIG_ARCH_HAS_UACCESS_MCSAFE
+void copy_highpage_mc(struct page *to, struct page *from)
+{
+	void *kto = page_address(to);
+	void *kfrom = page_address(from);
+
+	copy_page_mc(kto, kfrom);
+}
+EXPORT_SYMBOL(copy_highpage_mc);
+
+void copy_user_highpage_mc(struct page *to, struct page *from,
+			unsigned long vaddr, struct vm_area_struct *vma)
+{
+	copy_highpage_mc(to, from);
+	flush_dcache_page(to);
+}
+EXPORT_SYMBOL_GPL(copy_user_highpage_mc);
+#endif
