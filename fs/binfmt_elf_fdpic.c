@@ -1509,7 +1509,14 @@ static bool elf_fdpic_dump_segments(struct coredump_params *cprm)
 			struct page *page = get_dump_page(addr);
 			if (page) {
 				void *kaddr = kmap(page);
+
+#if defined(CONFIG_ARM64) && defined(CONFIG_ARCH_HAS_UACCESS_MCSAFE)
+				current->is_coredump_mcs = 1;
+#endif
 				res = dump_emit(cprm, kaddr, PAGE_SIZE);
+#if defined(CONFIG_ARM64) && defined(CONFIG_ARCH_HAS_UACCESS_MCSAFE)
+				current->is_coredump_mcs = 0;
+#endif
 				kunmap(page);
 				put_page(page);
 			} else {
