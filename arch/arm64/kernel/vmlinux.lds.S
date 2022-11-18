@@ -145,6 +145,7 @@ SECTIONS
 
 	RO_DATA(PAGE_SIZE)		/* everything from this point to     */
 	EXCEPTION_TABLE(8)		/* __init_begin will be marked RO NX */
+	MC_EXCEPTION_TABLE(8)
 	NOTES
 
 	. = ALIGN(PAGE_SIZE);

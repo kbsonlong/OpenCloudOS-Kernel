@@ -448,6 +448,11 @@ struct module {
 	   keeping pointers to this stuff */
 	char *args;
 
+#ifdef CONFIG_ARCH_HAS_MC_EXTABLE
+	unsigned int num_mc_exentries;
+	struct exception_table_entry *mc_extable;
+#endif
+
 	KABI_RESERVE(1);
 	KABI_RESERVE(2);
 	KABI_RESERVE(3);
