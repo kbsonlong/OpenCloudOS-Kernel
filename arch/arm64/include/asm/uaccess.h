@@ -454,4 +454,13 @@ static inline int __copy_from_user_flushcache(void *dst, const void __user *src,
 }
 #endif
 
+#ifdef CONFIG_ARCH_HAS_UACCESS_MCSAFE
+static inline unsigned long __must_check
+copy_to_user_mcsafe(void *dst, const void *src, size_t cnt)
+{
+       check_object_size(src, cnt, true);
+       return raw_copy_to_user(dst, src, cnt);
+}
+#endif
+
 #endif /* __ASM_UACCESS_H */
