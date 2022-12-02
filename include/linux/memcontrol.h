@@ -352,6 +352,10 @@ struct mem_cgroup {
 #ifdef CONFIG_DUPTEXT
 	bool allow_duptext;
 #endif
+#ifdef CONFIG_TEXT_UNEVICTABLE
+	bool allow_unevictable;
+	unsigned int unevictable_percent;
+#endif
 
 	KABI_RESERVE(1);
 	KABI_RESERVE(2);
