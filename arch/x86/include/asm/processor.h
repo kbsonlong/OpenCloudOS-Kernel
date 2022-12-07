@@ -492,7 +492,6 @@ struct thread_struct {
 	mm_segment_t		addr_limit;
 
 	unsigned int		sig_on_uaccess_err:1;
-	unsigned int		uaccess_err:1;	/* uaccess failed */
 
 	/*
 	 * Protection Keys Register for Userspace.  Loaded immediately on
