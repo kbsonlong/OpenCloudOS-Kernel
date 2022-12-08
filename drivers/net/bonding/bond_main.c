@@ -114,6 +114,8 @@ static struct bond_params bonding_defaults;
 static int resend_igmp = BOND_DEFAULT_RESEND_IGMP;
 static int packets_per_slave = 1;
 static int lp_interval = BOND_ALB_DEFAULT_LP_INTERVAL;
+static bool bond_localnodefirst;
+static bool bond_localnodefirst_support;
 
 module_param(max_bonds, int, 0);
 MODULE_PARM_DESC(max_bonds, "Max number of bonded devices");
@@ -194,6 +196,8 @@ module_param(lp_interval, uint, 0);
 MODULE_PARM_DESC(lp_interval, "The number of seconds between instances where "
 			      "the bonding driver sends learning packets to "
 			      "each slaves peer switch. The default is 1.");
+module_param(bond_localnodefirst, bool, 0644);
+MODULE_PARM_DESC(bond_localnodefirst, "Send packet from local node device first");
 
 /*----------------------------- Global variables ----------------------------*/
 
@@ -4115,6 +4119,8 @@ int bond_update_slave_arr(struct bonding *bond, struct slave *skipslave)
 	struct list_head *iter;
 	int agg_id = 0;
 	int ret = 0;
+	struct bond_up_bynd *new_bynd, *old_bynd;
+	int nd, ct, nt, tmp;
 
 #ifdef CONFIG_LOCKDEP
 	WARN_ON(lockdep_is_held(&bond->mode_lock));
@@ -4167,6 +4173,44 @@ int bond_update_slave_arr(struct bonding *bond, struct slave *skipslave)
 	rcu_assign_pointer(bond->usable_slaves, usable_slaves);
 	if (old_usable_slaves)
 		kfree_rcu(old_usable_slaves, rcu);
+	/* support for select local slave first*/
+	bond_localnodefirst_support = false;
+	nt = num_online_nodes();
+	new_bynd = kzalloc(offsetof(struct bond_up_bynd, arr[nt]), GFP_KERNEL);
+	if (!new_bynd) {
+		ret = -ENOMEM;
+		pr_err("Failed to build slave-array by numanode.\n");
+		goto out;
+	}
+	for_each_online_node(nd) {
+		new_bynd->arr[nd] = kzalloc(offsetof(struct bond_up_slave,
+					arr[bond->slave_cnt]), GFP_KERNEL);
+		if (!new_bynd->arr[nd]) {
+			for (ct = 0; ct < nd; ct++)
+				kfree_rcu(new_bynd->arr[ct], rcu);
+			kfree_rcu(new_bynd, rcu);
+			ret = -ENOMEM;
+			pr_err("Failed to build slave-array by numanode.\n");
+			goto out;
+		}
+		new_bynd->arr[nd]->count = 0;
+	}
+	for (ct = 0; ct < usable_slaves->count; ct++) {
+		nd = ((usable_slaves->arr[ct]->dev)->dev).numa_node;
+		tmp = new_bynd->arr[nd]->count;
+		new_bynd->arr[nd]->arr[tmp] = usable_slaves->arr[ct];
+		(new_bynd->arr[nd]->count)++;
+	}
+	old_bynd = rtnl_dereference(bond->slave_arr_bynd);
+	rcu_assign_pointer(bond->slave_arr_bynd, new_bynd);
+	if (old_bynd) {
+		for_each_online_node(nd)
+			if (old_bynd->arr[nd])
+				kfree_rcu(old_bynd->arr[nd], rcu);
+		kfree_rcu(old_bynd, rcu);
+	}
+	bond_localnodefirst_support = true;
+	netdev_info(bond->dev, "update slaves by numa node successfully.");
 out:
 	if (ret != 0 && skipslave)
 		bond_skip_slave(rtnl_dereference(bond->usable_slaves),
@@ -4188,6 +4232,7 @@ static netdev_tx_t bond_3ad_xor_xmit(struct sk_buff *skb,
 	struct slave *slave;
 	struct bond_up_slave *slaves;
 	unsigned int count;
+	struct bond_up_bynd *slaves_bynd;
 
 	/* Broadcast arp or nd to all slaves. */
 	if (bond->params.broadcast_arp && ntohs(skb->protocol) == ETH_P_ARP)
@@ -4206,7 +4251,15 @@ static netdev_tx_t bond_3ad_xor_xmit(struct sk_buff *skb,
 			return bond_xmit_broadcast(skb, dev);
 	}
 
-	slaves = rcu_dereference(bond->usable_slaves);
+	if (!bond_localnodefirst || !bond_localnodefirst_support) {
+		slaves = rcu_dereference(bond->usable_slaves);
+	} else {
+		/* select local slave first*/
+		slaves_bynd = rcu_dereference(bond->slave_arr_bynd);
+		slaves = rcu_dereference(slaves_bynd->arr[numa_node_id()]);
+		if (!slaves || !slaves->count)
+			slaves = rcu_dereference(bond->usable_slaves);
+	}
 	count = slaves ? READ_ONCE(slaves->count) : 0;
 	if (likely(count)) {
 		slave = slaves->arr[bond_xmit_hash(bond, skb) % count];
