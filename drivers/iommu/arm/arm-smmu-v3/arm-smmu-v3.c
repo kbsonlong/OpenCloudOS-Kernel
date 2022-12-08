@@ -2802,16 +2802,369 @@ static int arm_smmu_dev_disable_feature(struct device *dev,
 
 	switch (feat) {
 	case IOMMU_DEV_FEAT_IOPF:
-		if (!master->iopf_enabled)
-			return -EINVAL;
-		if (master->sva_enabled)
-			return -EBUSY;
-		master->iopf_enabled = false;
-		return 0;
+		return arm_smmu_master_disable_iopf(master);
 	case IOMMU_DEV_FEAT_SVA:
-		if (!arm_smmu_master_sva_enabled(master))
-			return -EINVAL;
 		return arm_smmu_master_disable_sva(master);
+	case IOMMU_DEV_FEAT_AUX:
+		/* TODO: check if aux domains are still attached? */
+		master->auxd_enabled = false;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int arm_smmu_aux_attach_dev(struct iommu_domain *domain, struct device *dev)
+{
+	int ret;
+	struct iommu_domain *parent_domain;
+	struct arm_smmu_domain *parent_smmu_domain;
+	struct arm_smmu_master *master = dev_iommu_priv_get(dev);
+	struct arm_smmu_domain *smmu_domain = to_smmu_domain(domain);
+
+	if (!arm_smmu_dev_feature_enabled(dev, IOMMU_DEV_FEAT_AUX))
+		return -EINVAL;
+
+	parent_domain = iommu_get_domain_for_dev(dev);
+	if (!parent_domain)
+		return -EINVAL;
+	parent_smmu_domain = to_smmu_domain(parent_domain);
+
+	mutex_lock(&smmu_domain->init_mutex);
+	if (smmu_domain->stage != ARM_SMMU_DOMAIN_S1 ||
+	    parent_smmu_domain->stage != ARM_SMMU_DOMAIN_S1) {
+		ret = -EINVAL;
+		goto out_unlock;
+	} else if (smmu_domain->s1_cfg.cdcfg.cdtab) {
+		/* Already attached as a normal domain */
+		dev_err(dev, "cannot attach domain in auxiliary mode\n");
+		ret = -EINVAL;
+		goto out_unlock;
+	} else if (!smmu_domain->smmu) {
+		ioasid_t ssid = ioasid_alloc(&private_ioasid, 1,
+					     (1UL << master->ssid_bits) - 1,
+					     NULL);
+		if (ssid == INVALID_IOASID) {
+			ret = -EINVAL;
+			goto out_unlock;
+		}
+		smmu_domain->smmu = master->smmu;
+		smmu_domain->parent = parent_smmu_domain;
+		smmu_domain->ssid = ssid;
+
+		ret = arm_smmu_domain_finalise(domain, master);
+		if (ret) {
+			smmu_domain->smmu = NULL;
+			smmu_domain->ssid = 0;
+			smmu_domain->parent = NULL;
+			ioasid_free(ssid);
+			goto out_unlock;
+		}
+	} else if (smmu_domain->parent != parent_smmu_domain) {
+		/* Additional restriction: an aux domain has a single parent */
+		dev_err(dev, "cannot attach aux domain with different parent\n");
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+
+	/* FIXME: serialize against arm_smmu_share_asid() */
+	if (!smmu_domain->aux_nr_devs++)
+		arm_smmu_write_ctx_desc(parent_smmu_domain, smmu_domain->ssid,
+					&smmu_domain->s1_cfg.cd);
+	/*
+	 * Note that all other devices attached to the parent domain can now
+	 * access this context as well.
+	 */
+
+out_unlock:
+	mutex_unlock(&smmu_domain->init_mutex);
+	return ret;
+}
+
+static void arm_smmu_aux_detach_dev(struct iommu_domain *domain, struct device *dev)
+{
+	struct iommu_domain *parent_domain;
+	struct arm_smmu_domain *parent_smmu_domain;
+	struct arm_smmu_master *master = dev_iommu_priv_get(dev);
+	struct arm_smmu_domain *smmu_domain = to_smmu_domain(domain);
+
+	if (!arm_smmu_dev_feature_enabled(dev, IOMMU_DEV_FEAT_AUX))
+		return;
+
+	parent_domain = iommu_get_domain_for_dev(dev);
+	if (!parent_domain)
+		return;
+	parent_smmu_domain = to_smmu_domain(parent_domain);
+
+	mutex_lock(&smmu_domain->init_mutex);
+	if (!smmu_domain->aux_nr_devs)
+		goto out_unlock;
+
+	if (!--smmu_domain->aux_nr_devs) {
+		arm_smmu_write_ctx_desc(parent_smmu_domain, smmu_domain->ssid,
+					NULL);
+		/*
+		 * TLB doesn't need invalidation since accesses from the device
+		 * can't use this domain's ASID once the CD is clear.
+		 *
+		 * Sadly that doesn't apply to ATCs, which are PASID tagged.
+		 * Invalidate all other devices as well, because even though
+		 * they weren't 'officially' attached to the auxiliary domain,
+		 * they could have formed ATC entries.
+		 */
+		arm_smmu_atc_inv_domain(parent_smmu_domain, smmu_domain->ssid,
+					0, 0);
+	} else {
+		/* Invalidate only this device's ATC */
+		arm_smmu_atc_inv_master(master, smmu_domain->ssid);
+	}
+out_unlock:
+	mutex_unlock(&smmu_domain->init_mutex);
+}
+
+static int arm_smmu_aux_get_pasid(struct iommu_domain *domain, struct device *dev)
+{
+	struct arm_smmu_domain *smmu_domain = to_smmu_domain(domain);
+
+	return smmu_domain->ssid ?: -EINVAL;
+}
+
+static int arm_smmu_set_mpam(struct arm_smmu_device *smmu,
+		int sid, int ssid, int partid, int pmg, int s1mpam)
+{
+	struct arm_smmu_master *master = arm_smmu_find_master(smmu, sid);
+	struct arm_smmu_domain *domain = master ? master->domain : NULL;
+	u64 val;
+	__le64 *ste, *cd;
+
+	struct arm_smmu_cmdq_ent prefetch_cmd = {
+		.opcode		= CMDQ_OP_PREFETCH_CFG,
+		.prefetch	= {
+			.sid	= sid,
+		},
+	};
+
+	if (WARN_ON(!domain))
+		return -EINVAL;
+	if (WARN_ON(domain->stage != ARM_SMMU_DOMAIN_S1))
+		return -EINVAL;
+	if (WARN_ON(ssid >= (1 << domain->s1_cfg.s1cdmax)))
+		return -E2BIG;
+
+	if (!(smmu->features & ARM_SMMU_FEAT_MPAM))
+		return -ENODEV;
+
+	if (partid > smmu->mpam_partid_max || pmg > smmu->mpam_pmg_max) {
+		dev_err(smmu->dev,
+			"mpam rmid out of range: partid[0, %d] pmg[0, %d]\n",
+			smmu->mpam_partid_max, smmu->mpam_pmg_max);
+		return -ERANGE;
+	}
+
+	/* get ste ptr */
+	ste = arm_smmu_get_step_for_sid(smmu, sid);
+
+	/* write s1mpam to ste */
+	val = le64_to_cpu(ste[1]);
+	val &= ~STRTAB_STE_1_S1MPAM;
+	val |= FIELD_PREP(STRTAB_STE_1_S1MPAM, s1mpam);
+	WRITE_ONCE(ste[1], cpu_to_le64(val));
+
+	val = le64_to_cpu(ste[4]);
+	val &= ~STRTAB_STE_4_PARTID_MASK;
+	val |= FIELD_PREP(STRTAB_STE_4_PARTID_MASK, partid);
+	WRITE_ONCE(ste[4], cpu_to_le64(val));
+
+	val = le64_to_cpu(ste[5]);
+	val &= ~STRTAB_STE_5_PMG_MASK;
+	val |= FIELD_PREP(STRTAB_STE_5_PMG_MASK, pmg);
+	WRITE_ONCE(ste[5], cpu_to_le64(val));
+	arm_smmu_sync_ste_for_sid(smmu, sid);
+
+	/* do not modify cd table which owned by guest */
+	if (domain->stage == ARM_SMMU_DOMAIN_NESTED) {
+		dev_err(smmu->dev,
+			"mpam: smmu cd is owned by guest, not modified\n");
+		return 0;
+	}
+
+	/* get cd ptr */
+	cd = arm_smmu_get_cd_ptr(domain, ssid);
+	if (s1mpam && WARN_ON(!cd))
+		return -ENOMEM;
+
+	val = le64_to_cpu(cd[5]);
+	val &= ~CTXDESC_CD_5_PARTID_MASK;
+	val &= ~CTXDESC_CD_5_PMG_MASK;
+	val |= FIELD_PREP(CTXDESC_CD_5_PARTID_MASK, partid);
+	val |= FIELD_PREP(CTXDESC_CD_5_PMG_MASK, pmg);
+	WRITE_ONCE(cd[5], cpu_to_le64(val));
+	arm_smmu_sync_cd(domain, ssid, true);
+
+	/* It's likely that we'll want to use the new STE soon */
+	if (!(smmu->options & ARM_SMMU_OPT_SKIP_PREFETCH))
+		arm_smmu_cmdq_issue_cmd(smmu, &prefetch_cmd);
+
+	dev_info(smmu->dev, "partid %d, pmg %d\n", partid, pmg);
+
+	return 0;
+}
+
+static int arm_smmu_set_dev_user_mpam_en(struct device *dev, int user_mpam_en)
+{
+	struct arm_smmu_master *master = dev_iommu_priv_get(dev);
+	struct arm_smmu_device *smmu;
+	u32 reg, __iomem *cfg;
+
+	if (WARN_ON(!master))
+		return -EINVAL;
+
+	smmu = master->domain->smmu;
+	cfg = smmu->base + ARM_SMMU_USER_CFG0;
+
+	reg = readl_relaxed(cfg);
+	reg &= ~ARM_SMMU_USER_MPAM_EN;
+	reg |= FIELD_PREP(ARM_SMMU_USER_MPAM_EN, user_mpam_en);
+	writel(reg, cfg);
+	return 0;
+}
+
+static int arm_smmu_device_set_mpam(struct device *dev,
+				    struct arm_smmu_mpam *mpam)
+{
+	struct arm_smmu_master *master = dev_iommu_priv_get(dev);
+	int ret;
+
+	if (WARN_ON(!master) || WARN_ON(!mpam))
+		return -EINVAL;
+
+	if (mpam->flags & ARM_SMMU_DEV_SET_MPAM) {
+		ret = arm_smmu_set_mpam(master->domain->smmu,
+					master->streams->id,
+					mpam->pasid,
+					mpam->partid,
+					mpam->pmg,
+					mpam->s1mpam);
+		if (ret < 0)
+			return ret;
+	}
+
+	if (mpam->flags & ARM_SMMU_DEV_SET_USER_MPAM_EN) {
+		ret = arm_smmu_set_dev_user_mpam_en(dev, mpam->user_mpam_en);
+		if (ret < 0)
+			return ret;
+	}
+
+	return 0;
+
+}
+
+static int arm_smmu_get_mpam(struct arm_smmu_device *smmu,
+		int sid, int ssid, int *partid, int *pmg, int *s1mpam)
+{
+	struct arm_smmu_master *master = arm_smmu_find_master(smmu, sid);
+	struct arm_smmu_domain *domain = master ? master->domain : NULL;
+	u64 val;
+	__le64 *ste, *cd;
+
+	if (WARN_ON(!domain))
+		return -EINVAL;
+	if (WARN_ON(domain->stage != ARM_SMMU_DOMAIN_S1))
+		return -EINVAL;
+	if (WARN_ON(ssid >= (1 << domain->s1_cfg.s1cdmax)))
+		return -E2BIG;
+
+	if (!(smmu->features & ARM_SMMU_FEAT_MPAM))
+		return -ENODEV;
+
+	/* get ste ptr */
+	ste = arm_smmu_get_step_for_sid(smmu, sid);
+
+	val = le64_to_cpu(ste[4]);
+	*partid = FIELD_GET(STRTAB_STE_4_PARTID_MASK, val);
+
+	val = le64_to_cpu(ste[5]);
+	*pmg = FIELD_GET(STRTAB_STE_5_PMG_MASK, val);
+
+	val = le64_to_cpu(ste[1]);
+	*s1mpam = FIELD_GET(STRTAB_STE_1_S1MPAM, val);
+	/* return STE mpam configuration when s1mpam == 0 */
+	if (!(*s1mpam))
+		return 0;
+
+	/* get cd ptr */
+	cd = arm_smmu_get_cd_ptr(domain, ssid);
+	if (WARN_ON(!cd))
+		return -ENOMEM;
+
+	val = le64_to_cpu(cd[5]);
+	*partid = FIELD_GET(CTXDESC_CD_5_PARTID_MASK, val);
+	*pmg = FIELD_GET(CTXDESC_CD_5_PMG_MASK, val);
+
+	return 0;
+}
+
+static int arm_smmu_get_dev_user_mpam_en(struct device *dev, int *user_mpam_en)
+{
+	struct arm_smmu_master *master = dev_iommu_priv_get(dev);
+	struct arm_smmu_device *smmu;
+	u32 reg;
+
+	if (WARN_ON(!master))
+		return -EINVAL;
+
+	smmu = master->domain->smmu;
+
+	reg = readl_relaxed(smmu->base + ARM_SMMU_USER_CFG0);
+	*user_mpam_en = FIELD_GET(ARM_SMMU_USER_MPAM_EN, reg);
+	return 0;
+}
+
+static int arm_smmu_device_get_mpam(struct device *dev,
+				    struct arm_smmu_mpam *mpam)
+{
+	struct arm_smmu_master *master = dev_iommu_priv_get(dev);
+	int ret;
+
+	if (WARN_ON(!master) || WARN_ON(!mpam))
+		return -EINVAL;
+
+	if (mpam->flags & ARM_SMMU_DEV_GET_MPAM) {
+		ret = arm_smmu_get_mpam(master->domain->smmu,
+					master->streams->id,
+					mpam->pasid,
+					&mpam->partid,
+					&mpam->pmg,
+					&mpam->s1mpam);
+		if (ret < 0)
+			return ret;
+	}
+
+	if (mpam->flags & ARM_SMMU_DEV_GET_USER_MPAM_EN) {
+		ret = arm_smmu_get_dev_user_mpam_en(dev, &mpam->user_mpam_en);
+		if (ret < 0)
+			return ret;
+	}
+
+	return 0;
+}
+
+static int arm_smmu_device_get_config(struct device *dev, int type, void *data)
+{
+	switch (type) {
+	case ARM_SMMU_MPAM:
+		return arm_smmu_device_get_mpam(dev, data);
+	default:
+		return -EINVAL;
+	}
+}
+
+static int arm_smmu_device_set_config(struct device *dev, int type, void *data)
+{
+	switch (type) {
+	case ARM_SMMU_MPAM:
+		return arm_smmu_device_set_mpam(dev, data);
+
 	default:
 		return -EINVAL;
 	}
@@ -2825,16 +3178,40 @@ static int arm_smmu_dev_disable_feature(struct device *dev,
 #define IS_HISI_PTT_DEVICE(pdev)	((pdev)->vendor == PCI_VENDOR_ID_HUAWEI && \
 					 (pdev)->device == 0xa12e)
 
+#ifdef CONFIG_SMMU_BYPASS_DEV
+static int arm_smmu_bypass_dev_domain_type(struct device *dev)
+{
+	int i;
+	struct pci_dev *pdev = to_pci_dev(dev);
+
+	for (i = 0; i < smmu_bypass_devices_num; i++) {
+		if ((smmu_bypass_devices[i].vendor == pdev->vendor) &&
+		    (smmu_bypass_devices[i].device == pdev->device)) {
+			dev_info(dev, "device 0x%hx:0x%hx uses identity mapping.",
+				pdev->vendor, pdev->device);
+			return IOMMU_DOMAIN_IDENTITY;
+		}
+	}
+
+	return 0;
+}
+#endif
+
 static int arm_smmu_def_domain_type(struct device *dev)
 {
+	int ret = 0;
+
 	if (dev_is_pci(dev)) {
 		struct pci_dev *pdev = to_pci_dev(dev);
 
 		if (IS_HISI_PTT_DEVICE(pdev))
 			return IOMMU_DOMAIN_IDENTITY;
+		#ifdef CONFIG_SMMU_BYPASS_DEV
+			ret = arm_smmu_bypass_dev_domain_type(dev);
+		#endif
 	}
 
-	return 0;
+	return ret;
 }
 
 static struct iommu_ops arm_smmu_ops = {
@@ -2851,7 +3228,12 @@ static struct iommu_ops arm_smmu_ops = {
 	.sva_unbind		= arm_smmu_sva_unbind,
 	.sva_get_pasid		= arm_smmu_sva_get_pasid,
 	.page_response		= arm_smmu_page_response,
-	.def_domain_type	= arm_smmu_def_domain_type,
+	.def_domain_type        = arm_smmu_def_domain_type,
+	.aux_attach_dev		= arm_smmu_aux_attach_dev,
+	.aux_detach_dev		= arm_smmu_aux_detach_dev,
+	.aux_get_pasid		= arm_smmu_aux_get_pasid,
+	.dev_get_config		= arm_smmu_device_get_config,
+	.dev_set_config		= arm_smmu_device_set_config,
 	.pgsize_bitmap		= -1UL, /* Restricted during device attach */
 	.owner			= THIS_MODULE,
 	.default_domain_ops = &(const struct iommu_domain_ops) {
@@ -2982,6 +3364,49 @@ static int arm_smmu_init_l1_strtab(struct arm_smmu_device *smmu)
 
 	return 0;
 }
+
+#ifdef CONFIG_SMMU_BYPASS_DEV
+static void arm_smmu_install_bypass_ste_for_dev(struct arm_smmu_device *smmu,
+				    u32 sid)
+{
+	u64 val;
+	__le64 *step = arm_smmu_get_step_for_sid(smmu, sid);
+
+	if (!step)
+		return;
+
+	val = STRTAB_STE_0_V;
+	val |= FIELD_PREP(STRTAB_STE_0_CFG, STRTAB_STE_0_CFG_BYPASS);
+	step[0] = cpu_to_le64(val);
+	step[1] = cpu_to_le64(FIELD_PREP(STRTAB_STE_1_SHCFG,
+	STRTAB_STE_1_SHCFG_INCOMING));
+	step[2] = 0;
+}
+
+static int arm_smmu_prepare_init_l2_strtab(struct device *dev, void *data)
+{
+	u32 sid;
+	int ret;
+	struct pci_dev *pdev;
+	struct arm_smmu_device *smmu = (struct arm_smmu_device *)data;
+
+	if (!arm_smmu_def_domain_type(dev))
+		return 0;
+
+	pdev = to_pci_dev(dev);
+	sid = PCI_DEVID(pdev->bus->number, pdev->devfn);
+	if (!arm_smmu_sid_in_range(smmu, sid))
+		return -ERANGE;
+
+	ret = arm_smmu_init_l2_strtab(smmu, sid);
+	if (ret)
+		return ret;
+
+	arm_smmu_install_bypass_ste_for_dev(smmu, sid);
+
+	return 0;
+}
+#endif
 
 static int arm_smmu_init_strtab_2lvl(struct arm_smmu_device *smmu)
 {
