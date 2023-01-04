@@ -783,6 +783,7 @@ static const struct x86_cpu_id rapl_model_match[] __initconst = {
 	X86_RAPL_MODEL_MATCH(INTEL_FAM6_ICELAKE_L,		model_skl),
 	X86_RAPL_MODEL_MATCH(INTEL_FAM6_ICELAKE,		model_skl),
 	X86_RAPL_MODEL_MATCH(INTEL_FAM6_SAPPHIRERAPIDS_X,	model_spr),
+	X86_RAPL_MODEL_MATCH(INTEL_FAM6_EMERALDRAPIDS_X,	model_spr),
 	{},
 };
 
