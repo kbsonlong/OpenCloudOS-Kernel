@@ -1798,6 +1798,7 @@ static const struct x86_cpu_id intel_uncore_match[] __initconst = {
 	X86_UNCORE_MODEL_MATCH(INTEL_FAM6_ICELAKE_D,	  icx_uncore_init),
 	X86_UNCORE_MODEL_MATCH(INTEL_FAM6_ICELAKE_X,	  icx_uncore_init),
 	X86_UNCORE_MODEL_MATCH(INTEL_FAM6_SAPPHIRERAPIDS_X,	spr_uncore_init),
+	X86_UNCORE_MODEL_MATCH(INTEL_FAM6_EMERALDRAPIDS_X,	spr_uncore_init),
 	X86_UNCORE_MODEL_MATCH(INTEL_FAM6_ATOM_TREMONT_D, snr_uncore_init),
 	{},
 };
