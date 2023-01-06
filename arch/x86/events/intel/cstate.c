@@ -660,6 +660,7 @@ static const struct x86_cpu_id intel_cstates_match[] __initconst = {
 	X86_CSTATES_MODEL(INTEL_FAM6_ICELAKE_X,   icx_cstates),
 	X86_CSTATES_MODEL(INTEL_FAM6_ICELAKE_D,   icx_cstates),
 	X86_CSTATES_MODEL(INTEL_FAM6_SAPPHIRERAPIDS_X,   icx_cstates),
+	X86_CSTATES_MODEL(INTEL_FAM6_EMERALDRAPIDS_X,   icx_cstates),
 
 	X86_CSTATES_MODEL(INTEL_FAM6_TIGERLAKE_L, icl_cstates),
 	X86_CSTATES_MODEL(INTEL_FAM6_TIGERLAKE, icl_cstates),
