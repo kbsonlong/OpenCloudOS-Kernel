@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+menuconfig TKERNEL
+	bool "Tencent Kernel features"
+	default n
+
+if TKERNEL
+
+
+endif
