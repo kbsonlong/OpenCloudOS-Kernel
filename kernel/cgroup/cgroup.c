@@ -2089,6 +2089,9 @@ int cgroup_setup_root(struct cgroup_root *root, u16 ss_mask)
 		goto exit_root_id;
 	}
 	root_cgrp->kn = root->kf_root->kn;
+#ifdef CONFIG_PSI
+	root_cgrp->psi = &psi_system;
+#endif
 
 	ret = css_populate_dir(&root_cgrp->self);
 	if (ret)
