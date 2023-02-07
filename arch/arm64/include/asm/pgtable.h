@@ -438,6 +438,7 @@ static inline pmd_t pmd_mkdevmap(pmd_t pmd)
 			PTE_ATTRINDX(MT_NORMAL_NC) | PTE_PXN | PTE_UXN)
 
 #ifdef CONFIG_ALTRA_ERRATUM_82288
+extern bool have_altra_erratum_82288;
 extern bool range_is_pci(phys_addr_t, size_t);
 #endif
 

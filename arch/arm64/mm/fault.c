@@ -636,6 +636,7 @@ static int __kprobes do_translation_fault(unsigned long addr,
 	return 0;
 }
 
+#ifdef CONFIG_ALTRA_ERRATUM_82288
 static int copy_from_user_io(void *to, const void __user *from, unsigned long n)
 {
 	const u8 __user *src = from;
@@ -1550,13 +1551,16 @@ static int fixup_alignment(unsigned long addr, unsigned int esr,
 	}
 	return res;
 }
+#endif
 
 static int do_alignment_fault(unsigned long addr, unsigned int esr,
 			      struct pt_regs *regs)
 {
 #ifdef CONFIG_ALTRA_ERRATUM_82288
-	if (!fixup_alignment(addr, esr, regs))
-		return 0;
+	if (have_altra_erratum_82288) {
+		if (!fixup_alignment(addr, esr, regs))
+			return 0;
+	}
 #endif
 	do_bad_area(addr, esr, regs);
 	return 0;
