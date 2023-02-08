@@ -245,7 +245,11 @@ struct rt_bandwidth {
 	u64			rt_runtime;
 	struct hrtimer		rt_period_timer;
 	unsigned int		rt_period_active;
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 void __dl_clear_params(struct task_struct *p);
 
@@ -282,7 +286,11 @@ struct dl_bw {
 	raw_spinlock_t		lock;
 	u64			bw;
 	u64			total_bw;
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 static inline void __dl_update(struct dl_bw *dl_b, s64 bw);
 
@@ -351,7 +359,11 @@ struct cfs_bandwidth {
 	int			nr_throttled;
 	u64			throttled_time;
 #endif
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 /* Task group related information */
 struct task_group {
@@ -405,7 +417,11 @@ struct task_group {
 
 	KABI_RESERVE(1);
 	KABI_RESERVE(2);
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
 #define ROOT_TASK_GROUP_LOAD	NICE_0_LOAD
@@ -582,7 +598,11 @@ struct cfs_rq {
 
 	KABI_RESERVE(1);
 	KABI_RESERVE(2);
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 static inline int rt_bandwidth_enabled(void)
 {
@@ -628,7 +648,11 @@ struct rt_rq {
 	struct rq		*rq;
 	struct task_group	*tg;
 #endif
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 static inline bool rt_rq_is_runnable(struct rt_rq *rt_rq)
 {
@@ -690,7 +714,11 @@ struct dl_rq {
 	 * by the GRUB algorithm.
 	 */
 	u64			bw_ratio;
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
 /* An entity is a task if it doesn't "own" a runqueue */
@@ -794,7 +822,11 @@ struct root_domain {
 	KABI_RESERVE(2);
 	KABI_RESERVE(3);
 	KABI_RESERVE(4);
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 extern void init_defrootdomain(void);
 extern int sched_init_domains(const struct cpumask *cpu_map);
@@ -1017,7 +1049,11 @@ struct rq {
 
 	KABI_RESERVE(1);
 	KABI_RESERVE(2);
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
 
@@ -1438,7 +1474,11 @@ struct sched_group {
 	 * depending on how many CPUs the kernel has booted up with)
 	 */
 	unsigned long		cpumask[0];
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 static inline struct cpumask *sched_group_span(struct sched_group *sg)
 {
@@ -1802,7 +1842,11 @@ struct sched_class {
 	KABI_RESERVE(2);
 	KABI_RESERVE(3);
 	KABI_RESERVE(4);
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 static inline void put_prev_task(struct rq *rq, struct task_struct *prev)
 {

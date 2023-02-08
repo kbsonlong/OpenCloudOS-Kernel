@@ -66,7 +66,11 @@ struct sched_domain_shared {
 	atomic_t	ref;
 	atomic_t	nr_busy_cpus;
 	int		has_idle_cores;
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 struct sched_domain {
 	/* These fields must be setup */
@@ -143,7 +147,11 @@ struct sched_domain {
 	 * depending on how many CPUs the kernel has booted up with)
 	 */
 	unsigned long span[0];
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 static inline struct cpumask *sched_domain_span(struct sched_domain *sd)
 {

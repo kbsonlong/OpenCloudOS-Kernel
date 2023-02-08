@@ -302,7 +302,11 @@ struct sched_info {
 	unsigned long long		last_queued;
 
 #endif /* CONFIG_SCHED_INFO */
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 /*
  * Integer metrics need fixed point arithmetic, e.g., sched/fair
@@ -321,7 +325,11 @@ struct sched_info {
 struct load_weight {
 	unsigned long			weight;
 	u32				inv_weight;
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 /**
  * struct util_est - Estimation utilization of FAIR tasks
@@ -500,7 +508,11 @@ struct sched_rt_entity {
 	/* rq "owned" by this entity/group: */
 	struct rt_rq			*my_q;
 #endif
-} __randomize_layout;
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned __randomize_layout;
+#else
+};
+#endif
 
 struct sched_dl_entity {
 	struct rb_node			rb_node;
@@ -573,7 +585,11 @@ struct sched_dl_entity {
 	 */
 	struct sched_dl_entity *pi_se;
 #endif
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 #ifdef CONFIG_UCLAMP_TASK
 /* Number of utilization clamp buckets (shorter alias) */
