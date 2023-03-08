@@ -69,13 +69,17 @@ OpenCloudOS-Kernel是OpenCloudOS的内核组件，基于upstream Linux kernel，
 
 	安装gcc 8.2或者以上， 可自行编译gcc或者使用腾讯软件源的rpm包，腾讯软件源使用方式参见下面章节。
 	
-- 默认配置文件 package/default/config.default
+- 默认配置文件
+
+  x86_64: OpenCloudOS-Kernel/arch/x86/configs/oc.config
+
+  aarch64: OpenCloudOS-Kernel/arch/arm64/configs/oc.config
 
 - 通过以下步骤编译内核rpm
 	```
-	git tag xxx.beta10
-	cd package/default
-	./generate-rpms.sh -j  jobs_num
+  make dist-help   #查看编译的选项
+
+  make dist-rpm    #可以编译出对应的rpm包
 	```
 	
 - debuginfo会包含在kernel-debuginfo包里，内核vmlinux默认释放到/boot目录，模块debuginfo释放到/usr/lib/debug/目录
