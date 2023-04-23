@@ -205,6 +205,10 @@ unsigned int sysctl_vm_force_swappiness __read_mostly;
 #define sysctl_vm_force_swappiness 0
 #endif
 
+#ifdef CONFIG_EMM_RAMDISK_SWAP
+unsigned int sysctl_vm_ramdisk_swaptune __read_mostly;
+#endif
+
 /*
  * The total number of pages which are beyond the high watermark within all
  * zones.
@@ -870,8 +874,36 @@ static pageout_t pageout(struct page *page, struct address_space *mapping,
 
 		SetPageReclaim(page);
 		res = mapping->a_ops->writepage(page, &wbc);
-		if (res < 0)
+		if (res < 0) {
+#ifdef CONFIG_EMM_RAMDISK_SWAP
+			if (mapping_ram_swap(mapping) &&
+				sysctl_vm_ramdisk_swaptune) {
+				/*
+				 * Return the page as activated so other
+				 * pages could be tried when the ramdisk
+				 * limit is hit (eg. ZRAM may then be
+				 * able to catch a few zero pages and
+				 * create more space), also don't leave
+				 * a error mark.
+				 *
+				 * try_to_free_swap will still set PageDirty
+				 * but nothing cleans PageReclaim if we return
+				 * here, so just in case, tidy up page flags.
+				 *
+				 * TODO: We may also implement
+				 * secondary fall back swap layer later.
+				 */
+				if (res == -ENOMEM) {
+					SetPageDirty(page);
+					ClearPageReclaim(page);
+
+					return PAGE_ACTIVATE;
+				}
+			}
+#endif
 			handle_write_error(mapping, page, res);
+		}
+
 		if (res == AOP_WRITEPAGE_ACTIVATE) {
 			ClearPageReclaim(page);
 			return PAGE_ACTIVATE;

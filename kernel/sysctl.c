@@ -131,6 +131,10 @@ extern int sysctl_nr_trim_pages;
 extern int sysctl_vm_force_swappiness;
 #endif
 
+#ifdef CONFIG_EMM_RAMDISK_SWAP
+extern int sysctl_vm_ramdisk_swaptune;
+#endif
+
 extern int sysctl_min_epoll_wait_time;
 
 /* Constants used for minimum and  maximum */
@@ -1561,6 +1565,17 @@ static struct ctl_table vm_table[] = {
 	{
 		.procname       = "force_swappiness",
 		.data           = &sysctl_vm_force_swappiness,
+		.maxlen         = sizeof(int),
+		.mode           = 0644,
+		.proc_handler   = proc_dointvec_minmax,
+		.extra1         = SYSCTL_ZERO,
+		.extra2         = SYSCTL_ONE,
+	},
+#endif
+#ifdef CONFIG_EMM_RAMDISK_SWAP
+	{
+		.procname       = "ramdisk_swaptune",
+		.data           = &sysctl_vm_ramdisk_swaptune,
 		.maxlen         = sizeof(int),
 		.mode           = 0644,
 		.proc_handler   = proc_dointvec_minmax,
