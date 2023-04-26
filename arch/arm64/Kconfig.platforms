@@ -309,6 +309,7 @@ config ARCH_ZYNQMP
 
 config FIX_OPTION_ROM
 	bool "FIX_OPTION_ROM"
+	depends on ARCH_PHYTIUM
 	help
 	 This enables support for class storage
 endmenu
