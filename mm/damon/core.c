@@ -169,6 +169,10 @@ struct damon_target *damon_new_target(unsigned long id)
 	INIT_LIST_HEAD(&t->regions_list);
 	INIT_LIST_HEAD(&t->list);
 
+	t->nr_freq_map = 0;
+	t->arr_mm_hint = NULL;
+	init_rwsem(&t->dump_freq_lock);
+
 	return t;
 }
 
@@ -199,6 +203,8 @@ void damon_free_target(struct damon_target *t)
 void damon_destroy_target(struct damon_target *t)
 {
 	damon_del_target(t);
+	if (t->nr_freq_map && t->arr_mm_hint)
+		kfree(t->arr_mm_hint);
 	damon_free_target(t);
 }
 
@@ -1041,6 +1047,8 @@ static int kdamond_fn(void *data)
 			if (ctx->callback.after_aggregation &&
 					ctx->callback.after_aggregation(ctx))
 				done = true;
+			if (ctx->primitive.dump_freq_map)
+				ctx->primitive.dump_freq_map(ctx);
 			kdamond_apply_schemes(ctx);
 			kdamond_reset_aggregated(ctx);
 			kdamond_split_regions(ctx);
@@ -1075,5 +1083,4 @@ static int kdamond_fn(void *data)
 
 	return 0;
 }
-
 #include "core-test.h"

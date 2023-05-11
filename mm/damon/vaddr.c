@@ -24,13 +24,6 @@
 #endif
 
 /*
- * 't->id' should be the pointer to the relevant 'struct pid' having reference
- * count.  Caller must put the returned task, unless it is NULL.
- */
-#define damon_get_task_struct(t) \
-	(get_pid_task((struct pid *)t->id, PIDTYPE_PID))
-
-/*
  * Get the mm_struct of the given target
  *
  * Caller _must_ put the mm_struct after use, unless it is NULL.
@@ -656,6 +649,106 @@ static int damon_va_scheme_score(struct damon_ctx *context,
 	return DAMOS_MAX_SCORE;
 }
 
+struct damon_target *get_damon_target(struct task_struct *task,
+						unsigned long *interval)
+{
+	int i;
+	struct damon_target *t;
+
+	rcu_read_lock();
+	for (i = 0; i < READ_ONCE(dbgfs_nr_ctxs); i++) {
+		struct damon_ctx *ctx = rcu_dereference(dbgfs_ctxs[i]);
+
+		if (!ctx || !ctx->kdamond)
+			continue;
+
+		damon_for_each_target(t, dbgfs_ctxs[i]) {
+			struct task_struct *ts = damon_get_task_struct(t);
+
+			if (!ts)
+				continue;
+
+			if (ts->mm == task->mm) {
+				if (interval)
+					*interval = ctx->aggr_interval;
+				put_task_struct(ts);
+				rcu_read_unlock();
+				return t;
+			}
+			put_task_struct(ts);
+		}
+	}
+	rcu_read_unlock();
+
+	return NULL;
+}
+
+int proc_damon_map(struct seq_file *m, struct pid_namespace *ns,
+			struct pid *pid, struct task_struct *task)
+{
+	struct damon_target *t;
+	struct damon_region_mm_hint *arr = NULL;
+	unsigned int nr_freq_map;
+	int i;
+	unsigned long interval = 0;
+	if (!task)
+		return 0;
+
+	t = get_damon_target(task, &interval);
+	if (!t || !interval)
+		return 0;
+
+	down_read(&t->dump_freq_lock);
+	nr_freq_map = t->nr_freq_map;
+	arr = t->arr_mm_hint;
+
+	for (i = 0; i < nr_freq_map; i++)
+		seq_printf(m, "%lx-%lx: %u %lums\n", arr[i].start, arr[i].end, arr[i].nr_accesses, interval / 1000 * arr[i].age);
+
+	up_read(&t->dump_freq_lock);
+
+	return 0;
+}
+
+int damon_va_dump_freq_map(struct damon_ctx *ctx)
+{
+	unsigned int i = 0;
+	struct damon_target *t;
+	struct damon_region *r;
+	struct damon_region_mm_hint *arr = NULL;
+	int ret = 0;
+
+	damon_for_each_target(t, ctx) {
+		down_write(&t->dump_freq_lock);
+		if (t->arr_mm_hint) {
+			kfree(t->arr_mm_hint);
+			t->nr_freq_map = 0;
+			t->arr_mm_hint = NULL;
+		}
+		arr = kmalloc_array(t->nr_regions, sizeof(struct damon_region_mm_hint), GFP_KERNEL | __GFP_NOWARN | __GFP_ZERO);
+		if (!arr) {
+			up_write(&t->dump_freq_lock);
+			return -ENOMEM;
+		}
+
+		damon_for_each_region(r, t) {
+			arr[i].start = r->ar.start;
+			arr[i].end = r->ar.end;
+			arr[i].nr_accesses = r->nr_accesses;
+			arr[i].age = r->age;
+			i++;
+		}
+		// Add a memory barry?
+		t->nr_freq_map = t->nr_regions;
+		t->arr_mm_hint = arr;
+		i = 0;
+		arr = NULL;
+		up_write(&t->dump_freq_lock);
+	}
+
+	return ret;
+}
+
 void damon_va_set_primitives(struct damon_ctx *ctx)
 {
 	ctx->primitive.init = damon_va_init;
@@ -667,6 +760,7 @@ void damon_va_set_primitives(struct damon_ctx *ctx)
 	ctx->primitive.cleanup = NULL;
 	ctx->primitive.apply_scheme = damon_va_apply_scheme;
 	ctx->primitive.get_scheme_score = damon_va_scheme_score;
+	ctx->primitive.dump_freq_map = damon_va_dump_freq_map;
 }
 
 #include "vaddr-test.h"

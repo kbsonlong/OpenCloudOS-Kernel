@@ -12,6 +12,7 @@
 #include <linux/time64.h>
 #include <linux/types.h>
 #include <linux/random.h>
+#include <linux/mm.h>
 
 /* Minimal region size.  Every damon_region is aligned by this. */
 #define DAMON_MIN_REGION	PAGE_SIZE
@@ -23,6 +24,18 @@ static inline unsigned long damon_rand(unsigned long l, unsigned long r)
 {
 	return l + prandom_u32_max(r - l);
 }
+
+#ifdef CONFIG_DAMON_VADDR
+extern struct damon_ctx **dbgfs_ctxs;
+extern int dbgfs_nr_ctxs;
+#endif
+
+struct damon_region_mm_hint {
+	unsigned long start;
+	unsigned long end;
+	unsigned int nr_accesses;
+	unsigned int age;
+};
 
 /**
  * struct damon_addr_range - Represents an address region of [@start, @end).
@@ -76,6 +89,10 @@ struct damon_target {
 	unsigned int nr_regions;
 	struct list_head regions_list;
 	struct list_head list;
+
+	struct rw_semaphore dump_freq_lock;
+	unsigned int nr_freq_map;
+	struct damon_region_mm_hint *arr_mm_hint;
 };
 
 /**
@@ -299,6 +316,7 @@ struct damon_primitive {
 			struct damon_region *r, struct damos *scheme);
 	bool (*target_valid)(void *target);
 	void (*cleanup)(struct damon_ctx *context);
+	int (*dump_freq_map)(struct damon_ctx *context);
 };
 
 /**
@@ -468,6 +486,14 @@ int damon_stop(struct damon_ctx **ctxs, int nr_ctxs);
 #endif	/* CONFIG_DAMON */
 
 #ifdef CONFIG_DAMON_VADDR
+
+/*
+ * 't->id' should be the pointer to the relevant 'struct pid' having reference
+ * count.  Caller must put the returned task, unless it is NULL.
+ */
+#define damon_get_task_struct(t) \
+	(get_pid_task((struct pid *)t->id, PIDTYPE_PID))
+
 bool damon_va_target_valid(void *t);
 void damon_va_set_primitives(struct damon_ctx *ctx);
 #endif	/* CONFIG_DAMON_VADDR */
