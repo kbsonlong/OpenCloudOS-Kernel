@@ -773,6 +773,9 @@ struct kvm_ppc_resize_hpt {
 #define KVM_VM_MIPS_VZ		1
 #define KVM_VM_MIPS_TE		2
 
+/* on x86, 0 indicates default, 64 indicates cube */
+#define KVM_VM_CUBE_VM		64
+
 #define KVM_S390_SIE_PAGE_OFFSET 1
 
 /*

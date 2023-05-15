@@ -161,6 +161,9 @@ module_param(force_emulation_prefix, bool, S_IRUGO);
 int __read_mostly pi_inject_timer = -1;
 module_param(pi_inject_timer, bint, S_IRUGO | S_IWUSR);
 
+bool __read_mostly cube_vm_enable;
+module_param(cube_vm_enable, bool, 0644);
+
 #define KVM_NR_SHARED_MSRS 16
 
 struct kvm_shared_msrs_global {
@@ -9624,7 +9627,7 @@ void kvm_arch_sched_in(struct kvm_vcpu *vcpu, int cpu)
 
 int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
 {
-	if (type)
+	if (type && !(cube_vm_enable && type == KVM_VM_CUBE_VM))
 		return -EINVAL;
 
 	INIT_HLIST_HEAD(&kvm->arch.mask_notifier_list);
@@ -9659,9 +9662,9 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
 	return kvm_x86_ops->vm_init(kvm);
 }
 
-int kvm_arch_post_init_vm(struct kvm *kvm)
+int kvm_arch_post_init_vm(struct kvm *kvm, unsigned long type)
 {
-	return kvm_mmu_post_init_vm(kvm);
+	return kvm_mmu_post_init_vm(kvm, type);
 }
 
 static void kvm_unload_vcpu_mmu(struct kvm_vcpu *vcpu)
