@@ -1087,7 +1087,7 @@ struct kvm_xen_hvm_config {
 };
 #endif
 
-#define KVM_IRQFD_FLAG_DEASSIGN (1 << 0)
+#define KVM_IRQFD_FLAG_DEASSIGN		(1 << 0)
 /*
  * Available with KVM_CAP_IRQFD_RESAMPLE
  *
@@ -1095,7 +1095,8 @@ struct kvm_xen_hvm_config {
  * the irqfd to operate in resampling mode for level triggered interrupt
  * emulation.  See Documentation/virt/kvm/api.txt.
  */
-#define KVM_IRQFD_FLAG_RESAMPLE (1 << 1)
+#define KVM_IRQFD_FLAG_RESAMPLE		(1 << 1)
+#define KVM_IRQFD_FLAG_NO_BYPASS	(1 << 31)
 
 struct kvm_irqfd {
 	__u32 fd;
