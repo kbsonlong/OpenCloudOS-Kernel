@@ -4141,6 +4141,11 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	 */
 	if ((flags & (DEQUEUE_SAVE | DEQUEUE_MOVE)) != DEQUEUE_SAVE)
 		update_min_vruntime(cfs_rq);
+
+#ifdef	CONFIG_X86_64
+	/* Declare rsp register is destroyed, let gcc using rbp to restore rsp. */
+	asm volatile("" : : : "rsp");
+#endif
 }
 
 /*
