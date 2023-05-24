@@ -2257,11 +2257,17 @@ static long fuse_dev_ioctl(struct file *file, unsigned int cmd,
 	}
 	if (cmd == FUSE_DEV_IOC_RECOVERY) {
 		struct fuse_dev *fud = fuse_get_dev(file);
-		struct fuse_iqueue *fiq = &fud->fc->iq;
-		struct fuse_pqueue *fpq = &fud->pq;
+		struct fuse_iqueue *fiq = NULL;
+		struct fuse_pqueue *fpq = NULL;
 		struct fuse_req *req, *next;
 		LIST_HEAD(recovery);
 		unsigned int i;
+
+		if (fud && fud->fc) {
+			fiq = &fud->fc->iq;
+			fpq = &fud->pq;
+		} else
+			return -ENOMEM;
 
 		spin_lock(&fpq->lock);
 		for (i = 0; i < FUSE_PQ_HASH_SIZE; i++)
@@ -2278,7 +2284,7 @@ static long fuse_dev_ioctl(struct file *file, unsigned int cmd,
 		list_splice(&recovery, &fiq->pending);
 		spin_unlock(&fiq->lock);
 		err = 0;
-        }
+	}
 	return err;
 }
 
