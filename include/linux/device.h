@@ -26,6 +26,7 @@
 #include <linux/uidgid.h>
 #include <linux/gfp.h>
 #include <linux/overflow.h>
+#include <linux/cleanup.h>
 #include <asm/device.h>
 #include <linux/kabi.h>
 
@@ -1522,6 +1523,9 @@ extern void device_unregister(struct device *dev);
 extern void device_initialize(struct device *dev);
 extern int __must_check device_add(struct device *dev);
 extern void device_del(struct device *dev);
+
+DEFINE_FREE(device_del, struct device *, if (_T) device_del(_T))
+
 extern bool device_is_hidden(struct device *dev);
 extern int device_hide(struct device *dev);
 extern int device_unhide(struct device *dev);
@@ -1656,6 +1660,9 @@ extern int (*platform_notify_remove)(struct device *dev);
  */
 extern struct device *get_device(struct device *dev);
 extern void put_device(struct device *dev);
+
+DEFINE_FREE(put_device, struct device *, if (_T) put_device(_T))
+
 extern bool kill_device(struct device *dev);
 
 #ifdef CONFIG_DEVTMPFS
