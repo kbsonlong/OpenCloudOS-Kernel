@@ -449,6 +449,13 @@ extern struct ctl_table firmware_config_table[];
 int sysctl_legacy_va_layout;
 #endif
 
+#ifdef CONFIG_MD_RAID1
+int raid1_max_plug_bio;
+#endif
+#ifdef CONFIG_MD_RAID10
+int raid10_max_plug_bio;
+#endif
+
 #ifdef CONFIG_SECURITY_MONITOR
 unsigned long connect_info_flag;
 unsigned long accept_info_flag;
@@ -578,6 +585,24 @@ static int bpf_stats_handler(struct ctl_table *table, int write,
 #endif
 
 static struct ctl_table kern_table[] = {
+#ifdef CONFIG_MD_RAID1
+	{
+		.procname	= "raid1_max_plug_bio",
+		.data		= &raid1_max_plug_bio,
+		.maxlen		= sizeof(raid1_max_plug_bio),
+		.mode		= 0644,
+		.proc_handler	= &proc_dointvec,
+	},
+#endif
+#ifdef CONFIG_MD_RAID10
+	{
+		.procname	= "raid10_max_plug_bio",
+		.data		= &raid10_max_plug_bio,
+		.maxlen		= sizeof(raid10_max_plug_bio),
+		.mode		= 0644,
+		.proc_handler	= &proc_dointvec,
+	},
+#endif
 #ifdef CONFIG_SECURITY_MONITOR
 #ifdef CONFIG_CGROUPS
 	{
