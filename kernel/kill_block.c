@@ -10,7 +10,6 @@
 #include <linux/kill_block.h>
 #include <linux/uaccess.h>
 #include <linux/slab.h>
-#include <linux/pid_namespace.h>
 
 int sysctl_sig_kill_block;
 
@@ -24,8 +23,6 @@ static ssize_t kill_block_write(struct file *file, const char __user *ubuf,
 	char *token[3], *str;
 	int cnt, i = 0;
 	struct kill_block_rule *rule, *tmp;
-	pid_t src, dst;
-
 
 	memset(cmd, 0, KILL_BLOCK_CMD_LEN);
 
@@ -65,27 +62,21 @@ static ssize_t kill_block_write(struct file *file, const char __user *ubuf,
 		return -EINVAL;
 	}
 
-	if (kstrtoint(token[1], 0, &src) || src < 0)
-		return -EINVAL;
-	if (kstrtoint(token[2], 0, &dst) || dst < 0)
-		return -EINVAL;
-
-	if (!src)
-		return -EINVAL;
-
 	if (!strcmp(token[0], "add")) {
 		rule = kzalloc(sizeof(*rule), GFP_KERNEL);
 		if (!rule)
 			return -ENOMEM;
-
-		rule->src = src;
-		rule->dst = dst;
+		if (!strcmp(token[1], "*"))
+			return -EINVAL;
+		strcpy(rule->src_comm, token[1]);
+		strcpy(rule->dst_comm, token[2]);
 		write_lock_bh(&kill_block_lock);
 		list_add(&rule->node, &kill_block_list);
 		write_unlock_bh(&kill_block_lock);
 	} else if (!strcmp(token[0], "del")) {
 		list_for_each_entry_safe(rule, tmp, &kill_block_list, node) {
-			if (rule->src == src && rule->dst == dst) {
+			if (!strcasecmp(rule->src_comm, token[1]) &&
+			    !strcasecmp(rule->dst_comm, token[2])) {
 				write_lock_bh(&kill_block_lock);
 				list_del(&rule->node);
 				write_unlock_bh(&kill_block_lock);
@@ -102,7 +93,7 @@ static ssize_t kill_block_write(struct file *file, const char __user *ubuf,
 
 static void *kill_block_seq_start(struct seq_file *m, loff_t *pos)
 {
-	seq_puts(m, "src_pid\tdst_pid\n");
+	seq_puts(m, "src_comm\tdst_comm\n");
 	read_lock_bh(&kill_block_lock);
 	return seq_list_start(&kill_block_list, *pos);
 }
@@ -122,7 +113,7 @@ static int kill_block_seq_show(struct seq_file *m, void *v)
 	struct kill_block_rule *rule;
 
 	rule = list_entry(v, struct kill_block_rule, node);
-	seq_printf(m, "%d\t%d\n", rule->src, rule->dst);
+	seq_printf(m, "%s\t%s\n", rule->src_comm, rule->dst_comm);
 
 	return 0;
 }
@@ -159,15 +150,21 @@ int kill_block_match(struct task_struct *p)
 	read_lock_bh(&kill_block_lock);
 	list_for_each(item, &kill_block_list) {
 		rule = list_entry(item, struct kill_block_rule, node);
-		if (rule->src == current->pid) {
-			if (!rule->dst || rule->dst == p->pid) {
-				match = 1;
-				goto out;
+		if (!strcasecmp(current->comm, rule->src_comm)) {
+			match = 1;
+			if (!strcmp(rule->dst_comm, "*") ||
+			    strstr(p->comm, rule->dst_comm)) {
+				match = 0;
+				break;
 			}
 		}
 	}
-out:
+
 	read_unlock_bh(&kill_block_lock);
+	if (match)
+		printk("block the kill signal from %s to %s\n",
+		       current->comm, p->comm);
+
 	return match;
 }
 
