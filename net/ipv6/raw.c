@@ -68,10 +68,9 @@ struct sock *__raw_v6_lookup(struct net *net, struct sock *sk,
 		unsigned short num, const struct in6_addr *loc_addr,
 		const struct in6_addr *rmt_addr, int dif, int sdif)
 {
-	struct hlist_nulls_node *hnode;
 	bool is_multicast = ipv6_addr_is_multicast(loc_addr);
 
-	sk_nulls_for_each_from(sk, hnode)
+	sk_for_each_from(sk)
 		if (inet_sk(sk)->inet_num == num) {
 
 			if (!net_eq(sock_net(sk), net))
@@ -168,7 +167,7 @@ static bool ipv6_raw_deliver(struct sk_buff *skb, int nexthdr)
 	hash = nexthdr & (RAW_HTABLE_SIZE - 1);
 
 	rcu_read_lock();
-	sk = sk_nulls_head(&raw_v6_hashinfo.ht[hash]);
+	sk = sk_head(&raw_v6_hashinfo.ht[hash]);
 
 	if (!sk)
 		goto out;
@@ -218,7 +217,7 @@ static bool ipv6_raw_deliver(struct sk_buff *skb, int nexthdr)
 				rawv6_rcv(sk, clone);
 			}
 		}
-		sk = __raw_v6_lookup(net, sk_nulls_next(sk), nexthdr, daddr, saddr,
+		sk = __raw_v6_lookup(net, sk_next(sk), nexthdr, daddr, saddr,
 				     inet6_iif(skb), inet6_sdif(skb));
 	}
 out:
@@ -230,7 +229,7 @@ bool raw6_local_deliver(struct sk_buff *skb, int nexthdr)
 {
 	struct sock *raw_sk;
 
-	raw_sk = sk_nulls_head(&raw_v6_hashinfo.ht[nexthdr & (RAW_HTABLE_SIZE - 1)]);
+	raw_sk = sk_head(&raw_v6_hashinfo.ht[nexthdr & (RAW_HTABLE_SIZE - 1)]);
 	if (raw_sk && !ipv6_raw_deliver(skb, nexthdr))
 		raw_sk = NULL;
 
@@ -368,7 +367,7 @@ void raw6_icmp_error(struct sk_buff *skb, int nexthdr,
 	hash = nexthdr & (RAW_HTABLE_SIZE - 1);
 
 	rcu_read_lock();
-	sk = sk_nulls_head(&raw_v6_hashinfo.ht[hash]);
+	sk = sk_head(&raw_v6_hashinfo.ht[hash]);
 	if (sk) {
 		/* Note: ipv6_hdr(skb) != skb->data */
 		const struct ipv6hdr *ip6h = (const struct ipv6hdr *)skb->data;
@@ -380,7 +379,7 @@ void raw6_icmp_error(struct sk_buff *skb, int nexthdr,
 					     inet6_iif(skb), inet6_iif(skb)))) {
 			rawv6_err(sk, skb, NULL, type, code,
 					inner_offset, info);
-			sk = sk_nulls_next(sk);
+			sk = sk_next(sk);
 		}
 	}
 	rcu_read_unlock();

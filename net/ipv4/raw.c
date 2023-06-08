@@ -91,12 +91,12 @@ EXPORT_SYMBOL_GPL(raw_v4_hashinfo);
 int raw_hash_sk(struct sock *sk)
 {
 	struct raw_hashinfo *h = sk->sk_prot->h.raw_hash;
-	struct hlist_nulls_head *hlist;
+	struct hlist_head *hlist;
 
 	hlist = &h->ht[inet_sk(sk)->inet_num & (RAW_HTABLE_SIZE - 1)];
 
 	spin_lock(&h->lock);
-	hlist_nulls_add_head_rcu(&sk->sk_nulls_node, hlist);
+	sk_add_node_rcu(sk, hlist);
 	sock_set_flag(sk, SOCK_RCU_FREE);
 	sock_prot_inuse_add(sock_net(sk), sk->sk_prot, 1);
 	spin_unlock(&h->lock);
@@ -110,7 +110,7 @@ void raw_unhash_sk(struct sock *sk)
 	struct raw_hashinfo *h = sk->sk_prot->h.raw_hash;
 
 	spin_lock(&h->lock);
-	if (__sk_nulls_del_node_init_rcu(sk))
+	if (sk_del_node_init_rcu(sk))
 		sock_prot_inuse_add(sock_net(sk), sk->sk_prot, -1);
 	spin_unlock(&h->lock);
 }
@@ -120,9 +120,7 @@ struct sock *__raw_v4_lookup(struct net *net, struct sock *sk,
 			     unsigned short num, __be32 raddr, __be32 laddr,
 			     int dif, int sdif)
 {
-	struct hlist_nulls_node *hnode;
-
-	sk_nulls_for_each_from(sk, hnode) {
+	sk_for_each_from(sk) {
 		struct inet_sock *inet = inet_sk(sk);
 
 		if (net_eq(sock_net(sk), net) && inet->inet_num == num	&&
@@ -172,14 +170,16 @@ static int raw_v4_input(struct sk_buff *skb, const struct iphdr *iph, int hash)
 	int sdif = inet_sdif(skb);
 	int dif = inet_iif(skb);
 	struct sock *sk;
-	struct hlist_nulls_head *hlist;
+	struct hlist_head *hlist;
 	int delivered = 0;
 	struct net *net = dev_net(skb->dev);
 
-	hlist = &raw_v4_hashinfo.ht[hash];
 	rcu_read_lock();
+	hlist = &raw_v4_hashinfo.ht[hash];
+	if (hlist_empty(hlist))
+		goto out;
 
-	sk = __raw_v4_lookup(net, __sk_nulls_head(hlist), iph->protocol,
+	sk = __raw_v4_lookup(net, sk_head(hlist), iph->protocol,
 			     iph->saddr, iph->daddr, dif, sdif);
 
 	while (sk) {
@@ -193,11 +193,12 @@ static int raw_v4_input(struct sk_buff *skb, const struct iphdr *iph, int hash)
 			if (clone)
 				raw_rcv(sk, clone);
 		}
-		sk = __raw_v4_lookup(net, sk_nulls_next(sk), iph->protocol,
+		sk = __raw_v4_lookup(net, sk_next(sk), iph->protocol,
 				     iph->saddr, iph->daddr,
 				     dif, sdif);
 	}
 
+out:
 	rcu_read_unlock();
 	return delivered;
 }
@@ -208,7 +209,7 @@ int raw_local_deliver(struct sk_buff *skb, int protocol)
 	struct sock *raw_sk;
 
 	hash = protocol & (RAW_HTABLE_SIZE - 1);
-	raw_sk = sk_nulls_head(&raw_v4_hashinfo.ht[hash]);
+	raw_sk = sk_head(&raw_v4_hashinfo.ht[hash]);
 
 	/* If there maybe a raw socket we must check - if not we
 	 * don't care less
@@ -291,7 +292,7 @@ void raw_icmp_error(struct sk_buff *skb, int protocol, u32 info)
 	hash = protocol & (RAW_HTABLE_SIZE - 1);
 
 	rcu_read_lock();
-	raw_sk = sk_nulls_head(&raw_v4_hashinfo.ht[hash]);
+	raw_sk = sk_head(&raw_v4_hashinfo.ht[hash]);
 	if (raw_sk) {
 		int dif = skb->dev->ifindex;
 		int sdif = inet_sdif(skb);
@@ -303,7 +304,7 @@ void raw_icmp_error(struct sk_buff *skb, int protocol, u32 info)
 						iph->daddr, iph->saddr,
 						dif, sdif)) != NULL) {
 			raw_err(raw_sk, skb, info);
-			raw_sk = sk_nulls_next(raw_sk);
+			raw_sk = sk_next(raw_sk);
 			iph = (const struct iphdr *)skb->data;
 		}
 	}
@@ -997,13 +998,12 @@ static struct sock *raw_get_first(struct seq_file *seq)
 	struct sock *sk;
 	struct raw_hashinfo *h = PDE_DATA(file_inode(seq->file));
 	struct raw_iter_state *state = raw_seq_private(seq);
-	struct hlist_nulls_head *hlist;
-	struct hlist_nulls_node *hnode;
+	struct hlist_head *hlist;
 
 	for (state->bucket = 0; state->bucket < RAW_HTABLE_SIZE;
 			++state->bucket) {
 		hlist = &h->ht[state->bucket];
-		hlist_nulls_for_each_entry(sk, hnode, hlist, sk_nulls_node)
+		sk_for_each(sk, hlist)
 			if (sock_net(sk) == seq_file_net(seq))
 				goto found;
 	}
@@ -1018,13 +1018,13 @@ static struct sock *raw_get_next(struct seq_file *seq, struct sock *sk)
 	struct raw_iter_state *state = raw_seq_private(seq);
 
 	do {
-		sk = sk_nulls_next(sk);
+		sk = sk_next(sk);
 try_again:
 		;
 	} while (sk && sock_net(sk) != seq_file_net(seq));
 
 	if (!sk && ++state->bucket < RAW_HTABLE_SIZE) {
-		sk = sk_nulls_head(&h->ht[state->bucket]);
+		sk = sk_head(&h->ht[state->bucket]);
 		goto try_again;
 	}
 	return sk;
@@ -1041,8 +1041,12 @@ static struct sock *raw_get_idx(struct seq_file *seq, loff_t pos)
 }
 
 void *raw_seq_start(struct seq_file *seq, loff_t *pos)
+	__acquires(&h->lock)
 {
-	rcu_read_lock();
+	struct raw_hashinfo *h = PDE_DATA(file_inode(seq->file));
+
+	spin_lock(&h->lock);
+
 	return *pos ? raw_get_idx(seq, *pos - 1) : SEQ_START_TOKEN;
 }
 EXPORT_SYMBOL_GPL(raw_seq_start);
@@ -1061,8 +1065,11 @@ void *raw_seq_next(struct seq_file *seq, void *v, loff_t *pos)
 EXPORT_SYMBOL_GPL(raw_seq_next);
 
 void raw_seq_stop(struct seq_file *seq, void *v)
+	__releases(&h->lock)
 {
-	rcu_read_unlock();
+	struct raw_hashinfo *h = PDE_DATA(file_inode(seq->file));
+
+	spin_unlock(&h->lock);
 }
 EXPORT_SYMBOL_GPL(raw_seq_stop);
 
