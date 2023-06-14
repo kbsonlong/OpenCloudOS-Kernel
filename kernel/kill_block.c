@@ -68,8 +68,12 @@ static ssize_t kill_block_write(struct file *file, const char __user *ubuf,
 			return -ENOMEM;
 		if (!strcmp(token[1], "*"))
 			return -EINVAL;
-		strcpy(rule->src_comm, token[1]);
-		strcpy(rule->dst_comm, token[2]);
+		cnt = min(TASK_COMM_LEN - 1, strlen(token[1]));
+		strncpy(rule->src_comm, token[1], cnt);
+		rule->src_comm[cnt] = '\0';
+		cnt = min(TASK_COMM_LEN - 1, strlen(token[2]));
+		strncpy(rule->dst_comm, token[2], cnt);
+		rule->dst_comm[cnt] = '\0';
 		write_lock_bh(&kill_block_lock);
 		list_add(&rule->node, &kill_block_list);
 		write_unlock_bh(&kill_block_lock);
@@ -142,16 +146,15 @@ int kill_block_match(struct task_struct *p)
 {
 	struct list_head *item;
 	struct kill_block_rule *rule;
-	int match = 0;
+	int match = 1;
 
 	if (list_empty(&kill_block_list))
-		return 0;
+		goto out;
 
 	read_lock_bh(&kill_block_lock);
 	list_for_each(item, &kill_block_list) {
 		rule = list_entry(item, struct kill_block_rule, node);
 		if (!strcasecmp(current->comm, rule->src_comm)) {
-			match = 1;
 			if (!strcmp(rule->dst_comm, "*") ||
 			    strstr(p->comm, rule->dst_comm)) {
 				match = 0;
@@ -161,9 +164,10 @@ int kill_block_match(struct task_struct *p)
 	}
 
 	read_unlock_bh(&kill_block_lock);
+out:
 	if (match)
-		printk("block the kill signal from %s to %s\n",
-		       current->comm, p->comm);
+		pr_info_ratelimited("block the kill signal from %s to %s\n",
+				    current->comm, p->comm);
 
 	return match;
 }
