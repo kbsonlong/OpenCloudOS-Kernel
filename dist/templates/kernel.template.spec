@@ -1532,6 +1532,7 @@ fi
 %ghost /boot/initramfs-%{kernel_unamer}.img
 %ghost /boot/initramfs-%{kernel_unamer}kdump.img
 # Make depmod files ghost files of the core package
+%dir /lib/modules/%{kernel_unamer}
 %ghost /lib/modules/%{kernel_unamer}/modules.alias
 %ghost /lib/modules/%{kernel_unamer}/modules.alias.bin
 %ghost /lib/modules/%{kernel_unamer}/modules.builtin.bin
