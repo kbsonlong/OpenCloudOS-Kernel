@@ -1,0 +1,33 @@
+* Fri Dec 16 2022 Kairui Song <kasong@tencent.com> - 5.18.19-2207.4.2.stream
+- dist: update build time dependency
+
+* Fri Dec 16 2022 Kairui Song <kasong@tencent.com> - 5.18.19-2207.4.1.stream
+- dist: change KDIST
+
+* Thu Dec  8 2022 Kairui Song <kasong@tencent.com> - 5.18.19-2207.4.0.ocks
+- x86/mpparse, kexec: switch apic driver early when x2apic is pre-enabled
+- x86, apic: add a more generic early_probe
+- ceph: fix memory out of bound on module load
+- dist: prefer user specified tag if a commit have multiple commit
+
+* Mon Nov 28 2022 Kairui Song <kasong@tencent.com> - 5.18.19-2207.3.0.ocks
+- Rebase to 5.18.19
+- Fix multiple issues with distro integration
+
+* Mon Aug 08 2022 Kairui Song <kasong@tencent.com> - 5.18.15-2207.2.0.ocks
+- Rebase to 5.18.15
+- Fix multiple issues related to distro integration
+- Add support for cross-building for RISC-V 64
+- Add board support for StarFive VisionFive
+
+* Wed Jul 13 2022 Kairui Song <kasong@tencent.com> - 5.18.5-2207.1.1.ocks
+- dist: configs: enable DAMON
+- dist: improve make check-diff-configs output
+- dist: spec: add "Provides: kernel-modules-extra"
+- dist: be compatible with tk/oc tags
+- dist: template: clean up scriplet and requirements
+- dist: relax pre install checks
+- dist: remove test patch generation for now
+
+* Wed Jun 22 2022 Kairui Song <kasong@tencent.com> - 5.18.5-2207.1.0.ocks
+- Initial release
