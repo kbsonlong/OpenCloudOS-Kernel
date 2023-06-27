@@ -2,7 +2,6 @@
 
 config VFIO_MDEV
 	tristate "Mediated device driver framework"
-	depends on VFIO
 	default n
 	help
 	  Provides a framework to virtualize devices.
@@ -10,9 +9,11 @@ config VFIO_MDEV
 
 	  If you don't know what do here, say N.
 
-config VFIO_MDEV_DEVICE
-	tristate "VFIO driver for Mediated devices"
-	depends on VFIO && VFIO_MDEV
+config VFIO_MDEV_IDXD
+	tristate "VFIO Mediated device driver for Intel IDXD"
+	depends on VFIO && VFIO_MDEV && X86_64
+	select IMS_MSI_ARRAY
 	default n
 	help
-	  VFIO based driver for Mediated devices.
+	  VFIO based mediated device driver for
+	  Intel Accelerator Devices driver.

@@ -13,6 +13,7 @@
 #include <linux/export.h>
 #include <linux/kallsyms.h>
 #include <linux/stacktrace.h>
+#include <linux/uaccess.h>
 
 /**
  * stack_trace_print - Print the entries in the stack trace

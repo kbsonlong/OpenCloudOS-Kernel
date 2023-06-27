@@ -247,6 +247,22 @@ static struct kmem_cache *pte_list_desc_cache;
 static struct kmem_cache *mmu_page_header_cache;
 static struct percpu_counter kvm_total_used_mmu_pages;
 
+/*
+1) Each ept page table entry requires 8 bytes, and a physical  page 
+   can store 512 (4096/8)  entries. Therefore, for a scenario with 4K pages, 
+   the number of mmu pages required to map 760G physical memory is :
+   (760*2^30)/4096/512=389120.
+2)The reason for  mapping  760G  is that the max physical memory 
+   of  host is 768G.
+3)In fact, since THP is enabled, this number maybe never be reached.
+*/
+u32 kvm_mmu_limit_nr = 389120;
+EXPORT_SYMBOL(kvm_mmu_limit_nr);
+u32 kvm_mmu_reclaim_try_times = 0;
+EXPORT_SYMBOL(kvm_mmu_reclaim_try_times);
+u32 kvm_mmu_reclaim_times = 0;
+EXPORT_SYMBOL(kvm_mmu_reclaim_times);
+
 static u64 __read_mostly shadow_nx_mask;
 static u64 __read_mostly shadow_x_mask;	/* mutual exclusive with nx_mask */
 static u64 __read_mostly shadow_user_mask;
@@ -5602,18 +5618,6 @@ int kvm_mmu_page_fault(struct kvm_vcpu *vcpu, gpa_t cr2_or_gpa, u64 error_code,
 	if (!mmio_info_in_cache(vcpu, cr2_or_gpa, direct) && !is_guest_mode(vcpu))
 		emulation_type = EMULTYPE_ALLOW_RETRY;
 emulate:
-	/*
-	 * On AMD platforms, under certain conditions insn_len may be zero on #NPF.
-	 * This can happen if a guest gets a page-fault on data access but the HW
-	 * table walker is not able to read the instruction page (e.g instruction
-	 * page is not present in memory). In those cases we simply restart the
-	 * guest, with the exception of AMD Erratum 1096 which is unrecoverable.
-	 */
-	if (unlikely(insn && !insn_len)) {
-		if (!kvm_x86_ops->need_emulation_on_page_fault(vcpu))
-			return 1;
-	}
-
 	return x86_emulate_instruction(vcpu, cr2_or_gpa, emulation_type, insn,
 				       insn_len);
 }
@@ -6240,7 +6244,15 @@ unlock:
 static unsigned long
 mmu_shrink_count(struct shrinker *shrink, struct shrink_control *sc)
 {
-	return percpu_counter_read_positive(&kvm_total_used_mmu_pages);
+	unsigned long shrink_count =
+		percpu_counter_read_positive(&kvm_total_used_mmu_pages);
+
+	kvm_mmu_reclaim_try_times++;
+	if (shrink_count < kvm_mmu_limit_nr)
+		return 0;
+	kvm_mmu_reclaim_times++;
+
+	return shrink_count;
 }
 
 static struct shrinker mmu_shrinker = {

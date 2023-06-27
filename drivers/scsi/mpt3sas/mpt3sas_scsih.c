@@ -16187,7 +16187,7 @@ scsih_pci_resume(struct pci_dev *pdev)
 	&& (CONFIG_SUSE_PATCHLEVEL >= 2))))
 	pci_aer_clear_nonfatal_status(pdev);
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 19) 	
-	pci_cleanup_aer_uncorrect_error_status(pdev);
+	pci_aer_clear_nonfatal_status(pdev);
 #endif
 	mpt3sas_base_start_watchdog(ioc);
 	mpt3sas_base_start_hba_unplug_watchdog(ioc);
