@@ -42,6 +42,7 @@
 
 config SCSI_MPT3SAS
 	tristate "LSI MPT Fusion SAS 3.0 & SAS 2.0 Device Driver"
+	depends on THIRDPARTY_MPT3SAS != m && THIRDPARTY_MPT3SAS != y
 	depends on PCI && SCSI
 	select SCSI_SAS_ATTRS
 	select RAID_ATTRS
@@ -51,7 +52,7 @@ config SCSI_MPT3SAS
 
 config SCSI_MPT2SAS_MAX_SGE
 	int "LSI MPT Fusion SAS 2.0 Max number of SG Entries (16 - 256)"
-	depends on PCI && SCSI && SCSI_MPT3SAS
+	depends on PCI && SCSI && (SCSI_MPT3SAS || THIRDPARTY_MPT3SAS)
 	default "128"
 	range 16 256
 	---help---
@@ -63,7 +64,7 @@ config SCSI_MPT2SAS_MAX_SGE
 
 config SCSI_MPT3SAS_MAX_SGE
 	int "LSI MPT Fusion SAS 3.0 Max number of SG Entries (16 - 256)"
-	depends on PCI && SCSI && SCSI_MPT3SAS
+	depends on PCI && SCSI && (SCSI_MPT3SAS || THIRDPARTY_MPT3SAS)
 	default "128"
 	range 16 256
 	---help---
