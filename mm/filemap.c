@@ -2529,6 +2529,7 @@ ssize_t generic_file_buffered_read(struct kiocb *iocb,
 	int i, pg_nr, error = 0;
 	bool writably_mapped;
 	loff_t isize, end_offset;
+	loff_t last_pos = ra->prev_pos;
 
 	if (unlikely(iocb->ki_pos >= inode->i_sb->s_maxbytes))
 		return 0;
@@ -2590,7 +2591,7 @@ ssize_t generic_file_buffered_read(struct kiocb *iocb,
 		 * mark it as accessed the first time.
 		 */
 		if (iocb->ki_pos >> PAGE_SHIFT !=
-		    ra->prev_pos >> PAGE_SHIFT)
+		    last_pos >> PAGE_SHIFT)
 			mark_page_accessed(pages[0]);
 		for (i = 1; i < pg_nr; i++)
 			mark_page_accessed(pages[i]);
@@ -2613,7 +2614,7 @@ ssize_t generic_file_buffered_read(struct kiocb *iocb,
 
 			written += copied;
 			iocb->ki_pos += copied;
-			ra->prev_pos = iocb->ki_pos;
+			last_pos = iocb->ki_pos;
 
 			if (copied < bytes) {
 				error = -EFAULT;
@@ -2630,6 +2631,7 @@ put_pages:
 	if (pages != pages_onstack)
 		kfree(pages);
 
+	ra->prev_pos = last_pos;
 	return written ? written : error;
 }
 EXPORT_SYMBOL_GPL(generic_file_buffered_read);
