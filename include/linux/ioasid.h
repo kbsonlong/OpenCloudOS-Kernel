@@ -211,7 +211,7 @@ static inline ioasid_t ioasid_alloc(struct ioasid_set *set, ioasid_t min,
 }
 
 static inline struct ioasid_set *ioasid_set_alloc(void *token, ioasid_t quota,
-						  ioasid_set_type type)
+						  int type)
 {
 	return ERR_PTR(-ENOTSUPP);
 }
