@@ -94,6 +94,14 @@ else
 	@$(kecho) "*** NO centosconfig! ERROR "
 endif
 
+pswitchconfig: $(obj)/conf
+ifneq ($(wildcard $(srctree)/arch/$(SRCARCH)/configs/pswitch.config),)
+	@$(kecho) "*** configuration is based on 'pswitch.config'"
+	$(Q)$< $(silent) --defconfig=arch/$(SRCARCH)/configs/pswitch.config $(Kconfig)
+else
+	@$(kecho) "*** NO pswitchconfig! ERROR "
+endif
+
 tencentconfig: $(obj)/conf
 ifneq ($(wildcard $(srctree)/arch/$(SRCARCH)/configs/tencent.config),)
 	@$(kecho) "*** configuration is based on 'tencent.config'"
@@ -161,6 +169,7 @@ help:
 	@echo  '  tinyconfig	  - Configure the tiniest possible kernel'
 	@echo  '  testconfig	  - Run Kconfig unit tests (requires python3 and pytest)'
 	@echo  '  tencentconfig   - Tencent default configrations'
+	@echo  '  pswitchconfig	  - Programmble switcher team configrations'
 
 # ===========================================================================
 # object files used by all kconfig flavours
