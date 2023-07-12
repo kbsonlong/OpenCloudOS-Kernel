@@ -68,7 +68,7 @@ static struct sock *raw_sock_get(struct net *net, const struct inet_diag_req_v2 
 	rcu_read_lock();
 	for (slot = 0; slot < RAW_HTABLE_SIZE; slot++) {
 		hlist = &hashinfo->ht[slot];
-		sk_for_each_rcu(sk, hlist) {
+		sk_for_each_rcu(s, hlist) {
 			sk = raw_lookup(net, s, r);
 			if (sk) {
 				/*
