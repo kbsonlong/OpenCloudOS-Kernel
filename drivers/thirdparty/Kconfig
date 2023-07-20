@@ -9,6 +9,7 @@ config THIRDPARTY_IXGBE
 	select PHYLIB
 	imply PTP_1588_CLOCK
 	---help---
+	  Driver version 5.9.4
 	  This driver supports Intel(R) 10GbE PCI Express family of
 	  adapters.  For more information on how to identify your adapter, go
 	  to the Adapter & Driver ID Guide that can be located at:
@@ -26,6 +27,7 @@ config THIRDPARTY_IXGBEVF
 	tristate "Intel(R) 10GbE PCI Express Virtual Function Ethernet support"
 	depends on PCI_MSI
 	---help---
+	  Driver version 4.9.3
 	  This driver supports Intel(R) PCI Express virtual functions for the
 	  Intel(R) ixgbe driver.  For more information on how to identify your
 	  adapter, go to the Adapter & Driver ID Guide that can be located at:
@@ -45,6 +47,7 @@ config THIRDPARTY_I40E
 	imply PTP_1588_CLOCK
 	depends on PCI
 	---help---
+	  Driver version 2.11.25
 	  This driver supports Intel(R) Ethernet Controller XL710 Family of
 	  devices.  For more information on how to identify your adapter, go
 	  to the Adapter & Driver ID Guide that can be located at:
@@ -64,6 +67,7 @@ config THIRDPARTY_ICE
 	default n
 	depends on PCI_MSI
 	---help---
+	  Driver version 1.6.7.1.1
 	  This driver supports Intel(R) Ethernet Connection E800 Series of
 	  devices.  For more information on how to identify your adapter, go
 	  to the Adapter & Driver ID Guide that can be located at:
@@ -81,6 +85,7 @@ config THIRDPARTY_IAVF
 	depends on m
 	depends on PCI_MSI
 	---help---
+	  Driver version 4.2.7
 	  This driver supports virtual functions for Intel XL710,
 	  X710, X722, XXV710, E800, and all devices advertising support for
 	  Intel Ethernet Adaptive Virtual Function devices. For more
@@ -107,6 +112,7 @@ config THIRDPARTY_BNXT
 	select DIMLIB
 	select AUXILIARY_BUS
 	---help---
+	  Driver version 1.10.2-224.0.155.1
 	  This driver supports Broadcom NetXtreme-C/E 10/25/40/50 gigabit
 	  Ethernet cards.  To compile this driver as a module, choose M here:
 	  the module will be called bnxt_en.  This is recommended.
@@ -116,6 +122,7 @@ config THIRDPARTY_HINIC
 	depends on m
 	depends on (PCI_MSI && (X86 || ARM64))
 	---help---
+	  Driver version 2.3.2.14
 	  This driver supports HiNIC PCIE Ethernet cards.
 	  To compile this driver as part of the kernel, choose Y here.
 	  If unsure, choose N.
@@ -128,7 +135,8 @@ config THIRDPARTY_MPT3SAS
 	select RAID_ATTRS
 	select IRQ_POLL
 	---help---
-	This driver supports PCI-Express SAS 12Gb/s Host Adapters.
+	  Driver version 43.00.00.00
+	  This driver supports PCI-Express SAS 12Gb/s Host Adapters.
 
 
 config THIRDPARTY_SMARTPQI
@@ -138,12 +146,13 @@ config THIRDPARTY_SMARTPQI
 	select SCSI_SAS_ATTRS
 	select RAID_ATTRS
 	---help---
-	This driver supports Microsemi PQI controllers.
+	  Driver version 2.1.8-040
+	  This driver supports Microsemi PQI controllers.
 
-	<http://www.microsemi.com>
+	  <http://www.microsemi.com>
 
-	To compile this driver as a module, choose M here: the
-	module will be called smartpqi.
+	  To compile this driver as a module, choose M here: the
+	  module will be called smartpqi.
 
 config THIRDPARTY_LPFC
 	tristate "Emulex LightPulse Fibre Channel Support"
@@ -153,28 +162,31 @@ config THIRDPARTY_LPFC
 	depends on NVME_FC || NVME_FC=n
 	select CRC_T10DIF
 	---help---
-          This lpfc driver supports the Emulex LightPulse
-          Family of Fibre Channel PCI host adapters.
+	  Driver version 12.8
+	  This lpfc driver supports the Emulex LightPulse
+	  Family of Fibre Channel PCI host adapters.
 
 config THIRDPARTY_MEGARAID_SAS
 	tristate "LSI Logic MegaRAID SAS RAID Module"
 	depends on PCI && SCSI
 	select IRQ_POLL
-	help
-	Module for LSI Logic's SAS based RAID controllers.
-	To compile this driver as a module, choose 'm' here.
-	Module will be called megaraid_sas
+	---help---
+	  Driver version 07.723.02.00
+	  Module for LSI Logic's SAS based RAID controllers.
+	  To compile this driver as a module, choose 'm' here.
+	  Module will be called megaraid_sas
 
 config THIRDPARTY_DRM_AST
 	tristate "AST server chips"
 	depends on DRM && PCI && MMU
 	select DRM_KMS_HELPER
 	select DRM_VRAM_HELPER
-	help
-	 Say yes for experimental AST GPU driver. Do not enable
-	 this driver without having a working -modesetting,
-	 and a version of AST that knows to fail if KMS
-	 is bound to the driver. These GPUs are commonly found
-	 in server chipsets.
+	---help---
+	  Driver version 5.4
+	  Say yes for experimental AST GPU driver. Do not enable
+	  this driver without having a working -modesetting,
+	  and a version of AST that knows to fail if KMS
+	  is bound to the driver. These GPUs are commonly found
+	  in server chipsets.
 
 endmenu
