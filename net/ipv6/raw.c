@@ -157,7 +157,7 @@ static bool ipv6_raw_deliver(struct sk_buff *skb, int nexthdr)
 	if (hlist_empty(head))
 		return false;
 	rcu_read_lock();
-	sk_for_each(sk, head) {
+	sk_for_each_rcu(sk, head) {
 		int filtered;
 
 		if (!raw_v6_match(net, sk, nexthdr, daddr, saddr,
@@ -344,7 +344,7 @@ void raw6_icmp_error(struct sk_buff *skb, int nexthdr,
 
 	head = &raw_v6_hashinfo.ht[hash];
 	rcu_read_lock();
-	sk_for_each(sk, head) {
+	sk_for_each_rcu(sk, head) {
 		/* Note: ipv6_hdr(skb) != skb->data */
 		const struct ipv6hdr *ip6h = (const struct ipv6hdr *)skb->data;
 		saddr = &ip6h->saddr;

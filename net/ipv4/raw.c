@@ -171,7 +171,7 @@ static int raw_v4_input(struct sk_buff *skb, const struct iphdr *iph, int hash)
 
 	hlist = &raw_v4_hashinfo.ht[hash];
 	rcu_read_lock();
-	sk_for_each(sk, hlist) {
+	sk_for_each_rcu(sk, hlist) {
 		if (!raw_v4_match(net, sk, iph->protocol,
 				  iph->saddr, iph->daddr, dif, sdif))
 			continue;
@@ -272,7 +272,7 @@ void raw_icmp_error(struct sk_buff *skb, int protocol, u32 info)
 	head = &raw_v4_hashinfo.ht[hash];
 
 	rcu_read_lock();
-	sk_for_each(sk, head) {
+	sk_for_each_rcu(sk, head) {
 		iph = (const struct iphdr *)skb->data;
 
 		if (!raw_v4_match(net, sk, iph->protocol,
