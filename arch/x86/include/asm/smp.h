@@ -5,6 +5,7 @@
 #include <linux/cpumask.h>
 #include <asm/percpu.h>
 
+#include <linux/thread_info.h>
 #include <asm/thread_info.h>
 #include <asm/cpumask.h>
 
