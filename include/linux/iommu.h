@@ -1182,7 +1182,7 @@ static inline void sva_suspend_pasid(struct device *dev, u32 pasid)
 {
 }
 
-static inline void (*sva_resume_pasid)(struct device *dev, u32 pasid)
+static inline void sva_resume_pasid(struct device *dev, u32 pasid)
 {
 }
 
