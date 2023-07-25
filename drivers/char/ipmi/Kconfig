@@ -129,11 +129,11 @@ config PHYTIUM_KCS_IPMI_BMC
 	help
 	  Provides a driver for the KCS (Keyboard Controller Style) IPMI
 	  interface found on Phytium SOCs.
-
-	  The driver implements the BMC side of the KCS contorller, it
-	  provides the access of KCS IO space for BMC side.
-
-	  This driver is default disabled on OpenCloudOS 8.8. If your
+      
+      The driver implements the BMC side of the KCS contorller, it
+      provides the access of KCS IO space for BMC side.
+      
+      This driver is default disabled on OpenCloudOS 8.8. If your
       device is using e2000 as BMC, please manually enable this module.
 	
 config NPCM7XX_KCS_IPMI_BMC
