@@ -167,6 +167,8 @@ config VIDEO_PHYTIUM_JPEG
 	help
           Support for the Phytium JPEG Encoder Engine embedded
           in the Phytium SOCs.
+		  This driver is default disabled on OpenCloudOS 8.8. If your
+          device is using e2000 as BMC, please manually enable this module.
           The engine can capture and compress video data from
           digital or analog sources.
 
