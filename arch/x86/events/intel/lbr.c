@@ -5,7 +5,7 @@
 #include <asm/perf_event.h>
 #include <asm/msr.h>
 #include <asm/insn.h>
-
+#include <linux/slab.h>
 #include "../perf_event.h"
 
 static const enum {
