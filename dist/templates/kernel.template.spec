@@ -167,7 +167,7 @@ BuildRequires: numactl-devel
 
 %if %{with_tools}
 BuildRequires: gettext ncurses-devel
-BuildRequires: pciutils-devel libcap-devel libnl3-devel
+BuildRequires: pciutils-devel libcap-devel libnl3-devel libtool
 %endif
 
 %if %{with_doc}
@@ -910,6 +910,13 @@ InstKernelBasic() {
 		done
 		popd
 	fi
+
+	# Sign the vmlinuz for supporting secure boot feature only when
+	# external efi secure boot signer provided.
+	%if 0%{?_sb_signer:1}
+	%{_sb_signer vmlinuz vmlinuz.signed}
+	mv vmlinuz.signed vmlinuz
+	%endif
 
 	# Install Arch vmlinuz
 	install -m 644 vmlinuz %{buildroot}/boot/vmlinuz-$KernUnameR
