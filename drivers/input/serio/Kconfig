@@ -48,6 +48,10 @@ config SERIO_PHYTIUM_PS2
     help
       This selects support for the PS/2 Host Controller on
       Phytium SoCs.
+      
+      This driver is defaultly disabled on OpenCloudOS 8.8 due to 
+      fewer devices equipped with PS/2 interface. If needed, manually 
+      enable this driver please.
  
       To compile this driver as a module, choose M here: the
       module will be called phytium-ps2.
