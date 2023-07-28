@@ -45,7 +45,7 @@ prepare_source_info() {
 	LOCALVERSION=$localversion
 }
 
-DEFAULT_DISALBED=""
+DEFAULT_DISALBED=" traceevent_dyn "
 while [[ $# -gt 0 ]]; do
 	case $1 in
 		--kernel-config )
@@ -181,6 +181,7 @@ _gen_pkgopt_spec() {
 		debuginfo \
 		modsign \
 		kabichk \
+		traceevent_dyn \
 		keypkg
 	do
 		case $DEFAULT_DISALBED in
