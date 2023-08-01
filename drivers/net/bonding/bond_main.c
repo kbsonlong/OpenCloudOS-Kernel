@@ -1201,6 +1201,7 @@ static rx_handler_result_t bond_handle_frame(struct sk_buff **pskb)
 	struct sk_buff *skb = *pskb;
 	struct slave *slave;
 	struct bonding *bond;
+	struct net_device *orig_dev;
 	int (*recv_probe)(const struct sk_buff *, struct bonding *,
 			  struct slave *);
 	int ret = RX_HANDLER_ANOTHER;
@@ -1212,6 +1213,7 @@ static rx_handler_result_t bond_handle_frame(struct sk_buff **pskb)
 	*pskb = skb;
 
 	slave = bond_slave_get_rcu(skb->dev);
+	orig_dev = skb->dev;
 	bond = slave->bond;
 
 	recv_probe = READ_ONCE(bond->recv_probe);
@@ -1241,6 +1243,8 @@ static rx_handler_result_t bond_handle_frame(struct sk_buff **pskb)
 	}
 
 	skb->dev = bond->dev;
+	if (skb->in_dev == orig_dev)
+		skb->in_dev = skb->dev;
 
 	if (BOND_MODE(bond) == BOND_MODE_ALB &&
 	    netif_is_bridge_port(bond->dev) &&
