@@ -88,6 +88,7 @@ static const char *const hwcap_str[] = {
 	"frint",
 	"ecv",
 	"dgh",
+	"hbc",
 	NULL
 };
 

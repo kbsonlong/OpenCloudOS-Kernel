@@ -88,6 +88,7 @@
 #define KERNEL_HWCAP_FRINT		__khwcap2_feature(FRINT)
 #define KERNEL_HWCAP_ECV		__khwcap2_feature(ECV)
 #define KERNEL_HWCAP_DGH		__khwcap2_feature(DGH)
+#define KERNEL_HWCAP_HBC        __khwcap2_feature(HBC)
 
 /*
  * This yields a mask that user programs can use to figure out what

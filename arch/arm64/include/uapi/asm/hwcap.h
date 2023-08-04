@@ -67,5 +67,6 @@
 #define HWCAP2_FRINT		(1 << 8)
 #define HWCAP2_ECV		(1 << 9)
 #define HWCAP2_DGH		(1 << 10)
+#define HWCAP2_HBC      (1UL << 44)
 
 #endif /* _UAPI__ASM_HWCAP_H */
