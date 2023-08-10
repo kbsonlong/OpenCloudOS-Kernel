@@ -46,6 +46,12 @@
  */
 #define JBD2_DEFAULT_MAX_COMMIT_AGE 5
 
+/*
+ * The default silent time of updating boost throttle value, in milliseconds.
+ */
+#define JBD2_DEFAULT_SILENT_PERIOD 60000
+
+
 #ifdef CONFIG_JBD2_DEBUG
 /*
  * Define JBD2_EXPENSIVE_CHECKING to enable more expensive internal

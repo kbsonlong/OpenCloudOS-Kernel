@@ -346,6 +346,17 @@ static void jbd2_block_tag_csum_set(journal_t *j, journal_block_tag_t *tag,
 	else
 		tag->t_checksum = cpu_to_be16(csum32);
 }
+
+void trace_jbd2_update_boost_ratio_mod(journal_t *journal,
+		unsigned int val,
+		unsigned int max)
+{
+#ifdef CONFIG_BLK_DEV_THROTTLING
+	trace_jbd2_update_boost_ratio(journal, val, max);
+#endif
+}
+EXPORT_SYMBOL_GPL(trace_jbd2_update_boost_ratio_mod);
+
 /*
  * jbd2_journal_commit_transaction
  *
@@ -1151,4 +1162,9 @@ restart_loop:
 	journal->j_stats.run.rs_blocks += stats.run.rs_blocks;
 	journal->j_stats.run.rs_blocks_logged += stats.run.rs_blocks_logged;
 	spin_unlock(&journal->j_history_lock);
+
+#ifdef CONFIG_BLK_DEV_THROTTLING
+	if (unlikely(sysctl_jbd2_throttle_boost && rue_io_enabled()))
+		RUE_CALL_VOID(IO, update_boost_ratio, journal, &stats);
+#endif
 }

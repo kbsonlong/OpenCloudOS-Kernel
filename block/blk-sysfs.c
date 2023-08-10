@@ -30,6 +30,14 @@ queue_var_show(unsigned long var, char *page)
 	return sprintf(page, "%lu\n", var);
 }
 
+#ifdef CONFIG_BLK_DEV_THROTTLING
+static ssize_t
+queue_atomic_var_show(atomic_t var, char *page)
+{
+	return sprintf(page, "%d\n", atomic_read(&var));
+}
+#endif
+
 static ssize_t
 queue_var_store(unsigned long *var, const char *page, size_t count)
 {
@@ -548,6 +556,13 @@ static ssize_t queue_dax_show(struct request_queue *q, char *page)
 	return queue_var_show(blk_queue_dax(q), page);
 }
 
+#ifdef CONFIG_BLK_DEV_THROTTLING
+static ssize_t blk_throtl_boost_ratio_show(struct request_queue *q, char *page)
+{
+	return queue_atomic_var_show(q->boost_ratio, (page));
+}
+#endif
+
 static struct queue_sysfs_entry queue_requests_entry = {
 	.attr = {.name = "nr_requests", .mode = 0644 },
 	.show = queue_requests_show,
@@ -766,6 +781,13 @@ static struct queue_sysfs_entry throtl_sample_time_entry = {
 };
 #endif
 
+#ifdef CONFIG_BLK_DEV_THROTTLING
+static struct queue_sysfs_entry throtl_boost_ratio_entry = {
+	.attr = {.name = "throtl_boost_ratio", .mode = 0444 },
+	.show = blk_throtl_boost_ratio_show,
+};
+#endif
+
 static struct attribute *queue_attrs[] = {
 	&queue_requests_entry.attr,
 	&queue_ra_entry.attr,
@@ -809,6 +831,9 @@ static struct attribute *queue_attrs[] = {
 	&queue_nbd_ignore_blksize_set_entry.attr,
 #ifdef CONFIG_BLK_DEV_THROTTLING_LOW
 	&throtl_sample_time_entry.attr,
+#endif
+#ifdef CONFIG_BLK_DEV_THROTTLING
+	&throtl_boost_ratio_entry.attr,
 #endif
 	NULL,
 };

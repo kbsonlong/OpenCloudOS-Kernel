@@ -10,7 +10,9 @@
 
 bool rue_installed;
 DEFINE_PER_CPU(long, nr_rue_calls);
+EXPORT_SYMBOL_GPL(nr_rue_calls);
 struct rue_ops *rue_mod_ops;
+EXPORT_SYMBOL_GPL(rue_mod_ops);
 DEFINE_MUTEX(rue_mutex);
 
 static bool rue_used(void)

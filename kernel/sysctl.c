@@ -505,6 +505,13 @@ static unsigned int max_sched_bt_lb_ms = 1024;
 extern int sysctl_remove_bt_load;
 #endif
 
+#ifdef CONFIG_BLK_DEV_THROTTLING
+unsigned int sysctl_jbd2_throttle_boost;
+EXPORT_SYMBOL_GPL(sysctl_jbd2_throttle_boost);
+/* Default throttle boost percentage when logging time larger than HZ */
+unsigned int sysctl_jbd2_throttle_boost_ratio = 50;
+#endif
+
 static struct ctl_table kern_table[] = {
 #ifdef CONFIG_RPS
 	{
@@ -1669,6 +1676,26 @@ static struct ctl_table kern_table[] = {
 		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= SYSCTL_ONE,
+	},
+#endif
+#ifdef CONFIG_BLK_DEV_THROTTLING
+	{
+		.procname	= "jbd2_throttle_boost",
+		.data		= &sysctl_jbd2_throttle_boost,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
+	{
+		.procname	= "jbd2_throttle_boost_ratio",
+		.data		= &sysctl_jbd2_throttle_boost_ratio,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= &one_thousand,
 	},
 #endif
 	{ }

@@ -431,8 +431,13 @@ struct blkcg_policy {
 struct rue_io_module_ops {
 	void (*blkcg_update_bandwidth)(struct blkcg *blkcg);
 	void (*cgroup_sync)(struct mem_cgroup *memcg);
-	uint64_t (*calc_readwrite_bps_limit)(struct throtl_data *td, struct throtl_grp *tg, struct blkcg_gq *blkg, int rw, uint64_t ret);
-	unsigned int (*calc_readwrite_iops_limit)(struct throtl_data *td, struct throtl_grp *tg, struct blkcg_gq *blkg, int rw, unsigned int ret);
+	uint64_t (*calc_readwrite_bps_limit)(struct throtl_data *td, struct throtl_grp *tg,
+			struct blkcg_gq *blkg, int rw, uint64_t ret);
+	unsigned int (*calc_readwrite_iops_limit)(struct throtl_data *td, struct throtl_grp *tg,
+			struct blkcg_gq *blkg, int rw, unsigned int ret);
+	unsigned int (*calc_jbd2_boost_ratio)(struct blkcg_gq *blkg);
+	/* Avoid to include jbd2.h. (journal_t *journal, struct transaction_stats_s *stats) */
+	void (*update_boost_ratio)(void *journal, void *stats);
 	int (*new_dynamic_ratio)(struct throtl_grp *tg);
 	bool (*throtl_info_scale_up)(struct wbt_throtl_info *ti, bool force_max);
 	bool (*throtl_info_scale_down)(struct wbt_throtl_info *ti, bool hard_throttle);

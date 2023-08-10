@@ -557,6 +557,9 @@ struct request_queue {
 	struct blkcg_gq		*root_blkg;
 	struct list_head	blkg_list;
 #endif
+#ifdef CONFIG_BLK_DEV_THROTTLING
+	atomic_t	boost_ratio;
+#endif
 
 	struct queue_limits	limits;
 
@@ -1973,4 +1976,10 @@ static inline bool bdev_ramdisk(struct block_device *bdev)
 #endif
 
 extern unsigned int sysctl_io_qos_enabled __read_mostly;
+
+#ifdef CONFIG_BLK_DEV_THROTTLING
+extern unsigned int sysctl_jbd2_throttle_boost __read_mostly;
+extern unsigned int sysctl_jbd2_throttle_boost_ratio __read_mostly;
+#endif
+
 #endif

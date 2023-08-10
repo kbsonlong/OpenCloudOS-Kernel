@@ -132,6 +132,11 @@ struct hd_struct {
 	struct disk_stats dkstats;
 #endif
 	struct percpu_ref ref;
+#ifdef CONFIG_BLK_DEV_THROTTLING
+	/* Decrease boost ratio after JBD2_DEFAULT_SILENT_PERIOD(60s) interval */
+	unsigned long	boost_stamp;
+	atomic_t	boost_ratio;
+#endif
 
 	KABI_RESERVE(1);
 	KABI_RESERVE(2);

@@ -174,6 +174,15 @@ static uint64_t tg_bps_limit(struct throtl_grp *tg, int rw)
 			return U64_MAX;
 	}
 
+	/*
+	 * Temporarily raise the throttle limitation due to jbd2 congestion.
+	 */
+	if (unlikely((sysctl_jbd2_throttle_boost) && (rw == WRITE)) &&
+			rue_io_enabled()) {
+		ret += ret * RUE_CALL_TYPE(IO, calc_jbd2_boost_ratio,
+				unsigned int, blkg) / 100;
+	}
+
 	return ret;
 }
 
@@ -218,6 +227,15 @@ static unsigned int tg_iops_limit(struct throtl_grp *tg, int rw)
 		/* In case rue mod removed */
 		if (unlikely(!ret))
 			return UINT_MAX;
+	}
+
+	/*
+	 * Temporarily raise the throttle limitation due to jbd2 congestion.
+	 */
+	if (unlikely((sysctl_jbd2_throttle_boost) && (rw == WRITE) &&
+				rue_io_enabled())) {
+		ret += ret * RUE_CALL_TYPE(IO, calc_jbd2_boost_ratio,
+				unsigned int, blkg) / 100;
 	}
 
 	return ret;
