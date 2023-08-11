@@ -405,7 +405,7 @@ kvm_irqfd_assign(struct kvm *kvm, struct kvm_irqfd *args)
 
 #ifdef CONFIG_HAVE_KVM_IRQ_BYPASS
 	if (kvm_arch_has_irq_bypass() &&
-		!(irqfd_bypass_dis &&
+		!(allow_irqfd_bypass_dis &&
 			(args->flags & KVM_IRQFD_FLAG_NO_BYPASS))) {
 		irqfd->consumer.token = (void *)irqfd->eventfd;
 		irqfd->consumer.add_producer = kvm_arch_irq_bypass_add_producer;
@@ -570,7 +570,7 @@ kvm_irqfd(struct kvm *kvm, struct kvm_irqfd *args)
 {
 	__u32 valid_flags = KVM_IRQFD_FLAG_DEASSIGN | KVM_IRQFD_FLAG_RESAMPLE;
 
-	if (irqfd_bypass_dis)
+	if (allow_irqfd_bypass_dis)
 		valid_flags |= KVM_IRQFD_FLAG_NO_BYPASS;
 
 	if (args->flags & ~valid_flags)

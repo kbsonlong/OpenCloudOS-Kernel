@@ -90,9 +90,9 @@ unsigned int halt_poll_ns_shrink;
 module_param(halt_poll_ns_shrink, uint, 0644);
 EXPORT_SYMBOL_GPL(halt_poll_ns_shrink);
 
-/* Global irqfd disable control is disabled. */
-unsigned int irqfd_bypass_dis;
-module_param(irqfd_bypass_dis, uint, 0644);
+/* Global knob to allow VMM to disable irq_bypass via FLAG_NO_BYPASS. */
+bool allow_irqfd_bypass_dis;
+module_param_named(cube_irqfd_bypass_dis, allow_irqfd_bypass_dis, bool, 0444);
 
 /*
  * Ordering of locks:
