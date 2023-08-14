@@ -162,7 +162,7 @@ int __read_mostly pi_inject_timer = -1;
 module_param(pi_inject_timer, bint, S_IRUGO | S_IWUSR);
 
 bool __read_mostly cube_vm_enable;
-module_param(cube_vm_enable, bool, 0644);
+module_param(cube_vm_enable, bool, 0444);
 
 #define KVM_NR_SHARED_MSRS 16
 
@@ -9627,7 +9627,7 @@ void kvm_arch_sched_in(struct kvm_vcpu *vcpu, int cpu)
 
 int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
 {
-	if (type && !(cube_vm_enable && type == KVM_VM_CUBE_VM))
+	if (type && !(cube_vm_enable && (type & KVM_VM_CUBE_VM_FLAG)))
 		return -EINVAL;
 
 	INIT_HLIST_HEAD(&kvm->arch.mask_notifier_list);
