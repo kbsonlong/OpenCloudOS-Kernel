@@ -63,6 +63,8 @@ struct cgroup_cls_state {
 	struct cls_token_bucket rx_bucket;
 	struct cls_token_bucket tx_bucket;
 	u16 rx_scale;
+	unsigned long *whitelist_lports;
+	unsigned long *whitelist_rports;
 
 	KABI_RESERVE(1);
 	KABI_RESERVE(2);
