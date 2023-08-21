@@ -6264,6 +6264,24 @@ void cgroup_fork(struct task_struct *child)
 	INIT_LIST_HEAD(&child->cg_list);
 }
 
+void cgroup_css_set_fork(struct kernel_clone_args *kargs)
+{
+	spin_lock_irq(&css_set_lock);
+	kargs->cset = task_css_set(current);
+	get_css_set(kargs->cset);
+	spin_unlock_irq(&css_set_lock);
+}
+
+void cgroup_css_put_fork(struct kernel_clone_args *kargs)
+{
+	struct css_set *cset;
+
+	cset = kargs->cset;
+	kargs->cset = NULL;
+	if (cset)
+		put_css_set(cset);
+}
+
 /**
  * cgroup_can_fork - called on a new task before the process is exposed
  * @child: the task in question.
@@ -6272,10 +6290,12 @@ void cgroup_fork(struct task_struct *child)
  * returns an error, the fork aborts with that error code. This allows for
  * a cgroup subsystem to conditionally allow or deny new forks.
  */
-int cgroup_can_fork(struct task_struct *child)
+int cgroup_can_fork(struct task_struct *child, struct kernel_clone_args *kargs)
 {
 	struct cgroup_subsys *ss;
 	int i, j, ret;
+
+	cgroup_css_set_fork(kargs);
 
 	do_each_subsys_mask(ss, i, have_canfork_callback) {
 		ret = ss->can_fork(child);
@@ -6293,6 +6313,8 @@ out_revert:
 			ss->cancel_fork(child);
 	}
 
+	cgroup_css_put_fork(kargs);
+
 	return ret;
 }
 
@@ -6303,7 +6325,8 @@ out_revert:
  * This calls the cancel_fork() callbacks if a fork failed *after*
  * cgroup_can_fork() succeded.
  */
-void cgroup_cancel_fork(struct task_struct *child)
+void cgroup_cancel_fork(struct task_struct *child,
+			struct kernel_clone_args *kargs)
 {
 	struct cgroup_subsys *ss;
 	int i;
@@ -6311,6 +6334,8 @@ void cgroup_cancel_fork(struct task_struct *child)
 	for_each_subsys(ss, i)
 		if (ss->cancel_fork)
 			ss->cancel_fork(child);
+
+	cgroup_css_put_fork(kargs);
 }
 
 /**
@@ -6323,7 +6348,8 @@ void cgroup_cancel_fork(struct task_struct *child)
  * cgroup_task_iter_start() - to guarantee that the new task ends up on its
  * list.
  */
-void cgroup_post_fork(struct task_struct *child)
+void cgroup_post_fork(struct task_struct *child,
+		      struct kernel_clone_args *kargs)
 {
 	struct cgroup_subsys *ss;
 	int i;
@@ -6352,12 +6378,12 @@ void cgroup_post_fork(struct task_struct *child)
 	if (use_task_css_set_links) {
 		struct css_set *cset;
 
+		cset = kargs->cset;
 		spin_lock_irq(&css_set_lock);
-		cset = task_css_set(current);
 		if (list_empty(&child->cg_list)) {
-			get_css_set(cset);
 			cset->nr_tasks++;
 			css_set_move_task(child, NULL, cset, false);
+			kargs->cset = NULL;
 		}
 
 		/*
@@ -6390,6 +6416,8 @@ void cgroup_post_fork(struct task_struct *child)
 	do_each_subsys_mask(ss, i, have_fork_callback) {
 		ss->fork(child);
 	} while_each_subsys_mask();
+
+	cgroup_css_put_fork(kargs);
 }
 
 /**
