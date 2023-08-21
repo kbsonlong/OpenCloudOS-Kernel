@@ -757,6 +757,9 @@ static void set_load_weight(struct task_struct *p, bool update_load)
 {
 	int prio = p->static_prio - MAX_RT_PRIO;
 	struct load_weight *load = &p->se.load;
+#ifdef CONFIG_BT_SCHED
+	struct load_weight *bt_load = &p->bt.load;
+#endif
 
 	/*
 	 * SCHED_IDLE tasks get minimal weight:
@@ -774,23 +777,19 @@ static void set_load_weight(struct task_struct *p, bool update_load)
 	 */
 	if (update_load && p->sched_class == &fair_sched_class) {
 		reweight_task(p, prio);
+#ifdef CONFIG_BT_SCHED
+	} else if (update_load && p->sched_class == &bt_sched_class) {
+#endif
 	} else {
+#ifdef CONFIG_BT_SCHED
+		bt_load->weight = scale_load(sched_prio_to_weight[prio]);
+		bt_load->inv_weight = sched_prio_to_wmult[prio];
+#endif
 		load->weight = scale_load(sched_prio_to_weight[prio]);
 		load->inv_weight = sched_prio_to_wmult[prio];
 		p->se.runnable_weight = load->weight;
 	}
 }
-
-#ifdef CONFIG_BT_SCHED
-static void set_bt_load_weight(struct task_struct *p)
-{
-	int prio = p->static_prio - MIN_BT_PRIO;
-	struct load_weight *load = &p->bt.load;
-
-	load->weight = scale_load(sched_prio_to_weight[prio]);
-	load->inv_weight = sched_prio_to_wmult[prio];
-}
-#endif
 
 #ifdef CONFIG_UCLAMP_TASK
 /*
@@ -1473,6 +1472,10 @@ void deactivate_task(struct rq *rq, struct task_struct *p, int flags)
  */
 static inline int __normal_prio(struct task_struct *p)
 {
+#ifdef CONFIG_BT_SCHED
+	if (task_has_bt_policy(p))
+		return p->static_prio + NICE_WIDTH;
+#endif
 	return p->static_prio;
 }
 
@@ -3061,18 +3064,10 @@ int sched_fork(unsigned long clone_flags, struct task_struct *p)
 		p->sched_class = &rt_sched_class;
 #ifdef CONFIG_BT_SCHED
 	else if (bt_prio(p->prio)) {
-		p->normal_prio = p->static_prio = p->prio;
-		p->policy = SCHED_BT;
 		p->sched_class = &bt_sched_class;
-		set_bt_load_weight(p);
 	}
 #endif
 	else {
-#ifdef CONFIG_BT_SCHED
-		p->normal_prio = p->static_prio = p->prio;
-		p->policy = SCHED_NORMAL;
-		set_load_weight(p, false);
-#endif
 		p->sched_class = &fair_sched_class;
 	}
 
@@ -4797,16 +4792,8 @@ void set_user_nice(struct task_struct *p, long nice)
 	if (running)
 		put_prev_task(rq, p);
 
-#ifdef CONFIG_BT_SCHED
-	if (task_has_bt_policy(p)) {
-		p->static_prio = NICE_TO_BT_PRIO(nice);
-		set_bt_load_weight(p);
-	} else
-#endif
-	{
-		p->static_prio = NICE_TO_PRIO(nice);
-		set_load_weight(p, true);
-	}
+	p->static_prio = NICE_TO_PRIO(nice);
+	set_load_weight(p, true);
 	old_prio = p->prio;
 	p->prio = effective_prio(p);
 	delta = p->prio - old_prio;
@@ -4883,6 +4870,9 @@ SYSCALL_DEFINE1(nice, int, increment)
  * Return: The priority value as seen by users in /proc.
  * RT tasks are offset by -200. Normal tasks are centered
  * around 0, value goes from -16 to +15.
+ *
+ * Note: for BT processes, we use the the same nice value
+ * range as CFS but different prio value range seen by user
  */
 int task_prio(const struct task_struct *p)
 {
@@ -4891,18 +4881,7 @@ int task_prio(const struct task_struct *p)
 
 inline int task_nice(const struct task_struct *p)
 {
-#ifdef CONFIG_BT_SCHED
-	int task_nice = 0;
-
-	if (bt_prio(p->static_prio))
-		task_nice = TASK_BT_NICE(p);
-	else
-		task_nice = PRIO_TO_NICE((p)->static_prio);
-
-	return task_nice;
-#else
 	return PRIO_TO_NICE((p)->static_prio);
-#endif
 }
 EXPORT_SYMBOL(task_nice);
 
@@ -5014,16 +4993,11 @@ static void __setscheduler_params(struct task_struct *p,
 		__setparam_dl(p, attr);
 	else if (fair_policy(policy))
 		p->static_prio = NICE_TO_PRIO(attr->sched_nice);
-
 #ifdef CONFIG_BT_SCHED
-	if (unlikely(policy == SCHED_BT)) {
-		bt_prio_adjust_pos(&p->static_prio);
-		set_bt_load_weight(p);
-	} else if (policy == SCHED_NORMAL || policy == SCHED_BATCH ||
-		   policy == SCHED_IDLE) {
-		bt_prio_adjust_neg(&p->static_prio);
-	}
+	else if (bt_policy(policy))
+		p->static_prio = NICE_TO_PRIO(attr->sched_nice);
 #endif
+
 	/*
 	 * __sched_setscheduler() ensures attr->sched_priority == 0 when
 	 * !rt_policy. Always setting this ensures that things like
@@ -5031,6 +5005,7 @@ static void __setscheduler_params(struct task_struct *p,
 	 */
 	p->rt_priority = attr->sched_priority;
 	p->normal_prio = normal_prio(p);
+
 	set_load_weight(p, true);
 }
 
@@ -5225,6 +5200,10 @@ recheck:
 	if (unlikely(policy == p->policy)) {
 		if (fair_policy(policy) && attr->sched_nice != task_nice(p))
 			goto change;
+#ifdef CONFIG_BT_SCHED
+		if (bt_policy(policy) && attr->sched_nice != task_nice(p))
+			goto change;
+#endif
 		if (rt_policy(policy) && attr->sched_priority != p->rt_priority)
 			goto change;
 		if (dl_policy(policy) && dl_param_changed(p, attr))
@@ -7463,18 +7442,14 @@ static void sched_change_group(struct task_struct *tsk, int type)
 			struct sched_attr attr = {
 				.sched_priority = 0,
 			};
-
-			if (tg->offline) {
-				attr.sched_nice =
-					PRIO_TO_BT_NICE(tsk->static_prio);
+			attr.sched_nice = PRIO_TO_NICE(tsk->static_prio);
+			if (tg->offline && !bt_policy(tsk->policy)) {
 				attr.sched_policy = SCHED_BT;
-			} else {
-				attr.sched_nice =
-					PRIO_TO_NICE(tsk->static_prio);
+				__setscheduler(rq, tsk, &attr, 0);
+			} else if (!tg->offline && bt_policy(tsk->policy)) {
 				attr.sched_policy = SCHED_NORMAL;
+				__setscheduler(rq, tsk, &attr, 0);
 			}
-
-			__setscheduler(rq, tsk, &attr, 0);
 		}
 	}
 #endif

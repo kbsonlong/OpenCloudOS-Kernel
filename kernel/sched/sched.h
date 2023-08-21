@@ -136,14 +136,6 @@ extern long calc_load_fold_active(struct rq *this_rq, long adjust);
 # define scale_load_down(w)	(w)
 #endif
 
-
-#ifdef CONFIG_BT_SCHED
-#define NICE_TO_BT_PRIO(nice)  (MAX_RT_PRIO + (nice) + 20 + 40)
-#define PRIO_TO_BT_NICE(prio)  ((prio) - MAX_RT_PRIO - 20 - 40)
-#define TASK_BT_NICE(p)		PRIO_TO_BT_NICE((p)->static_prio)
-#endif
-
-
 /*
  * Task weight (visible to users) and its load (invisible to users) have
  * independent resolution, but they should be well calibrated. We use
@@ -175,7 +167,7 @@ static inline int bt_policy(int policy)
 	return 0;
 }
 
-static inline int task_has_bt_policy(struct task_struct *p)
+static inline int task_has_bt_policy(const struct task_struct *p)
 {
 	return bt_policy(p->policy);
 }

@@ -33,7 +33,7 @@ static int convert_prio(int prio)
 	if (prio == CPUPRI_INVALID)
 		cpupri = CPUPRI_INVALID;
 #ifdef CONFIG_BT_SCHED
-	else if (prio >= MAX_PRIO - BT_PRIO_INTER)
+	else if (prio >= MAX_PRIO - NICE_WIDTH)
 #else
 	else if (prio == MAX_PRIO)
 #endif

@@ -2563,8 +2563,6 @@ static void switched_from_bt(struct rq *rq, struct task_struct *p)
 
 static void switched_to_bt(struct rq *rq, struct task_struct *p)
 {
-	WARN_ON_ONCE(!bt_prio(p->static_prio));
-
 	if (!p->bt.on_rq)
 		return;
 	if (rq->curr == p)
