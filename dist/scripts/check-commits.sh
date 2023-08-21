@@ -260,7 +260,7 @@ check_commit() {
 			fi
 		fi
 
-		conflict_cnt=$(echo "$commit_body" | grep -c "^Conflict: ")
+		conflict_cnt=$(echo "$commit_body" | grep -Ec "^(Conflict|Conflicts): ")
 		if [ "$conflict_cnt" -ne 1 ]; then
 			echo "ERROR: This is an upstream commit, please add one (and only one) conflict indicator in following format:"
 			echo '    ```'
