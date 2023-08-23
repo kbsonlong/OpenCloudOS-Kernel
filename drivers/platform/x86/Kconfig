@@ -16,6 +16,8 @@ menuconfig X86_PLATFORM_DEVICES
 
 if X86_PLATFORM_DEVICES
 
+source "drivers/platform/x86/intel/ifs/Kconfig"
+
 config ACER_WMI
 	tristate "Acer WMI Laptop Extras"
 	depends on ACPI
