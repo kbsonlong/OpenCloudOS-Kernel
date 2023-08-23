@@ -6,7 +6,17 @@
 #include <linux/percpu.h>
 #include <linux/mutex.h>
 
-struct rue_ops {};
+struct sched_class;
+
+struct rue_ops {
+#ifdef CONFIG_BT_SCHED
+	struct sched_class *bt;
+#endif
+};
+
+#ifdef CONFIG_BT_SCHED
+#define RUE_CPU_FUNC(ops, func) ops->bt->func /* RUE CPU OPs */
+#endif /* CONFIG_BT_SCHED */
 
 extern bool rue_installed;
 extern struct rue_ops *rue_mod_ops;

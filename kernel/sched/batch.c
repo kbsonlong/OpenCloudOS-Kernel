@@ -16,6 +16,8 @@
 #include "fair.h"
 #include "ht_isolate.h"
 
+#include <linux/rue.h>
+
 static int idle_balance_bt(struct rq *rq, struct rq_flags *rf);
 
 const struct sched_class bt_sched_class;
@@ -94,8 +96,16 @@ int sched_bt_disable_handler(struct ctl_table *table, int write,
 	int ret;
 	static DEFINE_MUTEX(mutex_disable);
 
-	mutex_lock(&mutex_disable);
 
+	mutex_lock(&rue_mutex);
+	if (!READ_ONCE(rue_installed) && write) {
+		ret = -ENODEV;
+                pr_info("RUE kernel module not enabled or installed, "
+                        "use QoS features only after RUE module is"
+                        "loaded and enabled");
+		goto out;
+        }
+	mutex_lock(&mutex_disable);
 	ret = proc_dointvec_minmax(table, write, buffer, lenp, ppos);
 	if (!ret && write) {
 		switch (sysctl_cpu_qos) {
@@ -109,6 +119,8 @@ int sched_bt_disable_handler(struct ctl_table *table, int write,
 		}
 	}
 	mutex_unlock(&mutex_disable);
+out:
+	mutex_unlock(&rue_mutex);
 
 	return ret;
 }

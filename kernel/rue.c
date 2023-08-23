@@ -5,6 +5,7 @@
 #include <linux/rcupdate.h>
 #include <linux/delay.h>
 #include <linux/rue.h>
+#include "./sched/sched.h"
 
 bool rue_installed;
 DEFINE_PER_CPU(long, nr_rue_calls);
@@ -25,16 +26,32 @@ static bool rue_used(void)
 	return !!total;
 }
 
+static int check_cpu_patch_state(struct rue_ops *ops, bool state)
+{
+
+#ifdef CONFIG_BT_SCHED
+	if (state && !ops->bt)
+		return -EINVAL;
+
+	if (sysctl_cpu_qos) {
+		pr_warn("RUE: failed to (un)register rue_ops, "
+			"need kernel.cpu_qos=0\n");
+		return -EBUSY;
+	}
+#endif
+	return 0;
+}
+
 static int check_patch_state(struct rue_ops *ops)
 {
 	int ret = 0;
+	bool state = !!ops; /* true: patch, false: unpatch */
 
-	if (ops) {
-		/* check if patching */
-	} else {
-		/* check if unpatching */
-	}
-	return ret;
+	ret = check_cpu_patch_state(ops, state);
+	if (ret)
+		return ret;
+
+	return 0;
 }
 
 int register_rue_ops(struct rue_ops *ops)
