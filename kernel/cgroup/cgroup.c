@@ -1945,6 +1945,34 @@ static int cgroup_reconfigure(struct fs_context *fc)
  */
 static bool use_task_css_set_links __read_mostly;
 
+static void css_account_procs(struct task_struct *task, struct css_set *cset,
+			      int num)
+{
+	struct cgroup_subsys *ss;
+	int ssid;
+
+	if (!thread_group_leader(task))
+		return;
+
+	for_each_subsys(ss, ssid) {
+		struct cgroup_subsys_state *css = cset->subsys[ssid];
+
+		if (!css)
+			continue;
+		css->nr_procs += num;
+		while (css->parent) {
+			css = css->parent;
+			css->nr_procs += num;
+		}
+	}
+}
+
+static void do_css_account_procs(struct task_struct *task, struct css_set *cset,
+				 int num)
+{
+	css_account_procs(task, cset, num);
+}
+
 void cgroup_enable_task_cg_lists(void)
 {
 	struct task_struct *p, *g;
@@ -1988,6 +2016,7 @@ void cgroup_enable_task_cg_lists(void)
 			list_add_tail(&p->cg_list, &cset->tasks);
 			get_css_set(cset);
 			cset->nr_tasks++;
+			do_css_account_procs(p, cset, 1);
 		}
 		spin_unlock(&p->sighand->siglock);
 	} while_each_thread(g, p);
@@ -2596,8 +2625,10 @@ static int cgroup_migrate_execute(struct cgroup_mgctx *mgctx)
 
 			get_css_set(to_cset);
 			to_cset->nr_tasks++;
+			do_css_account_procs(task, to_cset, 1);
 			css_set_move_task(task, from_cset, to_cset, true);
 			from_cset->nr_tasks--;
+			do_css_account_procs(task, from_cset, -1);
 			/*
 			 * If the source or destination cgroup is frozen,
 			 * the task might require to change its state.
@@ -6382,6 +6413,7 @@ void cgroup_post_fork(struct task_struct *child,
 		spin_lock_irq(&css_set_lock);
 		if (list_empty(&child->cg_list)) {
 			cset->nr_tasks++;
+			do_css_account_procs(child, cset, 1);
 			css_set_move_task(child, NULL, cset, false);
 			kargs->cset = NULL;
 		}
@@ -6456,6 +6488,7 @@ void cgroup_exit(struct task_struct *tsk)
 		css_set_move_task(tsk, cset, NULL, false);
 		list_add_tail(&tsk->cg_list, &cset->dying_tasks);
 		cset->nr_tasks--;
+		do_css_account_procs(tsk, cset, -1);
 
 		WARN_ON_ONCE(cgroup_task_frozen(tsk));
 		if (unlikely(cgroup_task_freeze(tsk)))
