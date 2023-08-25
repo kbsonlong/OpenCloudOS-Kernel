@@ -3634,10 +3634,22 @@ static inline void prepare_kill_siginfo(int sig, struct kernel_siginfo *info)
 SYSCALL_DEFINE2(kill, pid_t, pid, int, sig)
 {
 	struct kernel_siginfo info;
+	struct task_struct *p;
+	int ret;
 
 	prepare_kill_siginfo(sig, &info);
 
-	return kill_something_info(sig, &info, pid);
+	ret = kill_something_info(sig, &info, pid);
+	if (!ret) {
+		rcu_read_lock();
+		p = find_task_by_vpid(pid);
+#ifdef CONFIG_FAIR_GROUP_SCHED
+		if (p)
+			exp_thread_group_exit(p);
+#endif
+		rcu_read_unlock();
+	}
+	return ret;
 }
 
 /*

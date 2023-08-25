@@ -2859,6 +2859,9 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
 	p->se.nr_migrations		= 0;
 	p->se.vruntime			= 0;
 	p->mem_reclaimed		= 0;
+	p->se.in_exp_reclaim	= 0;
+	p->exit_timestamp		= 0;
+	INIT_LIST_HEAD(&p->se.exp_reclaim_node);
 	INIT_LIST_HEAD(&p->se.group_node);
 
 #ifdef CONFIG_BT_SCHED
@@ -7059,6 +7062,7 @@ void __init sched_init(void)
 		rq->max_idle_balance_cost = sysctl_sched_migration_cost;
 
 		INIT_LIST_HEAD(&rq->cfs_tasks);
+		INIT_LIST_HEAD(&rq->exp_reclaim_list);
 #ifdef CONFIG_BT_SCHED
 		INIT_LIST_HEAD(&rq->bt_tasks);
 #endif

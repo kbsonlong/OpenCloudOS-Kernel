@@ -966,6 +966,11 @@ static void __oom_kill_process(struct task_struct *victim, const char *message)
 	if (can_oom_reap)
 		queue_oom_reaper(victim);
 
+	victim->exit_timestamp = ktime_to_ns(ktime_get());
+#ifdef CONFIG_FAIR_GROUP_SCHED
+	exp_thread_group_exit(victim);
+#endif
+
 	mmdrop(mm);
 	put_task_struct(victim);
 }

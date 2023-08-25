@@ -68,6 +68,7 @@ struct mem_cgroup_reclaim_cookie {
 
 #define MEM_CGROUP_ID_SHIFT	16
 #define MEM_CGROUP_ID_MAX	USHRT_MAX
+#define MEM_LATENCY_HIST_MAX	12
 
 #define MEM_128M		(128 * 1024 * 1024)
 #define MEM_128M_PAGES	(MEM_128M / PAGE_SIZE)
@@ -294,6 +295,16 @@ struct mem_cgroup {
 	bool use_priority_oom;
 	int num_oom_skip;
 	struct mem_cgroup *next_reset;
+
+	u64 latency;
+
+	/*
+	 * We don't use lock or atomic to protect the data updating, a race
+	 * condition occurs when structure is concurrent updating. But the hist
+	 * don't need accurate statistics, the race condition can be accepted.
+	 */
+	unsigned int	exit_latency_hist[MEM_LATENCY_HIST_MAX];
+	unsigned long	max_exit_latency;
 
 	int	swappiness;
 	/* OOM-Killer disable */
@@ -1741,6 +1752,9 @@ extern int memcg_expand_shrinker_maps(int new_id);
 
 extern void memcg_set_shrinker_bit(struct mem_cgroup *memcg,
 				   int nid, int shrinker_id);
+
+extern void mem_cgroup_priority_reclaim(struct oom_control *oc);
+
 #else
 #define mem_cgroup_sockets_enabled 0
 static inline void mem_cgroup_sk_alloc(struct sock *sk) { };

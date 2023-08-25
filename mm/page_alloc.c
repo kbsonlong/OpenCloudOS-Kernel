@@ -113,6 +113,8 @@ volatile unsigned long latent_entropy __latent_entropy;
 EXPORT_SYMBOL(latent_entropy);
 #endif
 
+extern int sysctl_vm_memory_qos;
+
 /*
  * Array of node states.
  */
@@ -4786,6 +4788,11 @@ struct page *
 __alloc_pages_nodemask(gfp_t gfp_mask, unsigned int order, int preferred_nid,
 							nodemask_t *nodemask)
 {
+#ifdef CONFIG_MEMCG
+	long alloc_entry_time = 0, delta;
+	struct mem_cgroup *memcg;
+	struct oom_control oc = {.gfp_mask = gfp_mask};
+#endif
 	struct page *page;
 	unsigned int alloc_flags = ALLOC_WMARK_LOW;
 	gfp_t alloc_mask; /* The gfp_t that was actually used for allocation */
@@ -4804,6 +4811,17 @@ __alloc_pages_nodemask(gfp_t gfp_mask, unsigned int order, int preferred_nid,
 	alloc_mask = gfp_mask;
 	if (!prepare_alloc_pages(gfp_mask, order, preferred_nid, nodemask, &ac, &alloc_mask, &alloc_flags))
 		return NULL;
+
+#ifdef CONFIG_MEMCG
+	rcu_read_lock();
+	memcg = mem_cgroup_from_task(current);
+	if (sysctl_vm_memory_qos && (system_state != SYSTEM_BOOTING) &&
+	    memcg && memcg->latency > 0)
+		alloc_entry_time = ktime_to_ns(ktime_get());
+	if (memcg)
+		css_get(&memcg->css);
+	rcu_read_unlock();
+#endif
 
 	finalise_ac(gfp_mask, &ac);
 
@@ -4842,6 +4860,17 @@ out:
 		__free_pages(page, order);
 		page = NULL;
 	}
+
+#ifdef CONFIG_MEMCG
+	if (sysctl_vm_memory_qos && (system_state != SYSTEM_BOOTING) &&
+	    memcg && memcg->latency > 0) {
+		oc.memcg = memcg;
+		delta = ktime_to_ns(ktime_get()) - alloc_entry_time;
+		if (delta > (memcg->latency * 1000))
+			mem_cgroup_priority_reclaim(&oc);
+	}
+	mem_cgroup_put(memcg);
+#endif
 
 	trace_mm_page_alloc(page, order, alloc_mask, ac.migratetype);
 

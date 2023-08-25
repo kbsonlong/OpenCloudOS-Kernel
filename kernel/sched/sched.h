@@ -1234,6 +1234,8 @@ struct rq {
 	struct llist_head	wake_list;
 #endif
 
+	struct list_head        exp_reclaim_list;
+
 #ifdef CONFIG_CPU_IDLE
 	/* Must be inspected within a rcu lock section */
 	struct cpuidle_state	*idle_state;

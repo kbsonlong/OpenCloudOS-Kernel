@@ -4153,6 +4153,15 @@ check_preempt_tick(struct cfs_rq *cfs_rq, struct sched_entity *curr)
 	struct sched_entity *se;
 	s64 delta;
 
+#ifdef CONFIG_FAIR_GROUP_SCHED
+	/*
+	 * The current task is running for
+	 * expedited reclaim, don't preempt it.
+	 */
+	if (cfs_rq->rq->curr && cfs_rq->rq->curr->se.in_exp_reclaim)
+		return;
+#endif
+
 	ideal_runtime = sched_slice(cfs_rq, curr);
 	delta_exec = curr->sum_exec_runtime - curr->prev_sum_exec_runtime;
 	if (delta_exec > ideal_runtime) {
@@ -5435,6 +5444,9 @@ enqueue_throttle:
 	assert_list_leaf_cfs_rq(rq);
 
 	hrtick_update(rq);
+	/* Move the expedited reclaim task to the special list of rq */
+	if (p->se.in_exp_reclaim && list_empty(&p->se.exp_reclaim_node))
+		list_add(&p->se.exp_reclaim_node, &rq->exp_reclaim_list);
 }
 
 static void set_next_buddy(struct sched_entity *se);
@@ -5498,6 +5510,9 @@ dequeue_throttle:
 
 	util_est_dequeue(&rq->cfs, p, task_sleep);
 	hrtick_update(rq);
+
+	if (!list_empty(&p->se.exp_reclaim_node))
+		list_del_init(&p->se.exp_reclaim_node);
 }
 
 #ifdef CONFIG_SMP
@@ -6730,6 +6745,38 @@ static void migrate_task_rq_fair(struct task_struct *p, int new_cpu)
 static void task_dead_fair(struct task_struct *p)
 {
 	remove_entity_load_avg(&p->se);
+
+#ifdef CONFIG_MEMCG
+	/* Calculates the time for the task to release memory resource */
+	if (p->exit_timestamp) {
+		long delta, bit;
+		struct mem_cgroup *memcg;
+
+		delta = ktime_to_ns(ktime_get()) - p->exit_timestamp;
+		if (delta <= 0)
+			return;
+
+		memcg = mem_cgroup_from_task(p);
+		if (unlikely(!memcg))
+			return;
+
+		if (delta > memcg->max_exit_latency)
+			memcg->max_exit_latency = delta;
+
+		/* convert ns to ms(this is an approximate calculation) */
+		delta >>= 20;
+		if (delta == 0) {
+			memcg->exit_latency_hist[0] += 1;
+			return;
+		}
+
+		bit = find_last_bit(&delta, BITS_PER_LONG);
+		if (bit > (MEM_LATENCY_HIST_MAX - 1))
+			bit = MEM_LATENCY_HIST_MAX - 1;
+
+		memcg->exit_latency_hist[bit] += 1;
+	}
+#endif
 }
 
 static int
@@ -6844,6 +6891,13 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	if (unlikely(throttled_hierarchy(cfs_rq_of(pse))))
 		return;
 
+	/*
+	 * The current task is running for
+	 * expedited reclaim, don't preempt it.
+	 */
+	if (rq->curr && rq->curr->se.in_exp_reclaim)
+		return;
+
 	if (sched_feat(NEXT_BUDDY) && scale && !(wake_flags & WF_FORK)) {
 		set_next_buddy(pse);
 		next_buddy_marked = 1;
@@ -6907,6 +6961,50 @@ preempt:
 		set_last_buddy(se);
 }
 
+#ifdef CONFIG_MEMCG
+extern int sysctl_vm_memory_qos;
+/*
+ * Try to get the expedited reclaim task
+ *
+ * If there is any eligible task, return the task_struct that want to
+ * be expedited reclaim. Otherwise return NULL.
+ */
+static struct task_struct *get_exp_reclaim_task(struct rq *rq,
+						struct task_struct *prev)
+{
+	struct cfs_rq *exp_cfs_rq;
+	struct task_struct *p, *exp_task;
+
+	p = NULL;
+	/* Iterate the tasks that want to be expedited relcaimed */
+	list_for_each_entry(exp_task, &rq->exp_reclaim_list,
+			    se.exp_reclaim_node) {
+		exp_cfs_rq = task_cfs_rq(exp_task);
+		/* Skip the throtted cfs_rq */
+		if (!throttled_hierarchy(exp_cfs_rq)) {
+			p = exp_task;
+			break;
+		}
+	}
+
+	if (p) {
+		struct sched_entity *se;
+
+		list_del_init(&p->se.exp_reclaim_node);
+		put_prev_task(rq, prev);
+
+		/* Iterate tg's hierarchy */
+		se = &p->se;
+		while (se) {
+			set_next_entity(cfs_rq_of(se), se);
+			se = parent_entity(se);
+		}
+	}
+
+	return p;
+}
+#endif
+
 static struct task_struct *
 pick_next_task_fair(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
 {
@@ -6922,6 +7020,14 @@ again:
 #ifdef CONFIG_FAIR_GROUP_SCHED
 	if (!prev || prev->sched_class != &fair_sched_class)
 		goto simple;
+
+#ifdef CONFIG_MEMCG
+	if (sysctl_vm_memory_qos) {
+		p = get_exp_reclaim_task(rq, prev);
+		if (p)
+			goto done;
+	}
+#endif
 
 	/*
 	 * Because of the set_next_buddy() in dequeue_task_fair() it is rather
@@ -10475,6 +10581,69 @@ int alloc_fair_sched_group(struct task_group *tg, struct task_group *parent)
 err_free_rq:
 	kfree(cfs_rq);
 err:
+	return 0;
+}
+
+int sysctl_memory_exp_reclaim;
+
+/*
+ * Iterate the specified taks's thread group, and put it in the
+ * exp_reclaim_list when appropriate. CFS scheduler will run it
+ * prefer, then the tasks will be expedited exit and reclaim when
+ * they are killed by oom.
+ */
+int exp_thread_group_exit(struct task_struct *p)
+{
+	unsigned long flags;
+	struct task_struct *thread;
+	struct sched_param param = { .sched_priority = 0 };
+
+	if (!sysctl_memory_exp_reclaim)
+		return 0;
+
+	if (!lock_task_sighand(p, &flags))
+		return 0;
+
+	for_each_thread(p, thread) {
+		int ret;
+		struct rq_flags rf;
+		struct rq *rq;
+
+		/*
+		 * If the task's priority had been raised that caused by PI, the
+		 * task's original sched_class would be changed. So we chose
+		 * policy rather than sched_class to checked the task's type.
+		 */
+		if (thread->policy != SCHED_IDLE && thread->policy != SCHED_BT)
+			break;
+
+		if (thread->se.in_exp_reclaim)
+			continue;
+
+		thread->se.in_exp_reclaim = 1;
+
+		/*
+		 * TODO:
+		 *
+		 * This function consumes too much system resource, it should be
+		 * optimized in the future.
+		 */
+		if (thread->policy == SCHED_BT) {
+			ret = sched_setscheduler(thread, SCHED_NORMAL, &param);
+			if (ret)
+				break;
+		}
+
+		/* Check task's state after held pi lock and rq lock */
+		rq  = task_rq_lock(thread, &rf);
+		if (task_on_rq_queued(thread) &&
+		    list_empty(&thread->se.exp_reclaim_node))
+			list_add(&thread->se.exp_reclaim_node,
+				 &rq->exp_reclaim_list);
+		task_rq_unlock(rq, thread, &rf);
+	}
+
+	unlock_task_sighand(p, &flags);
 	return 0;
 }
 

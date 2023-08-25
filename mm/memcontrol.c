@@ -1560,6 +1560,109 @@ void mem_cgroup_oom_select_bad_process(struct oom_control *oc)
 	mem_cgroup_select_bad_process(oc);
 }
 
+static void priority_kill_process(struct task_struct *victim,
+				  struct oom_control *oc)
+{
+	struct task_struct *p;
+	struct mm_struct *mm;
+
+	p = find_lock_task_mm(victim);
+	if (!p) {
+		put_task_struct(victim);
+		return;
+	} else if (victim != p) {
+		get_task_struct(p);
+		put_task_struct(victim);
+		victim = p;
+	}
+
+	if ((victim->signal->flags & SIGNAL_GROUP_EXIT) ||
+	    (thread_group_empty(victim) && (victim->flags & PF_EXITING))) {
+		task_unlock(victim);
+		put_task_struct(victim);
+		return;
+	}
+
+	/* Get a reference to safely compare mm after task_unlock(victim) */
+	mm = victim->mm;
+	mmgrab(mm);
+
+	do_send_sig_info(SIGKILL, SEND_SIG_PRIV, victim, PIDTYPE_TGID);
+	victim->exit_timestamp = ktime_to_ns(ktime_get());
+
+	task_unlock(victim);
+	mmdrop(mm);
+
+#ifdef CONFIG_FAIR_GROUP_SCHED
+	exp_thread_group_exit(victim);
+#endif
+
+	put_task_struct(victim);
+}
+
+static int priority_kill_memcg_member(struct task_struct *task, void *arg)
+{
+	get_task_struct(task);
+	priority_kill_process(task, (struct oom_control *)arg);
+
+	return 0;
+}
+
+void mem_cgroup_priority_reclaim(struct oom_control *oc)
+{
+	struct mem_cgroup *memcg;
+
+	/* memcg priority is only used in non-root memory cgroup */
+	if (!oc->memcg || oc->memcg == root_mem_cgroup)
+		return;
+
+	/*
+	 * Atomic memory allocation may be used in the interrupt context,
+	 * the priority reclaim may take a long time. Therefore we skip
+	 * this case.
+	 */
+	if (!(oc->gfp_mask & __GFP_DIRECT_RECLAIM))
+		return;
+
+	if (!mutex_trylock(&oom_lock))
+		return;
+
+	oc->priority_select = true;
+	oc->base_priority = oc->memcg->css.cgroup->priority + 1;
+	oc->memcg = root_mem_cgroup;
+	oc->chosen = NULL;
+
+	/* Select the bad process */
+	mem_cgroup_select_bad_process(oc);
+
+	if (oc->chosen && oc->chosen != (void *)-1UL) {
+		rcu_read_lock();
+
+		memcg = mem_cgroup_from_task(oc->chosen);
+		if (memcg == root_mem_cgroup || !memcg) {
+			put_task_struct(oc->chosen);
+			rcu_read_unlock();
+			mutex_unlock(&oom_lock);
+			return;
+		}
+
+		css_get(&memcg->css);
+		rcu_read_unlock();
+
+		if (memcg->oom_group) {
+			mem_cgroup_scan_tasks(memcg,
+					      priority_kill_memcg_member, oc);
+			put_task_struct(oc->chosen);
+		} else {
+			priority_kill_process(oc->chosen, oc);
+		}
+
+		mem_cgroup_put(memcg);
+	}
+
+	mutex_unlock(&oom_lock);
+}
+
 #ifdef CONFIG_DEBUG_VM
 void lruvec_memcg_debug(struct lruvec *lruvec, struct page *page)
 {
@@ -4745,6 +4848,53 @@ static int mem_cgroup_swappiness_write(struct cgroup_subsys_state *css,
 	return 0;
 }
 
+static u64 mem_cgroup_latency_read(struct cgroup_subsys_state *css,
+				    struct cftype *cft)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+
+	return memcg->latency;
+}
+
+static int mem_cgroup_latency_write(struct cgroup_subsys_state *css,
+				     struct cftype *cft, u64 val)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+
+	/* zero means that the latency QOS is not enabled. */
+	memcg->latency = val;
+	return 0;
+}
+
+/* Print the latency histogram of task exit */
+static void memory_latency_hist_print(struct seq_file *m,
+				      struct mem_cgroup *memcg)
+{
+	unsigned int step = 0;
+
+#define PTITLE(m, n) seq_printf(m, "  2^%2d(ms)", n)
+	for (step = 0; step < MEM_LATENCY_HIST_MAX; step++)
+		PTITLE(m, step);
+	seq_puts(m, "\n");
+#undef PTITLE
+
+	for (step = 0; step < MEM_LATENCY_HIST_MAX; step++) {
+		seq_printf(m, "%10u", memcg->exit_latency_hist[step]);
+		memcg->exit_latency_hist[step] = 0;
+	}
+	seq_puts(m, "\n");
+	seq_printf(m, "max latency(ns): %lu\n", memcg->max_exit_latency);
+	memcg->max_exit_latency = 0;
+}
+
+static int memory_exit_latency_stat_show(struct seq_file *m, void *v)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_seq(m);
+
+	memory_latency_hist_print(m, memcg);
+	return 0;
+}
+
 static void __mem_cgroup_threshold(struct mem_cgroup *memcg, bool swap)
 {
 	struct mem_cgroup_threshold_ary *t;
@@ -6358,6 +6508,7 @@ mem_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 
 	WRITE_ONCE(memcg->high, PAGE_COUNTER_MAX);
 	memcg->soft_limit = PAGE_COUNTER_MAX;
+	memcg->max_exit_latency = 0;
 #ifdef CONFIG_TEXT_UNEVICTABLE
 	memcg->unevictable_percent = 100;
 	atomic_long_set(&memcg->unevictable_size, 0);
@@ -7638,6 +7789,17 @@ static struct cftype memory_files[] = {
 		.name = "use_priority_oom",
 		.write_u64 = mem_cgroup_priority_oom_write,
 		.read_u64 = mem_cgroup_priority_oom_read,
+	},
+	{
+		.name = "latency",
+		.read_u64 = mem_cgroup_latency_read,
+		.write_u64 = mem_cgroup_latency_write,
+		.flags = CFTYPE_NOT_ON_ROOT,
+	},
+	{
+		.name = "exit_latency_stat",
+		.flags = CFTYPE_NOT_ON_ROOT | CFTYPE_NS_DELEGATABLE,
+		.seq_show = memory_exit_latency_stat_show,
 	},
 	{
 		.name = "events",

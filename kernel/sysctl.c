@@ -141,6 +141,7 @@ extern int sysctl_vm_swapcache_fastfree;
 #endif
 
 #ifdef CONFIG_MEMCG
+extern int sysctl_memory_exp_reclaim;
 extern int sysctl_vm_memory_qos;
 extern int sysctl_vm_qos_highest_reclaim_prio;
 extern unsigned int sysctl_vm_qos_prio_reclaim_ratio;
@@ -2122,6 +2123,15 @@ static struct ctl_table vm_table[] = {
 		.proc_handler	= memory_qos_sysctl_prio_reclaim_ratio_handler,
 		.extra1			= SYSCTL_ONE,
 		.extra2			= &twenty,
+	},
+	{
+		.procname		= "memory_exp_reclaim",
+		.data			= &sysctl_memory_exp_reclaim,
+		.maxlen			= sizeof(int),
+		.mode			= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1			= SYSCTL_ZERO,
+		.extra2			= SYSCTL_ONE,
 	},
 #endif
 	{

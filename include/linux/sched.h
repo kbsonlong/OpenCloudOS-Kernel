@@ -492,6 +492,9 @@ struct sched_entity {
 
 	struct sched_statistics		statistics;
 
+	int				in_exp_reclaim;
+	struct list_head		exp_reclaim_node;
+
 #ifdef CONFIG_FAIR_GROUP_SCHED
 	int				depth;
 	struct sched_entity		*parent;
@@ -1371,6 +1374,11 @@ struct task_struct {
 #endif
 
 	unsigned int			mem_reclaimed;
+	/*
+	 * record the exit timestamp when task is
+	 * killed by priority_oom_kill_process.
+	 */
+	u64				exit_timestamp;
 
 	/*
 	 * New fields for task_struct should be added above here, so that
@@ -1677,6 +1685,7 @@ current_restore_flags(unsigned long orig_flags, unsigned long flags)
 	current->flags |= orig_flags & flags;
 }
 
+extern int exp_thread_group_exit(struct task_struct *p);
 extern int cpuset_cpumask_can_shrink(const struct cpumask *cur, const struct cpumask *trial);
 extern int task_can_attach(struct task_struct *p, const struct cpumask *cs_cpus_allowed);
 #ifdef CONFIG_SMP
