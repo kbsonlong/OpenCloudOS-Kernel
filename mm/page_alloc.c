@@ -69,6 +69,7 @@
 #include <linux/nmi.h>
 #include <linux/psi.h>
 #include <linux/khugepaged.h>
+#include <linux/tracehook.h>
 
 #include <asm/sections.h>
 #include <asm/tlbflush.h>
@@ -100,6 +101,7 @@ EXPORT_PER_CPU_SYMBOL(_numa_mem_);
 int _node_numa_mem_[MAX_NUMNODES];
 #endif
 
+
 /* work_structs for global per-cpu drains */
 struct pcpu_drain {
 	struct zone *zone;
@@ -113,7 +115,10 @@ volatile unsigned long latent_entropy __latent_entropy;
 EXPORT_SYMBOL(latent_entropy);
 #endif
 
+#ifdef CONFIG_MEMCG
 extern int sysctl_vm_memory_qos;
+static DEFINE_SPINLOCK(priority_reclaim_lock);
+#endif
 
 /*
  * Array of node states.
@@ -3401,6 +3406,82 @@ noinline bool should_fail_alloc_page(gfp_t gfp_mask, unsigned int order)
 }
 ALLOW_ERROR_INJECTION(should_fail_alloc_page, TRUE);
 
+#ifdef CONFIG_MEMCG
+static inline int memcg_get_wratio_from_current(struct task_struct *curr,
+						struct mem_cgroup *curr_memcg)
+{
+	struct mem_cgroup *memcg = curr_memcg;
+
+	if (!memcg && curr)
+		memcg = mem_cgroup_from_task(curr);
+
+	if (!memcg || mem_cgroup_is_root(memcg))
+		return 0;
+
+	return memcg->wmark_ratio;
+}
+
+extern unsigned int total_throttle_time;
+void memcg_check_throttle(struct task_struct *curr,
+			  struct alloc_context *ac, gfp_t gfp_mask)
+{
+	struct zone *zone;
+	struct zoneref *z;
+	int wmark_ratio, mark, interval, free_pages;
+	unsigned int ms;
+	struct mem_cgroup *memcg;
+	struct oom_control oc = {.gfp_mask = gfp_mask};
+
+	memcg = mem_cgroup_from_task(curr);
+	wmark_ratio = memcg_get_wratio_from_current(NULL, memcg);
+	/* Just return for ratio 0 */
+	if (!wmark_ratio)
+		return;
+
+	z = ac->preferred_zoneref;
+	for_next_zone_zonelist_nodemask(zone, z, ac->zonelist,
+					ac->high_zoneidx, ac->nodemask) {
+
+		if (cpusets_enabled() &&
+			!__cpuset_zone_allowed(zone, gfp_mask))
+			continue;
+
+		/* For offline process, just set throttle */
+		if (wmark_ratio > 0) {
+			interval = zone->_watermark[WMARK_LOW] -
+					zone->_watermark[WMARK_MIN];
+			mark = zone->_watermark[WMARK_MIN] +
+					wmark_ratio * interval / 100;
+			free_pages = zone_page_state(zone, NR_FREE_PAGES);
+
+			if (free_pages < mark) {
+				ms = total_throttle_time * (mark - free_pages)
+					/ interval;
+				curr->mem_throttle_ms =
+					clamp(ms, 0U, total_throttle_time);
+				set_notify_resume(curr);
+				break;
+			}
+		} else {
+			/*
+			 * For online process, trigger priority reclaim
+			 * when it break standard watermark[MIN].
+			 */
+			mark = zone->_watermark[WMARK_MIN];
+			free_pages = zone_page_state(zone, NR_FREE_PAGES);
+
+			if (free_pages < mark &&
+			    spin_trylock(&priority_reclaim_lock) && memcg) {
+				oc.memcg = memcg;
+				mem_cgroup_priority_reclaim(&oc);
+				spin_unlock(&priority_reclaim_lock);
+				break;
+			}
+		}
+	}
+}
+#endif
+
 /*
  * Return true if free base pages are above 'mark'. For high-order checks it
  * will return true of the order-0 watermark is reached and there is at least
@@ -3414,6 +3495,17 @@ bool __zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
 	long min = mark;
 	int o;
 	const bool alloc_harder = (alloc_flags & (ALLOC_HARDER|ALLOC_OOM));
+#ifdef CONFIG_MEMCG
+	const bool alloc_wmin =
+			((alloc_flags & ALLOC_WMARK_MASK) == ALLOC_WMARK_MIN);
+
+	if (sysctl_vm_memory_qos && alloc_wmin) {
+		int wratio = memcg_get_wratio_from_current(current, NULL);
+
+		if (wratio < 0)
+			min += min * wratio / 100;
+	}
+#endif
 
 	/* free_pages may go negative - that's OK */
 	free_pages -= (1 << order) - 1;
@@ -3441,11 +3533,16 @@ bool __zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
 			min -= min / 4;
 	}
 
-
 #ifdef CONFIG_CMA
 	/* If allocation can't use CMA areas don't use free CMA pages */
 	if (!(alloc_flags & ALLOC_CMA))
 		free_pages -= zone_page_state(z, NR_FREE_CMA_PAGES);
+#endif
+
+#ifdef CONFIG_MEMCG
+	/* Only limit watermark_min and min limit can not lower than mark / 4 */
+	if (sysctl_vm_memory_qos && alloc_wmin)
+		min = min < mark / 4 ? mark / 4 : min;
 #endif
 
 	/*
@@ -3672,6 +3769,7 @@ retry:
 		}
 
 		mark = wmark_pages(zone, alloc_flags & ALLOC_WMARK_MASK);
+
 		if (!zone_watermark_fast(zone, order, mark,
 				       ac_classzone_idx(ac), alloc_flags,
 				       gfp_mask)) {
@@ -4731,6 +4829,12 @@ fail:
 	warn_alloc(gfp_mask, ac->nodemask,
 			"page allocation failure: order:%u", order);
 got_pg:
+
+#ifdef CONFIG_MEMCG
+	if (sysctl_vm_memory_qos && ac->migratetype == MIGRATE_MOVABLE)
+		memcg_check_throttle(current, ac, gfp_mask);
+#endif
+
 	return page;
 }
 

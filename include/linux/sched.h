@@ -1379,6 +1379,7 @@ struct task_struct {
 	 * killed by priority_oom_kill_process.
 	 */
 	u64				exit_timestamp;
+	unsigned int			mem_throttle_ms;
 
 	/*
 	 * New fields for task_struct should be added above here, so that

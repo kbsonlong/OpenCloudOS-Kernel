@@ -74,6 +74,13 @@ struct mem_cgroup_reclaim_cookie {
 #define MEM_128M_PAGES	(MEM_128M / PAGE_SIZE)
 #define PRIORITY_RECLAIM_RETRY_MAX	3
 
+/*
+ * WMARK_RATIO_MIN        : dynamic wmark_ratio can not lower than -75%.
+ * WMARK_RATIO_MAX        : dynamic wmark_ratio can not higher than 75%.
+ */
+#define WMARK_RATIO_MIN		-75
+#define WMARK_RATIO_MAX		75
+
 struct rue_mem_ops {
 	bool (*mem_cgroup_prio_need_reclaim)(struct mem_cgroup *memcg);
 	void (*mem_cgroup_notify_alloc)(struct mem_cgroup *memcg,
@@ -236,6 +243,27 @@ struct obj_cgroup {
 	};
 };
 
+#define MST_SLICE		(HZ/10)
+struct mem_spd_ctl {
+	unsigned long mem_spd_lmt;
+	unsigned long slice_lmt;
+
+	unsigned long prev_thl_jifs;
+	unsigned long prev_chg;
+
+	atomic_long_t nr_throttled;
+
+	int has_lmt;
+
+	atomic_t updating;
+};
+
+enum mst_wmark_stat {
+	WMARK_OK = 0,
+	WMARK_REACH_LOW,
+	WMARK_REACH_MIN,
+};
+
 /*
  * The memory controller data structure. The memory controller controls both
  * page cache and RSS per cgroup. We would eventually like to provide
@@ -305,6 +333,7 @@ struct mem_cgroup {
 	 */
 	unsigned int	exit_latency_hist[MEM_LATENCY_HIST_MAX];
 	unsigned long	max_exit_latency;
+	int	wmark_ratio;
 
 	int	swappiness;
 	/* OOM-Killer disable */
@@ -415,6 +444,8 @@ struct mem_cgroup {
 	/* EMM: for tracking cgroup level info on the fly and with high performance */
 	void *emm_memcg_data;
 #endif
+
+	struct mem_spd_ctl msc;
 
 	KABI_RESERVE(1);
 	KABI_RESERVE(2);
@@ -1872,5 +1903,9 @@ static inline struct mem_cgroup *mem_cgroup_from_obj(void *p)
 }
 
 #endif /* CONFIG_MEMCG_KMEM */
+
+extern int mem_cgroup_notify_prio_change(struct cgroup_subsys_state *css,
+					 u16 old_prio, u16 new_prio);
+void memcg_throttle(void);
 
 #endif /* _LINUX_MEMCONTROL_H */
