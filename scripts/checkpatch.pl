@@ -2623,9 +2623,14 @@ sub process {
 		if ($line =~ /^\s*signed-off-by: .*tencent.com/i) {
 			$tencentsign++;
 		}
+		if ($line =~ /^(\s*)commit\s[0-9a-z]{40}\supstream/i ||
+			$line =~ /^(\s*)Upstream\scommit:\s[0-9a-z]{40}/i ||
+			$line =~ /^(\s*)[[]\sUpstream\scommit\s[0-9a-z]{40}/i){
+			print "$vname is backported from upstream, skip the style check.\n";
+			exit;
+		}
 		if ($line =~ /^(\s*)commit\s[0-9a-z]{40}\s[a-z].*/i ||
-			$line =~ /^(\s*)[a-z\[].* commit [0-9a-z].*/i ||
-			$line =~ /^(\s*)Upstream commit:/i) {
+			$line =~ /^(\s*)[a-z\[].* commit [0-9a-z]{40}/i) {
 			#WARN("NO", "get a reference, $line\n");
 			$backport++;
 		}
