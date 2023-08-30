@@ -2286,7 +2286,7 @@ sub process {
 	my $signoff = 0;
 	my $reviewed = 0;
 	my $tencentsign = 0;
-	my $tencentbackport = 0;
+	my $backport = 0;
 	my $author = '';
 	my $authorsignoff = 0;
 	my $is_patch = 0;
@@ -2623,11 +2623,16 @@ sub process {
 		if ($line =~ /^\s*signed-off-by: .*tencent.com/i) {
 			$tencentsign++;
 		}
-		if ($line =~ /^(\s*)commit [0-9a-z].* [a-z].*/i ||
-			$line =~ /^(\s*)[a-z\[].* commit [0-9a-z].*/i ||
-			$line =~ /^(\s*)Upstream commit:/i) {
+		if ($line =~ /^(\s*)commit\s[0-9a-z]{40}\supstream/i ||
+			$line =~ /^(\s*)Upstream\scommit:\s[0-9a-z]{40}/i ||
+			$line =~ /^(\s*)[[]\sUpstream\scommit\s[0-9a-z]{40}/i){
+			print "$vname is backported from upstream, skip the style check.\n";
+			exit;
+		}
+		if ($line =~ /^(\s*)commit\s[0-9a-z]{40}\s[a-z].*/i ||
+			$line =~ /^(\s*)[a-z\[].* commit [0-9a-z]{40}/i) {
 			#WARN("NO", "get a reference, $line\n");
-			$tencentbackport++;
+			$backport++;
 		}
 
 # Check if MAINTAINERS is being updated.  If so, there's probably no need to
@@ -2789,7 +2794,6 @@ sub process {
 			my $id = '0123456789ab';
 			my $orig_desc = "commit description";
 			my $description = "";
-			my $backport = 0;
 
 			if ($line =~ /\b(c)ommit\s+([0-9a-f]{5,})\b/i) {
 				$init_char = $1;
@@ -2802,8 +2806,6 @@ sub process {
 			$long = 1 if ($line =~ /\bcommit\s+[0-9a-f]{41,}/i);
 			$space = 0 if ($line =~ /\bcommit [0-9a-f]/i);
 			$case = 0 if ($line =~ /\b[Cc]ommit\s+[0-9a-f]{5,40}[^A-F]/);
-			$backport = 1 if(($line =~ /\bcommit\s+[0-9a-f]{12,40}\supstream/i) ||
-							 ($line =~ /\B\[\s[Uu]pstream\scommit\s+[0-9a-f]{5,}\s\]/));
 			if ($line =~ /\bcommit\s+[0-9a-f]{5,}\s+\("([^"]+)"\)/i) {
 				$orig_desc = $1;
 				$hasparens = 1;
@@ -6733,7 +6735,7 @@ sub process {
 			WARN("NO_REVIEWED_SIGN_OFF",
 				"Missing Reviewed-by or AcKed-by or Maintainer Signed-off: line(s)\n");
 		}
-		if ($author !~ /tencent/ && $tencentsign != 0 && $tencentbackport == 0) {
+		if ($author !~ /tencent/ && $tencentsign != 0 && $backport == 0) {
 			# It's a backport commit, needs a cid reference
 			WARN("NO_BACKPORT_REF",
 				"Missing backport reference 'commit xxx upstream' ?\n");
