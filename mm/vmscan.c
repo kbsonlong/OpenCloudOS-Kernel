@@ -2040,7 +2040,8 @@ shrink_inactive_list(unsigned long nr_to_scan, struct lruvec *lruvec,
 				     &nr_scanned, sc, lru);
 
 	__mod_node_page_state(pgdat, NR_ISOLATED_ANON + file, nr_taken);
-	item = current_is_kswapd() ? PGSCAN_KSWAPD : PGSCAN_DIRECT;
+	item = current_is_kswapd() || (cgroup_reclaim(sc) && current_work()) ?
+		PGSCAN_KSWAPD : PGSCAN_DIRECT;
 	if (!cgroup_reclaim(sc))
 		__count_vm_events(item, nr_scanned);
 	__count_memcg_events(lruvec_memcg(lruvec), item, nr_scanned);
@@ -2057,7 +2058,8 @@ shrink_inactive_list(unsigned long nr_to_scan, struct lruvec *lruvec,
 	move_pages_to_lru(lruvec, &page_list);
 
 	__mod_node_page_state(pgdat, NR_ISOLATED_ANON + file, -nr_taken);
-	item = current_is_kswapd() ? PGSTEAL_KSWAPD : PGSTEAL_DIRECT;
+	item = current_is_kswapd() || (cgroup_reclaim(sc) && current_work()) ?
+		PGSTEAL_KSWAPD : PGSTEAL_DIRECT;
 	if (!cgroup_reclaim(sc))
 		__count_vm_events(item, nr_reclaimed);
 	__count_memcg_events(lruvec_memcg(lruvec), item, nr_reclaimed);
@@ -5789,6 +5791,12 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
 		vmpressure(sc->gfp_mask, memcg, false,
 			   sc->nr_scanned - scanned,
 			   sc->nr_reclaimed - reclaimed);
+
+		if (cgroup_reclaim(sc) &&
+		    ((sc->nr_reclaimed >= sc->nr_to_reclaim))) {
+			mem_cgroup_iter_break(target_memcg, memcg);
+			break;
+		}
 
 	} while ((memcg = mem_cgroup_iter(target_memcg, memcg, NULL)));
 }
