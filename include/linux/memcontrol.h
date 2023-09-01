@@ -349,6 +349,9 @@ struct mem_cgroup {
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
 	struct deferred_split deferred_split_queue;
 #endif
+#ifdef CONFIG_DUPTEXT
+	bool allow_duptext;
+#endif
 
 	KABI_RESERVE(1);
 	KABI_RESERVE(2);

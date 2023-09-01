@@ -136,6 +136,9 @@ enum pageflags {
 	PG_young,
 	PG_idle,
 #endif
+#ifdef CONFIG_DUPTEXT
+	PG_dup,			/* Page has NUMA replicas */
+#endif
 	__NR_PAGEFLAGS,
 
 	/* Filesystems */
@@ -440,6 +443,11 @@ TESTPAGEFLAG(Young, young, PF_ANY)
 SETPAGEFLAG(Young, young, PF_ANY)
 TESTCLEARFLAG(Young, young, PF_ANY)
 PAGEFLAG(Idle, idle, PF_ANY)
+#endif
+
+#ifdef CONFIG_DUPTEXT
+/* PageDup() is used to track page that has NUMA replicas. */
+PAGEFLAG(Dup, dup, PF_HEAD)
 #endif
 
 /*
@@ -822,6 +830,12 @@ static inline void ClearPageSlabPfmemalloc(struct page *page)
 #define __PG_MLOCKED		0
 #endif
 
+#ifdef CONFIG_DUPTEXT
+#define __PG_DUP		(1UL << PG_dup)
+#else
+#define __PG_DUP		0
+#endif
+
 /*
  * Flags checked when a page is freed.  Pages being freed should not have
  * these flags set.  It they are, there is a problem.
@@ -831,7 +845,8 @@ static inline void ClearPageSlabPfmemalloc(struct page *page)
 	 1UL << PG_private	| 1UL << PG_private_2	|	\
 	 1UL << PG_writeback	| 1UL << PG_reserved	|	\
 	 1UL << PG_slab		| 1UL << PG_active 	|	\
-	 1UL << PG_unevictable	| __PG_MLOCKED)
+	 1UL << PG_unevictable	| __PG_MLOCKED		|	\
+	 __PG_DUP)
 
 /*
  * Flags checked when a page is prepped for return by the page allocator.

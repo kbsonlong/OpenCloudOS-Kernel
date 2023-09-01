@@ -1211,6 +1211,9 @@ const char * const vmstat_text[] = {
 	"nr_kernel_misc_reclaimable",
 	"nr_kernel_stack",
 	"nr_page_table_pages",
+#ifdef CONFIG_DUPTEXT
+	"nr_duptext",
+#endif
 
 	/* enum writeback_stat_item counters */
 	"nr_dirty_threshold",

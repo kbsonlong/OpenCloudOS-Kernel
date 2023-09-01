@@ -23,6 +23,7 @@
 #include <linux/hugetlb.h>
 #include <linux/memcontrol.h>
 #include <linux/mm_inline.h>
+#include <linux/page_dup.h>
 
 #include "internal.h"
 
@@ -89,6 +90,10 @@ void clear_page_mlock(struct page *page)
  */
 void mlock_vma_page(struct page *page)
 {
+	/* TODO Do not mlock slave duplicated page */
+	if (page_dup_slave(page))
+		return;
+
 	/* Serialize with page migration */
 	BUG_ON(!PageLocked(page));
 

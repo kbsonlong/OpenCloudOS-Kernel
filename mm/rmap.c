@@ -66,6 +66,7 @@
 #include <linux/page_idle.h>
 #include <linux/memremap.h>
 #include <linux/userfaultfd_k.h>
+#include <linux/page_dup.h>
 
 #include <asm/tlbflush.h>
 
@@ -1207,7 +1208,8 @@ void page_add_file_rmap(struct page *page, bool compound)
 		else
 			__inc_node_page_state(page, NR_FILE_PMDMAPPED);
 	} else {
-		if (PageTransCompound(page) && page_mapping(page)) {
+		if (PageTransCompound(page) && page_mapping(page) &&
+		    !page_dup_slave(page)) {
 			VM_WARN_ON_ONCE(!PageLocked(page));
 
 			SetPageDoubleMap(compound_head(page));

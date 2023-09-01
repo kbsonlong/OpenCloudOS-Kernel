@@ -33,6 +33,7 @@
 #include <linux/oom.h>
 #include <linux/numa.h>
 #include <linux/page_owner.h>
+#include <linux/page_dup.h>
 
 #include <asm/tlb.h>
 #include <asm/pgalloc.h>
@@ -2755,7 +2756,13 @@ int split_huge_page_to_list(struct page *page, struct list_head *list)
 	}
 
 	mlocked = PageMlocked(head);
+	if (page_dup_slave(head)) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+
 	unmap_page(head);
+	dedup_page(head, true);
 
 	/* Make sure the page is not on per-CPU pagevec as it takes pin */
 	if (mlocked)

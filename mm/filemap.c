@@ -42,6 +42,7 @@
 #include <linux/psi.h>
 #include <linux/ramfs.h>
 #include <linux/page_idle.h>
+#include <linux/page_dup.h>
 #include <asm/pgalloc.h>
 #include <asm/tlbflush.h>
 #include "internal.h"
@@ -249,6 +250,8 @@ static void page_cache_free_page(struct address_space *mapping,
 	freepage = mapping->a_ops->freepage;
 	if (freepage)
 		freepage(page);
+
+	dedup_page(page, false);
 
 	if (PageTransHuge(page) && !PageHuge(page)) {
 		page_ref_sub(page, thp_nr_pages(page));
@@ -845,6 +848,7 @@ int replace_page_cache_page(struct page *old, struct page *new, gfp_t gfp_mask)
 	xas_unlock_irqrestore(&xas, flags);
 	if (freepage)
 		freepage(old);
+	dedup_page(old, false);
 	put_page(old);
 
 	return 0;
@@ -2781,6 +2785,7 @@ vm_fault_t filemap_map_pages(struct vm_fault *vmf,
 	unsigned long addr;
 	XA_STATE(xas, &mapping->i_pages, start_pgoff);
 	struct page *head, *page;
+	struct page *d_page = NULL;
 	unsigned int mmap_miss = READ_ONCE(file->f_ra.mmap_miss);
 	vm_fault_t ret = 0;
 
@@ -2815,14 +2820,19 @@ vm_fault_t filemap_map_pages(struct vm_fault *vmf,
 		if (vmf->address == addr)
 			ret = VM_FAULT_NOPAGE;
 
-		do_set_pte(vmf, page, addr);
+		d_page = dup_page(page, vmf->vma);
+		if (d_page)
+			put_page(head);
+
+		do_set_pte(vmf, d_page ?: page, addr);
 		/* no need to invalidate: a not-present page won't be cached */
 		update_mmu_cache(vma, addr, vmf->pte);
 		unlock_page(head);
 		continue;
 unlock:
 		unlock_page(head);
-		put_page(head);
+		put_page(d_page ?: head);
+		d_page = NULL;
 	} while ((head = next_map_page(mapping, &xas, end_pgoff)) != NULL);
 	pte_unmap_unlock(vmf->pte, vmf->ptl);
 out:
