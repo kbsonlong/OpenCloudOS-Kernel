@@ -2207,9 +2207,9 @@ static char *memory_stat_format(struct mem_cgroup *memcg)
 	seq_buf_printf(&s, "pgsteal %lu\n",
 		       memcg_events(memcg, PGSTEAL_KSWAPD) +
 		       memcg_events(memcg, PGSTEAL_DIRECT));
-	seq_buf_printf(&s, "pgscan in background %lu\n",
+	seq_buf_printf(&s, "pgscan_in_background %lu\n",
 		       memcg_events(memcg, PGSCAN_KSWAPD));
-	seq_buf_printf(&s, "pgsteal in background %lu\n",
+	seq_buf_printf(&s, "pgsteal_in_background %lu\n",
 		       memcg_events(memcg, PGSTEAL_KSWAPD));
 
 	seq_buf_printf(&s, "%s %lu\n", vm_event_name(PGACTIVATE),
@@ -2227,14 +2227,6 @@ static char *memory_stat_format(struct mem_cgroup *memcg)
 	seq_buf_printf(&s, "%s %lu\n", vm_event_name(THP_COLLAPSE_ALLOC),
 		       memcg_events(memcg, THP_COLLAPSE_ALLOC));
 #endif /* CONFIG_TRANSPARENT_HUGEPAGE */
-
-	seq_buf_printf(&s, "totalp:%lu freep:%lu used:%lu\n", totalram_pages(),
-		       global_zone_page_state(NR_FREE_PAGES),
-		       (totalram_pages() -
-		       global_zone_page_state(NR_FREE_PAGES)) << PAGE_SHIFT);
-	seq_buf_printf(&s, "pos ratio %ld (%lu %lu %lu)\n",
-		       memcg_pos_ratio, rmem_wmark_freerun,
-		       rmem_wmark_setpoint, rmem_wmark_limit);
 
 	seq_buf_printf(&s, "mst_mem_spd_max %lu\n",
 		       mem_cgroup_mst_get_mem_spd_max(memcg));
@@ -5154,9 +5146,9 @@ static int memcg_stat_show(struct seq_file *m, void *v)
 	}
 #endif
 
-	seq_printf(m, "pgscan in background %lu\n",
+	seq_printf(m, "pgscan_in_background %lu\n",
 		       memcg_events(memcg, PGSCAN_KSWAPD));
-	seq_printf(m, "pgsteal in background %lu\n",
+	seq_printf(m, "pgsteal_in_background %lu\n",
 		       memcg_events(memcg, PGSTEAL_KSWAPD));
 
 	mem_cgroup_mst_show_mem_spd_max(memcg, m);
