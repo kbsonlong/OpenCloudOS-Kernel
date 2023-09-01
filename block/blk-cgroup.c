@@ -272,9 +272,10 @@ static struct blkcg_dkstats *blkcg_dkstats_alloc(struct hd_struct *hd)
 
 	ds->part = hd;
 	INIT_LIST_HEAD(&ds->list_node);
-	INIT_LIST_HEAD(&ds->alloc_node);
 
 #ifdef	CONFIG_SMP
+	INIT_LIST_HEAD(&ds->alloc_node);
+
 	/* percpu can't alloc inside IO path */
 	spin_lock_irqsave(&alloc_lock, flags);
 	list_add(&ds->alloc_node, &alloc_list);

@@ -83,7 +83,7 @@ static void blkcg_stat_acct(struct blkcg *blkcg, struct request *req, int new_io
 	}
 }
 
-static void blkcg_account_io_completion(struct request *req, struct bio *bio,
+void blkcg_account_io_completion(struct request *req, struct bio *bio,
 					unsigned int bytes)
 {
 	if (blk_do_io_stat(req)) {
@@ -98,8 +98,9 @@ static void blkcg_account_io_completion(struct request *req, struct bio *bio,
 		part_stat_unlock();
 	}
 }
+EXPORT_SYMBOL(blkcg_account_io_completion);
 
-static void blkcg_account_io_done(struct request *req, struct bio *bio)
+void blkcg_account_io_done(struct request *req, struct bio *bio)
 {
 	/*
 	 * Account IO completion.  flush_rq isn't accounted as a
@@ -119,6 +120,7 @@ static void blkcg_account_io_done(struct request *req, struct bio *bio)
 		part_stat_unlock();
 	}
 }
+EXPORT_SYMBOL(blkcg_account_io_done);
 #else
 static inline void blkcg_stat_acct(struct blkcg *blkcg,
 		struct request *req, int new_io)
@@ -681,6 +683,7 @@ bool bio_attempt_back_merge(struct request *req, struct bio *bio,
 	req->__data_len += bio->bi_iter.bi_size;
 
 	blk_account_io_start(req, false);
+	blkcg_stat_acct(bio_blkcg(bio), req, 0);
 	return true;
 }
 
