@@ -8794,6 +8794,56 @@ void zone_pcp_reset(struct zone *zone)
 	local_irq_restore(flags);
 }
 
+extern unsigned long vm_pagecacache_system_usage;
+
+unsigned long __pagecache_over_limit(void)
+{
+	unsigned long pgcache_lru_pages = 0;
+	/* We only want to limit unmapped and non-shmem page cache pages;
+	 * normally all shmem pages are mapped as well
+	 */
+	unsigned long pgcache_pages = global_node_page_state(NR_FILE_PAGES)
+					- max_t(unsigned long,
+					global_node_page_state(NR_FILE_MAPPED),
+					global_node_page_state(NR_SHMEM));
+	/* We certainly can't free more than what's on the LRU lists
+	 * minus the dirty ones
+	 */
+	if (vm_pagecache_ignore_slab)
+		pgcache_lru_pages = global_node_page_state(NR_ACTIVE_FILE)
+			+ global_node_page_state(NR_INACTIVE_FILE);
+	else
+		pgcache_lru_pages = global_node_page_state(NR_ACTIVE_FILE)
+			+ global_node_page_state(NR_INACTIVE_FILE)
+			+ global_node_page_state_pages(NR_SLAB_RECLAIMABLE_B)
+			+ global_node_page_state_pages(NR_SLAB_UNRECLAIMABLE_B);
+
+	if (vm_pagecache_ignore_dirty != 0)
+		pgcache_lru_pages -= global_node_page_state(NR_FILE_DIRTY)
+					/vm_pagecache_ignore_dirty;
+	/* Paranoia */
+	if (unlikely(pgcache_lru_pages > LONG_MAX))
+		return 0;
+
+	/* Limit it to 94% of LRU (not all there might be unmapped) */
+	pgcache_lru_pages -= pgcache_lru_pages / 16;
+	if (vm_pagecache_ignore_slab)
+		pgcache_pages = min_t(unsigned long, pgcache_pages,
+					pgcache_lru_pages);
+	else
+		pgcache_pages = pgcache_lru_pages;
+
+	return pgcache_pages;
+}
+
+int proc_pagecacache_system_usage(struct ctl_table *table, int write,
+				void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	vm_pagecacache_system_usage = __pagecache_over_limit();
+
+	return proc_doulongvec_minmax(table, write, buffer, lenp, ppos);
+}
+
 /* Returns a number that's positive
  * if the pagecache is above the set limit
  */
@@ -8802,41 +8852,9 @@ unsigned long pagecache_over_limit(void)
 	unsigned long should_reclaim_pages = 0;
 	unsigned long overlimit_pages = 0;
 	unsigned long delta_pages = 0;
-	unsigned long pgcache_lru_pages = 0;
-	/* We only want to limit unmapped and non-shmem page cache pages;
-	 * normally all shmem pages are mapped as well
-	 */
-	unsigned long pgcache_pages =
-				global_node_page_state(NR_FILE_PAGES) -
-				max_t(unsigned long,
-				      global_node_page_state(NR_FILE_MAPPED),
-				      global_node_page_state(NR_SHMEM));
-	/* We certainly can't free more than what's
-	 * on the LRU lists minus the dirty ones.
-	 */
-	if (vm_pagecache_ignore_slab)
-		pgcache_lru_pages = global_node_page_state(NR_ACTIVE_FILE)
-			    + global_node_page_state(NR_INACTIVE_FILE);
-	else
-		pgcache_lru_pages = global_node_page_state(NR_ACTIVE_FILE)
-			    + global_node_page_state(NR_INACTIVE_FILE)
-			    + global_node_page_state(NR_SLAB_RECLAIMABLE_B)
-			    + global_node_page_state(NR_SLAB_UNRECLAIMABLE_B);
+	unsigned long pgcache_pages = 0;
 
-	if (vm_pagecache_ignore_dirty != 0)
-		pgcache_lru_pages -= global_node_page_state(NR_FILE_DIRTY)
-				     /vm_pagecache_ignore_dirty;
-	/* Paranoia */
-	if (unlikely(pgcache_lru_pages > LONG_MAX))
-		return 0;
-
-	/* Limit it to 94% of LRU (not all there might be unmapped) */
-	pgcache_lru_pages -= pgcache_lru_pages/16;
-	if (vm_pagecache_ignore_slab)
-		pgcache_pages = min_t(unsigned long, pgcache_pages,
-				      pgcache_lru_pages);
-	else
-		pgcache_pages = pgcache_lru_pages;
+	pgcache_pages = __pagecache_over_limit();
 
 	/*
 	 * delta_pages: we should reclaim at least 2% more pages

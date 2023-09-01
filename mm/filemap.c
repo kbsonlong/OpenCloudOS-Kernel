@@ -879,6 +879,11 @@ noinline int __add_to_page_cache_locked(struct page *page,
 		if (error)
 			goto error;
 		charged = true;
+
+#ifdef CONFIG_MEMCG
+		/* For a successful charge, page->mem_cgroup must be set */
+		mem_cgroup_shrink_pagecache(page_memcg(page), gfp_mask);
+#endif
 	}
 
 	do {

@@ -64,6 +64,8 @@
 #include <linux/swapops.h>
 #include <linux/balloon_compaction.h>
 
+#include <linux/cpumask.h>
+
 #include "internal.h"
 
 #define CREATE_TRACE_POINTS
@@ -214,6 +216,23 @@ struct scan_control {
 #define prefetchw_prev_lru_page(_page, _base, _field) do { } while (0)
 #endif
 
+#ifndef CONFIG_MEMCG
+/*
+ * Iteration constructs for visiting all cgroups (under a tree).  If
+ * loops are exited prematurely (break), mem_cgroup_iter_break() must
+ * be used for reference counting.
+ */
+#define for_each_mem_cgroup_tree(iter, root)           \
+	for (iter = mem_cgroup_iter(root, NULL, NULL);  \
+		iter != NULL;                              \
+		iter = mem_cgroup_iter(root, iter, NULL))
+
+#define for_each_mem_cgroup(iter)                      \
+	for (iter = mem_cgroup_iter(NULL, NULL, NULL);  \
+		iter != NULL;                              \
+		iter = mem_cgroup_iter(NULL, iter, NULL))
+#endif
+
 /*
  * From 0 .. 200.  Higher means more swappy.
  */
@@ -242,6 +261,7 @@ unsigned int vm_pagecache_limit_async __read_mostly;
 unsigned int vm_pagecache_ignore_slab __read_mostly = 1;
 static struct task_struct *kpclimitd;
 static bool kpclimitd_context;
+unsigned int vm_pagecache_limit_global __read_mostly;
 
 /*
  * The total number of pages which are beyond the high watermark within all
@@ -6596,7 +6616,8 @@ static bool kswapd_shrink_node(pg_data_t *pgdat,
 	return sc->nr_scanned >= sc->nr_to_reclaim;
 }
 
-static void __shrink_page_cache(gfp_t mask);
+static unsigned long __shrink_page_cache(gfp_t mask, struct mem_cgroup *memcg,
+					 unsigned long nr_pages);
 
 /*
  * For kswapd, balance_pgdat() will reclaim pages across a node from zones
@@ -6626,6 +6647,7 @@ static int balance_pgdat(pg_data_t *pgdat, int order, int classzone_idx)
 		.order = order,
 		.may_unmap = 1,
 	};
+	unsigned long nr_pages;
 
 	set_task_reclaim_state(current, &sc.reclaim_state);
 	psi_memstall_enter(&pflags);
@@ -6634,8 +6656,11 @@ static int balance_pgdat(pg_data_t *pgdat, int order, int classzone_idx)
 	count_vm_event(PAGEOUTRUN);
 
 	/* this reclaims from all zones so don't count to sc.nr_reclaimed */
-	if (unlikely(vm_pagecache_limit_pages) && pagecache_over_limit() > 0)
-		__shrink_page_cache(GFP_KERNEL);
+	if (unlikely(vm_pagecache_limit_pages)) {
+		nr_pages = pagecache_over_limit();
+		if (nr_pages)
+			shrink_page_cache(GFP_KERNEL, NULL);
+	}
 
 	/*
 	 * Account for the reclaim boost. Note that the zone boost is left in
@@ -7297,7 +7322,8 @@ out:
  * This function is similar to shrink_all_memory, except that it may never
  * swap out mapped pages and only does four passes.
  */
-static void __shrink_page_cache(gfp_t mask)
+static unsigned long __shrink_page_cache(gfp_t mask, struct mem_cgroup *memcg,
+					 unsigned long nr_pages)
 {
 	unsigned long ret = 0;
 	int pass = 0;
@@ -7309,11 +7335,10 @@ static void __shrink_page_cache(gfp_t mask)
 		.may_unmap = 0,
 		.may_writepage = 0,
 		.may_deactivate = DEACTIVATE_FILE,
-		.target_mem_cgroup = NULL,
+		.target_mem_cgroup = memcg,
 		.reclaim_idx = MAX_NR_ZONES,
 	};
 	struct reclaim_state *old_rs = current->reclaim_state;
-	long nr_pages;
 
 	/* We might sleep during direct reclaim so make atomic context
 	 * is certainly a bug.
@@ -7321,9 +7346,6 @@ static void __shrink_page_cache(gfp_t mask)
 	WARN_ON(!(mask & __GFP_RECLAIM));
 
 retry:
-	/* How many pages are we over the limit?*/
-	nr_pages = pagecache_over_limit();
-
 	/*
 	 * Return early if there's no work to do.
 	 * Wake up reclaimers that couldn't scan any zone due to congestion.
@@ -7331,7 +7353,7 @@ retry:
 	 * This makes sure that no sleeping reclaimer will stay behind.
 	 * Allow breaching the limit if the task is on the way out.
 	 */
-	if (nr_pages <= 0 || fatal_signal_pending(current)) {
+	if (nr_pages == 0 || fatal_signal_pending(current)) {
 		wake_up_interruptible(&pagecache_reclaim_wq);
 		goto out;
 	}
@@ -7372,14 +7394,12 @@ retry:
 
 			reclaim_state.reclaimed_slab = 0;
 			for_each_online_node(nid) {
-				struct mem_cgroup *memcg =
-					mem_cgroup_iter(NULL, NULL, NULL);
+				struct mem_cgroup *iter;
 
-				do {
-					shrink_slab(mask, nid, memcg,
+				for_each_mem_cgroup_tree(iter, memcg) {
+					shrink_slab(mask, nid, iter,
 						    sc.priority);
-				} while ((memcg =
-				  mem_cgroup_iter(NULL, memcg, NULL)) != NULL);
+				}
 			}
 			ret += reclaim_state.reclaimed_slab;
 
@@ -7399,7 +7419,10 @@ retry:
 
 out:
 	current->reclaim_state = old_rs;
+	return sc.nr_reclaimed;
 }
+
+void batch_shrink_page_cache(gfp_t mask);
 
 static int kpagecache_limitd(void *data)
 {
@@ -7414,7 +7437,10 @@ static int kpagecache_limitd(void *data)
 		wake_up_interruptible(&pagecache_reclaim_wq);
 
 	for ( ; ; ) {
-		__shrink_page_cache(GFP_KERNEL);
+		if (unlikely(vm_pagecache_limit_pages) &&
+		    pagecache_over_limit() > 0)
+			batch_shrink_page_cache(GFP_KERNEL);
+
 		prepare_to_wait(&kpagecache_limitd_wq, &wait,
 				TASK_INTERRUPTIBLE);
 
@@ -7440,12 +7466,70 @@ static void wakeup_kpclimitd(gfp_t mask)
 	wake_up_interruptible(&kpagecache_limitd_wq);
 }
 
+void batch_shrink_page_cache(gfp_t mask)
+{
+	int reclaim_ratio, goal, retry_limit = 10, retry = 0;
+	unsigned long goals, currents, batchs, reclaims, reclaimed;
+	int tmp_reclaim_ratio = vm_pagecache_limit_reclaim_ratio;
+	int tmp_limit_ratio = vm_pagecache_limit_ratio;
+
+	reclaim_ratio = max_t(int, tmp_reclaim_ratio - tmp_limit_ratio,
+						ADDITIONAL_RECLAIM_RATIO);
+	goal = tmp_limit_ratio - reclaim_ratio;
+	if (goal <= 0)
+		return;
+
+	reclaims = reclaim_ratio * totalram_pages() / 100;
+	if (vm_pagecache_limit_async == 0)
+		batchs = reclaims / num_online_cpus();
+	else
+		batchs = reclaims;
+	goals = goal * totalram_pages() / 100;
+	currents = __pagecache_over_limit();
+
+	while (currents > goals) {
+		if (fatal_signal_pending(current))
+			break;
+
+		reclaimed = __shrink_page_cache(mask, NULL, batchs);
+		if (reclaimed == 0) {
+			congestion_wait(BLK_RW_ASYNC, HZ/10);
+			retry++;
+		} else
+			retry = 0;
+
+		if (retry > retry_limit)
+			break;
+
+		currents = __pagecache_over_limit();
+		cond_resched();
+	}
+}
+
 void shrink_page_cache(gfp_t mask, struct page *page)
 {
+#ifdef CONFIG_MEMCG
+	if (sysctl_vm_memory_qos && vm_pagecache_limit_global) {
+		if (vm_pagecache_limit_async == 0)
+			batch_shrink_page_cache(mask);
+		else
+			wakeup_kpclimitd(mask);
+	}
+#else
 	if (vm_pagecache_limit_async == 0)
-		__shrink_page_cache(mask);
+		__shrink_page_cache(mask, NULL, pagecache_over_limit());
 	else
 		wakeup_kpclimitd(mask);
+#endif
+}
+
+long shrink_page_cache_memcg(gfp_t mask, struct mem_cgroup *memcg,
+			     unsigned long nr_pages)
+{
+	if (!vm_pagecache_limit_global)
+		return  __shrink_page_cache(mask, memcg, nr_pages);
+	else
+		return -EINVAL;
 }
 
 /* It's optimal to keep kswapds on the same CPUs as their memory, but
