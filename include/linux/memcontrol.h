@@ -33,6 +33,10 @@ enum memcg_stat_item {
 	MEMCG_SWAP = NR_VM_NODE_STAT_ITEMS,
 	MEMCG_SOCK,
 	MEMCG_PERCPU_B,
+#ifdef CONFIG_MEMCG_ZRAM
+	MEMCG_ZRAM_B,
+	MEMCG_ZRAMED,
+#endif
 	MEMCG_NR_STAT,
 };
 
@@ -247,6 +251,11 @@ struct mem_cgroup {
 
 	/* Range enforcement for interrupt charges */
 	struct work_struct high_work;
+
+#ifdef CONFIG_MEMCG_ZRAM
+	unsigned long zram_max;
+	unsigned short zram_prio;
+#endif
 
 	unsigned long soft_limit;
 
