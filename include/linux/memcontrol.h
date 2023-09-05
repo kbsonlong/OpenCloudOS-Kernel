@@ -22,6 +22,8 @@
 #include <linux/writeback.h>
 #include <linux/page-flags.h>
 
+#define MEM_LATENCY_MAX_SLOTS 64
+
 struct mem_cgroup;
 struct obj_cgroup;
 struct page;
@@ -331,6 +333,7 @@ struct mem_cgroup {
 	struct mem_cgroup *next_reset;
 
 	u64 latency;
+	u64 __percpu *latency_histogram[MEM_LATENCY_MAX_SLOTS];
 
 	/*
 	 * We don't use lock or atomic to protect the data updating, a race

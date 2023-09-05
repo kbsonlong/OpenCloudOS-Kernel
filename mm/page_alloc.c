@@ -76,6 +76,7 @@
 #include <asm/div64.h>
 #include "internal.h"
 #include "shuffle.h"
+#include <linux/log2.h>
 
 #include "page_reporting.h"
 /* prevent >1 _updater_ of zone percpu pageset ->high and ->batch fields */
@@ -4885,6 +4886,8 @@ static inline void finalise_ac(gfp_t gfp_mask, struct alloc_context *ac)
 					ac->high_zoneidx, ac->nodemask);
 }
 
+extern unsigned int vm_memcg_latency_histogram;
+
 /*
  * This is the 'heart' of the zoned buddy allocator.
  */
@@ -4893,7 +4896,10 @@ __alloc_pages_nodemask(gfp_t gfp_mask, unsigned int order, int preferred_nid,
 							nodemask_t *nodemask)
 {
 #ifdef CONFIG_MEMCG
-	long alloc_entry_time = 0, delta;
+	long alloc_entry_time = 0;
+	u64 start_ns;
+	u64 delta;
+	int delta_log;
 	struct mem_cgroup *memcg;
 	struct oom_control oc = {.gfp_mask = gfp_mask};
 #endif
@@ -4922,6 +4928,8 @@ __alloc_pages_nodemask(gfp_t gfp_mask, unsigned int order, int preferred_nid,
 	if (sysctl_vm_memory_qos && (system_state != SYSTEM_BOOTING) &&
 	    memcg && memcg->latency > 0)
 		alloc_entry_time = ktime_to_ns(ktime_get());
+	if (sysctl_vm_memory_qos && vm_memcg_latency_histogram && memcg)
+		start_ns = local_clock();
 	if (memcg)
 		css_get(&memcg->css);
 	rcu_read_unlock();
@@ -4966,6 +4974,13 @@ out:
 	}
 
 #ifdef CONFIG_MEMCG
+	if (sysctl_vm_memory_qos && vm_memcg_latency_histogram && memcg) {
+		delta = local_clock() - start_ns;
+		delta_log = __ilog2_u64(delta);
+		if (delta_log < 0)
+			delta_log = 0;
+		this_cpu_add(*memcg->latency_histogram[delta_log], 1);
+	}
 	if (sysctl_vm_memory_qos && (system_state != SYSTEM_BOOTING) &&
 	    memcg && memcg->latency > 0) {
 		oc.memcg = memcg;
