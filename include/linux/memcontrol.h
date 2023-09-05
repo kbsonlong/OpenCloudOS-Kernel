@@ -332,6 +332,10 @@ struct mem_cgroup {
 	int num_oom_skip;
 	struct mem_cgroup *next_reset;
 
+	u64 __percpu *mpa;
+	u64 __percpu *mbd;
+	u64 __percpu *apcl;
+	u64 __percpu *apd;
 	u64 latency;
 	u64 __percpu *latency_histogram[MEM_LATENCY_MAX_SLOTS];
 
@@ -1817,6 +1821,7 @@ extern void memcg_set_shrinker_bit(struct mem_cgroup *memcg,
 extern void mem_cgroup_priority_reclaim(struct oom_control *oc);
 extern int sysctl_vm_memory_qos;
 extern unsigned int vm_pagecache_limit_retry_times;
+extern unsigned int vm_memcg_page_cache_hit;
 extern void
 mem_cgroup_shrink_pagecache(struct mem_cgroup *memcg, gfp_t gfp_mask);
 

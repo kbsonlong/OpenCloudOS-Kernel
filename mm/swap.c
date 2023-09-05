@@ -420,10 +420,28 @@ static void page_inc_refs(struct page *page)
  */
 void mark_page_accessed(struct page *page)
 {
+#ifdef CONFIG_MEMCG
+	struct mem_cgroup *memcg;
+	u64 *page_acc;
+#endif
+
 	if (lru_gen_enabled()) {
 		page_inc_refs(page);
 		return;
 	}
+
+#ifdef CONFIG_MEMCG
+	rcu_read_lock();
+	memcg = mem_cgroup_from_task(current);
+	if (sysctl_vm_memory_qos && vm_memcg_page_cache_hit) {
+		if (memcg) {
+			page_acc = get_cpu_ptr(memcg->mpa);
+			*page_acc = *page_acc + 1;
+			put_cpu_ptr(memcg->mpa);
+		}
+	}
+	rcu_read_unlock();
+#endif
 
 	page = compound_head(page);
 

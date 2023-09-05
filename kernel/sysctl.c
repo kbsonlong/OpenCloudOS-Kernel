@@ -1616,6 +1616,7 @@ static int pc_limit_async_handler(struct ctl_table *table, int write,
 		     void __user *buffer, size_t *lenp, loff_t *ppos);
 
 unsigned int vm_memcg_latency_histogram;
+unsigned int vm_memcg_page_cache_hit;
 
 unsigned long vm_pagecacache_system_usage;
 
@@ -1809,6 +1810,15 @@ static struct ctl_table vm_table[] = {
 		.procname	= "memcg_latency_histogram",
 		.data		= &vm_memcg_latency_histogram,
 		.maxlen		= sizeof(vm_memcg_latency_histogram),
+		.mode		= 0644,
+		.proc_handler	= &proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
+	{
+		.procname	= "memcg_page_cache_hit",
+		.data		= &vm_memcg_page_cache_hit,
+		.maxlen		= sizeof(vm_memcg_page_cache_hit),
 		.mode		= 0644,
 		.proc_handler	= &proc_dointvec_minmax,
 		.extra1		= SYSCTL_ZERO,

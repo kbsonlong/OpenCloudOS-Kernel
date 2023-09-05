@@ -2412,6 +2412,21 @@ int __set_page_dirty_no_writeback(struct page *page)
 void account_page_dirtied(struct page *page, struct address_space *mapping)
 {
 	struct inode *inode = mapping->host;
+#ifdef CONFIG_MEMCG
+	struct mem_cgroup *memcg;
+	u64 *page_acc;
+
+	rcu_read_lock();
+	memcg = mem_cgroup_from_task(current);
+	if (sysctl_vm_memory_qos && vm_memcg_page_cache_hit) {
+		if (memcg) {
+			page_acc = get_cpu_ptr(memcg->apd);
+			*page_acc = *page_acc + 1;
+			put_cpu_ptr(memcg->apd);
+		}
+	}
+	rcu_read_unlock();
+#endif
 
 	trace_writeback_dirty_page(page, mapping);
 
