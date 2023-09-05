@@ -73,6 +73,12 @@
 #include <asm/pgtable.h>
 #include <asm/mmu_context.h>
 
+#include <linux/sched.h>
+#include <linux/limits.h>
+
+extern int sysctl_vm_memory_qos;
+unsigned long sysctl_async_mem_free_pages = ULONG_MAX;
+
 /*
  * The default value should be high enough to not crash a system that randomly
  * crashes its kernel from time to time, but low enough to at least not permit
@@ -536,7 +542,14 @@ static void exit_mm(void)
 	enter_lazy_tlb(mm, current);
 	task_unlock(current);
 	mm_update_next_owner(mm);
-	mmput(mm);
+
+#ifdef CONFIG_MEMCG
+	if (sysctl_vm_memory_qos && (get_mm_rss(mm) > sysctl_async_mem_free_pages))
+		mmput_async(mm);
+	else
+#endif
+		mmput(mm);
+
 	if (test_thread_flag(TIF_MEMDIE))
 		exit_oom_victim();
 }

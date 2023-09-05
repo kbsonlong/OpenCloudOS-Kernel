@@ -174,6 +174,8 @@ static int ten_thousand = 10000;
 static int six_hundred_forty_kb = 640 * 1024;
 #endif
 
+extern unsigned long sysctl_async_mem_free_pages;
+
 /* this is needed for the proc_doulongvec_minmax of vm_dirty_bytes */
 static unsigned long dirty_bytes_min = 2 * PAGE_SIZE;
 
@@ -516,6 +518,13 @@ static struct ctl_table kern_table[] = {
 		.maxlen = sizeof(unsigned int),
 		.mode = 0644,
 		.proc_handler = proc_dointvec,
+	},
+	{
+		.procname	= "async_mem_free_pages",
+		.data		= &sysctl_async_mem_free_pages,
+		.maxlen		= sizeof(sysctl_async_mem_free_pages),
+		.mode		= 0644,
+		.proc_handler	= proc_doulongvec_minmax,
 	},
 #ifdef CONFIG_CGROUPS
 	{
