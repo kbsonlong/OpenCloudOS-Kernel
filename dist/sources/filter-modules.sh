@@ -185,6 +185,6 @@ check_modules_dependency_after_split
 
 # Print the modules_list after sort, and prepend /lib/modules/<KERNEL_UNAMER>/ to each line
 echo "%dir /lib/modules/$KERNEL_UNAMER/"
-echo "$modules_list" | sort -n | sed "/^$/d;s/^/\/${MODULE_DIR//\//\\\/}\//"
+echo "$modules_list" | sort -n | sed "/^$/d;s,^,/${MODULE_DIR}/,"
 
 exit 0
