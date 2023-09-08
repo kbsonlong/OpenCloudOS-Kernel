@@ -40,12 +40,12 @@
 #include <linux/parser.h>
 
 static const struct super_operations xfs_super_operations;
-struct bio_set xfs_ioend_bioset;
 
 static struct kset *xfs_kset;		/* top-level xfs sysfs dir */
 #ifdef DEBUG
 static struct xfs_kobj xfs_dbg_kobj;	/* global debug sysfs attrs */
 #endif
+static struct xfs_kobj xfs_extra_kobj; /* extra global features sysfs attrs */
 
 /*
  * Table driven mount option parser.
@@ -928,6 +928,9 @@ xfs_fs_destroy_inode(
 	XFS_STATS_INC(ip->i_mount, vn_rele);
 	XFS_STATS_INC(ip->i_mount, vn_remove);
 
+	if ((ip->i_d.di_flags2 & XFS_DIFLAG2_DIO_ATOMIC_WRITE) && !inode->i_nlink)
+		xfs_info(ip->i_mount, "atomic write inode %lld evicting",
+			 ip->i_ino);
 	xfs_inactive(ip);
 
 	if (!XFS_FORCED_SHUTDOWN(ip->i_mount) && ip->i_delayed_blks) {
@@ -1871,15 +1874,10 @@ MODULE_ALIAS_FS("xfs");
 STATIC int __init
 xfs_init_zones(void)
 {
-	if (bioset_init(&xfs_ioend_bioset, 4 * (PAGE_SIZE / SECTOR_SIZE),
-			offsetof(struct xfs_ioend, io_inline_bio),
-			BIOSET_NEED_BVECS))
-		goto out;
-
 	xfs_log_ticket_zone = kmem_zone_init(sizeof(xlog_ticket_t),
 						"xfs_log_ticket");
 	if (!xfs_log_ticket_zone)
-		goto out_free_ioend_bioset;
+		goto out;
 
 	xfs_bmap_free_item_zone = kmem_zone_init(
 			sizeof(struct xfs_extent_free_item),
@@ -2014,8 +2012,6 @@ xfs_init_zones(void)
 	kmem_zone_destroy(xfs_bmap_free_item_zone);
  out_destroy_log_ticket_zone:
 	kmem_zone_destroy(xfs_log_ticket_zone);
- out_free_ioend_bioset:
-	bioset_exit(&xfs_ioend_bioset);
  out:
 	return -ENOMEM;
 }
@@ -2046,7 +2042,6 @@ xfs_destroy_zones(void)
 	kmem_zone_destroy(xfs_btree_cur_zone);
 	kmem_zone_destroy(xfs_bmap_free_item_zone);
 	kmem_zone_destroy(xfs_log_ticket_zone);
-	bioset_exit(&xfs_ioend_bioset);
 }
 
 STATIC int __init
@@ -2142,9 +2137,14 @@ init_xfs_fs(void)
 		goto out_remove_stats_kobj;
 #endif
 
-	error = xfs_qm_init();
+	xfs_extra_kobj.kobject.kset = xfs_kset;
+	error = xfs_sysfs_init(&xfs_extra_kobj, &xfs_extra_ktype, NULL, "extra");
 	if (error)
 		goto out_remove_dbg_kobj;
+
+	error = xfs_qm_init();
+	if (error)
+		goto out_remove_extra_kobj;
 
 	error = register_filesystem(&xfs_fs_type);
 	if (error)
@@ -2153,6 +2153,8 @@ init_xfs_fs(void)
 
  out_qm_exit:
 	xfs_qm_exit();
+ out_remove_extra_kobj:
+	xfs_sysfs_del(&xfs_extra_kobj);
  out_remove_dbg_kobj:
 #ifdef DEBUG
 	xfs_sysfs_del(&xfs_dbg_kobj);

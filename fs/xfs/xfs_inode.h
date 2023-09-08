@@ -492,6 +492,8 @@ extern struct kmem_zone	*xfs_inode_zone;
 
 /* The default CoW extent size hint. */
 #define XFS_DEFAULT_COWEXTSZ_HINT 32
+/* atomic write file extent size (16k) */
+#define XFS_ATOMIC_WRITE_EXTSZ_BYTES 16384
 
 bool xfs_inode_verify_forks(struct xfs_inode *ip);
 

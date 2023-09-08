@@ -341,6 +341,15 @@ struct xfs_ag_resv {
 	xfs_extlen_t			ar_asked;
 };
 
+struct xfs_atomic_staging {
+	struct xfs_atomic_staging *next;
+	xfs_agblock_t	agbno;
+	xfs_extlen_t	aglen;
+
+	xfs_agino_t	agino;
+	xfs_fileoff_t	next_offset;	/* next offset hint */
+};
+
 /*
  * Per-ag incore structure, copies of information in agf and agi, to improve the
  * performance of allocation group selection.
@@ -415,6 +424,9 @@ typedef struct xfs_perag {
 	 * or have some other means to control concurrency.
 	 */
 	struct rhashtable	pagi_unlinked_hash;
+	atomic_t		atomic_staging_count;
+	spinlock_t		atomic_staging_lock;
+	struct xfs_atomic_staging *atomic_staging;
 } xfs_perag_t;
 
 static inline struct xfs_ag_resv *
@@ -466,5 +478,11 @@ struct xfs_error_cfg * xfs_error_get_cfg(struct xfs_mount *mp,
 		int error_class, int error);
 void xfs_force_summary_recalc(struct xfs_mount *mp);
 void xfs_mod_delalloc(struct xfs_mount *mp, int64_t delta);
+
+void
+xfs_atomic_staging_cancel_one(
+	struct xfs_mount	*mp,
+	xfs_agnumber_t		agno,
+	bool			dontfree);
 
 #endif	/* __XFS_MOUNT_H__ */
