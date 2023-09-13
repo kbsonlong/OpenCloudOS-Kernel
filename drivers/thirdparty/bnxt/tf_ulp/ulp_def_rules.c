@@ -593,7 +593,6 @@ bnxt_ulp_create_vfr_default_rules(void *vf_rep)
 	struct bnxt_vf_rep *vfr = vf_rep;
 	struct bnxt *bp = vfr->bp;
 	u16 vfr_port_id;
-	u8 port_id;
 	int rc;
 
 	if (!bp)
@@ -601,10 +600,8 @@ bnxt_ulp_create_vfr_default_rules(void *vf_rep)
 
 	ulp_ctx = bp->ulp_ctx;
 	vfr_port_id = bp->pf.vf[vfr->vf_idx].fw_fid;
-	port_id = bp->pf.vf[vfr->vf_idx].fw_fid;
 
-	info = bnxt_ulp_cntxt_ptr2_ulp_vfr_info_get(ulp_ctx, port_id);
-
+	info = bnxt_ulp_cntxt_ptr2_ulp_vfr_info_get(ulp_ctx, vfr_port_id);
 	if (!info) {
 		netdev_dbg(bp->dev, "Failed to get vfr ulp context\n");
 		return -EINVAL;
@@ -651,13 +648,14 @@ bnxt_ulp_delete_vfr_default_rules(void *vf_rep)
 	struct bnxt_ulp_context *ulp_ctx;
 	struct bnxt_vf_rep *vfr = vf_rep;
 	struct bnxt *bp = vfr->bp;
+	u16 vfr_port_id;
 
 	if (!bp || !BNXT_TRUFLOW_EN(bp))
 		return 0;
 
 	ulp_ctx = bp->ulp_ctx;
-	info = bnxt_ulp_cntxt_ptr2_ulp_vfr_info_get(ulp_ctx,
-						    bp->pf.vf[vfr->vf_idx].fw_fid);
+	vfr_port_id = bp->pf.vf[vfr->vf_idx].fw_fid;
+	info = bnxt_ulp_cntxt_ptr2_ulp_vfr_info_get(ulp_ctx, vfr_port_id);
 	if (!info) {
 		netdev_dbg(bp->dev, "Failed to get vfr ulp context\n");
 		return -EINVAL;

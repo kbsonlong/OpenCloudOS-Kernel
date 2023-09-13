@@ -1280,10 +1280,6 @@ static inline void *kmalloc_array(unsigned n, size_t s, gfp_t gfp)
 #define ETH_MODULE_SFF_8636_LEN         256
 #endif
 
-#ifndef ETH_MODULE_SFF_8636_MAX_LEN
-#define ETH_MODULE_SFF_8636_MAX_LEN	640
-#endif
-
 #ifndef HAVE_MSIX_RANGE
 static inline int
 pci_enable_msix_range(struct pci_dev *dev, struct msix_entry *entries,
@@ -2223,6 +2219,12 @@ static inline void __netif_napi_del(struct napi_struct *napi)
 	netif_napi_del(napi);
 }
 #endif /* HAVE_NETIF_NAPI_DEL_NEW */
+
+#ifdef HAVE_NETIF_NAPI_ADD_WITH_WEIGHT_ARG
+#define ___netif_napi_add(ndev, napi, poll)	netif_napi_add(ndev, napi, poll, 64)
+#else
+#define ___netif_napi_add(ndev, napi, poll)	netif_napi_add(ndev, napi, poll)
+#endif /* HAVE_NETIF_NAPI_ADD_WITH_WEIGHT_ARG */
 
 #include "bnxt_compat_link_modes.h"
 

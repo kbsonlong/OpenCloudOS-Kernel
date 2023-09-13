@@ -131,7 +131,12 @@ static int bnxt_hwrm_queue_cos2bw_cfg(struct bnxt *bp, struct ieee_ets *ets,
 			/* older firmware requires min_bw to be set to the
 			 * same weight value in percent.
 			 */
+#ifdef BNXT_FPGA
+			if (BNXT_FW_MAJ(bp) < 218 &&
+			    !(bp->flags & BNXT_FLAG_CHIP_P5_THOR2)) {
+#else
 			if (BNXT_FW_MAJ(bp) < 218) {
+#endif
 				cos2bw.min_bw =
 					cpu_to_le32((ets->tc_tx_bw[i] * 100) |
 						    BW_VALUE_UNIT_PERCENT1_100);

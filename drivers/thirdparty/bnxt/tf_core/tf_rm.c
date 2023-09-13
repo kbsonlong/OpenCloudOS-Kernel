@@ -1093,7 +1093,7 @@ int tf_rm_allocate(struct tf_rm_allocate_parms *parms)
 	else
 		id = bnxt_ba_alloc(pool);
 	if (id < 0) {
-		rc = -ENOMEM;
+		rc = -ENOSPC;
 		netdev_dbg(NULL, "%s: Allocation failed, rc:%d\n",
 			   tf_dir_2_str(rm_db->dir), rc);
 		return rc;

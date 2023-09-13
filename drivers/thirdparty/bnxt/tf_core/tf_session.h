@@ -75,6 +75,7 @@
  * @if_tbl_db_handle:	if table db reference for the session
  * @global_db_handle:	global db reference for the session
  * @wc_num_slices_per_row:	Number of slices per row for WC TCAM
+ * @tcam_mgr_control:	Indicates if TCAM is controlled by TCAM Manager
  *
  * Shared memory containing private TruFlow session information.
  * Through this structure the session can keep track of resource
@@ -106,6 +107,8 @@ struct tf_session {
 	void				*if_tbl_db_handle;
 	void				*global_db_handle;
 	u16				wc_num_slices_per_row;
+	int		tcam_mgr_control[TF_DIR_MAX][TF_TCAM_TBL_TYPE_MAX];
+	void				*tcam_mgr_handle;
 };
 
 /**

@@ -115,7 +115,7 @@ void auxiliary_device_delete(struct auxiliary_device *auxdev)
 	mutex_unlock(&bnxt_auxbus_lock);
 }
 
-int auxiliary_driver_register(struct auxiliary_driver *auxdrv)
+int bnxt_auxiliary_driver_register(struct auxiliary_driver *auxdrv)
 {
 	const struct auxiliary_device_id *id;
 	struct auxiliary_device *auxdev;
@@ -149,9 +149,9 @@ int auxiliary_driver_register(struct auxiliary_driver *auxdrv)
 	mutex_unlock(&bnxt_auxbus_lock);
 	return 0;
 }
-EXPORT_SYMBOL(auxiliary_driver_register);
+EXPORT_SYMBOL(bnxt_auxiliary_driver_register);
 
-void auxiliary_driver_unregister(struct auxiliary_driver *auxdrv)
+void bnxt_auxiliary_driver_unregister(struct auxiliary_driver *auxdrv)
 {
 	struct auxiliary_device *auxdev;
 
@@ -172,5 +172,5 @@ void auxiliary_driver_unregister(struct auxiliary_driver *auxdrv)
 	list_del(&auxdrv->list);
 	mutex_unlock(&bnxt_auxbus_lock);
 }
-EXPORT_SYMBOL(auxiliary_driver_unregister);
+EXPORT_SYMBOL(bnxt_auxiliary_driver_unregister);
 #endif /* HAVE_AUXILIARY_DRIVER */

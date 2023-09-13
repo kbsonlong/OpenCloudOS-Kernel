@@ -168,6 +168,7 @@ int bnxt_ulp_flow_create(struct bnxt *bp, u16 src_fid,
 	struct ulp_tc_parser_params *params = NULL;
 	struct bnxt_ulp_context *ulp_ctx;
 	int rc, ret = BNXT_TF_RC_ERROR;
+	u32 chain_index;
 	u16 func_id;
 	u32 fid;
 
@@ -227,7 +228,27 @@ int bnxt_ulp_flow_create(struct bnxt *bp, u16 src_fid,
 
 	params->fid = fid;
 	params->func_id = func_id;
-	params->priority = 0;
+	params->priority = tc_flow_cmd->common.prio;
+	chain_index = tc_flow_cmd->common.chain_index;
+	if (chain_index) {
+		if (chain_index > 4095) {
+			netdev_dbg(bp->dev, "%s: Invalid match chain: %u\n",
+				   __func__, chain_index);
+			return BNXT_TF_RC_ERROR;
+		}
+		ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_CHAIN_ID_METADATA,
+				    (ULP_THOR_SYM_CHAIN_META_VAL +
+				     (0xfff & chain_index)));
+		netdev_dbg(bp->dev, "%s: Chain metadata: 0x%x chain: %u\n",
+			   __func__,
+			   (chain_index + ULP_THOR_SYM_CHAIN_META_VAL),
+			   chain_index);
+	}
+	params->match_chain_id = chain_index;
+
+	netdev_dbg(bp->dev, "Flow prio: %u chain: %u\n",
+		   params->priority, params->match_chain_id);
+
 	params->port_id = src_fid;
 	/* Perform the rte flow post process */
 	ret = bnxt_ulp_tc_parser_post_process(params);
@@ -289,7 +310,10 @@ release_lock:
 	mutex_unlock(&ulp_ctx->cfg_data->flow_db_lock);
 flow_error:
 	vfree(params);
-	return (ret == BNXT_TF_RC_PARSE_ERR_NOTSUPP) ? -EOPNOTSUPP : -EIO;
+	if (ret == -ENOSPC)
+		return ret;
+	else
+		return (ret == BNXT_TF_RC_PARSE_ERR_NOTSUPP) ? -EOPNOTSUPP : -EIO;
 }
 
 /* Function to destroy the ulp flow. */
@@ -378,6 +402,38 @@ err:
 done:
 	mutex_unlock(&ulp_ctx->cfg_data->flow_db_lock);
 	return ret;
+}
+
+bool bnxt_ulp_flow_chain_validate(struct bnxt *bp, u16 src_fid,
+				  struct flow_cls_offload *tc_flow_cmd)
+{
+	u32 chain = tc_flow_cmd->common.chain_index;
+	struct bnxt_ulp_context *ulp_ctx;
+	u8 app_id;
+
+	ulp_ctx = bnxt_ulp_bp_ptr2_cntxt_get(bp);
+	if (!ulp_ctx) {
+		netdev_dbg(bp->dev, "%s: ULP context is not initialized\n",
+			   __func__);
+		return false;
+	}
+
+	if (bnxt_ulp_cntxt_app_id_get(ulp_ctx, &app_id)) {
+		netdev_dbg(bp->dev, "%s: Failed to get the app id\n", __func__);
+		return false;
+	}
+
+	if (!chain)
+		return true;
+
+	/* non-zero chain */
+	if (app_id != 1) {
+		netdev_dbg(bp->dev,
+			   "%s: Flow chaining is unsupported, app:%u chain:%u\n",
+			   __func__, app_id, chain);
+		return false;
+	}
+	return true;
 }
 
 #endif /* CONFIG_BNXT_FLOWER_OFFLOAD */

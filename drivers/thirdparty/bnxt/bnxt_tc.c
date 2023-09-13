@@ -2774,8 +2774,8 @@ unlock:
 	kfree_rcu(new_node, rcu);
 done:
 	if (rc == -ENOSPC)
-		net_info_ratelimited("%s %s: No resources for new flow, cookie=0x%lx error=%d\n",
-				     bp->dev->name, __func__, tc_flow_cmd->cookie, rc);
+		net_info_ratelimited("%s: No HW resources for new flow: cookie=0x%lx error=%d\n",
+				     bp->dev->name, tc_flow_cmd->cookie, rc);
 	else if (rc && rc != -EOPNOTSUPP)
 		netdev_err(bp->dev,
 			   "Failed to create flow: cookie:0x%lx src_fid:0x%x error:%d\n",
@@ -3232,6 +3232,36 @@ void bnxt_tc_flow_stats_work(struct bnxt *bp)
 	mutex_unlock(&tc_info->lock);
 }
 
+#ifdef HAVE_TC_SETUP_BLOCK
+static bool bnxt_tc_can_offload_and_chain(struct bnxt *bp, u16 src_fid,
+					  struct flow_cls_offload *cls_flower)
+{
+	bool can = true;
+	u32 chain_index;
+
+	if (!BNXT_TRUFLOW_EN(bp))
+		return tc_cls_can_offload_and_chain0(bp->dev,
+						     (void *)cls_flower);
+
+	can = tc_can_offload(bp->dev);
+	if (!can) {
+		NL_SET_ERR_MSG_MOD(cls_flower->common.extack,
+				   "TC offload is disabled on net device");
+		return can;
+	}
+
+	chain_index = cls_flower->common.chain_index;
+	if (!chain_index)
+		return can;
+
+	can = bnxt_ulp_flow_chain_validate(bp, src_fid, cls_flower);
+	if (!can)
+		NL_SET_ERR_MSG_MOD(cls_flower->common.extack,
+				   "Driver supports only offload of chain 0");
+	return can;
+}
+#endif
+
 #ifdef HAVE_TC_CB_EGDEV
 int bnxt_tc_setup_flower(struct bnxt *bp, u16 src_fid,
 			 struct flow_cls_offload *cls_flower,
@@ -3242,7 +3272,7 @@ int bnxt_tc_setup_flower(struct bnxt *bp, u16 src_fid,
 	if (!is_classid_clsact_ingress(cls_flower->common.classid))
 		return -EOPNOTSUPP;
 #else
-	if (!tc_cls_can_offload_and_chain0(bp->dev, (void *)cls_flower))
+	if (!bnxt_tc_can_offload_and_chain(bp, src_fid, cls_flower))
 		return -EOPNOTSUPP;
 #endif
 #endif
@@ -3268,7 +3298,7 @@ int bnxt_tc_setup_flower(struct bnxt *bp, u16 src_fid,
 	if (!is_classid_clsact_ingress(cls_flower->common.classid))
 		return -EOPNOTSUPP;
 #else
-	if (!tc_cls_can_offload_and_chain0(bp->dev, (void *)cls_flower))
+	if (!bnxt_tc_can_offload_and_chain(bp, src_fid, cls_flower))
 		return -EOPNOTSUPP;
 #endif
 #endif
@@ -3337,15 +3367,37 @@ static void bnxt_tc_setup_indr_rel(void *cb_priv)
 	kfree(priv);
 }
 
+/* Ensure that the indirect block offload request is for
+ * this PF, by comparing with the lower_dev of vxlan-dev.
+ */
+static bool bnxt_is_vxlan_lower_dev(struct net_device *vxlan_netdev,
+				    struct bnxt *bp)
+{
+	const struct vxlan_dev *vxlan = netdev_priv(vxlan_netdev);
+	const struct vxlan_rdst *dst = &vxlan->default_dst;
+
+	return bp->dev == dst->remote_dev;
+}
+
 extern struct list_head bnxt_block_cb_list;
+#ifdef HAVE_FLOW_INDR_BLOCK_CB_QDISC
 static int bnxt_tc_setup_indr_block(struct net_device *netdev, struct Qdisc *sch, struct bnxt *bp,
 				    struct flow_block_offload *f, void *data,
 				    void (*cleanup)(struct flow_block_cb *block_cb))
+#else
+static int bnxt_tc_setup_indr_block(struct net_device *netdev,
+				    struct bnxt *bp,
+				    struct flow_block_offload *f, void *data,
+				    void (*cleanup)(struct flow_block_cb *block_cb))
+#endif
 {
 	struct bnxt_flower_indr_block_cb_priv *cb_priv;
 	struct flow_block_cb *block_cb;
 
 	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
+		return -EOPNOTSUPP;
+
+	if (!bnxt_is_vxlan_lower_dev(netdev, bp))
 		return -EOPNOTSUPP;
 
 	switch (f->command) {
@@ -3358,10 +3410,17 @@ static int bnxt_tc_setup_indr_block(struct net_device *netdev, struct Qdisc *sch
 		cb_priv->bp = bp;
 		list_add(&cb_priv->list, &bp->tc_indr_block_list);
 
+#ifdef HAVE_FLOW_INDR_BLOCK_CB_QDISC
 		block_cb = flow_indr_block_cb_alloc(bnxt_tc_setup_indr_block_cb,
 						    cb_priv, cb_priv,
 						    bnxt_tc_setup_indr_rel, f,
 						    netdev, sch, data, bp, cleanup);
+#else
+		block_cb = flow_indr_block_cb_alloc(bnxt_tc_setup_indr_block_cb,
+						    cb_priv, cb_priv,
+						    bnxt_tc_setup_indr_rel, f,
+						    netdev, data, bp, cleanup);
+#endif
 		if (IS_ERR(block_cb)) {
 			list_del(&cb_priv->list);
 			kfree(cb_priv);
@@ -3396,18 +3455,30 @@ static bool bnxt_is_netdev_indr_offload(struct net_device *netdev)
 	return netif_is_vxlan(netdev);
 }
 
+#ifdef HAVE_FLOW_INDR_BLOCK_CB_QDISC
 static int bnxt_tc_setup_indr_cb(struct net_device *netdev, struct Qdisc *sch, void *cb_priv,
 				 enum tc_setup_type type, void *type_data,
 				 void *data,
 				 void (*cleanup)(struct flow_block_cb *block_cb))
+#else
+static int bnxt_tc_setup_indr_cb(struct net_device *netdev, void *cb_priv,
+				 enum tc_setup_type type, void *type_data,
+				 void *data,
+				 void (*cleanup)(struct flow_block_cb *block_cb))
+#endif
 {
 	if (!netdev || !bnxt_is_netdev_indr_offload(netdev))
 		return -EOPNOTSUPP;
 
 	switch (type) {
 	case TC_SETUP_BLOCK:
+#ifdef HAVE_FLOW_INDR_BLOCK_CB_QDISC
 		return bnxt_tc_setup_indr_block(netdev, sch, cb_priv, type_data, data,
 						cleanup);
+#else
+		return bnxt_tc_setup_indr_block(netdev, cb_priv, type_data, data,
+						cleanup);
+#endif
 	default:
 		break;
 	}
@@ -3620,6 +3691,13 @@ static int bnxt_rep_netevent_cb(struct notifier_block *nb,
 		}
 		bp->neigh_update.neigh = n;
 		spin_unlock_bh(&bp->neigh_update.lock);
+		/* Do not schedule the work if FW reset is in progress. */
+		if (test_bit(BNXT_STATE_IN_FW_RESET, &bp->state)) {
+			netdev_dbg(bp->dev,
+				   "FW reset, dropping neigh update event\n");
+			bp->neigh_update.neigh = NULL;
+			break;
+		}
 		/* Release neighbor in queue work handler if put work task successfully */
 		neigh_hold(n);
 		if (schedule_work(&bp->neigh_update.work))

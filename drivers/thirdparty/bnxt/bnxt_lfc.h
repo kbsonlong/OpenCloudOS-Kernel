@@ -62,6 +62,7 @@ struct bnxt_lfc_dev {
 	struct bnxt_en_dev *en_dev;
 
 	struct bnxt_ulp_ops uops;
+	int domain;
 	u32 bus;
 	u32 devfn;
 

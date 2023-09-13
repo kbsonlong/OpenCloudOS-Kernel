@@ -505,6 +505,37 @@ ulp_mapper_tcam_entry_free(struct bnxt_ulp_context *ulp,
 	return tf_free_tcam_entry(tfp, &fparms);
 }
 
+static int
+ulp_mapper_clear_full_action_record(struct tf *tfp,
+				    struct bnxt_ulp_context *ulp_ctx,
+				    struct tf_free_tbl_entry_parms *fparms)
+{
+	struct tf_set_tbl_entry_parms sparms = { 0 };
+	u32 dev_id = BNXT_ULP_DEVICE_ID_LAST;
+	int rc = 0;
+
+	dev_id = bnxt_ulp_devid_get(ulp_ctx->bp);
+	if (dev_id != BNXT_ULP_DEVICE_ID_THOR)
+		goto done;
+
+	sparms.dir = fparms->dir;
+	sparms.data = mapper_fld_zeros;
+	sparms.type = fparms->type;
+	sparms.data_sz_in_bytes = 16; /* FULL ACT REC SIZE - THOR */
+	sparms.idx = fparms->idx;
+	sparms.tbl_scope_id = fparms->tbl_scope_id;
+	rc = tf_set_tbl_entry(tfp, &sparms);
+	if (rc) {
+		netdev_dbg(ulp_ctx->bp->dev, "Index table[%s][%s][%x] write fail rc=%d\n",
+			   tf_tbl_type_2_str(sparms.type), tf_dir_2_str(sparms.dir),
+			   sparms.idx, rc);
+		return rc;
+	}
+
+done:
+	return 0;
+}
+
 static inline int
 ulp_mapper_index_entry_free(struct bnxt_ulp_context *ulp,
 			    struct tf *tfp,
@@ -520,6 +551,9 @@ ulp_mapper_index_entry_free(struct bnxt_ulp_context *ulp,
 	 * by the tf_free_tbl_entry
 	 */
 	(void)bnxt_ulp_cntxt_tbl_scope_id_get(ulp, &fparms.tbl_scope_id);
+
+	if (fparms.type == TF_TBL_TYPE_FULL_ACT_RECORD)
+		(void)ulp_mapper_clear_full_action_record(tfp, ulp, &fparms);
 
 	return tf_free_tbl_entry(tfp, &fparms);
 }
@@ -886,6 +920,7 @@ ulp_mapper_field_src_process(struct bnxt_ulp_mapper_parms *parms,
 	bool shared;
 	u64 lregval;
 	u8 *buffer;
+	u8 i = 0;
 	u8 bit;
 
 	*val_len = bitlen;
@@ -956,6 +991,11 @@ ulp_mapper_field_src_process(struct bnxt_ulp_mapper_parms *parms,
 			return -EINVAL;
 		}
 		*val = &buffer[field_size - bytelen];
+		if (sizeof(*value) >= field_size) {
+			*value = buffer[0];
+			for (i = 1; i < field_size; i++)
+				*value = (*value <<  8) | buffer[i];
+		}
 		break;
 	case BNXT_ULP_FIELD_SRC_ACT_PROP_SZ:
 		if (ulp_operand_read(field_opr,
@@ -1960,7 +2000,7 @@ ulp_mapper_tcam_tbl_process(struct bnxt_ulp_mapper_parms *parms,
 
 	/* For wild card tcam perform the post process to swap the blob */
 	if (ulp_mapper_tcam_is_wc_tcam(tbl)) {
-		if (dparms->dynamic_pad_en) {
+		if (dparms->wc_dynamic_pad_en) {
 			/* Sets up the slices for writing to the WC TCAM */
 			rc = ulp_mapper_wc_tcam_tbl_dyn_post_process(parms->ulp_ctx,
 								     dparms,
@@ -2131,7 +2171,7 @@ ulp_mapper_em_tbl_process(struct bnxt_ulp_mapper_parms *parms,
 	}
 
 	/* if dynamic padding is enabled then add padding to result data */
-	if (dparms->dynamic_pad_en) {
+	if (dparms->em_dynamic_pad_en) {
 		/* add padding to make sure key is at byte boundary */
 		ulp_blob_pad_align(&key, ULP_BUFFER_ALIGN_8_BITS);
 
@@ -2151,7 +2191,7 @@ ulp_mapper_em_tbl_process(struct bnxt_ulp_mapper_parms *parms,
 		return rc;
 	}
 	ulp_mapper_result_dump(parms->ulp_ctx, "EM Result", tbl, &data);
-	if (dparms->dynamic_pad_en) {
+	if (dparms->em_dynamic_pad_en) {
 		u32 abits = dparms->em_blk_align_bits;
 
 		/* when dynamic padding is enabled merge result + key */
@@ -2384,7 +2424,7 @@ ulp_mapper_index_tbl_process(struct bnxt_ulp_mapper_parms *parms,
 		gparms.dir = tbl->direction;
 		gparms.type = tbl->resource_type;
 		gparms.data = ulp_blob_data_get(&data, &tmplen);
-		gparms.data_sz_in_bytes = ULP_BITS_2_BYTE(tmplen);
+		gparms.data_sz_in_bytes = ULP_BITS_2_BYTE(tbl->result_bit_size);
 		gparms.idx = index;
 		rc = tf_get_tbl_entry(tfp, &gparms);
 		if (rc) {
@@ -2955,14 +2995,15 @@ ulp_mapper_cond_opc_process(struct bnxt_ulp_mapper_parms *parms,
 			    int *res)
 {
 	enum bnxt_ulp_flow_mem_type mtype = BNXT_ULP_FLOW_MEM_TYPE_INT;
+	u64 regval, result = 0;
+	u32 field_size = 0;
+	u8 bit, tmp;
 	int rc = 0;
-	u64 regval;
-	u8 bit;
 
 	switch (opc) {
 	case BNXT_ULP_COND_OPC_CF_IS_SET:
 		if (operand < BNXT_ULP_CF_IDX_LAST) {
-			*res = ULP_COMP_FLD_IDX_RD(parms, operand);
+			result = ULP_COMP_FLD_IDX_RD(parms, operand);
 		} else {
 			netdev_dbg(parms->ulp_ctx->bp->dev, "comp field out of bounds %d\n",
 				   operand);
@@ -2971,7 +3012,7 @@ ulp_mapper_cond_opc_process(struct bnxt_ulp_mapper_parms *parms,
 		break;
 	case BNXT_ULP_COND_OPC_CF_NOT_SET:
 		if (operand < BNXT_ULP_CF_IDX_LAST) {
-			*res = !ULP_COMP_FLD_IDX_RD(parms, operand);
+			result = !ULP_COMP_FLD_IDX_RD(parms, operand);
 		} else {
 			netdev_dbg(parms->ulp_ctx->bp->dev, "comp field out of bounds %d\n",
 				   operand);
@@ -2980,8 +3021,7 @@ ulp_mapper_cond_opc_process(struct bnxt_ulp_mapper_parms *parms,
 		break;
 	case BNXT_ULP_COND_OPC_ACT_BIT_IS_SET:
 		if (operand < BNXT_ULP_ACT_BIT_LAST) {
-			*res = ULP_BITMAP_ISSET(parms->act_bitmap->bits,
-						operand);
+			result = ULP_BITMAP_ISSET(parms->act_bitmap->bits, operand);
 		} else {
 			netdev_dbg(parms->ulp_ctx->bp->dev, "action bit out of bounds %d\n",
 				   operand);
@@ -2990,8 +3030,7 @@ ulp_mapper_cond_opc_process(struct bnxt_ulp_mapper_parms *parms,
 		break;
 	case BNXT_ULP_COND_OPC_ACT_BIT_NOT_SET:
 		if (operand < BNXT_ULP_ACT_BIT_LAST) {
-			*res = !ULP_BITMAP_ISSET(parms->act_bitmap->bits,
-						 operand);
+			result = !ULP_BITMAP_ISSET(parms->act_bitmap->bits, operand);
 		} else {
 			netdev_dbg(parms->ulp_ctx->bp->dev, "action bit out of bounds %d\n",
 				   operand);
@@ -3000,8 +3039,7 @@ ulp_mapper_cond_opc_process(struct bnxt_ulp_mapper_parms *parms,
 		break;
 	case BNXT_ULP_COND_OPC_HDR_BIT_IS_SET:
 		if (operand < BNXT_ULP_HDR_BIT_LAST) {
-			*res = ULP_BITMAP_ISSET(parms->hdr_bitmap->bits,
-						operand);
+			result = ULP_BITMAP_ISSET(parms->hdr_bitmap->bits, operand);
 		} else {
 			netdev_dbg(parms->ulp_ctx->bp->dev, "header bit out of bounds %d\n",
 				   operand);
@@ -3010,7 +3048,7 @@ ulp_mapper_cond_opc_process(struct bnxt_ulp_mapper_parms *parms,
 		break;
 	case BNXT_ULP_COND_OPC_HDR_BIT_NOT_SET:
 		if (operand < BNXT_ULP_HDR_BIT_LAST) {
-			*res = !ULP_BITMAP_ISSET(parms->hdr_bitmap->bits,
+			result = !ULP_BITMAP_ISSET(parms->hdr_bitmap->bits,
 					       operand);
 		} else {
 			netdev_dbg(parms->ulp_ctx->bp->dev, "header bit out of bounds %d\n",
@@ -3025,7 +3063,7 @@ ulp_mapper_cond_opc_process(struct bnxt_ulp_mapper_parms *parms,
 				   operand);
 			return -EINVAL;
 		}
-		*res = ULP_INDEX_BITMAP_GET(parms->fld_bitmap->bits, bit);
+		result = ULP_INDEX_BITMAP_GET(parms->fld_bitmap->bits, bit);
 		break;
 	case BNXT_ULP_COND_OPC_FIELD_BIT_NOT_SET:
 		rc = ulp_mapper_glb_field_tbl_get(parms, operand, &bit);
@@ -3034,46 +3072,45 @@ ulp_mapper_cond_opc_process(struct bnxt_ulp_mapper_parms *parms,
 				   operand);
 			return -EINVAL;
 		}
-		*res = !ULP_INDEX_BITMAP_GET(parms->fld_bitmap->bits, bit);
+		result = !ULP_INDEX_BITMAP_GET(parms->fld_bitmap->bits, bit);
 		break;
 	case BNXT_ULP_COND_OPC_RF_IS_SET:
 		if (ulp_regfile_read(parms->regfile, operand, &regval)) {
 			netdev_dbg(parms->ulp_ctx->bp->dev, "regfile[%d] read oob\n", operand);
 			return -EINVAL;
 		}
-		*res = regval != 0;
+		result = regval != 0;
 		break;
 	case BNXT_ULP_COND_OPC_RF_NOT_SET:
 		if (ulp_regfile_read(parms->regfile, operand, &regval)) {
 			netdev_dbg(parms->ulp_ctx->bp->dev, "regfile[%d] read oob\n", operand);
 			return -EINVAL;
 		}
-		*res = regval == 0;
+		result = regval == 0;
 		break;
 	case BNXT_ULP_COND_OPC_FLOW_PAT_MATCH:
-		*res = parms->flow_pattern_id == operand;
+		result = parms->flow_pattern_id == operand;
 		break;
 	case BNXT_ULP_COND_OPC_ACT_PAT_MATCH:
-		*res = parms->act_pattern_id == operand;
+		result = parms->act_pattern_id == operand;
 		break;
 	case BNXT_ULP_COND_OPC_EXT_MEM_IS_SET:
 		if (bnxt_ulp_cntxt_mem_type_get(parms->ulp_ctx, &mtype)) {
 			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to get the mem type\n");
 			return -EINVAL;
 		}
-		*res = (mtype == BNXT_ULP_FLOW_MEM_TYPE_INT) ? 0 : 1;
+		result = (mtype == BNXT_ULP_FLOW_MEM_TYPE_INT) ? 0 : 1;
 		break;
 	case BNXT_ULP_COND_OPC_EXT_MEM_NOT_SET:
 		if (bnxt_ulp_cntxt_mem_type_get(parms->ulp_ctx, &mtype)) {
 			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to get the mem type\n");
 			return -EINVAL;
 		}
-		*res = (mtype == BNXT_ULP_FLOW_MEM_TYPE_INT) ? 1 : 0;
+		result = (mtype == BNXT_ULP_FLOW_MEM_TYPE_INT) ? 1 : 0;
 		break;
 	case BNXT_ULP_COND_OPC_ENC_HDR_BIT_IS_SET:
 		if (operand < BNXT_ULP_HDR_BIT_LAST) {
-			*res = ULP_BITMAP_ISSET(parms->enc_hdr_bitmap->bits,
-						operand);
+			result = ULP_BITMAP_ISSET(parms->enc_hdr_bitmap->bits, operand);
 		} else {
 			netdev_dbg(parms->ulp_ctx->bp->dev, "header bit out of bounds %d\n",
 				   operand);
@@ -3082,7 +3119,7 @@ ulp_mapper_cond_opc_process(struct bnxt_ulp_mapper_parms *parms,
 		break;
 	case BNXT_ULP_COND_OPC_ENC_HDR_BIT_NOT_SET:
 		if (operand < BNXT_ULP_HDR_BIT_LAST) {
-			*res = !ULP_BITMAP_ISSET(parms->enc_hdr_bitmap->bits,
+			result = !ULP_BITMAP_ISSET(parms->enc_hdr_bitmap->bits,
 						 operand);
 		} else {
 			netdev_dbg(parms->ulp_ctx->bp->dev, "header bit out of bounds %d\n",
@@ -3090,11 +3127,33 @@ ulp_mapper_cond_opc_process(struct bnxt_ulp_mapper_parms *parms,
 			rc = -EINVAL;
 		}
 		break;
+	case BNXT_ULP_COND_OPC_ACT_PROP_IS_SET:
+	case BNXT_ULP_COND_OPC_ACT_PROP_NOT_SET:
+		/* only supporting 1-byte action properties for now */
+		if (operand >= BNXT_ULP_ACT_PROP_IDX_LAST) {
+			netdev_err(parms->ulp_ctx->bp->dev, "act_prop[%u] oob\n", operand);
+			return -EINVAL;
+		}
+		field_size = ulp_mapper_act_prop_size_get(operand);
+		if (sizeof(tmp) != field_size) {
+			netdev_err(parms->ulp_ctx->bp->dev,
+				   "act_prop[%u] field mismatch %u\n",
+				   operand, field_size);
+			return -EINVAL;
+		}
+		tmp = parms->act_prop->act_details[operand];
+		if (opc == BNXT_ULP_COND_OPC_ACT_PROP_IS_SET)
+			result = (int32_t)(tmp);
+		else
+			result = (int32_t)(!tmp);
+		break;
 	default:
 		netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid conditional opcode %d\n", opc);
 		rc = -EINVAL;
 		break;
 	}
+
+	*res = !!result;
 	return (rc);
 }
 
