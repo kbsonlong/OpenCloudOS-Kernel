@@ -2627,12 +2627,13 @@ sub process {
 			$line =~ /^(\s*)Upstream\scommit:\s[0-9a-z]{40}/i ||
 			$line =~ /^(\s*)[[]\sUpstream\scommit\s[0-9a-z]{40}/i){
 			print "$vname is backported from upstream, skip the style check.\n";
-			exit;
+			$backport=1;
+			next;
 		}
 		if ($line =~ /^(\s*)commit\s[0-9a-z]{40}\s[a-z].*/i ||
 			$line =~ /^(\s*)[a-z\[].* commit [0-9a-z]{40}/i) {
 			#WARN("NO", "get a reference, $line\n");
-			$backport++;
+			$backport=1;
 		}
 
 # Check if MAINTAINERS is being updated.  If so, there's probably no need to
