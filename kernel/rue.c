@@ -42,12 +42,29 @@ static int check_cpu_patch_state(struct rue_ops *ops, bool state)
 	return 0;
 }
 
+static int check_net_patch_state(struct rue_ops *ops, bool state)
+{
+#ifdef CONFIG_CGROUP_NET_CLASSID
+	if (state && !ops->net)
+		return -EINVAL;
+
+	if (!state)
+		sysctl_net_qos_enable = 0;
+#endif
+
+	return 0;
+}
+
 static int check_patch_state(struct rue_ops *ops)
 {
 	int ret = 0;
 	bool state = !!ops; /* true: patch, false: unpatch */
 
 	ret = check_cpu_patch_state(ops, state);
+	if (ret)
+		return ret;
+
+	ret = check_net_patch_state(ops, state);
 	if (ret)
 		return ret;
 
