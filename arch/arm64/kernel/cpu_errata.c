@@ -1017,6 +1017,13 @@ const struct arm64_cpu_capabilities arm64_errata[] = {
 		.type = ARM64_CPUCAP_LOCAL_CPU_ERRATUM,
 	},
 #endif
+#ifdef CONFIG_AMPERE_AC03_XXXXXX
+	{
+		.desc = "AmpereOne performance workaround AC03_XXXXXX",
+		.capability = ARM64_WORKAROUND_AMPERE_AC03_XXXXXX,
+		ERRATA_MIDR_ALL_VERSIONS(MIDR_AMPERE1),
+	},
+#endif
 	{
 	}
 };

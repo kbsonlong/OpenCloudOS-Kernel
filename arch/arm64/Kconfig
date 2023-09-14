@@ -323,6 +323,16 @@ menu "Kernel Features"
 
 menu "ARM errata workarounds via the alternatives framework"
 
+config AMPERE_AC03_XXXXXX
+	bool "AmpereOne: Avoid re-writing vttbr_el2 on AmpereOne when the desired value is already present in the register"
+	default y
+	help
+	  On AmpereOne, writes to vttbr_el2 impact the guest's TLBs.
+	  This option avoid re-writing vttbr_el2 on AmpereOne when the
+	  desired value is already present in the register.
+
+	  If unsure, say Y.
+
 config ARM64_WORKAROUND_CLEAN_CACHE
 	bool
 
