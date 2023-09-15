@@ -359,4 +359,12 @@ void blk_queue_free_zone_bitmaps(struct request_queue *q);
 static inline void blk_queue_free_zone_bitmaps(struct request_queue *q) {}
 #endif
 
+#ifdef CONFIG_BLK_CGROUP
+#ifdef CONFIG_BLK_WBT
+int blk_wbt_init(struct request_queue *q);
+#else
+static inline int blk_wbt_init(struct request_queue *q) { return 0; }
+#endif
+#endif
+
 #endif /* BLK_INTERNAL_H */
