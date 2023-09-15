@@ -22,8 +22,8 @@
 #include <linux/atomic.h>
 #include <linux/kthread.h>
 #include <linux/fs.h>
-#include <linux/blkdev.h>
 #include <linux/kabi.h>
+#include <linux/rue.h>
 
 /* percpu_counter batch for blkg_[rw]stats, per-cpu drift doesn't matter */
 #define BLKG_STAT_CPU_BATCH	(INT_MAX / 2)
@@ -83,6 +83,15 @@ struct blkcg {
 	struct list_head		cgwb_list;
 	refcount_t			cgwb_refcnt;
 #endif
+
+#ifdef CONFIG_BLK_DEV_THROTTLING
+	struct percpu_counter		nr_dirtied;
+	unsigned long			bw_time_stamp;
+	unsigned long			dirtied_stamp;
+	unsigned long			dirty_ratelimit;
+	unsigned long long		buffered_write_bps;
+#endif
+
 	/* disk_stats for per blkcg */
 	unsigned int			dkstats_on;
 	struct list_head		dkstats_list;
@@ -217,6 +226,16 @@ struct blkcg_policy {
 	KABI_RESERVE(2);
 };
 
+struct rue_io_module_ops {
+	void (*blkcg_update_bandwidth)(struct blkcg *blkcg);
+
+	KABI_RESERVE(1);
+	KABI_RESERVE(2);
+	KABI_RESERVE(3);
+	KABI_RESERVE(4);
+};
+extern struct rue_io_module_ops rue_io_ops;
+
 extern struct blkcg blkcg_root;
 extern struct cgroup_subsys_state * const blkcg_root_css;
 extern bool blkcg_debug_stats;
@@ -350,6 +369,11 @@ static inline struct cgroup_subsys_state *blkcg_css(void)
 static inline struct blkcg *css_to_blkcg(struct cgroup_subsys_state *css)
 {
 	return css ? container_of(css, struct blkcg, css) : NULL;
+}
+
+static inline struct blkcg *task_blkcg(struct task_struct *tsk)
+{
+	return container_of(blkcg_css(), struct blkcg, css);
 }
 
 /**
@@ -921,6 +945,22 @@ static inline void blkcg_clear_delay(struct blkcg_gq *blkg)
 void blkcg_add_delay(struct blkcg_gq *blkg, u64 now, u64 delta);
 void blkcg_schedule_throttle(struct request_queue *q, bool use_memdelay);
 void blkcg_maybe_throttle_current(void);
+
+#ifdef CONFIG_BLK_DEV_THROTTLING
+static inline uint64_t blkcg_buffered_write_bps(struct blkcg *blkcg)
+{
+	if (rue_io_enabled())
+		return blkcg->buffered_write_bps;
+
+	return 0;
+}
+
+static inline unsigned long blkcg_dirty_ratelimit(struct blkcg *blkcg)
+{
+	return blkcg->dirty_ratelimit;
+}
+#endif
+
 #else	/* CONFIG_BLK_CGROUP */
 
 struct blkcg {
@@ -936,6 +976,9 @@ struct blkcg_gq {
 };
 
 struct blkcg_policy {
+};
+
+struct rue_io_module_ops {
 };
 
 #define blkcg_root_css	((struct cgroup_subsys_state *)ERR_PTR(-EINVAL))

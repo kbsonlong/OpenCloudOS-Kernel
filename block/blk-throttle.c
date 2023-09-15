@@ -1483,6 +1483,29 @@ static ssize_t tg_set_conf_uint(struct kernfs_open_file *of,
 	return tg_set_conf(of, buf, nbytes, off, false);
 }
 
+static int tg_set_buffered_write_bps(struct cgroup_subsys_state *css,
+				     struct cftype *cft,
+				     u64 val)
+{
+	struct blkcg *blkcg = css_to_blkcg(css);
+
+	if (!rue_io_enabled())
+		return -EPERM;
+	if (blkcg)
+		blkcg->buffered_write_bps = val;
+	return 0;
+}
+static u64 tg_read_buffered_write_bps(struct cgroup_subsys_state *css,
+				      struct cftype *cft)
+{
+
+	struct blkcg *blkcg = css_to_blkcg(css);
+
+	if (blkcg)
+		return (u64)blkcg->buffered_write_bps;
+	return 0;
+}
+
 static struct cftype throtl_legacy_files[] = {
 	{
 		.name = "throttle.read_bps_device",
@@ -1527,6 +1550,12 @@ static struct cftype throtl_legacy_files[] = {
 		.name = "throttle.io_serviced_recursive",
 		.private = (unsigned long)&blkcg_policy_throtl,
 		.seq_show = blkg_print_stat_ios_recursive,
+	},
+	{
+		.name = "throttle.buffered_write_bps",
+		.read_u64 = tg_read_buffered_write_bps,
+		.write_u64 = tg_set_buffered_write_bps,
+		.max_write_len = 256,
 	},
 #ifdef CONFIG_PSI
 	{

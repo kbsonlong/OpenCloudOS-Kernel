@@ -31,6 +31,8 @@
 #include <linux/tracehook.h>
 #include <linux/psi.h>
 #include <linux/percpu.h>
+#include <linux/percpu_counter.h>
+#include <linux/rue.h>
 #include "blk.h"
 
 #define MAX_KEY_LEN 100
@@ -50,6 +52,8 @@ EXPORT_SYMBOL_GPL(blkcg_root);
 
 struct cgroup_subsys_state * const blkcg_root_css = &blkcg_root.css;
 EXPORT_SYMBOL_GPL(blkcg_root_css);
+
+struct rue_io_module_ops rue_io_ops;
 
 static struct blkcg_policy *blkcg_policy[BLKCG_MAX_POLS];
 
@@ -1713,6 +1717,10 @@ static void blkcg_css_free(struct cgroup_subsys_state *css)
 
 	mutex_lock(&blkcg_pol_mutex);
 
+#ifdef CONFIG_BLK_DEV_THROTTLING
+	percpu_counter_destroy(&blkcg->nr_dirtied);
+#endif
+
 	list_del(&blkcg->all_blkcgs_node);
 
 	for (i = 0; i < BLKCG_MAX_POLS; i++)
@@ -1776,6 +1784,9 @@ blkcg_css_alloc(struct cgroup_subsys_state *parent_css)
 #ifdef CONFIG_CGROUP_WRITEBACK
 	INIT_LIST_HEAD(&blkcg->cgwb_list);
 	refcount_set(&blkcg->cgwb_refcnt, 1);
+#endif
+#ifdef CONFIG_BLK_DEV_THROTTLING
+	percpu_counter_init(&blkcg->nr_dirtied, 0, GFP_KERNEL);
 #endif
 	list_add_tail(&blkcg->all_blkcgs_node, &all_blkcgs);
 
