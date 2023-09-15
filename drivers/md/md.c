@@ -411,15 +411,16 @@ static blk_qc_t md_make_request(struct request_queue *q, struct bio *bio)
 	md_handle_request(mddev, bio);
 
 #ifdef CONFIG_BLK_CGROUP
-	cpu =
-#endif
-	part_stat_lock();
+	cpu = part_stat_lock();
 	part_stat_inc(&mddev->gendisk->part0, ios[sgrp]);
 	part_stat_add(&mddev->gendisk->part0, sectors[sgrp], sectors);
-#ifdef CONFIG_BLK_CGROUP
 	blkcg_part_stat_inc(blkcg, cpu, &mddev->gendisk->part0, ios[rw]);
 	blkcg_part_stat_add(blkcg, cpu, &mddev->gendisk->part0, sectors[rw],
 			    sectors);
+#else
+	part_stat_lock();
+	part_stat_inc(&mddev->gendisk->part0, ios[sgrp]);
+	part_stat_add(&mddev->gendisk->part0, sectors[sgrp], sectors);
 #endif
 	part_stat_unlock();
 
