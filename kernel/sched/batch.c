@@ -2959,7 +2959,7 @@ int load_balance_bt(struct rq *this_rq, struct sched_domain *sd,
 	double_rq_lock(this_rq, src_rq);
 	tasks = &src_rq->bt_tasks;
 
-	loop_max = src_rq->bt.h_nr_running;
+	loop_max = min(sysctl_sched_nr_migrate, src_rq->bt.h_nr_running);
 	loop = 0;
 	while (!list_empty(tasks)) {
 		loop++;
