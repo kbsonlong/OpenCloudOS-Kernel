@@ -18,8 +18,6 @@
 
 #include <linux/rue.h>
 
-static int idle_balance_bt(struct rq *rq, struct rq_flags *rf);
-
 const struct sched_class bt_sched_class;
 unsigned int sysctl_cpu_qos;
 unsigned int sysctl_idle_balance_bt_cost = 300000UL;
@@ -118,6 +116,7 @@ int sched_bt_disable_handler(struct ctl_table *table, int write,
 			break;
 		}
 	}
+
 	mutex_unlock(&mutex_disable);
 out:
 	mutex_unlock(&rue_mutex);
@@ -231,38 +230,6 @@ static inline int depth_bt(struct sched_bt_entity *se)
 	return depth;
 }
 
-static void find_matching_bt(struct sched_bt_entity **se,
-			     struct sched_bt_entity **pse)
-{
-	int se_depth, pse_depth;
-
-	/*
-	 * preemption test can be made between sibling entities who are in the
-	 * same cfs_rq i.e who have a common parent. Walk up the hierarchy of
-	 * both tasks until we find their ancestors who are siblings of common
-	 * parent.
-	 */
-
-	/* First walk up until both entities are at same depth */
-	se_depth = depth_bt(*se);
-	pse_depth = depth_bt(*pse);
-
-	while (se_depth > pse_depth) {
-		se_depth--;
-		*se = parent_bt_entity(*se);
-	}
-
-	while (pse_depth > se_depth) {
-		pse_depth--;
-		*pse = parent_bt_entity(*pse);
-	}
-
-	while (!bt_is_same_group(*se, *pse)) {
-		*se = parent_bt_entity(*se);
-		*pse = parent_bt_entity(*pse);
-	}
-}
-
 #else /* !CONFIG_BT_GROUP_SCHED */
 
 static inline struct task_struct *bt_task_of(struct sched_bt_entity *bt_se)
@@ -322,10 +289,6 @@ parent_bt_entity(struct sched_bt_entity *bt)
 	return NULL;
 }
 
-static inline void find_matching_bt(struct sched_bt_entity **se,
-				    struct sched_bt_entity **pse)
-{
-}
 #endif /* CONFIG_BT_GROUP_SCHED */
 
 #ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
@@ -460,21 +423,6 @@ void unthrottle_bt_rq_share(struct bt_rq *bt_rq)
 	if (rq->curr == rq->idle && rq->bt.nr_running)
 		resched_curr(rq);
 
-}
-
-static bool check_bt_rq_runtime(struct bt_rq *bt_rq)
-{
-	if (!cfs_bandwidth_used())
-		return false;
-
-	if (likely(!bt_rq->runtime_enabled || bt_rq->runtime_remaining > 0))
-		return false;
-
-	if (bt_rq_throttled_share(bt_rq))
-		return true;
-
-	throttle_bt_rq_share(bt_rq);
-	return true;
 }
 
 static int assign_bt_rq_runtime(struct bt_rq *bt_rq)
@@ -1320,29 +1268,6 @@ void post_init_bt_entity_util_avg(struct sched_bt_entity *se)
 }
 #endif /* CONFIG_SMP */
 
-static unsigned long wakeup_gran_bt(struct sched_bt_entity *curr,
-				    struct sched_bt_entity *se)
-{
-	unsigned long gran = sysctl_sched_wakeup_granularity;
-
-	return calc_delta_bt(gran, se);
-}
-
-static int wakeup_preempt_bt_entity(struct sched_bt_entity *curr,
-				    struct sched_bt_entity *se)
-{
-	s64 gran, vdiff = curr->vruntime - se->vruntime;
-
-	if (vdiff <= 0)
-		return -1;
-
-	gran = wakeup_gran_bt(curr, se);
-	if (vdiff > gran)
-		return 1;
-
-	return 0;
-}
-
 static inline void __update_curr_bt(struct bt_rq *bt_rq,
 				    struct sched_bt_entity *curr,
 				    unsigned long delta_exec)
@@ -1355,6 +1280,14 @@ static inline void __update_curr_bt(struct bt_rq *bt_rq,
 	curr->vruntime += delta_exec_weighted;
 	update_bt_min_vruntime(bt_rq);
 }
+
+void trace_sched_stat_runtime_mod(struct task_struct *tsk,
+				 u64 runtime,
+				 u64 vruntime)
+{
+	trace_sched_stat_runtime(tsk, runtime, vruntime);
+}
+EXPORT_SYMBOL(trace_sched_stat_runtime_mod);
 
 static void update_curr_bt(struct bt_rq *bt_rq)
 {
@@ -1389,7 +1322,7 @@ static void update_curr_bt(struct bt_rq *bt_rq)
 
 static void update_curr_cb_bt(struct rq *rq)
 {
-	update_curr_bt(bt_rq_of(&rq->curr->bt));
+	RUE_CALL_VOID(CPU, update_curr, rq);
 }
 
 /*
@@ -2005,294 +1938,24 @@ static void dequeue_bt_entity(struct bt_rq *bt_rq, struct sched_bt_entity *se,
 	update_bt_shares(bt_rq);
 }
 
-/*
- * Preempt the current task with a newly woken task if needed:
- */
-static void check_preempt_tick_bt(struct bt_rq *bt_rq,
-				  struct sched_bt_entity *curr)
-{
-	unsigned long ideal_runtime, delta_exec;
-	struct sched_bt_entity *se;
-	s64 delta;
-
-	ideal_runtime = sched_bt_slice(bt_rq, curr);
-	delta_exec = curr->sum_exec_runtime - curr->prev_sum_exec_runtime;
-	if (delta_exec > ideal_runtime) {
-		resched_curr(rq_of_bt_rq(bt_rq));
-		return;
-	}
-
-	/*
-	 * Ensure that a task that missed wakeup preemption by a
-	 * narrow margin doesn't have to wait for a full slice.
-	 * This also mitigates buddy induced latencies under load.
-	 */
-	if (delta_exec < sysctl_sched_min_granularity)
-		return;
-
-	se = __pick_first_bt_entity(bt_rq);
-	delta = curr->vruntime - se->vruntime;
-
-	if (delta < 0)
-		return;
-
-	if (delta > ideal_runtime)
-		resched_curr(rq_of_bt_rq(bt_rq));
-}
-
-static void set_next_bt_entity(struct bt_rq *bt_rq, struct sched_bt_entity *se)
-{
-	/* 'current' is not kept within the tree. */
-	if (se->on_rq) {
-		/*
-		 * Any task has to be enqueued before it get to execute on
-		 * a CPU. So account for the time it spent waiting on the
-		 * runqueue.
-		 */
-		__dequeue_bt_entity(bt_rq, se);
-		update_bt_load_avg(se, 1);
-	}
-
-	update_stats_curr_start_bt(bt_rq, se);
-	bt_rq->curr = se;
-	se->prev_sum_exec_runtime = se->sum_exec_runtime;
-}
-
-static struct sched_bt_entity *pick_next_bt_entity(struct bt_rq *bt_rq,
-						   struct sched_bt_entity *curr)
-{
-	struct sched_bt_entity *left = __pick_first_bt_entity(bt_rq);
-	struct sched_bt_entity *se;
-
-	if (!left || (curr && bt_entity_before(curr, left)))
-		left = curr;
-	se = left;
-	return se;
-}
-
-static void put_prev_bt_entity(struct bt_rq *bt_rq,
-			       struct sched_bt_entity *prev)
-{
-	if (prev->on_rq)
-		update_curr_bt(bt_rq);
-
-#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
-	check_bt_rq_runtime(bt_rq);
-#endif
-
-	if (prev->on_rq) {
-		__enqueue_bt_entity(bt_rq, prev);
-		update_bt_load_avg(prev, 0);
-	}
-
-	bt_rq->curr = NULL;
-}
-
-static void bt_entity_tick(struct bt_rq *bt_rq, struct sched_bt_entity *curr,
-			   int queued)
-{
-	/*
-	 * Update run-time statistics of the 'current'.
-	 */
-	update_curr_bt(bt_rq);
-
-	/* Ensure that runnable average is periodically updated */
-	update_bt_load_avg(curr, 1);
-	update_bt_shares(bt_rq);
-
-#ifdef CONFIG_SCHED_HRTICK
-	/*
-	 * queued ticks are scheduled to match the slice, so don't bother
-	 * validating it and just reschedule.
-	 */
-	if (queued) {
-		resched_curr(rq_of_bt_rq(bt_rq));
-		return;
-	}
-#endif
-
-	if (bt_rq->nr_running > 1)
-		check_preempt_tick_bt(bt_rq, curr);
-}
-
 static void enqueue_task_bt(struct rq *rq, struct task_struct *p, int flags)
 {
-	struct bt_rq *bt_rq;
-	struct sched_bt_entity *se = &p->bt;
-
-	for_each_sched_bt_entity(se) {
-		if (se->on_rq)
-			break;
-		bt_rq = bt_rq_of(se);
-		enqueue_bt_entity(bt_rq, se, flags);
-#ifdef CONFIG_BT_BANDWIDTH
-		if (bt_rq_throttled(bt_rq))
-			break;
-#endif
-
-#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
-		if (bt_rq_throttled_share(bt_rq))
-			break;
-#endif
-
-		bt_rq->h_nr_running++;
-
-		flags = ENQUEUE_WAKEUP;
-	}
-
-	for_each_sched_bt_entity(se) {
-		bt_rq = bt_rq_of(se);
-		bt_rq->h_nr_running++;
-#ifdef CONFIG_BT_BANDWIDTH
-		if (bt_rq_throttled(bt_rq))
-			break;
-#endif
-
-#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
-		if (bt_rq_throttled_share(bt_rq))
-			break;
-#endif
-
-		update_bt_load_avg(se, 1);
-		update_bt_shares(bt_rq);
-	}
-
-	if (!se) {
-		if (!rq->bt_nr_running)
-			rq->bt_blocked_clock = rq_clock(rq);
-
-		rq->bt_nr_running++;
-		add_nr_running(rq, 1);
-	}
+	RUE_CALL_VOID(CPU, enqueue_task, rq, p, flags);
 }
 
 static void dequeue_task_bt(struct rq *rq, struct task_struct *p, int flags)
 {
-	struct bt_rq *bt_rq;
-	struct sched_bt_entity *se = &p->bt;
 
-	for_each_sched_bt_entity(se) {
-		bt_rq = bt_rq_of(se);
-		dequeue_bt_entity(bt_rq, se, flags);
-#ifdef CONFIG_BT_BANDWIDTH
-		if (bt_rq_throttled(bt_rq))
-			break;
-#endif
-#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
-		if (bt_rq_throttled_share(bt_rq))
-			break;
-#endif
-		bt_rq->h_nr_running--;
-
-		/* Don't dequeue parent if it has other entities besides us */
-		if (bt_rq->load.weight) {
-			/* avoid re-evaluating load for this entity */
-			se = parent_bt_entity(se);
-			break;
-		}
-		flags |= DEQUEUE_SLEEP;
-	}
-
-	for_each_sched_bt_entity(se) {
-		bt_rq = bt_rq_of(se);
-		bt_rq->h_nr_running--;
-#ifdef CONFIG_BT_BANDWIDTH
-		if (bt_rq_throttled(bt_rq))
-			break;
-#endif
-#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
-		if (bt_rq_throttled_share(bt_rq))
-			break;
-#endif
-		update_bt_load_avg(se, 1);
-		update_bt_shares(bt_rq);
-	}
-
-	if (!se) {
-		sub_nr_running(rq, 1);
-		rq->bt_nr_running--;
-
-		if (!rq->bt_nr_running)
-			rq->bt_blocked_clock = 0;
-	}
+	RUE_CALL_VOID(CPU, dequeue_task, rq, p, flags);
 }
 
 #ifdef CONFIG_SMP
-
-/**
- * idle_cpu - is a given cpu idle currently?
- * @cpu: the processor in question.
- */
-static int idle_cpu_bt(int cpu)
-{
-	struct rq *rq = cpu_rq(cpu);
-
-	if (rq->curr != rq->idle)
-		return 0;
-
-	if (rq->nr_running)
-		return 0;
-
-#ifdef CONFIG_SMP
-	if (!llist_empty(&rq->wake_list))
-		return 0;
-#endif
-
-	return 1;
-}
-
-static int select_idle_cpu(struct task_struct *p, int target)
-{
-	struct sched_domain *sd;
-	struct sched_group *sg;
-	int i = task_cpu(p);
-
-	if (idle_cpu_bt(target))
-		return target;
-
-	if (i != target && cpus_share_cache(i, target) && idle_cpu_bt(i))
-		return i;
-
-	sd = rcu_dereference(per_cpu(sd_llc, target));
-	for_each_lower_domain(sd) {
-		sg = sd->groups;
-		do {
-			if (!cpumask_intersects(sched_group_span(sg),
-						p->cpus_ptr))
-				goto next;
-
-			for_each_cpu(i, sched_group_span(sg)) {
-				if (idle_cpu_bt(i) &&
-				    cpumask_test_cpu(i, p->cpus_ptr) &&
-				    !sensitive_running_on_sibling(i)) {
-					target = i;
-					goto done;
-				}
-			}
-next:
-			sg = sg->next;
-		} while (sg != sd->groups);
-	}
-
-done:
-	return target;
-}
 
 static int select_task_rq_bt(struct task_struct *p, int prev_cpu, int sd_flag,
 			     int wake_flags)
 {
-	int new_cpu = smp_processor_id();
-
-	if (p->nr_cpus_allowed == 1)
-		return prev_cpu;
-
-	rcu_read_lock();
-
-	new_cpu = select_idle_cpu(p, prev_cpu);
-
-	rcu_read_unlock();
-
-	return new_cpu;
+	return RUE_CALL_INT(CPU, select_task_rq, p, prev_cpu,
+						 sd_flag, wake_flags);
 }
 
 #ifdef CONFIG_BT_GROUP_SCHED
@@ -2304,27 +1967,13 @@ static int select_task_rq_bt(struct task_struct *p, int prev_cpu, int sd_flag,
  */
 static void migrate_task_rq_bt(struct task_struct *p, int new_cpu)
 {
-	/*
-	 * We are supposed to update the task to "current" time,
-	 * then its up to date and ready to go to new CPU/cfs_rq.
-	 * But we have difficulty in getting what current time is,
-	 * so simply throw away the out-of-date time. This will
-	 * result in the wakee task is less decayed, but giving
-	 * the wakee more load sounds not bad.
-	 */
-	remove_bt_entity_load_avg(&p->bt);
-
-	/* Tell new CPU we are migrated */
-	p->bt.bt_avg.last_update_time = 0;
-
-	/* We have migrated, no longer consider this task hot */
-	p->bt.exec_start = 0;
+	RUE_CALL_VOID(CPU, migrate_task_rq, p, new_cpu);
 }
 #endif /* CONFIG_BT_GROUP_SCHED */
 
 static void task_dead_bt(struct task_struct *p)
 {
-	remove_bt_entity_load_avg(&p->bt);
+	RUE_CALL_VOID(CPU, task_dead, p);
 }
 #endif
 
@@ -2334,118 +1983,13 @@ static void task_dead_bt(struct task_struct *p)
 static void check_preempt_wakeup_bt(struct rq *rq, struct task_struct *p,
 				    int wake_flags)
 {
-	struct task_struct *curr = rq->curr;
-	struct sched_bt_entity *se = &curr->bt, *pse = &p->bt;
-
-	if (unlikely(se == pse))
-		return;
-
-	if (test_tsk_need_resched(curr))
-		return;
-
-	find_matching_bt(&se, &pse);
-	update_curr_bt(bt_rq_of(se));
-	WARN_ON_ONCE(!pse);
-	if (wakeup_preempt_bt_entity(se, pse) == 1)
-		goto preempt;
-	return;
-
-preempt:
-	resched_curr(rq);
+	RUE_CALL_VOID(CPU, check_preempt_curr, rq, p, wake_flags);
 }
 
 static struct task_struct *
 pick_next_task_bt(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
 {
-	struct task_struct *p;
-	struct bt_rq *bt_rq;
-	struct sched_bt_entity *se;
-	int new_tasks;
-
-#ifdef CONFIG_HT_ISOLATE
-	if (sensitive_running_on_sibling(smp_processor_id()))
-		return NULL;
-#endif
-	bt_rq = &rq->bt;
-
-	if (!bt_rq->nr_running) {
-		if (!sysctl_cpu_qos || !rf)
-			return NULL;
-		new_tasks = idle_balance_bt(rq, rf);
-		if (new_tasks < 0)
-			return RETRY_TASK;
-		if (new_tasks == 0)
-			return NULL;
-	}
-
-#ifdef CONFIG_BT_BANDWIDTH
-	if (bt_rq_throttled(bt_rq))
-		return NULL;
-#endif
-
-#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
-	if (!prev || prev->sched_class != &bt_sched_class)
-		goto simple;
-
-	do {
-		struct sched_bt_entity *curr = bt_rq->curr;
-
-		if (curr) {
-			if (curr->on_rq)
-				update_curr_bt(bt_rq);
-			else
-				curr = NULL;
-
-			if (unlikely(check_bt_rq_runtime(bt_rq))) {
-				bt_rq = &rq->bt;
-
-				if (!bt_rq->nr_running)
-					return NULL;
-
-				goto simple;
-			}
-		}
-		se = pick_next_bt_entity(bt_rq, curr);
-		bt_rq = group_bt_rq(se);
-	} while (bt_rq);
-
-	p = bt_task_of(se);
-
-	if (prev != p) {
-		struct sched_bt_entity *pse = &prev->bt;
-
-		while (!(bt_rq = bt_is_same_group(se, pse))) {
-			int se_depth = depth_bt(se);
-			int pse_depth = depth_bt(pse);
-
-			if (se_depth <= pse_depth) {
-				put_prev_bt_entity(bt_rq_of(pse), pse);
-				pse = parent_bt_entity(pse);
-			}
-			if (se_depth >= pse_depth) {
-				set_next_bt_entity(bt_rq_of(se), se);
-				se = parent_bt_entity(se);
-			}
-		}
-
-		put_prev_bt_entity(bt_rq, pse);
-		set_next_bt_entity(bt_rq, se);
-	}
-	return p;
-simple:
-#endif
-	if (prev)
-		put_prev_task(rq, prev);
-
-	do {
-		se = pick_next_bt_entity(bt_rq, NULL);
-		set_next_bt_entity(bt_rq, se);
-		bt_rq = group_bt_rq(se);
-	} while (bt_rq);
-
-	p = bt_task_of(se);
-
-	return p;
+	return RUE_CALL_PTR(CPU, pick_next_task, rq, prev, rf);
 }
 
 /*
@@ -2453,34 +1997,18 @@ simple:
  */
 static void put_prev_task_bt(struct rq *rq, struct task_struct *prev)
 {
-	struct sched_bt_entity *se = &prev->bt;
-	struct bt_rq *bt_rq;
-
-	for_each_sched_bt_entity(se) {
-		bt_rq = bt_rq_of(se);
-		put_prev_bt_entity(bt_rq, se);
-	}
+	RUE_CALL_VOID(CPU, put_prev_task, rq, prev);
 }
 
 #ifdef CONFIG_SMP
 static void rq_online_bt(struct rq *rq)
 {
-#ifdef CONFIG_BT_BANDWIDTH
-	__enable_bt_runtime(rq);
-#endif
-#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
-	update_runtime_bt_enabled(rq);
-#endif
+	RUE_CALL_VOID(CPU, rq_online, rq);
 }
 
 static void rq_offline_bt(struct rq *rq)
 {
-#ifdef CONFIG_BT_BANDWIDTH
-	__disable_bt_runtime(rq);
-#endif
-#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
-	unthrottle_offline_bt_rqs(rq);
-#endif
+	RUE_CALL_VOID(CPU, rq_offline, rq);
 }
 #endif /* CONFIG_SMP */
 
@@ -2489,13 +2017,7 @@ static void rq_offline_bt(struct rq *rq)
  */
 static void task_tick_bt(struct rq *rq, struct task_struct *curr, int queued)
 {
-	struct bt_rq *bt_rq;
-	struct sched_bt_entity *se = &curr->bt;
-
-	for_each_sched_bt_entity(se) {
-		bt_rq = bt_rq_of(se);
-		bt_entity_tick(bt_rq, se, queued);
-	}
+	RUE_CALL_VOID(CPU, task_tick, rq, curr, queued);
 }
 
 /*
@@ -2505,33 +2027,7 @@ static void task_tick_bt(struct rq *rq, struct task_struct *curr, int queued)
  */
 static void task_fork_bt(struct task_struct *p)
 {
-	struct bt_rq *bt_rq;
-	struct sched_bt_entity *se = &p->bt, *curr;
-	struct rq *rq = this_rq();
-	unsigned long flags;
-
-	raw_spin_lock_irqsave(&rq->lock, flags);
-
-	update_rq_clock(rq);
-
-	bt_rq = task_bt_rq(current);
-	curr = bt_rq->curr;
-
-	update_curr_bt(bt_rq);
-
-	if (curr)
-		se->vruntime = curr->vruntime;
-	place_bt_entity(bt_rq, se, 1);
-
-	if (sysctl_sched_child_runs_first && curr &&
-	    bt_entity_before(curr, se)) {
-		swap(curr->vruntime, se->vruntime);
-		resched_curr(rq);
-	}
-
-	se->vruntime -= bt_rq->min_vruntime;
-
-	raw_spin_unlock_irqrestore(&rq->lock, flags);
+	RUE_CALL_VOID(CPU, task_fork, p);
 }
 
 /*
@@ -2540,56 +2036,23 @@ static void task_fork_bt(struct task_struct *p)
  */
 static void prio_changed_bt(struct rq *rq, struct task_struct *p, int oldprio)
 {
-	if (!p->bt.on_rq)
-		return;
-
-	if (rq->curr == p) {
-		if (p->prio > oldprio)
-			resched_curr(rq);
-	} else
-		check_preempt_curr(rq, p, 0);
+	 RUE_CALL_VOID(CPU, prio_changed, rq, p, oldprio);
 }
 
 static void switched_from_bt(struct rq *rq, struct task_struct *p)
 {
-	struct sched_bt_entity *se = &p->bt;
-	struct bt_rq *bt_rq = bt_rq_of(se);
-
-	if (!p->on_rq && p->state != TASK_RUNNING) {
-		place_bt_entity(bt_rq, se, 0);
-		se->vruntime -= bt_rq->min_vruntime;
-	}
-
-#if defined(CONFIG_BT_GROUP_SCHED) && defined(CONFIG_SMP)
-	/* Catch up with the cfs_rq and remove our load when we leave */
-	__update_bt_load_avg(bt_rq->avg.last_update_time, &se->bt_avg,
-			     se->on_rq * scale_load_down(se->load.weight),
-			     bt_rq->curr == se, NULL);
-
-	sub_positive(&bt_rq->avg.load_avg, se->bt_avg.load_avg);
-	sub_positive(&bt_rq->avg.load_sum, se->bt_avg.load_sum);
-	sub_positive(&bt_rq->avg.util_avg, se->bt_avg.util_avg);
-	sub_positive(&bt_rq->avg.util_sum, se->bt_avg.util_sum);
-#endif
+	 RUE_CALL_VOID(CPU, switched_from, rq, p);
 }
 
 static void switched_to_bt(struct rq *rq, struct task_struct *p)
 {
-	if (!p->bt.on_rq)
-		return;
-	if (rq->curr == p)
-		resched_curr(rq);
-	else
-		check_preempt_curr(rq, p, 0);
+	 RUE_CALL_VOID(CPU, switched_to, rq, p);
 }
 
 static int balance_bt(struct rq *rq, struct task_struct *prev,
 		      struct rq_flags *rf)
 {
-	if (rq->bt_nr_running)
-		return 1;
-
-	return idle_balance_bt(rq, rf) != 0;
+	return RUE_CALL_INT(CPU, balance, rq, prev, rf);
 }
 
 /* Account for a task changing its policy or group.
@@ -2599,29 +2062,7 @@ static int balance_bt(struct rq *rq, struct task_struct *prev,
  */
 static void set_next_task_bt(struct rq *rq, struct task_struct *p, bool first)
 {
-	struct sched_bt_entity *se = &p->bt;
-
-#ifdef CONFIG_SMP
-	if (task_on_rq_queued(p)) {
-		/*
-		 * Move the next running task to the front of the list, so our
-		 * bt_tasks list becomes MRU one.
-		 */
-		list_move(&se->group_node, &rq->bt_tasks);
-	}
-#endif
-
-	for_each_sched_bt_entity(se) {
-		struct bt_rq *bt_rq = bt_rq_of(se);
-
-		set_next_bt_entity(bt_rq, se);
-#ifdef CONFIG_BT_BANDWIDTH
-		account_bt_rq_runtime(bt_rq, 0);
-#endif
-#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
-		account_bt_rq_runtime_share(bt_rq, 0);
-#endif
-	}
+	RUE_CALL_VOID(CPU, set_next_task, rq, p, first);
 }
 
 void init_bt_rq(struct bt_rq *bt_rq)
@@ -2648,27 +2089,7 @@ void init_bt_rq(struct bt_rq *bt_rq)
 #ifdef CONFIG_BT_GROUP_SCHED
 static void task_change_group_bt(struct task_struct *p, int on_rq)
 {
-	struct bt_rq *bt_rq;
-
-	if (!on_rq && (!p->bt.sum_exec_runtime || p->state == TASK_WAKING))
-		on_rq = 1;
-
-	if (!on_rq)
-		p->bt.vruntime -= bt_rq_of(&p->bt)->min_vruntime;
-	set_task_rq(p, task_cpu(p));
-	if (!on_rq) {
-		bt_rq = bt_rq_of(&p->bt);
-		p->bt.vruntime += bt_rq->min_vruntime;
-
-#ifdef CONFIG_SMP
-		/* Virtually synchronize task with its new cfs_rq */
-		p->bt.bt_avg.last_update_time = bt_rq->avg.last_update_time;
-		bt_rq->avg.load_avg += p->bt.bt_avg.load_avg;
-		bt_rq->avg.load_sum += p->bt.bt_avg.load_sum;
-		bt_rq->avg.util_avg += p->bt.bt_avg.util_avg;
-		bt_rq->avg.util_sum += p->bt.bt_avg.util_sum;
-#endif
-	}
+	RUE_CALL_VOID(CPU, task_change_group, p, on_rq);
 }
 
 void free_bt_sched_group(struct task_group *tg)
@@ -2873,17 +2294,7 @@ void unregister_bt_sched_group(struct task_group *tg)
 
 static unsigned int get_rr_interval_bt(struct rq *rq, struct task_struct *task)
 {
-	struct sched_bt_entity *se = &task->bt;
-	unsigned int rr_interval = 0;
-
-	/*
-	 * Time slice is 0 for SCHED_OTHER tasks that are on an otherwise
-	 * idle runqueue:
-	 */
-	if (rq->bt.load.weight)
-		rr_interval = NS_TO_JIFFIES(sched_bt_slice(bt_rq_of(se), se));
-
-	return rr_interval;
+	return RUE_CALL_TYPE(CPU, get_rr_interval, unsigned int, rq, task);
 }
 
 static void yield_task_bt(struct rq *rq)
@@ -3062,46 +2473,11 @@ void trigger_load_balance_bt(struct rq *rq)
 		raise_softirq(SCHED_SOFTIRQ_BT);
 }
 
-static int
-idle_balance_bt(struct rq *rq, struct rq_flags *rf)
+static void set_cpus_allowed_bt(struct task_struct *p,
+				const struct cpumask *new_mask)
 {
-	int this_cpu = cpu_of(rq);
-	struct sched_domain *sd;
-	int ret, pulled_task = 0;
-
-	rq->idle_stamp = rq_clock(rq);
-
-	if (rq->avg_idle < sysctl_idle_balance_bt_cost ||
-	    !READ_ONCE(rq->rd->overload_bt))
-		return 0;
-
-	if (!cpu_active(this_cpu))
-		return 0;
-#ifdef CONFIG_HT_ISOLATE
-	if (sensitive_running_on_sibling(smp_processor_id()))
-		return 0;
-#endif
-	rq_unpin_lock(rq, rf);
-	raw_spin_unlock(&rq->lock);
-	rcu_read_lock();
-	for_each_domain(this_cpu, sd) {
-		pulled_task = load_balance_bt(rq, sd, sched_domain_span(sd));
-		if (pulled_task) {
-			rq->idle_stamp = 0;
-			break;
-		}
-	}
-	rcu_read_unlock();
-	raw_spin_lock(&rq->lock);
-	if (RQ_CFS_NR_RUNNING(rq))
-		ret = -1;
-	else
-		ret = rq->bt_nr_running;
-	rq_repin_lock(rq, rf);
-
-	return ret;
+	set_cpus_allowed_common(p, new_mask);
 }
-
 
 /*
  * All the scheduling class methods:
@@ -3126,7 +2502,7 @@ const struct sched_class bt_sched_class = {
 	.rq_online		= rq_online_bt,
 	.rq_offline		= rq_offline_bt,
 	.task_dead              = task_dead_bt,
-	.set_cpus_allowed	= set_cpus_allowed_common,
+	.set_cpus_allowed	= set_cpus_allowed_bt,
 #endif
 	.task_tick		= task_tick_bt,
 	.task_fork		= task_fork_bt,
