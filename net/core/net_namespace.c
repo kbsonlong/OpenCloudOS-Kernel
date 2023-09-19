@@ -47,6 +47,7 @@ static struct key_tag init_net_key_domain = { .usage = REFCOUNT_INIT(1) };
 struct net init_net = {
 	.count		= REFCOUNT_INIT(1),
 	.dev_base_head	= LIST_HEAD_INIT(init_net.dev_base_head),
+	.ipv4.sysctl_ip_local_port_ratio = 50,
 #ifdef CONFIG_KEYS
 	.key_domain	= &init_net_key_domain,
 #endif
