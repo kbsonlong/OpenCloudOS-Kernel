@@ -5667,6 +5667,15 @@ static struct cftype mem_cgroup_legacy_files[] = {
 		.seq_show = memcg_unevict_size_show,
 	},
 #endif
+#ifdef CONFIG_PSI
+	{
+		.name = "pressure",
+		.seq_show = cgroup_memory_pressure_show,
+		.write = cgroup_memory_pressure_write,
+		.poll = cgroup_pressure_poll,
+		.release = cgroup_pressure_release,
+	},
+#endif /* CONFIG_PSI */
 	{ },	/* terminate */
 };
 
