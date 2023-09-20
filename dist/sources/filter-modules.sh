@@ -33,7 +33,7 @@ scsidrvs="aacraid aic7xxx aic94xx be2iscsi bfa bnx2i bnx2fc csiostor cxgbi esas2
 
 usbdrvs="atm image misc serial wusbcore"
 
-drmdrvs="amd ast bridge gma500 i2c i915 mgag200 nouveau panel radeon via"
+drmdrvs="amd ast bridge gma500 i2c i915 mgag200 panel radeon via"
 
 netprots="6lowpan appletalk atm ax25 batman-adv bluetooth can dccp dsa ieee802154 irda l2tp mac80211 mac802154 mpls netrom nfc rds rfkill rose sctp smc wireless"
 
@@ -134,7 +134,7 @@ case $ARCH in
 	aarch64 )
 		driverdirs="atm auxdisplay bcma bluetooth firewire fpga infiniband leds media memstick message mmc mtd nfc ntb pcmcia power ssb soundwire staging tty uio w1 ofed_addon"
 		ethdrvs="3com adaptec arc alteon atheros broadcom cadence calxeda chelsio cisco dec dlink emulex marvell micrel myricom neterion nvidia packetengines qlogic rdc sfc silan sis smsc stmicro sun tehuti ti via wiznet xircom"
-		drmdrvs="amd arm bridge ast exynos hisilicon i2c imx mgag200 meson msm nouveau panel pl111 radeon rockchip tegra sun4i tiny vc4"
+		drmdrvs="amd arm bridge ast exynos hisilicon i2c imx mgag200 meson msm panel pl111 radeon rockchip tegra sun4i tiny vc4"
 		singlemods="ntb_netdev iscsi_ibft iscsi_boot_sysfs megaraid pmcraid qedi qla1280 9pnet_rdma rpcrdma nvmet-rdma nvme-rdma hid-picolcd hid-prodikeys hwpoison-inject target_core_user sbp_target cxgbit chcr rnbd-client rnbd-server mlx5_ib mlx5_core mlx5_vdpa dfl-emif octeontx2-cpt octeontx2-cptvf spi-altera-dfl rvu_cptpf rvu_cptvf regmap-sdw regmap-sdw-mbq hid-playstation hid-nintendo configs"
 		;;
 	riscv64 )
@@ -173,6 +173,7 @@ case $MODULEPKG in
 	modules-removable-media )
 		# Filter all mods under /lib/modules/$kver/kernel/drivers/usb/storage
 		filter_mods "drivers/usb/" "storage" /
+		filter_mods "drivers/gpu/drm/" "nouveau" /
 		;;
 	* )
 		error "Invalid module packaging param '$1'"
