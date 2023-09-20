@@ -173,6 +173,8 @@ case $MODULEPKG in
 	modules-public-removable-media )
 		# Filter all mods under /lib/modules/$kver/kernel/drivers/usb/storage
 		filter_mods "drivers/usb/" "storage" /
+		;;
+	modules-public )
 		filter_mods "drivers/gpu/drm/" "nouveau" /
 		;;
 	* )
