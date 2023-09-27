@@ -25,6 +25,9 @@
 
 #define PORT_SCALE	100
 
+int sysctl_tcp_pingpong_thresh __read_mostly = 1;
+EXPORT_SYMBOL(sysctl_tcp_pingpong_thresh);
+
 #if IS_ENABLED(CONFIG_IPV6)
 /* match_sk*_wildcard == true:  IPV6_ADDR_ANY equals to any IPv6 addresses
  *				if IPv6 only, and any IPv4 addresses
