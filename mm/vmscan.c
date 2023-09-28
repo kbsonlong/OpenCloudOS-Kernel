@@ -207,6 +207,9 @@ unsigned int sysctl_vm_force_swappiness __read_mostly;
 
 #ifdef CONFIG_EMM_RAMDISK_SWAP
 unsigned int sysctl_vm_ramdisk_swaptune __read_mostly;
+unsigned int sysctl_vm_swapcache_fastfree __read_mostly;
+#else
+#define sysctl_vm_swapcache_fastfree 0
 #endif
 
 /*
@@ -1542,8 +1545,8 @@ activate_locked_split:
 		}
 activate_locked:
 		/* Not a candidate for swapping, so reclaim swap space. */
-		if (PageSwapCache(page) && (mem_cgroup_swap_full(page) ||
-						PageMlocked(page)))
+		if (PageSwapCache(page) && (sysctl_vm_swapcache_fastfree ||
+			(mem_cgroup_swap_full(page) || PageMlocked(page))))
 			try_to_free_swap(page);
 		VM_BUG_ON_PAGE(PageActive(page), page);
 		if (!PageMlocked(page)) {
