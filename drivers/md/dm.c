@@ -1777,16 +1777,17 @@ static blk_qc_t dm_make_request(struct request_queue *q, struct bio *bio)
 #ifdef CONFIG_BLK_CGROUP
 	struct blkcg *blkcg = bio_blkcg(bio);
 	int rw = bio_data_dir(bio), cpu;
+#endif
 
+	map = dm_get_live_table(md, &srcu_idx);
+
+#ifdef CONFIG_BLK_CGROUP
 	cpu = part_stat_lock();
 	blkcg_part_stat_inc(blkcg, cpu, &dm_disk(md)->part0, ios[rw]);
 	blkcg_part_stat_add(blkcg, cpu, &dm_disk(md)->part0, sectors[rw],
 			    bio_sectors(bio));
 	part_stat_unlock();
-
 #endif
-
-	map = dm_get_live_table(md, &srcu_idx);
 
 	/* if we're suspended, we have to queue this io for later */
 	if (unlikely(test_bit(DMF_BLOCK_IO_FOR_SUSPEND, &md->flags))) {
