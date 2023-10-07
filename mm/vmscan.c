@@ -3189,9 +3189,6 @@ static void update_batch_size(struct lru_gen_mm_walk *walk, struct page *page,
 	int zone = page_zonenum(page);
 	int delta = hpage_nr_pages(page);
 
-	/* XXX: kasong: during testing period, keep this BUG_ON to catch
-	 * potential tailing page bug due to folio modification. */
-	VM_BUG_ON_PAGE(PageTail(page), page);
 	VM_WARN_ON_ONCE(old_gen >= MAX_NR_GENS);
 	VM_WARN_ON_ONCE(new_gen >= MAX_NR_GENS);
 
