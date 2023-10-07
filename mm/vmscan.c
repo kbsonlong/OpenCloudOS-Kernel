@@ -4214,9 +4214,6 @@ static bool sort_page(struct lruvec *lruvec, struct page *page, int tier_idx)
 	int tier = lru_tier_from_refs(refs);
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 
-	/* XXX: kasong: during testing period, keep this BUG_ON to catch
-	 * potential tailing page bug due to folio modification. */
-	VM_BUG_ON_PAGE(PageTail(page), page);
 	VM_WARN_ON_ONCE_PAGE(gen >= MAX_NR_GENS, page);
 
 	/* unevictable */
@@ -4333,9 +4330,6 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc,
 			struct page *page = lru_to_page(head);
 			int delta = hpage_nr_pages(page);
 
-			/* XXX: kasong: during testing period, keep this BUG_ON to catch
-			 * potential tailing page bug due to folio modification. */
-			VM_BUG_ON_PAGE(PageTail(page), page);
 			VM_WARN_ON_ONCE_PAGE(PageUnevictable(page), page);
 			VM_WARN_ON_ONCE_PAGE(PageActive(page), page);
 			VM_WARN_ON_ONCE_PAGE(page_is_file_lru(page) != type, page);

@@ -336,10 +336,6 @@ static void *lru_gen_eviction(struct page *page)
 	struct mem_cgroup *memcg = page_memcg(page);
 	struct pglist_data *pgdat = page_pgdat(page);
 
-	/* XXX: kasong: during testing period, keep this BUG_ON to catch
-	 * potential tailing page bug due to folio modification, or maybe
-	 * just move this to hpage helpers */
-	VM_BUG_ON_PAGE(PageTail(page), page);
 	BUILD_BUG_ON(LRU_GEN_WIDTH + LRU_REFS_WIDTH > BITS_PER_LONG - EVICTION_SHIFT);
 
 	lruvec = mem_cgroup_lruvec(memcg, pgdat);
@@ -372,11 +368,6 @@ static void lru_gen_refault(struct page *page, void *shadow)
 	struct pglist_data *pgdat;
 	int type = page_is_file_lru(page);
 	int delta = hpage_nr_pages(page);
-
-	/* XXX: kasong: during testing period, keep this BUG_ON to catch
-	 * potential tailing page bug due to folio modification, or maybe
-	 * just move this to hpage helpers */
-	VM_BUG_ON_PAGE(PageTail(page), page);
 
 	unpack_shadow(shadow, &memcg_id, &pgdat, &token, &workingset);
 
