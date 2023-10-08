@@ -219,6 +219,38 @@ static void unpack_shadow(void *shadow, int *memcgidp, pg_data_t **pgdat,
 	*workingsetp = workingset;
 }
 
+#ifdef CONFIG_EMM_WORKINGSET_TRACKING
+void workingset_eviction_file(struct lruvec *lruvec, unsigned long nr_pages)
+{
+	do {
+		atomic_long_add(nr_pages, &lruvec->evicted_file);
+	} while ((lruvec = parent_lruvec(lruvec)));
+}
+
+/*
+ * If a page is evicted and never come back, either this page is really cold or it
+ * is deleted on disk.
+ *
+ * For cold page, it could take up all of memory until kswapd start to shrink it.
+ * For deleted page, the shadow will be gone too, so no refault.
+ *
+ * If a page comes back before it's shadow is released, that's a refault, which means
+ * file page reclaim have gone over-aggressive and that page would not have been evicted
+ * if all the page, include it self, stayed in memory.
+ */
+static void workingset_refault_track(struct lruvec *lruvec, unsigned long refault_distance)
+{
+	do {
+		/*
+		 * Not taking any lock, for better performance, may lead to some
+		 * event got lost, but it's just a rough estimation anyway.
+		 */
+		WRITE_ONCE(lruvec->refault_count, READ_ONCE(lruvec->refault_count) + 1);
+		WRITE_ONCE(lruvec->total_distance, READ_ONCE(lruvec->total_distance) + refault_distance);
+	} while ((lruvec = parent_lruvec(lruvec)));
+}
+#endif
+
 /*
  * Get the refault distance timestamp reading at eviction time.
  */
@@ -262,6 +294,10 @@ static inline bool lru_test_refault(struct mem_cgroup *memcg,
 	 * leading to pressure on the active list is not a problem.
 	 */
 	distance = (refault - eviction) & (~0UL >> (BITS_PER_LONG - bits));
+
+#ifdef CONFIG_EMM_WORKINGSET_TRACKING
+	workingset_refault_track(lruvec, distance);
+#endif
 
 	/*
 	 * Compare the distance to the existing workingset size. We
@@ -349,6 +385,11 @@ static void *lru_gen_eviction(struct page *page)
 	hist = lru_hist_from_seq(min_seq);
 	atomic_long_add(delta, &lrugen->evicted[hist][type][tier]);
 	workingset_age_nonresident(lruvec, delta);
+
+#ifdef CONFIG_EMM_WORKINGSET_TRACKING
+	if (type)
+		workingset_eviction_file(lruvec, delta);
+#endif
 
 	return pack_shadow(mem_cgroup_id(memcg), pgdat, token, refs);
 }
@@ -450,6 +491,7 @@ static void *lru_gen_eviction(struct page *page)
 
 static void lru_gen_refault(struct page *page, void *shadow)
 {
+	return;
 }
 
 #endif /* CONFIG_LRU_GEN */
@@ -482,6 +524,12 @@ void *workingset_eviction(struct page *page, struct mem_cgroup *target_memcg)
 	memcgid = mem_cgroup_id(lruvec_memcg(lruvec));
 	eviction = lru_eviction(lruvec, EVICTION_BITS, bucket_order);
 	workingset_age_nonresident(lruvec, thp_nr_pages(page));
+
+#ifdef CONFIG_EMM_WORKINGSET_TRACKING
+	if (page_is_file_lru(page))
+		workingset_eviction_file(lruvec, thp_nr_pages(page));
+#endif
+
 	return pack_shadow(memcgid, pgdat, eviction, PageWorkingset(page));
 }
 
