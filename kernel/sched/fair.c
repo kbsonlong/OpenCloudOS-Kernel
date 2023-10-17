@@ -1083,7 +1083,11 @@ struct numa_group {
 	 */
 	unsigned long *faults_cpu;
 	unsigned long faults[0];
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 /*
  * For functions that can be called in multiple contexts that permit reading

@@ -14,10 +14,25 @@
 #include <linux/vmalloc.h>
 #include <linux/io.h>
 #include <linux/memblock.h>
+#include <linux/pci.h>
 
 #include <asm/fixmap.h>
 #include <asm/tlbflush.h>
 #include <asm/pgalloc.h>
+
+#ifdef CONFIG_ALTRA_ERRATUM_82288
+bool have_altra_erratum_82288 __read_mostly;
+EXPORT_SYMBOL(have_altra_erratum_82288);
+
+static bool is_altra_pci(phys_addr_t phys_addr, size_t size)
+{
+	phys_addr_t end = phys_addr + size;
+
+	return (phys_addr < 0x80000000 ||
+		(end > 0x200000000000 && phys_addr < 0x400000000000) ||
+		(end > 0x600000000000 && phys_addr < 0x800000000000));
+}
+#endif
 
 static void __iomem *__ioremap_caller(phys_addr_t phys_addr, size_t size,
 				      pgprot_t prot, void *caller)
@@ -53,6 +68,12 @@ static void __iomem *__ioremap_caller(phys_addr_t phys_addr, size_t size,
 		return NULL;
 	addr = (unsigned long)area->addr;
 	area->phys_addr = phys_addr;
+
+#ifdef CONFIG_ALTRA_ERRATUM_82288
+	if ((pgprot_val(prot) != pgprot_val(pgprot_device(prot))) &&
+			range_is_pci(phys_addr, size))
+		prot = pgprot_device(prot);
+#endif
 
 	err = ioremap_page_range(addr, addr + size, phys_addr, prot);
 	if (err) {
