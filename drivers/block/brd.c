@@ -406,6 +406,9 @@ static struct brd_device *brd_alloc(int i)
 	/* Tell the block layer that this is not a rotational device */
 	blk_queue_flag_set(QUEUE_FLAG_NONROT, brd->brd_queue);
 	blk_queue_flag_clear(QUEUE_FLAG_ADD_RANDOM, brd->brd_queue);
+#ifdef CONFIG_EMM_RAMDISK_SWAP
+	blk_queue_flag_set(QUEUE_FLAG_RAMDISK, brd->brd_queue);
+#endif
 
 	return brd;
 

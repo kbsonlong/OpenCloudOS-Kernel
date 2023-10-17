@@ -127,6 +127,15 @@ extern unsigned int sysctl_nr_open_min, sysctl_nr_open_max;
 extern int sysctl_nr_trim_pages;
 #endif
 
+#ifdef CONFIG_EMM_FORCE_SWAPPINESS
+extern int sysctl_vm_force_swappiness;
+#endif
+
+#ifdef CONFIG_EMM_RAMDISK_SWAP
+extern int sysctl_vm_ramdisk_swaptune;
+extern int sysctl_vm_swapcache_fastfree;
+#endif
+
 extern int sysctl_min_epoll_wait_time;
 
 /* Constants used for minimum and  maximum */
@@ -1551,6 +1560,37 @@ static struct ctl_table vm_table[] = {
 		.proc_handler	= sysctl_vm_numa_stat_handler,
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= SYSCTL_ONE,
+	},
+#endif
+#ifdef CONFIG_EMM_FORCE_SWAPPINESS
+	{
+		.procname       = "force_swappiness",
+		.data           = &sysctl_vm_force_swappiness,
+		.maxlen         = sizeof(int),
+		.mode           = 0644,
+		.proc_handler   = proc_dointvec_minmax,
+		.extra1         = SYSCTL_ZERO,
+		.extra2         = SYSCTL_ONE,
+	},
+#endif
+#ifdef CONFIG_EMM_RAMDISK_SWAP
+	{
+		.procname       = "ramdisk_swaptune",
+		.data           = &sysctl_vm_ramdisk_swaptune,
+		.maxlen         = sizeof(int),
+		.mode           = 0644,
+		.proc_handler   = proc_dointvec_minmax,
+		.extra1         = SYSCTL_ZERO,
+		.extra2         = SYSCTL_ONE,
+	},
+	{
+		.procname       = "swapcache_fastfree",
+		.data           = &sysctl_vm_swapcache_fastfree,
+		.maxlen         = sizeof(int),
+		.mode           = 0644,
+		.proc_handler   = proc_dointvec_minmax,
+		.extra1         = SYSCTL_ZERO,
+		.extra2         = SYSCTL_ONE,
 	},
 #endif
 #ifdef CONFIG_HUGETLB_PAGE

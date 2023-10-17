@@ -62,6 +62,7 @@
 #include <linux/tracehook.h>
 #include <linux/psi.h>
 #include <linux/seq_buf.h>
+#include <linux/emm.h>
 #ifdef CONFIG_TEXT_UNEVICTABLE
 #include <linux/unevictable.h>
 #endif
@@ -78,6 +79,7 @@ struct cgroup_subsys memory_cgrp_subsys __read_mostly;
 EXPORT_SYMBOL(memory_cgrp_subsys);
 
 struct mem_cgroup *root_mem_cgroup __read_mostly;
+EXPORT_SYMBOL_GPL(root_mem_cgroup);
 
 #define MEM_CGROUP_RECLAIM_RETRIES	5
 
@@ -88,7 +90,8 @@ DEFINE_PER_CPU(struct mem_cgroup *, int_active_memcg);
 static bool cgroup_memory_nosocket;
 
 /* Kernel memory accounting disabled? */
-bool cgroup_memory_nokmem;
+bool cgroup_memory_nokmem __ro_after_init = IS_ENABLED(CONFIG_MEMCG_KMEM_DEFAULT_OFF);
+EXPORT_SYMBOL(cgroup_memory_nokmem);
 
 /* Whether the swap controller is active */
 #ifdef CONFIG_MEMCG_SWAP
@@ -789,6 +792,7 @@ void __mod_memcg_state(struct mem_cgroup *memcg, int idx, int val)
 	}
 	__this_cpu_write(memcg->vmstats_percpu->stat[idx], x);
 }
+EXPORT_SYMBOL_GPL(__mod_memcg_state);
 
 static struct mem_cgroup_per_node *
 parent_nodeinfo(struct mem_cgroup_per_node *pn, int nid)
@@ -1225,6 +1229,7 @@ out:
 
 	return memcg;
 }
+EXPORT_SYMBOL_GPL(mem_cgroup_iter);
 
 /**
  * mem_cgroup_iter_break - abort a hierarchy walk prematurely
@@ -1507,6 +1512,10 @@ static struct memory_stat memory_stats[] = {
 	{ "percpu", 1, MEMCG_PERCPU_B },
 	{ "sock", PAGE_SIZE, MEMCG_SOCK },
 	{ "shmem", PAGE_SIZE, NR_SHMEM },
+#ifdef CONFIG_MEMCG_ZRAM
+	{ "zram", 1, MEMCG_ZRAM_B },
+	{ "zrammed", PAGE_SIZE, MEMCG_ZRAMED },
+#endif
 	{ "file_mapped", PAGE_SIZE, NR_FILE_MAPPED },
 	{ "file_dirty", PAGE_SIZE, NR_FILE_DIRTY },
 	{ "file_writeback", PAGE_SIZE, NR_WRITEBACK },
@@ -3382,11 +3391,13 @@ int obj_cgroup_charge(struct obj_cgroup *objcg, gfp_t gfp, size_t size)
 
 	return ret;
 }
+EXPORT_SYMBOL_GPL(obj_cgroup_charge);
 
 void obj_cgroup_uncharge(struct obj_cgroup *objcg, size_t size)
 {
 	refill_obj_stock(objcg, size, true);
 }
+EXPORT_SYMBOL_GPL(obj_cgroup_uncharge);
 
 #endif /* CONFIG_MEMCG_KMEM */
 
@@ -3693,6 +3704,10 @@ static unsigned long mem_cgroup_usage(struct mem_cgroup *memcg, bool swap)
 			memcg_page_state(memcg, NR_ANON_MAPPED);
 		if (swap)
 			val += memcg_page_state(memcg, MEMCG_SWAP);
+#ifdef CONFIG_MEMCG_ZRAM
+		else
+			val += memcg_page_state(memcg, MEMCG_ZRAM_B) / PAGE_SIZE;
+#endif
 	} else {
 		if (!swap)
 			val = page_counter_read(&memcg->memory);
@@ -5814,6 +5829,7 @@ static void mem_cgroup_free(struct mem_cgroup *memcg)
 {
 	lru_gen_exit_memcg(memcg);
 	memcg_wb_domain_exit(memcg);
+	emm_memcg_exit(memcg);
 	/*
 	 * Flush percpu vmstats and vmevents to guarantee the value correctness
 	 * on parent's and all ancestor levels.
@@ -5859,6 +5875,9 @@ static struct mem_cgroup *mem_cgroup_alloc(void)
 	for_each_node(node)
 		if (alloc_mem_cgroup_per_node_info(memcg, node))
 			goto fail;
+
+	if (emm_memcg_init(memcg))
+		goto fail;
 
 	if (memcg_wb_domain_init(memcg, GFP_KERNEL))
 		goto fail;
@@ -5914,6 +5933,9 @@ mem_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 	memcg->unevictable_percent = 100;
 	atomic_long_set(&memcg->unevictable_size, 0);
 #endif
+#ifdef CONFIG_MEMCG_ZRAM
+	memcg->zram_max = PAGE_COUNTER_MAX;
+#endif
 	if (parent) {
 		memcg->swappiness = mem_cgroup_swappiness(parent);
 		memcg->oom_kill_disable = parent->oom_kill_disable;
@@ -5922,6 +5944,9 @@ mem_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 #endif
 #ifdef CONFIG_TEXT_UNEVICTABLE
 		memcg->allow_unevictable = parent->allow_unevictable;
+#endif
+#ifdef CONFIG_MEMCG_ZRAM
+		memcg->zram_prio = parent->zram_prio;
 #endif
 	}
 	if (!parent) {
@@ -7772,6 +7797,8 @@ static int __init cgroup_memory(char *s)
 			cgroup_memory_nosocket = true;
 		if (!strcmp(token, "nokmem"))
 			cgroup_memory_nokmem = true;
+		if (!strcmp(token, "kmem"))
+			cgroup_memory_nokmem = false;
 	}
 	return 1;
 }

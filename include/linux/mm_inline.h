@@ -129,10 +129,6 @@ static inline void lru_gen_update_size(struct lruvec *lruvec, struct page *page,
 	enum lru_list lru = type * LRU_INACTIVE_FILE;
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 
-	/* XXX: kasong: during testing period, keep this BUG_ON to catch
-	 * potential tailing page bug due to folio modification. */
-	VM_BUG_ON_PAGE(PageTail(page), page);
-
 	VM_WARN_ON_ONCE(old_gen != -1 && old_gen >= MAX_NR_GENS);
 	VM_WARN_ON_ONCE(new_gen != -1 && new_gen >= MAX_NR_GENS);
 	VM_WARN_ON_ONCE(old_gen == -1 && new_gen == -1);
