@@ -489,10 +489,10 @@ int damon_stop(struct damon_ctx **ctxs, int nr_ctxs)
 		/* nr_running_ctxs is decremented in kdamond_fn */
 		err = __damon_stop(ctxs[i]);
 		if (err)
-			return err;
+			continue;
 	}
 
-	return err;
+	return 0;
 }
 
 /*

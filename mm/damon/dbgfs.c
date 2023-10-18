@@ -834,7 +834,7 @@ static int dbgfs_rm_context(char *name)
 			rcu_assign_pointer(dbgfs_ctxs[i], NULL);
 			synchronize_rcu();
 #endif
-			debugfs_remove(dbgfs_dirs[i]);
+			debugfs_remove_recursive(dbgfs_dirs[i]);
 
 #ifdef CONFIG_DAMON_VADDR
 			dbgfs_destroy_ctx(tmp_ctx);
