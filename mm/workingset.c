@@ -186,7 +186,9 @@
  * evictions into coarser buckets by shaving off lower timestamp bits.
  */
 static unsigned int bucket_order __read_mostly;
+#ifdef CONFIG_LRU_GEN
 static unsigned int lru_gen_bucket_order __read_mostly;
+#endif
 
 static void *pack_shadow(int memcgid, pg_data_t *pgdat, unsigned long eviction,
 			 bool workingset)
