@@ -7,7 +7,7 @@ else
 
 VERSION = 5
 PATCHLEVEL = 4
-SUBLEVEL = 256
+SUBLEVEL = 259
 EXTRAVERSION =
 NAME = Kleptomaniac Octopus
 
