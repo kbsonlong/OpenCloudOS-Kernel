@@ -5829,7 +5829,6 @@ static void mem_cgroup_free(struct mem_cgroup *memcg)
 {
 	lru_gen_exit_memcg(memcg);
 	memcg_wb_domain_exit(memcg);
-	emm_memcg_exit(memcg);
 	/*
 	 * Flush percpu vmstats and vmevents to guarantee the value correctness
 	 * on parent's and all ancestor levels.
@@ -6047,6 +6046,8 @@ static void mem_cgroup_css_released(struct cgroup_subsys_state *css)
 	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
 
 	invalidate_reclaim_iterators(memcg);
+
+	emm_memcg_exit(memcg);
 }
 
 static void mem_cgroup_css_free(struct cgroup_subsys_state *css)
