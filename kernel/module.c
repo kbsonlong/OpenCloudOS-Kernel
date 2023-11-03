@@ -53,6 +53,7 @@
 #include <linux/bsearch.h>
 #include <linux/dynamic_debug.h>
 #include <linux/audit.h>
+#include <linux/ctype.h>
 #include <uapi/linux/module.h>
 #include "module-internal.h"
 
@@ -3072,6 +3073,65 @@ static int module_sig_check(struct load_info *info, int flags)
 }
 #endif /* !CONFIG_MODULE_SIG */
 
+#ifdef CONFIG_MODULE_SIG_TENCENT
+/* Tencent signing server signature */
+#define MODULE_TENCENT_SIG_STRING "~Tencent Signed Module~"
+
+static int module_tencent_sig_check(struct load_info *info, int flags)
+{
+	const unsigned long markerlen = sizeof(MODULE_TENCENT_SIG_STRING) - 1;
+	const void *mod = info->hdr;
+	const char *signer;
+
+	/*
+	 * Require flags == 0, as a module with version information
+	 * removed is no longer the module that was signed
+	 */
+	if (flags == 0 &&
+	    info->len > markerlen &&
+	    memcmp(mod + info->len - markerlen, MODULE_TENCENT_SIG_STRING, markerlen) == 0) {
+		/* We truncate the module to discard the signature */
+		info->len -= markerlen;
+	} else {
+		/* Not a Tencent module, just skip. */
+		return 0;
+	}
+
+	/* It's impossible for a valid module to get this small */
+	if (info->len < 32)
+		goto err_malform;
+
+	/* Signer ends with \0 and also starts with \0 */
+	signer = (const char*)info->hdr + info->len - 1;
+	if (*signer != 0)
+		goto err_malform;
+
+	for (signer--; signer > (const char*)info->hdr; signer--) {
+		if (*signer == 0) {
+			signer++;
+			break;
+		}
+
+		/* Check if it has a graphical representation (a valid char for printing) */
+		if (!isgraph(*signer))
+			goto err_malform;
+	}
+
+	pr_info("Loading Tencent signed module (signed by %s)\n", signer);
+
+	return 0;
+err_malform:
+	pr_warn("Tencent signature detected, but payload is malformed!\n");
+	return -EINVAL;
+}
+#else /* !CONFIG_MODULE_SIG */
+static int module_tencent_sig_check(struct load_info *info, int flags)
+{
+	return 0;
+}
+#endif /* !CONFIG_MODULE_SIG */
+
+
 static int validate_section_offset(struct load_info *info, Elf_Shdr *shdr)
 {
 	unsigned long secend;
@@ -4073,6 +4133,10 @@ static int load_module(struct load_info *info, const char __user *uargs,
 	 * checks against info->len more correct.
 	 */
 	err = module_sig_check(info, flags);
+	if (err)
+		goto free_copy;
+
+	err = module_tencent_sig_check(info, flags);
 	if (err)
 		goto free_copy;
 
