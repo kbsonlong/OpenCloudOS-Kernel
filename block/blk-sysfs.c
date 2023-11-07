@@ -11,6 +11,7 @@
 #include <linux/blktrace_api.h>
 #include <linux/blk-mq.h>
 #include <linux/blk-cgroup.h>
+#include <linux/rue.h>
 
 #include "blk.h"
 #include "blk-mq.h"
@@ -737,6 +738,20 @@ static struct queue_sysfs_entry queue_wb_lat_entry = {
 	.store = queue_wb_lat_store,
 };
 
+#ifdef CONFIG_BLK_CGROUP
+static struct queue_sysfs_entry queue_wb_class_lat_entry = {
+	.attr = { .name = "wbt_class_lat_usec", .mode = 0644 },
+	.show = queue_wbt_class_lat_show,
+	.store = queue_wbt_class_lat_store,
+};
+
+static struct queue_sysfs_entry queue_wb_class_conf_entry = {
+	.attr = { .name = "wbt_class_conf", .mode = 0644 },
+	.show = queue_wbt_class_conf_show,
+	.store = queue_wbt_class_conf_store,
+};
+#endif
+
 static struct queue_sysfs_entry queue_nbd_ignore_blksize_set_entry = {
 	.attr = {.name = "nbd_ignore_blksize_set", .mode = S_IRUGO | S_IWUSR },
 	.show = queue_nbd_ignore_blksize_set_show,
@@ -785,6 +800,10 @@ static struct attribute *queue_attrs[] = {
 	&queue_fua_entry.attr,
 	&queue_dax_entry.attr,
 	&queue_wb_lat_entry.attr,
+#ifdef CONFIG_BLK_CGROUP
+	&queue_wb_class_lat_entry.attr,
+	&queue_wb_class_conf_entry.attr,
+#endif
 	&queue_poll_delay_entry.attr,
 	&queue_io_timeout_entry.attr,
 	&queue_nbd_ignore_blksize_set_entry.attr,

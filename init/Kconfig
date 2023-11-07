@@ -373,6 +373,7 @@ config AUDITSYSCALL
 
 source "kernel/irq/Kconfig"
 source "kernel/time/Kconfig"
+source "kernel/rue/Kconfig"
 source "kernel/Kconfig.preempt"
 
 menu "CPU/Task time and stats accounting"
@@ -909,6 +910,18 @@ config RT_GROUP_SCHED
 	  realtime bandwidth for them.
 	  See Documentation/scheduler/sched-rt-group.rst for more information.
 
+config BT_GROUP_SCHED
+	bool "Group scheduling for SCHED_BT"
+	depends on CGROUP_SCHED && BT_SCHED
+	default CGROUP_SCHED
+	help
+	  Enable group scheduling for SCHED_BT, which works most likey with
+	  SCHED_FAIR but with augmented features that is used to achieve better
+	  isolation between SCHED_BT and SCHED_FAIR.
+
+	  There are new cgroup interfaces added for you to set a cgroup as
+	  a  SCHED_BT group.
+
 endif #CGROUP_SCHED
 
 config UCLAMP_TASK_GROUP
@@ -1160,6 +1173,57 @@ config CHECKPOINT_RESTORE
 	  entries.
 
 	  If unsure, say N here.
+
+config BT_SCHED
+	bool "offline sched class"
+	default n
+	help
+          Allow user to create offline tasks which are prioritized below CFS
+          tasks so as to maximize machine utilities without incuring negative
+          impact on the higher priority workloads.
+
+          Note better used for tasks that does not care about responsiveness.
+
+choice
+	prompt "BT bandwidth control strategy"
+	depends on BT_SCHED
+        help
+	  Now we have implemented two different strategies for controlling
+	  cpu bandwidth.
+
+	  Note these two strategies are exclusive for each other, we should
+	  only select one at a time.
+
+config BT_SHARE_CFS_BANDWIDTH
+	bool "Implement bandwidth control of BT based on cfs_bandwidth"
+	depends on CFS_BANDWIDTH
+	help
+	  This option allows users to define CPU bandwidth rates (limits) for
+	  tasks running within the bt group scheduler.  Groups with no limit
+	  set are considered to be unconstrained and will run with no
+	  restriction.
+
+config BT_BANDWIDTH
+	bool "Implement percpu bandwidth control for SCHED_BT"
+	help
+	  Allow user to control cpu bandwidth on a per-runqueue basic for
+	  SCHED_BT tasks.
+
+	  When enabled, users can specify period and total bandwidth for
+	  SCHED_BT via sysctl interfaces.
+
+endchoice
+
+config HT_ISOLATE
+	bool "Hyper-Threading isolate"
+	depends on (SCHED_SMT && BT_GROUP_SCHED)
+	default n
+	help
+	  Eliminate the performance degradation of the process on the cpu
+	  due to the impact of the process on hyperthreading
+
+	  When enabled, users can mark a scheduling group as hyperthreading
+	  sensitive via the newly exported cpu cgroup controller interface.
 
 config SCHED_AUTOGROUP
 	bool "Automatic process group scheduling"

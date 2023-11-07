@@ -57,6 +57,10 @@ int sched_proc_update_handler(struct ctl_table *table, int write,
 extern unsigned int sysctl_sched_rt_period;
 extern int sysctl_sched_rt_runtime;
 
+#ifdef CONFIG_BT_BANDWIDTH
+extern unsigned int sysctl_sched_bt_period;
+#endif
+
 #ifdef CONFIG_UCLAMP_TASK
 extern unsigned int sysctl_sched_uclamp_util_min;
 extern unsigned int sysctl_sched_uclamp_util_max;
@@ -64,10 +68,20 @@ extern unsigned int sysctl_sched_uclamp_util_max;
 
 #ifdef CONFIG_CFS_BANDWIDTH
 extern unsigned int sysctl_sched_cfs_bandwidth_slice;
+extern unsigned int sysctl_sched_cfs_bw_burst_enabled;
 #endif
 
 #ifdef CONFIG_SCHED_AUTOGROUP
 extern unsigned int sysctl_sched_autogroup_enabled;
+#endif
+
+#ifdef CONFIG_BT_SCHED
+extern unsigned int sysctl_idle_balance_bt_cost;
+extern unsigned int sysctl_sched_bt_load_balance_interval_min_ms;
+extern unsigned int sysctl_sched_bt_load_balance_interval_max_ms;
+extern int sched_bt_disable_handler(struct ctl_table *table, int write,
+		void __user *buffer, size_t *lenp, loff_t *ppos);
+extern unsigned int sysctl_cpu_qos;
 #endif
 
 extern int sysctl_sched_rr_timeslice;
@@ -80,6 +94,12 @@ extern int sched_rr_handler(struct ctl_table *table, int write,
 extern int sched_rt_handler(struct ctl_table *table, int write,
 		void __user *buffer, size_t *lenp,
 		loff_t *ppos);
+
+#ifdef CONFIG_BT_BANDWIDTH
+extern int sched_bt_handler(struct ctl_table *table, int write,
+		void __user *buffer, size_t *lenp,
+		loff_t *ppos);
+#endif
 
 #ifdef CONFIG_UCLAMP_TASK
 extern int sysctl_sched_uclamp_handler(struct ctl_table *table, int write,

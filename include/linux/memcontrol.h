@@ -22,11 +22,20 @@
 #include <linux/writeback.h>
 #include <linux/page-flags.h>
 
+#define MEM_LATENCY_MAX_SLOTS 64
+
 struct mem_cgroup;
 struct obj_cgroup;
 struct page;
 struct mm_struct;
 struct kmem_cache;
+struct oom_control;
+
+extern int kclean_dying_memcg_run(void);
+extern unsigned int sysctl_clean_dying_memcg_threshold;
+extern void kclean_dying_memcg_stop(void);
+extern void wakeup_kclean_dying_memcg(void);
+extern atomic_long_t dying_memcgs_count;
 
 /* Cgroup-specific page state, on top of universal node page state */
 enum memcg_stat_item {
@@ -48,6 +57,8 @@ enum memcg_memory_event {
 	MEMCG_OOM_KILL,
 	MEMCG_SWAP_MAX,
 	MEMCG_SWAP_FAIL,
+	MEMCG_PAGECACHE_MAX,
+	MEMCG_PAGECACHE_OOM,
 	MEMCG_NR_MEMORY_EVENTS,
 };
 
@@ -67,6 +78,26 @@ struct mem_cgroup_reclaim_cookie {
 
 #define MEM_CGROUP_ID_SHIFT	16
 #define MEM_CGROUP_ID_MAX	USHRT_MAX
+#define MEM_LATENCY_HIST_MAX	12
+
+#define MEM_128M		(128 * 1024 * 1024)
+#define MEM_128M_PAGES	(MEM_128M / PAGE_SIZE)
+#define PRIORITY_RECLAIM_RETRY_MAX	3
+
+/*
+ * WMARK_RATIO_MIN        : dynamic wmark_ratio can not lower than -75%.
+ * WMARK_RATIO_MAX        : dynamic wmark_ratio can not higher than 75%.
+ */
+#define WMARK_RATIO_MIN		-75
+#define WMARK_RATIO_MAX		75
+
+struct rue_mem_ops {
+	bool (*mem_cgroup_prio_need_reclaim)(struct mem_cgroup *memcg);
+	void (*mem_cgroup_notify_alloc)(struct mem_cgroup *memcg,
+					unsigned int nr_pages);
+	bool (*mem_cgroup_notify_reclaim)(struct mem_cgroup *memcg,
+					unsigned int nr_pages);
+};
 
 struct mem_cgroup_id {
 	int id;
@@ -222,6 +253,29 @@ struct obj_cgroup {
 	};
 };
 
+#define MST_SLICE		(HZ/10)
+struct mem_spd_ctl {
+	unsigned long mem_spd_lmt;
+	unsigned long slice_lmt;
+
+	unsigned long prev_thl_jifs;
+	unsigned long prev_chg;
+
+	atomic_long_t nr_throttled;
+
+	int has_lmt;
+
+	atomic_t updating;
+};
+
+enum mst_wmark_stat {
+	WMARK_OK = 0,
+	WMARK_REACH_LOW,
+	WMARK_REACH_MIN,
+};
+
+void drain_all_stock(struct mem_cgroup *root_memcg);
+
 /*
  * The memory controller data structure. The memory controller controls both
  * page cache and RSS per cgroup. We would eventually like to provide
@@ -241,6 +295,11 @@ struct mem_cgroup {
 		struct page_counter swap;	/* v2 only */
 		struct page_counter memsw;	/* v1 only */
 	};
+
+	unsigned long offline_times;
+	struct page_counter pagecache;
+	u64 pagecache_reclaim_ratio;
+	u32 pagecache_max_ratio;
 
 	/* Legacy consumer-oriented counters */
 	struct page_counter kmem;		/* v1 only */
@@ -276,6 +335,27 @@ struct mem_cgroup {
 	/* protected by memcg_oom_lock */
 	bool		oom_lock;
 	int		under_oom;
+
+	/* memcg priority */
+	bool use_priority_oom;
+	int num_oom_skip;
+	struct mem_cgroup *next_reset;
+
+	u64 __percpu *mpa;
+	u64 __percpu *mbd;
+	u64 __percpu *apcl;
+	u64 __percpu *apd;
+	u64 latency;
+	u64 __percpu *latency_histogram[MEM_LATENCY_MAX_SLOTS];
+
+	/*
+	 * We don't use lock or atomic to protect the data updating, a race
+	 * condition occurs when structure is concurrent updating. But the hist
+	 * don't need accurate statistics, the race condition can be accepted.
+	 */
+	unsigned int	exit_latency_hist[MEM_LATENCY_HIST_MAX];
+	unsigned long	max_exit_latency;
+	int	wmark_ratio;
 
 	int	swappiness;
 	/* OOM-Killer disable */
@@ -334,6 +414,16 @@ struct mem_cgroup {
 
 	MEMCG_PADDING(_pad2_);
 
+	int reclaim_failed;
+	struct list_head	prio_list;
+	struct list_head	prio_list_async;
+	/* per cgroup memory async reclaim */
+	unsigned int		async_wmark;
+	unsigned int		async_distance_factor;
+	int			async_wmark_delta;
+	unsigned int		async_distance_delta;
+	struct work_struct	async_work;
+
 	/*
 	 * set > 0 if pages under this cgroup are moving to other cgroup.
 	 */
@@ -383,6 +473,12 @@ struct mem_cgroup {
 	void *emm_memcg_data;
 #endif
 
+	struct mem_spd_ctl msc;
+
+	/* attach a blkio with memcg for cgroup v1 */
+	struct cgroup_subsys_state *bind_blkio;
+	char *bind_blkio_path;
+
 	KABI_RESERVE(1);
 	KABI_RESERVE(2);
 	KABI_RESERVE(3);
@@ -398,6 +494,21 @@ struct mem_cgroup {
  * workload.
  */
 #define MEMCG_CHARGE_BATCH 64U
+
+/*
+ * Iteration constructs for visiting all cgroups (under a tree).  If
+ * loops are exited prematurely (break), mem_cgroup_iter_break() must
+ * be used for reference counting.
+ */
+#define for_each_mem_cgroup_tree(iter, root)		\
+	for (iter = mem_cgroup_iter(root, NULL, NULL);	\
+	     iter != NULL;				\
+	     iter = mem_cgroup_iter(root, iter, NULL))
+
+#define for_each_mem_cgroup(iter)			\
+	for (iter = mem_cgroup_iter(NULL, NULL, NULL);	\
+	     iter != NULL;				\
+	     iter = mem_cgroup_iter(NULL, iter, NULL))
 
 extern struct mem_cgroup *root_mem_cgroup;
 
@@ -906,6 +1017,26 @@ static inline bool mem_cgroup_online(struct mem_cgroup *memcg)
 	return !!(memcg->css.flags & CSS_ONLINE);
 }
 
+/* memcg priority */
+
+void mem_cgroup_account_oom_skip(struct task_struct *task,
+				 struct oom_control *oc);
+
+void mem_cgroup_select_bad_process(struct oom_control *oc);
+
+void mem_cgroup_oom_select_bad_process(struct oom_control *oc);
+
+static inline bool root_memcg_use_priority_oom(void)
+{
+	if (mem_cgroup_disabled())
+		return false;
+
+	if (root_mem_cgroup->use_priority_oom)
+		return true;
+
+	return false;
+}
+
 /*
  * For memory reclaim.
  */
@@ -1356,6 +1487,25 @@ static inline bool mem_cgroup_online(struct mem_cgroup *memcg)
 	return true;
 }
 
+/* memcg priority */
+static inline void mem_cgroup_account_oom_skip(struct task_struct *task,
+					       struct oom_control *oc)
+{
+}
+
+static inline void mem_cgroup_select_bad_process(struct oom_control *oc)
+{
+}
+
+static inline void mem_cgroup_oom_select_bad_process(struct oom_control *oc)
+{
+}
+
+static inline bool root_memcg_use_priority_oom(void)
+{
+	return false;
+}
+
 static inline
 unsigned long mem_cgroup_get_zone_lru_size(struct lruvec *lruvec,
 		enum lru_list lru, int zone_idx)
@@ -1680,6 +1830,14 @@ extern int memcg_expand_shrinker_maps(int new_id);
 
 extern void memcg_set_shrinker_bit(struct mem_cgroup *memcg,
 				   int nid, int shrinker_id);
+
+extern void mem_cgroup_priority_reclaim(struct oom_control *oc);
+extern int sysctl_vm_memory_qos;
+extern unsigned int vm_pagecache_limit_retry_times;
+extern unsigned int vm_memcg_page_cache_hit;
+extern void
+mem_cgroup_shrink_pagecache(struct mem_cgroup *memcg, gfp_t gfp_mask);
+
 #else
 #define mem_cgroup_sockets_enabled 0
 static inline void mem_cgroup_sk_alloc(struct sock *sk) { };
@@ -1797,5 +1955,9 @@ static inline struct mem_cgroup *mem_cgroup_from_obj(void *p)
 }
 
 #endif /* CONFIG_MEMCG_KMEM */
+
+extern int mem_cgroup_notify_prio_change(struct cgroup_subsys_state *css,
+					 u16 old_prio, u16 new_prio);
+void memcg_throttle(void);
 
 #endif /* _LINUX_MEMCONTROL_H */

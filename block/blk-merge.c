@@ -336,6 +336,8 @@ void __blk_queue_split(struct request_queue *q, struct bio **bio,
 		trace_block_split(q, split, (*bio)->bi_iter.bi_sector);
 		generic_make_request(*bio);
 		*bio = split;
+
+		blk_throtl_charge_bio_split(*bio);
 	}
 }
 

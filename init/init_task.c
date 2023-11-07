@@ -67,9 +67,12 @@ struct task_struct init_task
 	.stack		= init_stack,
 	.usage		= REFCOUNT_INIT(2),
 	.flags		= PF_KTHREAD,
-	.prio		= MAX_PRIO - 20,
-	.static_prio	= MAX_PRIO - 20,
-	.normal_prio	= MAX_PRIO - 20,
+#ifdef CONFIG_BT_SCHED
+	.nflags		= 0,
+#endif
+	.prio		= INIT_PRIO,
+	.static_prio	= INIT_STATIC_PRIO,
+	.normal_prio	= INIT_NORMAL_PRIO,
 	.policy		= SCHED_NORMAL,
 	.cpus_ptr	= &init_task.cpus_mask,
 	.cpus_mask	= CPU_MASK_ALL,
@@ -80,7 +83,9 @@ struct task_struct init_task
 		.fn = do_no_restart_syscall,
 	},
 	.se		= {
-		.group_node 	= LIST_HEAD_INIT(init_task.se.group_node),
+		.group_node	= LIST_HEAD_INIT(init_task.se.group_node),
+		.exp_reclaim_node	=
+				LIST_HEAD_INIT(init_task.se.exp_reclaim_node),
 	},
 	.rt		= {
 		.run_list	= LIST_HEAD_INIT(init_task.rt.run_list),

@@ -107,6 +107,10 @@ enum {
 	CFTYPE_DEBUG		= (1 << 5),	/* create when cgroup_debug */
 	CFTYPE_PRESSURE		= (1 << 6),	/* only if pressure feature is enabled */
 
+#ifdef CONFIG_BT_SCHED
+	CFTYPE_BT_SHARES        = (1 << 7),     /* BT-sched shares */
+#endif
+
 	/* internal flags, do not use outside cgroup core proper */
 	__CFTYPE_ONLY_ON_DFL	= (1 << 16),	/* only on default hierarchy */
 	__CFTYPE_NOT_ON_DFL	= (1 << 17),	/* not on default hierarchy */
@@ -153,6 +157,9 @@ struct cgroup_subsys_state {
 	 * matching css can be looked up using css_from_id().
 	 */
 	int id;
+
+	/* number of procs under this css and its descendants */
+	int nr_procs;
 
 	unsigned int flags;
 
@@ -429,6 +436,7 @@ struct cgroup {
 	u16 subtree_ss_mask;
 	u16 old_subtree_control;
 	u16 old_subtree_ss_mask;
+	u16 priority;
 
 	/* Private pointers for each registered subsystem */
 	struct cgroup_subsys_state __rcu *subsys[CGROUP_SUBSYS_COUNT];
@@ -659,6 +667,8 @@ struct cgroup_subsys {
 	void (*exit)(struct task_struct *task);
 	void (*release)(struct task_struct *task);
 	void (*bind)(struct cgroup_subsys_state *root_css);
+	int (*css_priority_change)(struct cgroup_subsys_state *css, u16 old,
+				   u16 new);
 
 	bool early_init:1;
 
@@ -828,6 +838,7 @@ struct sock_cgroup_data {
 #endif
 		u64		val;
 	};
+	void			*cs;
 };
 
 /*

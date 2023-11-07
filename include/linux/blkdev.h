@@ -58,7 +58,7 @@ struct blk_stat_callback;
  * Maximum number of blkcg policies allowed to be registered concurrently.
  * Defined here to simplify include dependency.
  */
-#define BLKCG_MAX_POLS		5
+#define BLKCG_MAX_POLS		6
 
 static inline int blk_validate_block_size(unsigned int bsize)
 {
@@ -253,6 +253,53 @@ struct request {
 	 */
 	rq_end_io_fn *end_io;
 	void *end_io_data;
+};
+
+enum {
+	WBT_RWQ_BG		= 0,
+	WBT_RWQ_KSWAPD,
+	WBT_RWQ_DISCARD,
+	WBT_NUM_RWQ,
+};
+
+struct rq_wait {
+	wait_queue_head_t wait;
+	atomic_t inflight;
+};
+
+struct wbt_throtl_info {
+	unsigned int max_depth;
+	unsigned int min_depth;
+	unsigned int scale_up_percent;
+	unsigned int scale_down_percent;
+	unsigned int current_depth;
+
+	/*calc by wg_calc_limit from current_depth*/
+	unsigned int wb_normal, wb_background;
+
+	unsigned long last_issue;		/* last non-throttled issue */
+	unsigned long last_comp;		/* last non-throttled comp */
+
+
+	struct rq_wait rq_wait[WBT_NUM_RWQ]; /*online focus on write back IO*/
+
+	u64 min_lat_nsec;			/*user set min lat*/
+	/*
+	 * used to record how many expired bio happened
+	 * from each cgroup priority for this request queue
+	 */
+	atomic64_t read_expired_cnt;
+
+	/*debug info*/
+	atomic64_t tracked_cnt[WBT_NUM_RWQ];
+	atomic64_t finished_cnt[WBT_NUM_RWQ];
+	atomic64_t read_cnt;
+	atomic64_t direct_write_cnt;
+	atomic64_t escaped_merge_cnt;
+	atomic64_t wr_sync_cnt;
+	unsigned int recent_limit;
+	u64 recent_rd_latency_us;
+	struct blk_rq_stat __percpu *read_lat_stats;
 };
 
 static inline bool blk_op_is_scsi(unsigned int op)
@@ -645,6 +692,9 @@ struct request_queue {
 void blk_queue_flag_set(unsigned int flag, struct request_queue *q);
 void blk_queue_flag_clear(unsigned int flag, struct request_queue *q);
 bool blk_queue_flag_test_and_set(unsigned int flag, struct request_queue *q);
+void blkcg_account_io_completion(struct request *req,
+		struct bio *bio, unsigned int bytes);
+void blkcg_account_io_done(struct request *req, struct bio *bio);
 
 #define blk_queue_stopped(q)	test_bit(QUEUE_FLAG_STOPPED, &(q)->queue_flags)
 #define blk_queue_dying(q)	test_bit(QUEUE_FLAG_DYING, &(q)->queue_flags)
@@ -1922,4 +1972,5 @@ static inline bool bdev_ramdisk(struct block_device *bdev)
 }
 #endif
 
+extern unsigned int sysctl_io_qos_enabled __read_mostly;
 #endif

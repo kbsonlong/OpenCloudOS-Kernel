@@ -69,12 +69,14 @@
 #include <linux/nmi.h>
 #include <linux/psi.h>
 #include <linux/khugepaged.h>
+#include <linux/tracehook.h>
 
 #include <asm/sections.h>
 #include <asm/tlbflush.h>
 #include <asm/div64.h>
 #include "internal.h"
 #include "shuffle.h"
+#include <linux/log2.h>
 
 #include "page_reporting.h"
 /* prevent >1 _updater_ of zone percpu pageset ->high and ->batch fields */
@@ -100,6 +102,7 @@ EXPORT_PER_CPU_SYMBOL(_numa_mem_);
 int _node_numa_mem_[MAX_NUMNODES];
 #endif
 
+
 /* work_structs for global per-cpu drains */
 struct pcpu_drain {
 	struct zone *zone;
@@ -111,6 +114,11 @@ DEFINE_PER_CPU(struct pcpu_drain, pcpu_drain);
 #ifdef CONFIG_GCC_PLUGIN_LATENT_ENTROPY
 volatile unsigned long latent_entropy __latent_entropy;
 EXPORT_SYMBOL(latent_entropy);
+#endif
+
+#ifdef CONFIG_MEMCG
+extern int sysctl_vm_memory_qos;
+static DEFINE_SPINLOCK(priority_reclaim_lock);
 #endif
 
 /*
@@ -3399,6 +3407,82 @@ noinline bool should_fail_alloc_page(gfp_t gfp_mask, unsigned int order)
 }
 ALLOW_ERROR_INJECTION(should_fail_alloc_page, TRUE);
 
+#ifdef CONFIG_MEMCG
+static inline int memcg_get_wratio_from_current(struct task_struct *curr,
+						struct mem_cgroup *curr_memcg)
+{
+	struct mem_cgroup *memcg = curr_memcg;
+
+	if (!memcg && curr)
+		memcg = mem_cgroup_from_task(curr);
+
+	if (!memcg || mem_cgroup_is_root(memcg))
+		return 0;
+
+	return memcg->wmark_ratio;
+}
+
+extern unsigned int total_throttle_time;
+void memcg_check_throttle(struct task_struct *curr,
+			  struct alloc_context *ac, gfp_t gfp_mask)
+{
+	struct zone *zone;
+	struct zoneref *z;
+	int wmark_ratio, mark, interval, free_pages;
+	unsigned int ms;
+	struct mem_cgroup *memcg;
+	struct oom_control oc = {.gfp_mask = gfp_mask};
+
+	memcg = mem_cgroup_from_task(curr);
+	wmark_ratio = memcg_get_wratio_from_current(NULL, memcg);
+	/* Just return for ratio 0 */
+	if (!wmark_ratio)
+		return;
+
+	z = ac->preferred_zoneref;
+	for_next_zone_zonelist_nodemask(zone, z, ac->zonelist,
+					ac->high_zoneidx, ac->nodemask) {
+
+		if (cpusets_enabled() &&
+			!__cpuset_zone_allowed(zone, gfp_mask))
+			continue;
+
+		/* For offline process, just set throttle */
+		if (wmark_ratio > 0) {
+			interval = zone->_watermark[WMARK_LOW] -
+					zone->_watermark[WMARK_MIN];
+			mark = zone->_watermark[WMARK_MIN] +
+					wmark_ratio * interval / 100;
+			free_pages = zone_page_state(zone, NR_FREE_PAGES);
+
+			if (free_pages < mark) {
+				ms = total_throttle_time * (mark - free_pages)
+					/ interval;
+				curr->mem_throttle_ms =
+					clamp(ms, 0U, total_throttle_time);
+				set_notify_resume(curr);
+				break;
+			}
+		} else {
+			/*
+			 * For online process, trigger priority reclaim
+			 * when it break standard watermark[MIN].
+			 */
+			mark = zone->_watermark[WMARK_MIN];
+			free_pages = zone_page_state(zone, NR_FREE_PAGES);
+
+			if (free_pages < mark &&
+			    spin_trylock(&priority_reclaim_lock) && memcg) {
+				oc.memcg = memcg;
+				mem_cgroup_priority_reclaim(&oc);
+				spin_unlock(&priority_reclaim_lock);
+				break;
+			}
+		}
+	}
+}
+#endif
+
 /*
  * Return true if free base pages are above 'mark'. For high-order checks it
  * will return true of the order-0 watermark is reached and there is at least
@@ -3412,6 +3496,17 @@ bool __zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
 	long min = mark;
 	int o;
 	const bool alloc_harder = (alloc_flags & (ALLOC_HARDER|ALLOC_OOM));
+#ifdef CONFIG_MEMCG
+	const bool alloc_wmin =
+			((alloc_flags & ALLOC_WMARK_MASK) == ALLOC_WMARK_MIN);
+
+	if (sysctl_vm_memory_qos && alloc_wmin) {
+		int wratio = memcg_get_wratio_from_current(current, NULL);
+
+		if (wratio < 0)
+			min += min * wratio / 100;
+	}
+#endif
 
 	/* free_pages may go negative - that's OK */
 	free_pages -= (1 << order) - 1;
@@ -3439,11 +3534,16 @@ bool __zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
 			min -= min / 4;
 	}
 
-
 #ifdef CONFIG_CMA
 	/* If allocation can't use CMA areas don't use free CMA pages */
 	if (!(alloc_flags & ALLOC_CMA))
 		free_pages -= zone_page_state(z, NR_FREE_CMA_PAGES);
+#endif
+
+#ifdef CONFIG_MEMCG
+	/* Only limit watermark_min and min limit can not lower than mark / 4 */
+	if (sysctl_vm_memory_qos && alloc_wmin)
+		min = min < mark / 4 ? mark / 4 : min;
 #endif
 
 	/*
@@ -3670,6 +3770,7 @@ retry:
 		}
 
 		mark = wmark_pages(zone, alloc_flags & ALLOC_WMARK_MASK);
+
 		if (!zone_watermark_fast(zone, order, mark,
 				       ac_classzone_idx(ac), alloc_flags,
 				       gfp_mask)) {
@@ -4729,6 +4830,12 @@ fail:
 	warn_alloc(gfp_mask, ac->nodemask,
 			"page allocation failure: order:%u", order);
 got_pg:
+
+#ifdef CONFIG_MEMCG
+	if (sysctl_vm_memory_qos && ac->migratetype == MIGRATE_MOVABLE)
+		memcg_check_throttle(current, ac, gfp_mask);
+#endif
+
 	return page;
 }
 
@@ -4779,6 +4886,8 @@ static inline void finalise_ac(gfp_t gfp_mask, struct alloc_context *ac)
 					ac->high_zoneidx, ac->nodemask);
 }
 
+extern unsigned int vm_memcg_latency_histogram;
+
 /*
  * This is the 'heart' of the zoned buddy allocator.
  */
@@ -4786,6 +4895,14 @@ struct page *
 __alloc_pages_nodemask(gfp_t gfp_mask, unsigned int order, int preferred_nid,
 							nodemask_t *nodemask)
 {
+#ifdef CONFIG_MEMCG
+	long alloc_entry_time = 0;
+	u64 start_ns;
+	u64 delta;
+	int delta_log;
+	struct mem_cgroup *memcg;
+	struct oom_control oc = {.gfp_mask = gfp_mask};
+#endif
 	struct page *page;
 	unsigned int alloc_flags = ALLOC_WMARK_LOW;
 	gfp_t alloc_mask; /* The gfp_t that was actually used for allocation */
@@ -4804,6 +4921,19 @@ __alloc_pages_nodemask(gfp_t gfp_mask, unsigned int order, int preferred_nid,
 	alloc_mask = gfp_mask;
 	if (!prepare_alloc_pages(gfp_mask, order, preferred_nid, nodemask, &ac, &alloc_mask, &alloc_flags))
 		return NULL;
+
+#ifdef CONFIG_MEMCG
+	rcu_read_lock();
+	memcg = mem_cgroup_from_task(current);
+	if (sysctl_vm_memory_qos && (system_state != SYSTEM_BOOTING) &&
+	    memcg && memcg->latency > 0)
+		alloc_entry_time = ktime_to_ns(ktime_get());
+	if (sysctl_vm_memory_qos && vm_memcg_latency_histogram && memcg)
+		start_ns = local_clock();
+	if (memcg)
+		css_get(&memcg->css);
+	rcu_read_unlock();
+#endif
 
 	finalise_ac(gfp_mask, &ac);
 
@@ -4842,6 +4972,24 @@ out:
 		__free_pages(page, order);
 		page = NULL;
 	}
+
+#ifdef CONFIG_MEMCG
+	if (sysctl_vm_memory_qos && vm_memcg_latency_histogram && memcg) {
+		delta = local_clock() - start_ns;
+		delta_log = __ilog2_u64(delta);
+		if (delta_log < 0)
+			delta_log = 0;
+		this_cpu_add(*memcg->latency_histogram[delta_log], 1);
+	}
+	if (sysctl_vm_memory_qos && (system_state != SYSTEM_BOOTING) &&
+	    memcg && memcg->latency > 0) {
+		oc.memcg = memcg;
+		delta = ktime_to_ns(ktime_get()) - alloc_entry_time;
+		if (delta > (memcg->latency * 1000))
+			mem_cgroup_priority_reclaim(&oc);
+	}
+	mem_cgroup_put(memcg);
+#endif
 
 	trace_mm_page_alloc(page, order, alloc_mask, ac.migratetype);
 
@@ -8659,6 +8807,86 @@ void zone_pcp_reset(struct zone *zone)
 		zone->pageset = &boot_pageset;
 	}
 	local_irq_restore(flags);
+}
+
+extern unsigned long vm_pagecacache_system_usage;
+
+unsigned long __pagecache_over_limit(void)
+{
+	unsigned long pgcache_lru_pages = 0;
+	/* We only want to limit unmapped and non-shmem page cache pages;
+	 * normally all shmem pages are mapped as well
+	 */
+	unsigned long pgcache_pages = global_node_page_state(NR_FILE_PAGES)
+					- max_t(unsigned long,
+					global_node_page_state(NR_FILE_MAPPED),
+					global_node_page_state(NR_SHMEM));
+	/* We certainly can't free more than what's on the LRU lists
+	 * minus the dirty ones
+	 */
+	if (vm_pagecache_ignore_slab)
+		pgcache_lru_pages = global_node_page_state(NR_ACTIVE_FILE)
+			+ global_node_page_state(NR_INACTIVE_FILE);
+	else
+		pgcache_lru_pages = global_node_page_state(NR_ACTIVE_FILE)
+			+ global_node_page_state(NR_INACTIVE_FILE)
+			+ global_node_page_state_pages(NR_SLAB_RECLAIMABLE_B)
+			+ global_node_page_state_pages(NR_SLAB_UNRECLAIMABLE_B);
+
+	if (vm_pagecache_ignore_dirty != 0)
+		pgcache_lru_pages -= global_node_page_state(NR_FILE_DIRTY)
+					/vm_pagecache_ignore_dirty;
+	/* Paranoia */
+	if (unlikely(pgcache_lru_pages > LONG_MAX))
+		return 0;
+
+	/* Limit it to 94% of LRU (not all there might be unmapped) */
+	pgcache_lru_pages -= pgcache_lru_pages / 16;
+	if (vm_pagecache_ignore_slab)
+		pgcache_pages = min_t(unsigned long, pgcache_pages,
+					pgcache_lru_pages);
+	else
+		pgcache_pages = pgcache_lru_pages;
+
+	return pgcache_pages;
+}
+
+int proc_pagecacache_system_usage(struct ctl_table *table, int write,
+				void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	vm_pagecacache_system_usage = __pagecache_over_limit();
+
+	return proc_doulongvec_minmax(table, write, buffer, lenp, ppos);
+}
+
+/* Returns a number that's positive
+ * if the pagecache is above the set limit
+ */
+unsigned long pagecache_over_limit(void)
+{
+	unsigned long should_reclaim_pages = 0;
+	unsigned long overlimit_pages = 0;
+	unsigned long delta_pages = 0;
+	unsigned long pgcache_pages = 0;
+
+	pgcache_pages = __pagecache_over_limit();
+
+	/*
+	 * delta_pages: we should reclaim at least 2% more pages
+	 * than overlimit_page, values get from
+	 * /proc/vm/pagecache_limit_reclaim_pages
+	 * should_reclaim_pages: the real pages we will reclaim,
+	 * but it should less than pgcache_pages;
+	 */
+	if (pgcache_pages > vm_pagecache_limit_pages) {
+		overlimit_pages = pgcache_pages - vm_pagecache_limit_pages;
+		delta_pages = vm_pagecache_limit_reclaim_pages
+				- vm_pagecache_limit_pages;
+		should_reclaim_pages = min_t(unsigned long, delta_pages,
+				vm_pagecache_limit_pages) +  overlimit_pages;
+		return should_reclaim_pages;
+	}
+	return 0;
 }
 
 #ifdef CONFIG_MEMORY_HOTREMOVE

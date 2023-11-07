@@ -31,6 +31,8 @@
 #include <linux/tracehook.h>
 #include <linux/psi.h>
 #include <linux/percpu.h>
+#include <linux/percpu_counter.h>
+#include <linux/rue.h>
 #include "blk.h"
 
 #define MAX_KEY_LEN 100
@@ -50,6 +52,8 @@ EXPORT_SYMBOL_GPL(blkcg_root);
 
 struct cgroup_subsys_state * const blkcg_root_css = &blkcg_root.css;
 EXPORT_SYMBOL_GPL(blkcg_root_css);
+
+struct rue_io_module_ops rue_io_ops;
 
 static struct blkcg_policy *blkcg_policy[BLKCG_MAX_POLS];
 
@@ -272,9 +276,10 @@ static struct blkcg_dkstats *blkcg_dkstats_alloc(struct hd_struct *hd)
 
 	ds->part = hd;
 	INIT_LIST_HEAD(&ds->list_node);
-	INIT_LIST_HEAD(&ds->alloc_node);
 
 #ifdef	CONFIG_SMP
+	INIT_LIST_HEAD(&ds->alloc_node);
+
 	/* percpu can't alloc inside IO path */
 	spin_lock_irqsave(&alloc_lock, flags);
 	list_add(&ds->alloc_node, &alloc_list);
@@ -957,6 +962,109 @@ static int blkcg_dkstats_show(struct seq_file *sf, void *v)
 	return 0;
 }
 
+static void blkcg_dkstats_sum(struct blkcg *blkcg, struct hd_struct *hd, struct disk_stats_sum *sum)
+{
+	struct disk_stats *s = &sum->dkstats;
+
+	s->ios[READ] += blkcg_part_stat_read(blkcg, hd, ios[READ]);
+	s->ios[WRITE] += blkcg_part_stat_read(blkcg, hd, ios[WRITE]);
+	s->merges[READ] += blkcg_part_stat_read(blkcg, hd, merges[READ]);
+	s->merges[WRITE] += blkcg_part_stat_read(blkcg, hd, merges[WRITE]);
+	s->sectors[READ] += blkcg_part_stat_read(blkcg, hd, sectors[READ]);
+	s->sectors[WRITE] += blkcg_part_stat_read(blkcg, hd, sectors[WRITE]);
+	s->nsecs[READ] += blkcg_part_stat_read(blkcg, hd, nsecs[READ]);
+	s->nsecs[WRITE] += blkcg_part_stat_read(blkcg, hd, nsecs[WRITE]);
+}
+
+static void blkcg_dkstats_recursive_print(struct disk_stats_sum *sum, struct seq_file *seq)
+{
+	struct hd_struct *hd = sum->part;
+	struct disk_stats *s = &sum->dkstats;
+	char buf[BDEVNAME_SIZE];
+	unsigned long rd_nsecs = s->nsecs[READ];
+	unsigned long wr_nsecs = s->nsecs[WRITE];
+
+	/* hidded inactive disks for this cgroup */
+	if (!s->ios[READ] && !s->ios[WRITE]) {
+		seq_printf(seq, "%4d %7d %s %lu %lu %lu "
+			   "%u %lu %lu %lu %u %u %u %u %u %u %u %u\n",
+			   MAJOR(part_devt(hd)), MINOR(part_devt(hd)),
+			   disk_name(part_to_disk(hd), hd->partno, buf),
+			   0UL, 0UL, 0UL, 0U, 0UL, 0UL, 0UL, 0U, 0U, 0U,
+		   0U, 0U, 0U, 0U, 0U);
+		return;
+	}
+
+	seq_printf(seq, "%4d %7d %s %lu %lu %lu "
+		   "%u %lu %lu %lu %u %u %u %u %u %u %u %u\n",
+		   MAJOR(part_devt(hd)), MINOR(part_devt(hd)),
+		   disk_name(part_to_disk(hd), hd->partno, buf),
+		   s->ios[READ],
+		   s->merges[READ],
+		   s->sectors[READ],
+		   (unsigned int)(rd_nsecs / 1000000),
+		   s->ios[WRITE],
+		   s->merges[WRITE],
+		   s->sectors[WRITE],
+		   (unsigned int)(wr_nsecs / 1000000), 0U,
+		   jiffies_to_msecs(part_stat_read(hd, io_ticks)),
+		   0U, 0U, 0U, 0U, 0U);
+
+}
+
+static void blkcg_part_stats_recursive_sum(
+		struct blkcg *blkcg, struct hd_struct *part, struct disk_stats_sum *sum)
+{
+	struct cgroup_subsys_state *pos;
+	struct blkcg *pos_blkcg;
+
+	rcu_read_lock();
+	css_for_each_descendant_pre(pos, &blkcg->css) {
+		pos_blkcg = css_to_blkcg(pos);
+		/*!!!dkstats_sum_recursive should be inited!!!*/
+		blkcg_dkstats_sum(pos_blkcg, part, sum);
+	}
+	rcu_read_unlock();
+}
+
+static int blkcg_dkstats_recursive_show(struct seq_file *sf, void *v)
+{
+	struct blkcg *blkcg = css_to_blkcg(seq_css(sf));
+	struct disk_stats_sum *sum;
+	struct disk_part_iter piter;
+	struct hd_struct *part;
+	int ret = 0;
+	struct class_dev_iter iter;
+	struct device *dev;
+
+	sum = kzalloc(sizeof(struct disk_stats_sum), GFP_KERNEL);
+	if (!sum) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	class_dev_iter_init(&iter, &block_class, NULL, &disk_type);
+	/*for each gendisk*/
+	while ((dev = class_dev_iter_next(&iter))) {
+		struct gendisk *gd = dev_to_disk(dev);
+
+		/*for each part*/
+		disk_part_iter_init(&piter, gd, DISK_PITER_INCL_EMPTY_PART0);
+		while ((part = disk_part_iter_next(&piter))) {
+			sum->part = part;
+			blkcg_part_stats_recursive_sum(blkcg, part, sum);
+			blkcg_dkstats_recursive_print(sum, sf);
+			memset(sum, 0, sizeof(struct disk_stats_sum));
+		}
+		disk_part_iter_exit(&piter);
+	}
+	class_dev_iter_exit(&iter);
+
+	kfree(sum);
+out:
+	return ret;
+}
+
 const char *blkg_dev_name(struct blkcg_gq *blkg)
 {
 	/* some drivers (floppy) instantiate a queue w/o disk registered */
@@ -1504,6 +1612,10 @@ static struct cftype blkcg_legacy_files[] = {
 		.write = blkcg_dkstats_write,
 		.seq_show = blkcg_dkstats_show,
 	},
+	{
+		.name = "diskstats_recursive",
+		.seq_show = blkcg_dkstats_recursive_show,
+	},
 	{ }	/* terminate */
 };
 
@@ -1605,6 +1717,10 @@ static void blkcg_css_free(struct cgroup_subsys_state *css)
 
 	mutex_lock(&blkcg_pol_mutex);
 
+#ifdef CONFIG_BLK_DEV_THROTTLING
+	percpu_counter_destroy(&blkcg->nr_dirtied);
+#endif
+
 	list_del(&blkcg->all_blkcgs_node);
 
 	for (i = 0; i < BLKCG_MAX_POLS; i++)
@@ -1660,6 +1776,8 @@ blkcg_css_alloc(struct cgroup_subsys_state *parent_css)
 			pol->cpd_init_fn(cpd);
 	}
 
+	blkcg->readwrite_dynamic_ratio = 3;
+
 	spin_lock_init(&blkcg->lock);
 	INIT_RADIX_TREE(&blkcg->blkg_tree, GFP_NOWAIT | __GFP_NOWARN);
 	INIT_HLIST_HEAD(&blkcg->blkg_list);
@@ -1668,6 +1786,9 @@ blkcg_css_alloc(struct cgroup_subsys_state *parent_css)
 #ifdef CONFIG_CGROUP_WRITEBACK
 	INIT_LIST_HEAD(&blkcg->cgwb_list);
 	refcount_set(&blkcg->cgwb_refcnt, 1);
+#endif
+#ifdef CONFIG_BLK_DEV_THROTTLING
+	percpu_counter_init(&blkcg->nr_dirtied, 0, GFP_KERNEL);
 #endif
 	list_add_tail(&blkcg->all_blkcgs_node, &all_blkcgs);
 
@@ -1730,6 +1851,11 @@ int blkcg_init_queue(struct request_queue *q)
 		blk_throtl_exit(q);
 		goto err_destroy_all;
 	}
+
+	ret = blk_wbt_init(q);
+	if (ret)
+		goto err_destroy_all;
+
 	return 0;
 
 err_destroy_all:

@@ -526,6 +526,7 @@ struct sock {
 	struct bpf_sk_storage __rcu	*sk_bpf_storage;
 #endif
 	struct rcu_head		sk_rcu;
+	struct net_device	*in_dev;
 
 	/*VPC INFO*/
 	struct tvpc_info  sk_tvpc_info;
