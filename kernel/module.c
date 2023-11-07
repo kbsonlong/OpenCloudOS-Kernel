@@ -588,7 +588,7 @@ static bool find_exported_symbol_in_section(const struct symsearch *syms,
 
 /* Find an exported symbol and return it, along with, (optional) crc and
  * (optional) module which owns it.  Needs preempt disabled or module_mutex. */
-static const struct kernel_symbol *find_symbol(const char *name,
+static const struct kernel_symbol *__find_symbol(const char *name,
 					struct module **owner,
 					const s32 **crc,
 					enum mod_license *license,
@@ -614,6 +614,16 @@ static const struct kernel_symbol *find_symbol(const char *name,
 	pr_debug("Failed to find symbol %s\n", name);
 	return NULL;
 }
+
+const struct kernel_symbol *find_symbol(const char *name,
+					struct module **owner,
+					const s32 **crc,
+					bool gplok,
+					bool warn)
+{
+	return __find_symbol(name, owner, crc, NULL, gplok, warn);
+}
+EXPORT_SYMBOL_GPL(find_symbol);
 
 /*
  * Search for module by name: must hold module_mutex (or preempt disabled
@@ -1081,7 +1091,7 @@ void __symbol_put(const char *symbol)
 	struct module *owner;
 
 	preempt_disable();
-	if (!find_symbol(symbol, &owner, NULL, NULL, true, false))
+	if (!__find_symbol(symbol, &owner, NULL, NULL, true, false))
 		BUG();
 	module_put(owner);
 	preempt_enable();
@@ -1359,7 +1369,7 @@ static inline int check_modstruct_version(const struct load_info *info,
 	 * locking is necessary -- use preempt_disable() to placate lockdep.
 	 */
 	preempt_disable();
-	if (!find_symbol("module_layout", NULL, &crc, NULL, true, false)) {
+	if (!__find_symbol("module_layout", NULL, &crc, NULL, true, false)) {
 		preempt_enable();
 		BUG();
 	}
@@ -1471,7 +1481,7 @@ static const struct kernel_symbol *resolve_symbol(struct module *mod,
 	 */
 	sched_annotate_sleep();
 	mutex_lock(&module_mutex);
-	sym = find_symbol(name, &owner, &crc, &license,
+	sym = __find_symbol(name, &owner, &crc, &license,
 			  !(mod->taints & (1 << TAINT_PROPRIETARY_MODULE)), true);
 	if (!sym)
 		goto unlock;
@@ -2059,6 +2069,7 @@ void module_disable_ro(const struct module *mod)
 	frob_text(&mod->init_layout, set_memory_rw);
 	frob_rodata(&mod->init_layout, set_memory_rw);
 }
+EXPORT_SYMBOL_GPL(module_disable_ro);
 
 void module_enable_ro(const struct module *mod, bool after_init)
 {
@@ -2076,6 +2087,7 @@ void module_enable_ro(const struct module *mod, bool after_init)
 	if (after_init)
 		frob_ro_after_init(&mod->core_layout, set_memory_ro);
 }
+EXPORT_SYMBOL_GPL(module_enable_ro);
 
 static void module_enable_nx(const struct module *mod)
 {
@@ -2218,6 +2230,81 @@ static void free_module_elf(struct module *mod)
 }
 #endif /* CONFIG_LIVEPATCH */
 
+#if IS_ENABLED(CONFIG_KPATCH)
+/*
+ * Persist Elf information about a module. Copy the Elf header,
+ * section header table, section string table, and symtab section
+ * index from info to mod->kpatch_info.
+ */
+static int copy_module_elf_kpatch(struct module *mod, struct load_info *info)
+{
+	unsigned int size, symndx;
+	int ret;
+
+	size = sizeof(*mod->kpatch_info);
+	mod->kpatch_info = kmalloc(size, GFP_KERNEL);
+	if (mod->kpatch_info == NULL)
+		return -ENOMEM;
+
+	/* Elf header */
+	size = sizeof(mod->kpatch_info->hdr);
+	memcpy(&mod->kpatch_info->hdr, info->hdr, size);
+
+	/* Elf section header table */
+	size = sizeof(*info->sechdrs) * info->hdr->e_shnum;
+	mod->kpatch_info->sechdrs = kmemdup(info->sechdrs, size, GFP_KERNEL);
+	if (mod->kpatch_info->sechdrs == NULL) {
+		ret = -ENOMEM;
+		goto free_info;
+	}
+
+	/* Elf section name string table */
+	size = info->sechdrs[info->hdr->e_shstrndx].sh_size;
+	mod->kpatch_info->secstrings = kmemdup(info->secstrings, size, GFP_KERNEL);
+	if (mod->kpatch_info->secstrings == NULL) {
+		ret = -ENOMEM;
+		goto free_sechdrs;
+	}
+
+	/* Elf symbol section index */
+	symndx = info->index.sym;
+	mod->kpatch_info->symndx = symndx;
+
+	/*
+	 * For livepatch modules, core_kallsyms.symtab is a complete
+	 * copy of the original symbol table. Adjust sh_addr to point
+	 * to core_kallsyms.symtab since the copy of the symtab in module
+	 * init memory is freed at the end of do_init_module().
+	 */
+	mod->kpatch_info->sechdrs[symndx].sh_addr = \
+		(unsigned long) mod->core_kallsyms.symtab;
+
+	return 0;
+
+free_sechdrs:
+	kfree(mod->kpatch_info->sechdrs);
+free_info:
+	kfree(mod->kpatch_info);
+	return ret;
+}
+
+static void free_module_elf_kpatch(struct module *mod)
+{
+	kfree(mod->kpatch_info->sechdrs);
+	kfree(mod->kpatch_info->secstrings);
+	kfree(mod->kpatch_info);
+}
+#else /* !CONFIG_KPATCH */
+static int copy_module_elf_kpatch(struct module *mod, struct load_info *info)
+{
+	return 0;
+}
+
+static void free_module_elf_kpatch(struct module *mod)
+{
+}
+#endif /* CONFIG_KPATCH */
+
 void __weak module_memfree(void *module_region)
 {
 	/*
@@ -2264,6 +2351,9 @@ static void free_module(struct module *mod)
 	if (is_livepatch_module(mod))
 		free_module_elf(mod);
 
+	if (is_kpatch_module(mod))
+		free_module_elf_kpatch(mod);
+
 	/* Now we can delete it from the lists */
 	mutex_lock(&module_mutex);
 	/* Unlink carefully: kallsyms could be walking list. */
@@ -2295,7 +2385,7 @@ void *__symbol_get(const char *symbol)
 	const struct kernel_symbol *sym;
 
 	preempt_disable();
-	sym = find_symbol(symbol, &owner, NULL, &license, true, true);
+	sym = __find_symbol(symbol, &owner, NULL, &license, true, true);
 	if (!sym)
 		goto fail;
 	if (license != GPL_ONLY) {
@@ -2340,7 +2430,7 @@ static int verify_exported_symbols(struct module *mod)
 
 	for (i = 0; i < ARRAY_SIZE(arr); i++) {
 		for (s = arr[i].sym; s < arr[i].sym + arr[i].num; s++) {
-			if (find_symbol(kernel_symbol_name(s), &owner, NULL,
+			if (__find_symbol(kernel_symbol_name(s), &owner, NULL,
 					NULL, true, false)) {
 				pr_err("%s: exports duplicate symbol %s"
 				       " (owned by %s)\n",
@@ -3135,6 +3225,27 @@ static int check_modinfo_livepatch(struct module *mod, struct load_info *info)
 }
 #endif /* CONFIG_LIVEPATCH */
 
+#if IS_ENABLED(CONFIG_KPATCH)
+static int check_modinfo_kpatch(struct module *mod, struct load_info *info)
+{
+	if (get_modinfo(info, "kpatch"))
+		mod->is_kpatch_mod = true;
+
+	return 0;
+}
+#else /* !CONFIG_KPATCH */
+static int check_modinfo_kpatch(struct module *mod, struct load_info *info)
+{
+	if (get_modinfo(info, "kpatch")) {
+		pr_err("%s: module is marked as kpatch module, but kpatch support is disabled",
+			mod->name);
+		return -ENOEXEC;
+	}
+
+	return 0;
+}
+#endif /* CONFIG_KPATCH */
+
 static void check_modinfo_retpoline(struct module *mod, struct load_info *info)
 {
 	if (retpoline_module_ok(get_modinfo(info, "retpoline")))
@@ -3300,6 +3411,10 @@ static int check_modinfo(struct module *mod, struct load_info *info, int flags)
 	}
 
 	err = check_modinfo_livepatch(mod, info);
+	if (err)
+		return err;
+
+	err = check_modinfo_kpatch(mod, info);
 	if (err)
 		return err;
 
@@ -4106,6 +4221,12 @@ static int load_module(struct load_info *info, const char __user *uargs,
 			goto sysfs_cleanup;
 	}
 
+	if (is_kpatch_module(mod)) {
+		err = copy_module_elf_kpatch(mod, info);
+		if (err < 0)
+			goto livepatch_cleanup;
+	}
+
 	/* Get rid of temporary copy. */
 	free_copy(info);
 
@@ -4114,6 +4235,9 @@ static int load_module(struct load_info *info, const char __user *uargs,
 
 	return do_init_module(mod);
 
+ livepatch_cleanup:
+	if (is_livepatch_module(mod))
+		free_module_elf(mod);
  sysfs_cleanup:
 	mod_sysfs_teardown(mod);
  coming_cleanup:
