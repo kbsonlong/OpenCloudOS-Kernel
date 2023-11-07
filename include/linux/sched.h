@@ -283,6 +283,22 @@ extern struct root_domain def_root_domain;
 extern struct mutex sched_domains_mutex;
 #endif
 
+extern int __sched_setscheduler(struct task_struct *p,
+				const struct sched_attr *attr,
+				bool user, bool pi);
+#ifdef CONFIG_BT_SCHED
+#define TASK_SUM_EXEC_RUNTIME(tsk)                                             \
+	(unsigned long long)((tsk)->se.sum_exec_runtime +                      \
+			     (tsk)->bt.sum_exec_runtime)
+struct cgroup;
+#else
+#define TASK_SUM_EXEC_RUNTIME(tsk)                                             \
+	(unsigned long long)((tsk)->se.sum_exec_runtime)
+#endif
+
+#define SCHED_LOAD_SHIFT        10
+#define SCHED_LOAD_SCALE        (1L << SCHED_LOAD_SHIFT)
+
 struct sched_info {
 #ifdef CONFIG_SCHED_INFO
 	/* Cumulative counters: */
@@ -414,6 +430,15 @@ struct sched_avg {
 	struct util_est			util_est;
 } ____cacheline_aligned;
 
+struct sched_avg_bt {
+	u64                     last_update_time;
+	u64                     load_sum;
+	u32                     util_sum;
+	u32                     period_contrib;
+	unsigned long           load_avg;
+	unsigned long           util_avg;
+};
+
 struct sched_statistics {
 #ifdef CONFIG_SCHEDSTATS
 	u64				wait_start;
@@ -467,6 +492,9 @@ struct sched_entity {
 
 	struct sched_statistics		statistics;
 
+	int				in_exp_reclaim;
+	struct list_head		exp_reclaim_node;
+
 #ifdef CONFIG_FAIR_GROUP_SCHED
 	int				depth;
 	struct sched_entity		*parent;
@@ -491,6 +519,31 @@ struct sched_entity {
 	KABI_RESERVE(3);
 	KABI_RESERVE(4);
 };
+
+#ifdef CONFIG_BT_SCHED
+struct sched_bt_entity {
+	struct load_weight	load;
+	struct rb_node          run_node;
+	struct list_head	group_node;
+	unsigned int            on_rq;
+
+	u64                     exec_start;
+	u64                     sum_exec_runtime;
+	u64                     vruntime;
+	u64                     prev_sum_exec_runtime;
+
+#ifdef CONFIG_BT_GROUP_SCHED
+	int			depth;
+	struct sched_bt_entity	*parent;
+	struct bt_rq		*bt_rq;
+	struct bt_rq		*bt_my_q;
+#endif
+
+#ifdef CONFIG_SMP
+	struct sched_avg_bt	bt_avg;
+#endif
+};
+#endif
 
 struct sched_rt_entity {
 	struct list_head		run_list;
@@ -668,6 +721,9 @@ struct task_struct {
 	refcount_t			usage;
 	/* Per task flags (PF_*), defined further below: */
 	unsigned int			flags;
+#ifdef CONFIG_BT_SCHED
+	unsigned int			nflags;
+#endif
 	unsigned int			ptrace;
 
 #ifdef CONFIG_SMP
@@ -690,6 +746,9 @@ struct task_struct {
 	 */
 	int				recent_used_cpu;
 	int				wake_cpu;
+#ifdef CONFIG_HT_ISOLATE
+	int				ht_sensi_type;
+#endif
 #endif
 	int				on_rq;
 
@@ -700,6 +759,9 @@ struct task_struct {
 
 	const struct sched_class	*sched_class;
 	struct sched_entity		se;
+#ifdef CONFIG_BT_SCHED
+	struct sched_bt_entity		bt;
+#endif
 	struct sched_rt_entity		rt;
 #ifdef CONFIG_CGROUP_SCHED
 	struct task_group		*sched_task_group;
@@ -1311,6 +1373,14 @@ struct task_struct {
 	int				mce_count;
 #endif
 
+	unsigned int			mem_reclaimed;
+	/*
+	 * record the exit timestamp when task is
+	 * killed by priority_oom_kill_process.
+	 */
+	u64				exit_timestamp;
+	unsigned int			mem_throttle_ms;
+
 	/*
 	 * New fields for task_struct should be added above here, so that
 	 * they are included in the randomized portion of task_struct.
@@ -1518,6 +1588,8 @@ extern struct pid *cad_pid;
 #define PF_FREEZER_SKIP		0x40000000	/* Freezer should not count it as freezable */
 #define PF_SUSPEND_TASK		0x80000000      /* This thread called freeze_processes() and should not be frozen */
 
+#define TNF_SCHED_BT		0x00000001	/* BT TASK*/
+
 /*
  * Only the _current_ task can read/write to tsk->flags, but other
  * tasks can access tsk->flags in readonly mode for example
@@ -1614,6 +1686,7 @@ current_restore_flags(unsigned long orig_flags, unsigned long flags)
 	current->flags |= orig_flags & flags;
 }
 
+extern int exp_thread_group_exit(struct task_struct *p);
 extern int cpuset_cpumask_can_shrink(const struct cpumask *cur, const struct cpumask *trial);
 extern int task_can_attach(struct task_struct *p, const struct cpumask *cs_cpus_allowed);
 #ifdef CONFIG_SMP
@@ -1635,20 +1708,11 @@ extern int yield_to(struct task_struct *p, bool preempt);
 extern void set_user_nice(struct task_struct *p, long nice);
 extern int task_prio(const struct task_struct *p);
 
-/**
- * task_nice - return the nice value of a given task.
- * @p: the task in question.
- *
- * Return: The nice value [ -20 ... 0 ... 19 ].
- */
-static inline int task_nice(const struct task_struct *p)
-{
-	return PRIO_TO_NICE((p)->static_prio);
-}
-
+extern int task_nice(const struct task_struct *p);
 extern int can_nice(const struct task_struct *p, const int nice);
 extern int task_curr(const struct task_struct *p);
 extern int idle_cpu(int cpu);
+extern int idle_bt_cpu(int cpu);
 extern int available_idle_cpu(int cpu);
 extern int sched_setscheduler(struct task_struct *, int, const struct sched_param *);
 extern int sched_setscheduler_nocheck(struct task_struct *, int, const struct sched_param *);

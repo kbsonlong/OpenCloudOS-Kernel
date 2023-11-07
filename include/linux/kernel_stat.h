@@ -28,6 +28,14 @@ enum cpu_usage_stat {
 	CPUTIME_STEAL,
 	CPUTIME_GUEST,
 	CPUTIME_GUEST_NICE,
+#ifdef	CONFIG_BT_SCHED
+	CPUTIME_BT_USER,
+	CPUTIME_BT_NICE,
+	CPUTIME_BT_SYSTEM,
+	CPUTIME_BT_SOFTIRQ,
+	CPUTIME_BT_IRQ,
+	CPUTIME_BT,
+#endif
 	NR_STATS,
 };
 
@@ -98,4 +106,4 @@ extern void account_process_tick(struct task_struct *, int user);
 
 extern void account_idle_ticks(unsigned long ticks);
 
-#endif /* _LINUX_KERNEL_STAT_H */
+#endif	/* _LINUX_KERNEL_STAT_H */

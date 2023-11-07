@@ -477,10 +477,9 @@ static int proc_pid_schedstat(struct seq_file *m, struct pid_namespace *ns,
 	if (unlikely(!sched_info_on()))
 		seq_puts(m, "0 0 0\n");
 	else
-		seq_printf(m, "%llu %llu %lu\n",
-		   (unsigned long long)task->se.sum_exec_runtime,
-		   (unsigned long long)task->sched_info.run_delay,
-		   task->sched_info.pcount);
+		seq_printf(m, "%llu %llu %lu\n", TASK_SUM_EXEC_RUNTIME(task),
+			   (unsigned long long)task->sched_info.run_delay,
+			   task->sched_info.pcount);
 
 	return 0;
 }

@@ -40,6 +40,8 @@
 #include <linux/mm_inline.h>
 #include <trace/events/writeback.h>
 
+#include <linux/rue.h>
+
 #include "internal.h"
 
 /*
@@ -1551,6 +1553,8 @@ static inline void wb_dirty_limits(struct dirty_throttle_control *dtc)
 	}
 }
 
+EXPORT_TRACEPOINT_SYMBOL_GPL(blkcg_dirty_ratelimit);
+
 /*
  * balance_dirty_pages() must be called by processes which are generating dirty
  * data.  It looks at the number of dirty pages in the machine and will force
@@ -1566,7 +1570,7 @@ static void balance_dirty_pages(struct bdi_writeback *wb,
 	struct dirty_throttle_control * const gdtc = &gdtc_stor;
 	struct dirty_throttle_control * const mdtc = mdtc_valid(&mdtc_stor) ?
 						     &mdtc_stor : NULL;
-	struct dirty_throttle_control *sdtc;
+	struct dirty_throttle_control *sdtc = gdtc;
 	unsigned long nr_reclaimable;	/* = file_dirty + unstable_nfs */
 	long period;
 	long pause;
@@ -1579,6 +1583,15 @@ static void balance_dirty_pages(struct bdi_writeback *wb,
 	struct backing_dev_info *bdi = wb->bdi;
 	bool strictlimit = bdi->capabilities & BDI_CAP_STRICTLIMIT;
 	unsigned long start_time = jiffies;
+#ifdef CONFIG_BLK_DEV_THROTTLING
+	struct blkcg *blkcg;
+
+	rcu_read_lock();
+	blkcg = task_blkcg(current);
+	if (blkcg)
+		blkcg_cgwb_get(blkcg);
+	rcu_read_unlock();
+#endif
 
 	for (;;) {
 		unsigned long now = jiffies;
@@ -1656,6 +1669,11 @@ static void balance_dirty_pages(struct bdi_writeback *wb,
 			unsigned long intv = dirty_poll_interval(dirty, thresh);
 			unsigned long m_intv = ULONG_MAX;
 
+#ifdef CONFIG_BLK_DEV_THROTTLING
+			if (blkcg && blkcg_buffered_write_bps(blkcg))
+				goto blkcg_bps;
+#endif
+
 			current->dirty_paused_when = now;
 			current->nr_dirtied = 0;
 			if (mdtc)
@@ -1714,6 +1732,17 @@ static void balance_dirty_pages(struct bdi_writeback *wb,
 		dirty_ratelimit = wb->dirty_ratelimit;
 		task_ratelimit = ((u64)dirty_ratelimit * sdtc->pos_ratio) >>
 							RATELIMIT_CALC_SHIFT;
+
+#ifdef CONFIG_BLK_DEV_THROTTLING
+		if (blkcg && blkcg_buffered_write_bps(blkcg) &&
+				task_ratelimit > blkcg_dirty_ratelimit(blkcg)) {
+blkcg_bps:
+			RUE_CALL_VOID(IO, blkcg_update_bandwidth, blkcg);
+			dirty_ratelimit = blkcg_dirty_ratelimit(blkcg);
+			task_ratelimit = dirty_ratelimit;
+		}
+#endif
+
 		max_pause = wb_max_pause(wb, sdtc->wb_dirty);
 		min_pause = wb_min_pause(wb, max_pause,
 					 task_ratelimit, dirty_ratelimit,
@@ -1808,6 +1837,11 @@ pause:
 		if (fatal_signal_pending(current))
 			break;
 	}
+
+#ifdef CONFIG_BLK_DEV_THROTTLING
+	if (blkcg)
+		blkcg_cgwb_put(blkcg);
+#endif
 
 	if (!dirty_exceeded && wb->dirty_exceeded)
 		wb->dirty_exceeded = 0;
@@ -2412,6 +2446,32 @@ int __set_page_dirty_no_writeback(struct page *page)
 void account_page_dirtied(struct page *page, struct address_space *mapping)
 {
 	struct inode *inode = mapping->host;
+#ifdef CONFIG_MEMCG
+	struct mem_cgroup *memcg;
+	u64 *page_acc;
+#endif
+#ifdef CONFIG_BLK_DEV_THROTTLING
+	struct blkcg *blkcg;
+
+	rcu_read_lock();
+	blkcg = task_blkcg(current);
+	if (blkcg)
+		blkcg_cgwb_get(blkcg);
+	rcu_read_unlock();
+#endif
+
+#ifdef CONFIG_MEMCG
+	rcu_read_lock();
+	memcg = mem_cgroup_from_task(current);
+	if (sysctl_vm_memory_qos && vm_memcg_page_cache_hit) {
+		if (memcg) {
+			page_acc = get_cpu_ptr(memcg->apd);
+			*page_acc = *page_acc + 1;
+			put_cpu_ptr(memcg->apd);
+		}
+	}
+	rcu_read_unlock();
+#endif
 
 	trace_writeback_dirty_page(page, mapping);
 
@@ -2420,6 +2480,11 @@ void account_page_dirtied(struct page *page, struct address_space *mapping)
 
 		inode_attach_wb(inode, page);
 		wb = inode_to_wb(inode);
+
+#ifdef CONFIG_BLK_DEV_THROTTLING
+		if (blkcg)
+			percpu_counter_add_batch(&blkcg->nr_dirtied, 1, WB_STAT_BATCH);
+#endif
 
 		__inc_lruvec_page_state(page, NR_FILE_DIRTY);
 		__inc_zone_page_state(page, NR_ZONE_WRITE_PENDING);
@@ -2432,6 +2497,10 @@ void account_page_dirtied(struct page *page, struct address_space *mapping)
 
 		mem_cgroup_track_foreign_dirty(page, wb);
 	}
+#ifdef CONFIG_BLK_DEV_THROTTLING
+	if (blkcg)
+		blkcg_cgwb_put(blkcg);
+#endif
 }
 
 /*

@@ -464,9 +464,10 @@ print_task(struct seq_file *m, struct rq *rq, struct task_struct *p)
 		p->prio);
 
 	SEQ_printf(m, "%9Ld.%06ld %9Ld.%06ld %9Ld.%06ld",
-		SPLIT_NS(schedstat_val_or_zero(p->se.statistics.wait_sum)),
-		SPLIT_NS(p->se.sum_exec_runtime),
-		SPLIT_NS(schedstat_val_or_zero(p->se.statistics.sum_sleep_runtime)));
+		   SPLIT_NS(schedstat_val_or_zero(p->se.statistics.wait_sum)),
+		   SPLIT_NS(TASK_SUM_EXEC_RUNTIME(p)),
+		   SPLIT_NS(schedstat_val_or_zero(
+			   p->se.statistics.sum_sleep_runtime)));
 
 #ifdef CONFIG_NUMA_BALANCING
 	SEQ_printf(m, " %d %d", task_node(p), task_numa_group_id(p));
@@ -577,6 +578,27 @@ void print_cfs_rq(struct seq_file *m, int cpu, struct cfs_rq *cfs_rq)
 #endif
 }
 
+#ifdef CONFIG_BT_SCHED
+void print_bt_rq(struct seq_file *m, int cpu, struct bt_rq *bt_rq)
+{
+
+#ifdef CONFIG_BT_GROUP_SCHED
+	SEQ_printf(m, "\n");
+	SEQ_printf_task_group_path(m, bt_rq->tg, "bt_rq[%d]:%s\n", cpu);
+#else
+	SEQ_printf(m, "\n");
+	SEQ_printf(m, "bt_rq[%d]:\n", cpu);
+#endif
+	SEQ_printf(m, "  .%-30s: %d\n", "bt_nr_running", bt_rq->nr_running);
+	SEQ_printf(m, "  .%-30s: %ld\n", "load", bt_rq->load.weight);
+
+#ifdef CONFIG_BT_BANDWIDTH
+	SEQ_printf(m, "  .%-30s: %d\n", "throttled",
+			bt_rq->bt_throttled);
+#endif
+}
+#endif
+
 void print_rt_rq(struct seq_file *m, int cpu, struct rt_rq *rt_rq)
 {
 #ifdef CONFIG_RT_GROUP_SCHED
@@ -669,7 +691,7 @@ do {									\
 
 #ifdef CONFIG_SMP
 #define P64(n) SEQ_printf(m, "  .%-30s: %Ld\n", #n, rq->n);
-	P64(avg_idle);
+	P64(avg_idle_bt);
 	P64(max_idle_balance_cost);
 #undef P64
 #endif
@@ -685,6 +707,9 @@ do {									\
 #undef P
 
 	print_cfs_stats(m, cpu);
+#ifdef CONFIG_BT_SCHED
+	print_bt_stats(m, cpu);
+#endif
 	print_rt_stats(m, cpu);
 	print_dl_stats(m, cpu);
 
@@ -881,11 +906,25 @@ void proc_sched_show_task(struct task_struct *p, struct pid_namespace *ns,
 	SEQ_printf(m, "%-45s:%14Ld.%06ld\n", #F, SPLIT_NS((long long)p->F))
 #define PN_SCHEDSTAT(F) \
 	SEQ_printf(m, "%-45s:%14Ld.%06ld\n", #F, SPLIT_NS((long long)schedstat_val(p->F)))
+#ifdef CONFIG_BT_SCHED
+	if (!task_has_bt_policy(p)) {
+		PN(se.exec_start);
+		PN(se.vruntime);
+	} else {
+		SEQ_printf(m, "%-45s:%14Ld.%06ld\n", "se.exec_start",
+			   SPLIT_NS((long long)p->bt.exec_start));
+		SEQ_printf(m, "%-45s:%14Ld.%06ld\n", "se.vruntime",
+			   SPLIT_NS((long long)p->bt.vruntime));
+	}
+	SEQ_printf(m, "%-45s:%14Ld.%06ld\n", "se.sum_exec_runtime",
+		   SPLIT_NS((long long)(p->se.sum_exec_runtime +
+					p->bt.sum_exec_runtime)));
+#else
 
 	PN(se.exec_start);
 	PN(se.vruntime);
 	PN(se.sum_exec_runtime);
-
+#endif
 	nr_switches = p->nvcsw + p->nivcsw;
 
 	P(se.nr_migrations);

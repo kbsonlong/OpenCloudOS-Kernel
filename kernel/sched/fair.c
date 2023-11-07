@@ -21,6 +21,7 @@
  *  Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
  */
 #include "sched.h"
+#include "fair.h"
 
 #include <trace/events/sched.h>
 
@@ -64,7 +65,7 @@ static unsigned int normalized_sysctl_sched_min_granularity	= 750000ULL;
 /*
  * This value is kept at sysctl_sched_latency/sysctl_sched_min_granularity
  */
-static unsigned int sched_nr_latency = 8;
+unsigned int sched_nr_latency = 8;
 
 /*
  * After fork, child runs first. If set to 0 (default) then
@@ -116,25 +117,12 @@ int __weak arch_asym_cpu_priority(int cpu)
  * (default: 5 msec, units: microseconds)
  */
 unsigned int sysctl_sched_cfs_bandwidth_slice		= 5000UL;
+
+/*
+ * A switch for cfs bandwidth burst.
+ */
+unsigned int sysctl_sched_cfs_bw_burst_enabled;
 #endif
-
-static inline void update_load_add(struct load_weight *lw, unsigned long inc)
-{
-	lw->weight += inc;
-	lw->inv_weight = 0;
-}
-
-static inline void update_load_sub(struct load_weight *lw, unsigned long dec)
-{
-	lw->weight -= dec;
-	lw->inv_weight = 0;
-}
-
-static inline void update_load_set(struct load_weight *lw, unsigned long w)
-{
-	lw->weight = w;
-	lw->inv_weight = 0;
-}
 
 /*
  * Increase the granularity value when there are more CPUs,
@@ -215,7 +203,7 @@ static void __update_inv_weight(struct load_weight *lw)
  * Or, weight =< lw.weight (because lw.weight is the runqueue weight), thus
  * weight/lw.weight <= 1, and therefore our shift will also be positive.
  */
-static u64 __calc_delta(u64 delta_exec, unsigned long weight, struct load_weight *lw)
+u64 __calc_delta(u64 delta_exec, unsigned long weight, struct load_weight *lw)
 {
 	u64 fact = scale_load_down(weight);
 	int shift = WMULT_SHIFT;
@@ -503,27 +491,10 @@ void account_cfs_rq_runtime(struct cfs_rq *cfs_rq, u64 delta_exec);
  * Scheduling class tree data structure manipulation methods:
  */
 
-static inline u64 max_vruntime(u64 max_vruntime, u64 vruntime)
-{
-	s64 delta = (s64)(vruntime - max_vruntime);
-	if (delta > 0)
-		max_vruntime = vruntime;
-
-	return max_vruntime;
-}
-
-static inline u64 min_vruntime(u64 min_vruntime, u64 vruntime)
-{
-	s64 delta = (s64)(vruntime - min_vruntime);
-	if (delta < 0)
-		min_vruntime = vruntime;
-
-	return min_vruntime;
-}
-
 static inline int entity_before(struct sched_entity *a,
 				struct sched_entity *b)
 {
+	WARN_ON_ONCE(a == b);
 	return (s64)(a->vruntime - b->vruntime) < 0;
 }
 
@@ -675,7 +646,7 @@ static inline u64 calc_delta_fair(u64 delta, struct sched_entity *se)
  *
  * p = (nr <= nl) ? l : l*nr/nl
  */
-static u64 __sched_period(unsigned long nr_running)
+u64 __sched_period(unsigned long nr_running)
 {
 	if (unlikely(nr_running > sched_nr_latency))
 		return nr_running * sysctl_sched_min_granularity;
@@ -2691,7 +2662,7 @@ static void task_tick_numa(struct rq *rq, struct task_struct *curr)
 	 * task needs to have done some actual work before we bother with
 	 * NUMA placement.
 	 */
-	now = curr->se.sum_exec_runtime;
+	now = TASK_SUM_EXEC_RUNTIME(curr);
 	period = (u64)curr->numa_scan_period * NSEC_PER_MSEC;
 
 	if (now > curr->node_stamp + period) {
@@ -3979,7 +3950,7 @@ static inline void check_schedstat_required(void)
 #endif
 }
 
-static inline bool cfs_bandwidth_used(void);
+bool cfs_bandwidth_used(void);
 
 /*
  * MIGRATION
@@ -4182,6 +4153,15 @@ check_preempt_tick(struct cfs_rq *cfs_rq, struct sched_entity *curr)
 	struct sched_entity *se;
 	s64 delta;
 
+#ifdef CONFIG_FAIR_GROUP_SCHED
+	/*
+	 * The current task is running for
+	 * expedited reclaim, don't preempt it.
+	 */
+	if (cfs_rq->rq->curr && cfs_rq->rq->curr->se.in_exp_reclaim)
+		return;
+#endif
+
 	ideal_runtime = sched_slice(cfs_rq, curr);
 	delta_exec = curr->sum_exec_runtime - curr->prev_sum_exec_runtime;
 	if (delta_exec > ideal_runtime) {
@@ -4377,7 +4357,7 @@ entity_tick(struct cfs_rq *cfs_rq, struct sched_entity *curr, int queued)
 #ifdef CONFIG_JUMP_LABEL
 static struct static_key __cfs_bandwidth_used;
 
-static inline bool cfs_bandwidth_used(void)
+bool cfs_bandwidth_used(void)
 {
 	return static_key_false(&__cfs_bandwidth_used);
 }
@@ -4392,7 +4372,7 @@ void cfs_bandwidth_usage_dec(void)
 	static_key_slow_dec_cpuslocked(&__cfs_bandwidth_used);
 }
 #else /* CONFIG_JUMP_LABEL */
-static bool cfs_bandwidth_used(void)
+bool cfs_bandwidth_used(void)
 {
 	return true;
 }
@@ -4422,10 +4402,34 @@ static inline u64 sched_cfs_bandwidth_slice(void)
  *
  * requires cfs_b->lock
  */
-void __refill_cfs_bandwidth_runtime(struct cfs_bandwidth *cfs_b)
+static void __refill_cfs_bandwidth_runtime(struct cfs_bandwidth *cfs_b,
+					   u64 overrun)
 {
-	if (cfs_b->quota != RUNTIME_INF)
-		cfs_b->runtime = cfs_b->quota;
+	u64 refill, runtime;
+
+	if (cfs_b->quota != RUNTIME_INF) {
+
+		if (!sysctl_sched_cfs_bw_burst_enabled) {
+			cfs_b->runtime = cfs_b->quota;
+			return;
+		}
+
+		if (cfs_b->runtime_at_period_start > cfs_b->runtime) {
+			runtime = cfs_b->runtime_at_period_start
+				- cfs_b->runtime;
+			if (runtime > cfs_b->quota) {
+				cfs_b->burst_time += runtime - cfs_b->quota;
+				cfs_b->nr_burst++;
+			}
+		}
+
+		overrun = min(overrun, cfs_b->max_overrun);
+		refill = cfs_b->quota * overrun;
+		cfs_b->runtime += refill;
+		cfs_b->runtime = min(cfs_b->runtime, cfs_b->buffer);
+
+		cfs_b->runtime_at_period_start = cfs_b->runtime;
+	}
 }
 
 static inline struct cfs_bandwidth *tg_cfs_bandwidth(struct task_group *tg)
@@ -4447,7 +4451,7 @@ static int __assign_cfs_rq_runtime(struct cfs_bandwidth *cfs_b,
 	if (cfs_b->quota == RUNTIME_INF)
 		amount = min_amount;
 	else {
-		start_cfs_bandwidth(cfs_b);
+		start_cfs_bandwidth(cfs_b, 0);
 
 		if (cfs_b->runtime > 0) {
 			amount = min(cfs_b->runtime, min_amount);
@@ -4706,6 +4710,11 @@ unthrottle_throttle:
 	/* Determine whether we need to wake up potentially idle CPU: */
 	if (rq->curr == rq->idle && rq->cfs.nr_running)
 		resched_curr(rq);
+
+#ifdef CONFIG_BT_SCHED
+	if (rq->curr->sched_class == &bt_sched_class && rq->cfs.nr_running)
+		resched_curr(rq);
+#endif
 }
 
 static u64 distribute_cfs_runtime(struct cfs_bandwidth *cfs_b, u64 remaining)
@@ -4774,7 +4783,7 @@ static int do_sched_cfs_period_timer(struct cfs_bandwidth *cfs_b, int overrun, u
 	if (cfs_b->idle && !throttled)
 		goto out_deactivate;
 
-	__refill_cfs_bandwidth_runtime(cfs_b);
+	__refill_cfs_bandwidth_runtime(cfs_b, overrun);
 
 	if (!throttled) {
 		/* mark as potentially idle for the upcoming period */
@@ -4834,7 +4843,7 @@ static const u64 cfs_bandwidth_slack_period = 5 * NSEC_PER_MSEC;
  * hrtimer base being cleared by hrtimer_start. In the case of
  * migrate_hrtimers, base is never cleared, so we are fine.
  */
-static int runtime_refresh_within(struct cfs_bandwidth *cfs_b, u64 min_expire)
+int runtime_refresh_within(struct cfs_bandwidth *cfs_b, u64 min_expire)
 {
 	struct hrtimer *refresh_timer = &cfs_b->period_timer;
 	s64 remaining;
@@ -4851,7 +4860,7 @@ static int runtime_refresh_within(struct cfs_bandwidth *cfs_b, u64 min_expire)
 	return 0;
 }
 
-static void start_cfs_slack_bandwidth(struct cfs_bandwidth *cfs_b)
+void start_cfs_slack_bandwidth(struct cfs_bandwidth *cfs_b)
 {
 	u64 min_left = cfs_bandwidth_slack_period + min_bandwidth_expiration;
 
@@ -5011,11 +5020,14 @@ static enum hrtimer_restart sched_cfs_slack_timer(struct hrtimer *timer)
 		container_of(timer, struct cfs_bandwidth, slack_timer);
 
 	do_sched_cfs_slack_timer(cfs_b);
-
+#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
+	do_sched_bt_slack_timer(cfs_b);
+#endif
 	return HRTIMER_NORESTART;
 }
 
 extern const u64 max_cfs_quota_period;
+extern const u64 max_cfs_runtime;
 
 static enum hrtimer_restart sched_cfs_period_timer(struct hrtimer *timer)
 {
@@ -5031,8 +5043,17 @@ static enum hrtimer_restart sched_cfs_period_timer(struct hrtimer *timer)
 		overrun = hrtimer_forward_now(timer, cfs_b->period);
 		if (!overrun)
 			break;
-
+#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
+		/*
+		 * The processing function of bt needs to be called first,
+		 * because the * cfs_b->runtime of cfs needs to be used in
+		 * __refill_cfs_bandwidth_runtime_bt
+		 */
+		idle = do_sched_bt_period_timer_share(cfs_b, flags);
+		idle &= do_sched_cfs_period_timer(cfs_b, overrun, flags);
+#else
 		idle = do_sched_cfs_period_timer(cfs_b, overrun, flags);
+#endif
 
 		if (++count > 3) {
 			u64 new, old = ktime_to_ns(cfs_b->period);
@@ -5045,7 +5066,18 @@ static enum hrtimer_restart sched_cfs_period_timer(struct hrtimer *timer)
 			new = old * 2;
 			if (new < max_cfs_quota_period) {
 				cfs_b->period = ns_to_ktime(new);
-				cfs_b->quota *= 2;
+				cfs_b->quota = min(cfs_b->quota * 2,
+						   max_cfs_runtime);
+
+				cfs_b->buffer = min(cfs_b->quota + cfs_b->burst,
+						    max_cfs_runtime);
+				/*
+				 * Add 1 in case max_overrun becomes 0.
+				 * 0 max_overrun will cause no runtime being
+				 * refilled in __refill_cfs_bandwidth_runtime().
+				 */
+				cfs_b->max_overrun >>= 1;
+				cfs_b->max_overrun++;
 
 				pr_warn_ratelimited(
 	"cfs_period_timer[cpu%d]: period too short, scaling up (new cfs_period_us = %lld, cfs_quota_us = %lld)\n",
@@ -5077,6 +5109,8 @@ void init_cfs_bandwidth(struct cfs_bandwidth *cfs_b)
 	cfs_b->runtime = 0;
 	cfs_b->quota = RUNTIME_INF;
 	cfs_b->period = ns_to_ktime(default_cfs_period());
+	cfs_b->burst = 0;
+	cfs_b->buffer = RUNTIME_INF;
 
 	INIT_LIST_HEAD(&cfs_b->throttled_cfs_rq);
 	hrtimer_init(&cfs_b->period_timer, CLOCK_MONOTONIC, HRTIMER_MODE_ABS_PINNED);
@@ -5085,6 +5119,12 @@ void init_cfs_bandwidth(struct cfs_bandwidth *cfs_b)
 	cfs_b->slack_timer.function = sched_cfs_slack_timer;
 	cfs_b->distribute_running = 0;
 	cfs_b->slack_started = false;
+#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
+	cfs_b->runtime_bt = 0;
+	INIT_LIST_HEAD(&cfs_b->throttled_bt_rq);
+	cfs_b->distribute_running_bt = 0;
+	cfs_b->bt_suppress_percent = 100;
+#endif
 }
 
 static void init_cfs_rq_runtime(struct cfs_rq *cfs_rq)
@@ -5093,16 +5133,26 @@ static void init_cfs_rq_runtime(struct cfs_rq *cfs_rq)
 	INIT_LIST_HEAD(&cfs_rq->throttled_list);
 }
 
-void start_cfs_bandwidth(struct cfs_bandwidth *cfs_b)
+void start_cfs_bandwidth(struct cfs_bandwidth *cfs_b, int init)
 {
+	u64 overrun;
+
 	lockdep_assert_held(&cfs_b->lock);
 
 	if (cfs_b->period_active)
 		return;
 
 	cfs_b->period_active = 1;
-	hrtimer_forward_now(&cfs_b->period_timer, cfs_b->period);
+	overrun = hrtimer_forward_now(&cfs_b->period_timer, cfs_b->period);
 	hrtimer_start_expires(&cfs_b->period_timer, HRTIMER_MODE_ABS_PINNED);
+
+	/*
+	 * When period timer stops, quota for the following period is not
+	 * refilled, however period timer is already forwarded. We should
+	 * accumulate quota once more than overrun here.
+	 */
+	if (!init)
+		__refill_cfs_bandwidth_runtime(cfs_b, overrun + 1);
 }
 
 static void destroy_cfs_bandwidth(struct cfs_bandwidth *cfs_b)
@@ -5174,7 +5224,7 @@ static void __maybe_unused unthrottle_offline_cfs_rqs(struct rq *rq)
 
 #else /* CONFIG_CFS_BANDWIDTH */
 
-static inline bool cfs_bandwidth_used(void)
+bool cfs_bandwidth_used(void)
 {
 	return false;
 }
@@ -5394,6 +5444,9 @@ enqueue_throttle:
 	assert_list_leaf_cfs_rq(rq);
 
 	hrtick_update(rq);
+	/* Move the expedited reclaim task to the special list of rq */
+	if (p->se.in_exp_reclaim && list_empty(&p->se.exp_reclaim_node))
+		list_add(&p->se.exp_reclaim_node, &rq->exp_reclaim_list);
 }
 
 static void set_next_buddy(struct sched_entity *se);
@@ -5457,6 +5510,9 @@ dequeue_throttle:
 
 	util_est_dequeue(&rq->cfs, p, task_sleep);
 	hrtick_update(rq);
+
+	if (!list_empty(&p->se.exp_reclaim_node))
+		list_del_init(&p->se.exp_reclaim_node);
 }
 
 #ifdef CONFIG_SMP
@@ -5482,8 +5538,8 @@ static int sched_idle_cpu(int cpu)
 {
 	struct rq *rq = cpu_rq(cpu);
 
-	return unlikely(rq->nr_running == rq->cfs.idle_h_nr_running &&
-			rq->nr_running);
+	return unlikely(RQ_CFS_NR_RUNNING(rq) == rq->cfs.idle_h_nr_running &&
+			RQ_CFS_NR_RUNNING(rq));
 }
 
 static unsigned long cpu_runnable_load(struct rq *rq)
@@ -5570,6 +5626,7 @@ static int wake_wide(struct task_struct *p)
 static int
 wake_affine_idle(int this_cpu, int prev_cpu, int sync)
 {
+	struct rq *rq = cpu_rq(this_cpu);
 	/*
 	 * If this_cpu is idle, it implies the wakeup is from interrupt
 	 * context. Only allow the move if cache is shared. Otherwise an
@@ -5585,7 +5642,7 @@ wake_affine_idle(int this_cpu, int prev_cpu, int sync)
 	if (available_idle_cpu(this_cpu) && cpus_share_cache(this_cpu, prev_cpu))
 		return available_idle_cpu(prev_cpu) ? prev_cpu : this_cpu;
 
-	if (sync && cpu_rq(this_cpu)->nr_running == 1)
+	if (sync && RQ_CFS_NR_RUNNING(rq) == 1)
 		return this_cpu;
 
 	if (available_idle_cpu(prev_cpu))
@@ -5830,16 +5887,17 @@ find_idlest_group_cpu(struct sched_group *group, struct task_struct *p, int this
 				 * of any idle timestamp.
 				 */
 				min_exit_latency = idle->exit_latency;
-				latest_idle_timestamp = rq->idle_stamp;
+				latest_idle_timestamp = rq->idle_bt_stamp;
 				shallowest_idle_cpu = i;
-			} else if ((!idle || idle->exit_latency == min_exit_latency) &&
-				   rq->idle_stamp > latest_idle_timestamp) {
+			} else if ((!idle ||
+				    idle->exit_latency == min_exit_latency) &&
+				   rq->idle_bt_stamp > latest_idle_timestamp) {
 				/*
 				 * If equal or no active idle state, then
 				 * the most recently idled CPU might have
 				 * a warmer cache.
 				 */
-				latest_idle_timestamp = rq->idle_stamp;
+				latest_idle_timestamp = rq->idle_bt_stamp;
 				shallowest_idle_cpu = i;
 			}
 		} else if (shallowest_idle_cpu == -1 && si_cpu == -1) {
@@ -6068,7 +6126,7 @@ static int select_idle_cpu(struct task_struct *p, struct sched_domain *sd, int t
 	 * Due to large variance we need a large fuzz factor; hackbench in
 	 * particularly is sensitive here.
 	 */
-	avg_idle = this_rq()->avg_idle / 512;
+	avg_idle = this_rq()->avg_idle_bt / 512;
 	avg_cost = this_sd->avg_scan_cost + 1;
 
 	if (sched_feat(SIS_AVG_CPU) && avg_idle < avg_cost)
@@ -6687,12 +6745,44 @@ static void migrate_task_rq_fair(struct task_struct *p, int new_cpu)
 static void task_dead_fair(struct task_struct *p)
 {
 	remove_entity_load_avg(&p->se);
+
+#ifdef CONFIG_MEMCG
+	/* Calculates the time for the task to release memory resource */
+	if (p->exit_timestamp) {
+		long delta, bit;
+		struct mem_cgroup *memcg;
+
+		delta = ktime_to_ns(ktime_get()) - p->exit_timestamp;
+		if (delta <= 0)
+			return;
+
+		memcg = mem_cgroup_from_task(p);
+		if (unlikely(!memcg))
+			return;
+
+		if (delta > memcg->max_exit_latency)
+			memcg->max_exit_latency = delta;
+
+		/* convert ns to ms(this is an approximate calculation) */
+		delta >>= 20;
+		if (delta == 0) {
+			memcg->exit_latency_hist[0] += 1;
+			return;
+		}
+
+		bit = find_last_bit(&delta, BITS_PER_LONG);
+		if (bit > (MEM_LATENCY_HIST_MAX - 1))
+			bit = MEM_LATENCY_HIST_MAX - 1;
+
+		memcg->exit_latency_hist[bit] += 1;
+	}
+#endif
 }
 
 static int
 balance_fair(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
 {
-	if (rq->nr_running)
+	if (RQ_CFS_NR_RUNNING(rq))
 		return 1;
 
 	return newidle_balance(rq, rf) != 0;
@@ -6801,6 +6891,13 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	if (unlikely(throttled_hierarchy(cfs_rq_of(pse))))
 		return;
 
+	/*
+	 * The current task is running for
+	 * expedited reclaim, don't preempt it.
+	 */
+	if (rq->curr && rq->curr->se.in_exp_reclaim)
+		return;
+
 	if (sched_feat(NEXT_BUDDY) && scale && !(wake_flags & WF_FORK)) {
 		set_next_buddy(pse);
 		next_buddy_marked = 1;
@@ -6864,6 +6961,50 @@ preempt:
 		set_last_buddy(se);
 }
 
+#ifdef CONFIG_MEMCG
+extern int sysctl_vm_memory_qos;
+/*
+ * Try to get the expedited reclaim task
+ *
+ * If there is any eligible task, return the task_struct that want to
+ * be expedited reclaim. Otherwise return NULL.
+ */
+static struct task_struct *get_exp_reclaim_task(struct rq *rq,
+						struct task_struct *prev)
+{
+	struct cfs_rq *exp_cfs_rq;
+	struct task_struct *p, *exp_task;
+
+	p = NULL;
+	/* Iterate the tasks that want to be expedited relcaimed */
+	list_for_each_entry(exp_task, &rq->exp_reclaim_list,
+			    se.exp_reclaim_node) {
+		exp_cfs_rq = task_cfs_rq(exp_task);
+		/* Skip the throtted cfs_rq */
+		if (!throttled_hierarchy(exp_cfs_rq)) {
+			p = exp_task;
+			break;
+		}
+	}
+
+	if (p) {
+		struct sched_entity *se;
+
+		list_del_init(&p->se.exp_reclaim_node);
+		put_prev_task(rq, prev);
+
+		/* Iterate tg's hierarchy */
+		se = &p->se;
+		while (se) {
+			set_next_entity(cfs_rq_of(se), se);
+			se = parent_entity(se);
+		}
+	}
+
+	return p;
+}
+#endif
+
 static struct task_struct *
 pick_next_task_fair(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
 {
@@ -6879,6 +7020,14 @@ again:
 #ifdef CONFIG_FAIR_GROUP_SCHED
 	if (!prev || prev->sched_class != &fair_sched_class)
 		goto simple;
+
+#ifdef CONFIG_MEMCG
+	if (sysctl_vm_memory_qos) {
+		p = get_exp_reclaim_task(rq, prev);
+		if (p)
+			goto done;
+	}
+#endif
 
 	/*
 	 * Because of the set_next_buddy() in dequeue_task_fair() it is rather
@@ -7036,7 +7185,7 @@ static void yield_task_fair(struct rq *rq)
 	/*
 	 * Are we the only task in the tree?
 	 */
-	if (unlikely(rq->nr_running == 1))
+	if (unlikely(RQ_CFS_NR_RUNNING(rq) == 1))
 		return;
 
 	clear_buddies(cfs_rq, se);
@@ -7256,9 +7405,9 @@ static int task_hot(struct task_struct *p, struct lb_env *env)
 	/*
 	 * Buddy candidates are cache hot:
 	 */
-	if (sched_feat(CACHE_HOT_BUDDY) && env->dst_rq->nr_running &&
-			(&p->se == cfs_rq_of(&p->se)->next ||
-			 &p->se == cfs_rq_of(&p->se)->last))
+	if (sched_feat(CACHE_HOT_BUDDY) && RQ_CFS_NR_RUNNING(env->dst_rq) &&
+	    (&p->se == cfs_rq_of(&p->se)->next ||
+	     &p->se == cfs_rq_of(&p->se)->last))
 		return 1;
 
 	if (sysctl_sched_migration_cost == -1)
@@ -7297,7 +7446,8 @@ static int migrate_degrades_locality(struct task_struct *p, struct lb_env *env)
 
 	/* Migrating away from the preferred node is always bad. */
 	if (src_nid == p->numa_preferred_nid) {
-		if (env->src_rq->nr_running > env->src_rq->nr_preferred_running)
+		if (RQ_CFS_NR_RUNNING(env->src_rq) >
+		    env->src_rq->nr_preferred_running)
 			return 1;
 		else
 			return -1;
@@ -7483,7 +7633,8 @@ static int detach_tasks(struct lb_env *env)
 		 * We don't want to steal all, otherwise we may be treated likewise,
 		 * which could at worst lead to a livelock crash.
 		 */
-		if (env->idle != CPU_NOT_IDLE && env->src_rq->nr_running <= 1)
+		if (env->idle != CPU_NOT_IDLE &&
+		    RQ_CFS_NR_RUNNING(env->src_rq) <= 1)
 			break;
 
 		p = list_last_entry(tasks, struct task_struct, se.group_node);
@@ -8172,7 +8323,7 @@ static inline void update_sg_lb_stats(struct lb_env *env,
 		sgs->group_util += cpu_util(i);
 		sgs->sum_nr_running += rq->cfs.h_nr_running;
 
-		nr_running = rq->nr_running;
+		nr_running = RQ_CFS_NR_RUNNING(rq);
 		if (nr_running > 1)
 			*sg_status |= SG_OVERLOAD;
 
@@ -8186,7 +8337,7 @@ static inline void update_sg_lb_stats(struct lb_env *env,
 		/*
 		 * No need to call idle_cpu() if nr_running is not 0
 		 */
-		if (!nr_running && idle_cpu(i))
+		if (!nr_running && idle_bt_cpu(i))
 			sgs->idle_cpus++;
 
 		if (env->sd->flags & SD_ASYM_CPUCAPACITY &&
@@ -8308,9 +8459,9 @@ static inline enum fbq_type fbq_classify_group(struct sg_lb_stats *sgs)
 
 static inline enum fbq_type fbq_classify_rq(struct rq *rq)
 {
-	if (rq->nr_running > rq->nr_numa_running)
+	if (RQ_CFS_NR_RUNNING(rq) > rq->nr_numa_running)
 		return regular;
-	if (rq->nr_running > rq->nr_preferred_running)
+	if (RQ_CFS_NR_RUNNING(rq) > rq->nr_preferred_running)
 		return remote;
 	return all;
 }
@@ -8796,7 +8947,7 @@ static struct rq *find_busiest_queue(struct lb_env *env,
 		 */
 		if (env->sd->flags & SD_ASYM_CPUCAPACITY &&
 		    capacity_of(env->dst_cpu) < capacity &&
-		    rq->nr_running == 1)
+		    RQ_CFS_NR_RUNNING(rq) == 1)
 			continue;
 
 		load = cpu_runnable_load(rq);
@@ -8806,7 +8957,7 @@ static struct rq *find_busiest_queue(struct lb_env *env,
 		 * which is not scaled with the CPU capacity.
 		 */
 
-		if (rq->nr_running == 1 && load > env->imbalance &&
+		if (RQ_CFS_NR_RUNNING(rq) == 1 && load > env->imbalance &&
 		    !check_cpu_capacity(rq, env->sd))
 			continue;
 
@@ -8909,7 +9060,7 @@ static int should_we_balance(struct lb_env *env)
 
 	/* Try to find first idle CPU */
 	for_each_cpu_and(cpu, group_balance_mask(sg), env->cpus) {
-		if (!idle_cpu(cpu))
+		if (!idle_bt_cpu(cpu))
 			continue;
 
 		balance_cpu = cpu;
@@ -8983,7 +9134,7 @@ redo:
 	env.src_rq = busiest;
 
 	ld_moved = 0;
-	if (busiest->nr_running > 1) {
+	if (RQ_CFS_NR_RUNNING(busiest) > 1) {
 		/*
 		 * Attempt to move tasks. If find_busiest_group has found
 		 * an imbalance but busiest->nr_running <= 1, the group is
@@ -8991,7 +9142,8 @@ redo:
 		 * correctly treated as an imbalance.
 		 */
 		env.flags |= LBF_ALL_PINNED;
-		env.loop_max  = min(sysctl_sched_nr_migrate, busiest->nr_running);
+		env.loop_max = min(sysctl_sched_nr_migrate,
+				   RQ_CFS_NR_RUNNING(busiest));
 
 more_balance:
 		rq_lock_irqsave(busiest, &rf);
@@ -9090,7 +9242,7 @@ more_balance:
 			}
 			goto out_all_pinned;
 		}
-	}
+}
 
 	if (!ld_moved) {
 		schedstat_inc(sd->lb_failed[idle]);
@@ -9263,7 +9415,7 @@ static int active_load_balance_cpu_stop(void *data)
 		goto out_unlock;
 
 	/* Is there any task to move? */
-	if (busiest_rq->nr_running <= 1)
+	if (RQ_CFS_NR_RUNNING(busiest_rq) <= 1)
 		goto out_unlock;
 
 	/*
@@ -9395,7 +9547,8 @@ static void rebalance_domains(struct rq *rq, enum cpu_idle_type idle)
 				 * env->dst_cpu, so we can't know our idle
 				 * state even if we migrated tasks. Update it.
 				 */
-				idle = idle_cpu(cpu) ? CPU_IDLE : CPU_NOT_IDLE;
+				idle = idle_bt_cpu(cpu) ? CPU_IDLE :
+							  CPU_NOT_IDLE;
 			}
 			sd->last_balance = jiffies;
 			interval = get_sd_balance_interval(sd, idle != CPU_IDLE);
@@ -9462,7 +9615,7 @@ static inline int find_new_ilb(void)
 
 	for_each_cpu_and(ilb, nohz.idle_cpus_mask,
 			      housekeeping_cpumask(HK_FLAG_MISC)) {
-		if (idle_cpu(ilb))
+		if (idle_bt_cpu(ilb))
 			return ilb;
 	}
 
@@ -9537,7 +9690,7 @@ static void nohz_balancer_kick(struct rq *rq)
 	if (time_before(now, nohz.next_balance))
 		goto out;
 
-	if (rq->nr_running >= 2) {
+	if (RQ_CFS_NR_RUNNING(rq) >= 2) {
 		flags = NOHZ_KICK_MASK;
 		goto out;
 	}
@@ -9762,7 +9915,7 @@ static bool _nohz_idle_balance(struct rq *this_rq, unsigned int flags,
 	smp_mb();
 
 	for_each_cpu(balance_cpu, nohz.idle_cpus_mask) {
-		if (balance_cpu == this_cpu || !idle_cpu(balance_cpu))
+		if (balance_cpu == this_cpu || !idle_bt_cpu(balance_cpu))
 			continue;
 
 		/*
@@ -9870,7 +10023,7 @@ static void nohz_newidle_balance(struct rq *this_rq)
 		return;
 
 	/* Will wake up very soon. No time for doing anything else*/
-	if (this_rq->avg_idle < sysctl_sched_migration_cost)
+	if (this_rq->avg_idle_bt < sysctl_sched_migration_cost)
 		return;
 
 	/* Don't need to update blocked load of idle CPUs*/
@@ -9918,7 +10071,7 @@ int newidle_balance(struct rq *this_rq, struct rq_flags *rf)
 	 * We must set idle_stamp _before_ calling idle_balance(), such that we
 	 * measure the duration of idle_balance() as idle time.
 	 */
-	this_rq->idle_stamp = rq_clock(this_rq);
+	this_rq->idle_bt_stamp = rq_clock(this_rq);
 
 	/*
 	 * Do not pull tasks towards !active CPUs...
@@ -9934,9 +10087,8 @@ int newidle_balance(struct rq *this_rq, struct rq_flags *rf)
 	 */
 	rq_unpin_lock(this_rq, rf);
 
-	if (this_rq->avg_idle < sysctl_sched_migration_cost ||
+	if (this_rq->avg_idle_bt < sysctl_sched_migration_cost ||
 	    !READ_ONCE(this_rq->rd->overload)) {
-
 		rcu_read_lock();
 		sd = rcu_dereference_check_sched_domain(this_rq->sd);
 		if (sd)
@@ -9959,7 +10111,8 @@ int newidle_balance(struct rq *this_rq, struct rq_flags *rf)
 		if (!(sd->flags & SD_LOAD_BALANCE))
 			continue;
 
-		if (this_rq->avg_idle < curr_cost + sd->max_newidle_lb_cost) {
+		if (this_rq->avg_idle_bt <
+		    curr_cost + sd->max_newidle_lb_cost) {
 			update_next_balance(sd, &next_balance);
 			break;
 		}
@@ -9984,7 +10137,7 @@ int newidle_balance(struct rq *this_rq, struct rq_flags *rf)
 		 * Stop searching for tasks to pull if there are
 		 * now runnable tasks on this rq.
 		 */
-		if (pulled_task || this_rq->nr_running > 0)
+		if (pulled_task || RQ_CFS_NR_RUNNING(this_rq) > 0)
 			break;
 	}
 	rcu_read_unlock();
@@ -10008,11 +10161,11 @@ out:
 		this_rq->next_balance = next_balance;
 
 	/* Is there a task of a high priority class? */
-	if (this_rq->nr_running != this_rq->cfs.h_nr_running)
+	if (RQ_CFS_NR_RUNNING(this_rq) != this_rq->cfs.h_nr_running)
 		pulled_task = -1;
 
 	if (pulled_task)
-		this_rq->idle_stamp = 0;
+		this_rq->idle_bt_stamp = 0;
 
 	rq_repin_lock(this_rq, rf);
 
@@ -10431,6 +10584,69 @@ err:
 	return 0;
 }
 
+int sysctl_memory_exp_reclaim;
+
+/*
+ * Iterate the specified taks's thread group, and put it in the
+ * exp_reclaim_list when appropriate. CFS scheduler will run it
+ * prefer, then the tasks will be expedited exit and reclaim when
+ * they are killed by oom.
+ */
+int exp_thread_group_exit(struct task_struct *p)
+{
+	unsigned long flags;
+	struct task_struct *thread;
+	struct sched_param param = { .sched_priority = 0 };
+
+	if (!sysctl_memory_exp_reclaim)
+		return 0;
+
+	if (!lock_task_sighand(p, &flags))
+		return 0;
+
+	for_each_thread(p, thread) {
+		int ret;
+		struct rq_flags rf;
+		struct rq *rq;
+
+		/*
+		 * If the task's priority had been raised that caused by PI, the
+		 * task's original sched_class would be changed. So we chose
+		 * policy rather than sched_class to checked the task's type.
+		 */
+		if (thread->policy != SCHED_IDLE && thread->policy != SCHED_BT)
+			break;
+
+		if (thread->se.in_exp_reclaim)
+			continue;
+
+		thread->se.in_exp_reclaim = 1;
+
+		/*
+		 * TODO:
+		 *
+		 * This function consumes too much system resource, it should be
+		 * optimized in the future.
+		 */
+		if (thread->policy == SCHED_BT) {
+			ret = sched_setscheduler(thread, SCHED_NORMAL, &param);
+			if (ret)
+				break;
+		}
+
+		/* Check task's state after held pi lock and rq lock */
+		rq  = task_rq_lock(thread, &rf);
+		if (task_on_rq_queued(thread) &&
+		    list_empty(&thread->se.exp_reclaim_node))
+			list_add(&thread->se.exp_reclaim_node,
+				 &rq->exp_reclaim_list);
+		task_rq_unlock(rq, thread, &rf);
+	}
+
+	unlock_task_sighand(p, &flags);
+	return 0;
+}
+
 void online_fair_sched_group(struct task_group *tg)
 {
 	struct sched_entity *se;
@@ -10578,7 +10794,11 @@ static unsigned int get_rr_interval_fair(struct rq *rq, struct task_struct *task
  * All the scheduling class methods:
  */
 const struct sched_class fair_sched_class = {
+#ifdef	CONFIG_BT_SCHED
+	.next			= &bt_sched_class,
+#else
 	.next			= &idle_sched_class,
+#endif
 	.enqueue_task		= enqueue_task_fair,
 	.dequeue_task		= dequeue_task_fair,
 	.yield_task		= yield_task_fair,

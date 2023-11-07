@@ -640,6 +640,10 @@ struct cftype cgroup1_base_files[] = {
 		.write_u64 = cgroup_clone_children_write,
 	},
 	{
+		.name = "cgroup.id",
+		.seq_show = cgroup_id_show,
+	},
+	{
 		.name = "cgroup.sane_behavior",
 		.flags = CFTYPE_ONLY_ON_ROOT,
 		.seq_show = cgroup_sane_behavior_show,
@@ -664,6 +668,12 @@ struct cftype cgroup1_base_files[] = {
 		.seq_show = cgroup_release_agent_show,
 		.write = cgroup_release_agent_write,
 		.max_write_len = PATH_MAX - 1,
+	},
+	{
+		.name = "cgroup.priority",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = cgroup_priority_show,
+		.write = cgroup_priority_write,
 	},
 	{ }	/* terminate */
 };

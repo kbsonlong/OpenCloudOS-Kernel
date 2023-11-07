@@ -163,6 +163,7 @@ static inline void set_notify_resume(struct task_struct *task)
 #endif
 }
 
+extern int sysctl_vm_memory_qos;
 /**
  * tracehook_notify_resume - report when about to return to user mode
  * @regs:		user-mode registers of @current task
@@ -196,6 +197,11 @@ static inline void tracehook_notify_resume(struct pt_regs *regs)
 
 	mem_cgroup_handle_over_high();
 	blkcg_maybe_throttle_current();
+
+#ifdef CONFIG_MEMCG
+	if (sysctl_vm_memory_qos)
+		memcg_throttle();
+#endif
 }
 
 #endif	/* <linux/tracehook.h> */

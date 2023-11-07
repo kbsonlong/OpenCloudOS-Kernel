@@ -59,6 +59,8 @@
 #include <linux/sched/cputime.h>
 #include <linux/psi.h>
 #include <net/sock.h>
+#include <linux/rue.h>
+#include <linux/backing-dev.h>
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/cgroup.h>
@@ -1945,6 +1947,34 @@ static int cgroup_reconfigure(struct fs_context *fc)
  */
 static bool use_task_css_set_links __read_mostly;
 
+static void css_account_procs(struct task_struct *task, struct css_set *cset,
+			      int num)
+{
+	struct cgroup_subsys *ss;
+	int ssid;
+
+	if (!thread_group_leader(task))
+		return;
+
+	for_each_subsys(ss, ssid) {
+		struct cgroup_subsys_state *css = cset->subsys[ssid];
+
+		if (!css)
+			continue;
+		css->nr_procs += num;
+		while (css->parent) {
+			css = css->parent;
+			css->nr_procs += num;
+		}
+	}
+}
+
+static void do_css_account_procs(struct task_struct *task, struct css_set *cset,
+				 int num)
+{
+	css_account_procs(task, cset, num);
+}
+
 void cgroup_enable_task_cg_lists(void)
 {
 	struct task_struct *p, *g;
@@ -1988,6 +2018,7 @@ void cgroup_enable_task_cg_lists(void)
 			list_add_tail(&p->cg_list, &cset->tasks);
 			get_css_set(cset);
 			cset->nr_tasks++;
+			do_css_account_procs(p, cset, 1);
 		}
 		spin_unlock(&p->sighand->siglock);
 	} while_each_thread(g, p);
@@ -2011,6 +2042,7 @@ static void init_cgroup_housekeeping(struct cgroup *cgrp)
 	cgrp->dom_cgrp = cgrp;
 	cgrp->max_descendants = INT_MAX;
 	cgrp->max_depth = INT_MAX;
+	cgrp->priority = 0;
 	INIT_LIST_HEAD(&cgrp->rstat_css_list);
 	prev_cputime_init(&cgrp->prev_cputime);
 
@@ -2595,8 +2627,10 @@ static int cgroup_migrate_execute(struct cgroup_mgctx *mgctx)
 
 			get_css_set(to_cset);
 			to_cset->nr_tasks++;
+			do_css_account_procs(task, to_cset, 1);
 			css_set_move_task(task, from_cset, to_cset, true);
 			from_cset->nr_tasks--;
+			do_css_account_procs(task, from_cset, -1);
 			/*
 			 * If the source or destination cgroup is frozen,
 			 * the task might require to change its state.
@@ -2794,6 +2828,10 @@ void cgroup_migrate_add_src(struct css_set *src_cset,
  * using cgroup_migrate(), cgroup_migrate_finish() must be called on
  * @mgctx.
  */
+#if defined(CONFIG_MEMCG) && defined(CONFIG_BLK_CGROUP)
+unsigned int sysctl_allow_memcg_migrate_ignore_blkio_bind = 1;
+#endif
+
 int cgroup_migrate_prepare_dst(struct cgroup_mgctx *mgctx)
 {
 	struct css_set *src_cset, *tmp_cset;
@@ -2805,6 +2843,9 @@ int cgroup_migrate_prepare_dst(struct cgroup_mgctx *mgctx)
 				 mg_src_preload_node) {
 		struct css_set *dst_cset;
 		struct cgroup_subsys *ss;
+#if defined(CONFIG_MEMCG) && defined(CONFIG_BLK_CGROUP)
+		struct cgroup_subsys_state *css;
+#endif
 		int ssid;
 
 		dst_cset = find_css_set(src_cset, src_cset->mg_dst_cgrp);
@@ -2812,6 +2853,21 @@ int cgroup_migrate_prepare_dst(struct cgroup_mgctx *mgctx)
 			return -ENOMEM;
 
 		WARN_ON_ONCE(src_cset->mg_dst_cset || dst_cset->mg_dst_cset);
+
+#if defined(CONFIG_MEMCG) && defined(CONFIG_BLK_CGROUP)
+		css = dst_cset->subsys[memory_cgrp_id];
+		if (rue_io_enabled() &&
+		    !sysctl_allow_memcg_migrate_ignore_blkio_bind && css) {
+			struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+
+			css = dst_cset->subsys[io_cgrp_id];
+			if (css && memcg->bind_blkio && css != blkcg_root_css &&
+			    memcg->bind_blkio != css) {
+				pr_err("memcg already bind blkio, disallow migrate");
+				return -EPERM;
+			}
+		}
+#endif
 
 		/*
 		 * If src cset equals dst, it's noop.  Drop the src.
@@ -3559,6 +3615,21 @@ static int cgroup_type_show(struct seq_file *seq, void *v)
 	else
 		seq_puts(seq, "domain\n");
 
+	return 0;
+}
+
+int cgroup_id_show(struct seq_file *seq, void *v)
+{
+	struct cgroup *cgrp = seq_css(seq)->cgroup;
+	int ssid;
+	struct cgroup_subsys *ss;
+
+	for_each_subsys(ss, ssid) {
+		struct cgroup_subsys_state *css = cgroup_css(cgrp, ss);
+
+		if (css)
+			seq_printf(seq, "%s:%u\n", ss->name, css->id);
+	}
 	return 0;
 }
 
@@ -5060,6 +5131,89 @@ out_unlock:
 	return ret ?: nbytes;
 }
 
+int cgroup_priority_show(struct seq_file *seq, void *v)
+{
+	struct cgroup *cgrp = seq_css(seq)->cgroup;
+	unsigned int prio = cgrp->priority;
+
+	seq_printf(seq, "%d\n", prio);
+
+	return 0;
+}
+
+static void cgroup_set_priority(struct cgroup *cgrp, u16 priority)
+{
+	u16 old = cgrp->priority;
+	struct cgroup_subsys_state *css;
+	int ssid;
+
+	cgrp->priority = priority;
+
+	for_each_css(css, ssid, cgrp) {
+		if (css->ss->css_priority_change)
+			css->ss->css_priority_change(css, old, priority);
+	}
+}
+
+static void cgroup_priority_propagate(struct cgroup *cgrp)
+{
+	struct cgroup *dsct;
+	struct cgroup_subsys_state *d_css;
+	u16 priority = cgrp->priority;
+
+	lockdep_assert_held(&cgroup_mutex);
+	cgroup_for_each_live_descendant_pre(dsct, d_css, cgrp) {
+		cgroup_set_priority(dsct, priority);
+	}
+}
+
+ssize_t cgroup_priority_write(struct kernfs_open_file *of,
+				      char *buf, size_t nbytes, loff_t off)
+{
+	struct cgroup *cgrp, *parent;
+	ssize_t ret;
+	u16 prio, old;
+
+	buf = strstrip(buf);
+	ret = kstrtou16(buf, 0, &prio);
+	if (ret)
+		return ret;
+
+	if (prio < 0 || prio >= CGROUP_PRIORITY_MAX)
+		return -ERANGE;
+
+	cgrp = cgroup_kn_lock_live(of->kn, false);
+	if (!cgrp)
+		return -ENOENT;
+	parent = cgroup_parent(cgrp);
+	if (parent && parent->priority && prio != parent->priority) {
+		ret = -EINVAL;
+		goto unlock_out;
+	}
+
+	old = cgrp->priority;
+	if (prio == old)
+		goto unlock_out;
+	cgroup_set_priority(cgrp, prio);
+	if (prio > old)
+		cgroup_priority_propagate(cgrp);
+unlock_out:
+	cgroup_kn_unlock(of->kn);
+
+	return ret ?: nbytes;
+}
+
+ssize_t cgroup_priority(struct cgroup_subsys_state *css)
+{
+	struct cgroup *cgrp = css->cgroup;
+	unsigned int prio = 0;
+
+	if (cgrp)
+		prio = cgrp->priority;
+	return prio;
+}
+EXPORT_SYMBOL(cgroup_priority);
+
 /* cgroup core interface files for the default hierarchy */
 static struct cftype cgroup_base_files[] = {
 	{
@@ -5067,6 +5221,10 @@ static struct cftype cgroup_base_files[] = {
 		.flags = CFTYPE_NOT_ON_ROOT,
 		.seq_show = cgroup_type_show,
 		.write = cgroup_type_write,
+	},
+	{
+		.name = "cgroup.id",
+		.seq_show = cgroup_id_show,
 	},
 	{
 		.name = "cgroup.procs",
@@ -5112,6 +5270,12 @@ static struct cftype cgroup_base_files[] = {
 		.name = "cgroup.max.depth",
 		.seq_show = cgroup_max_depth_show,
 		.write = cgroup_max_depth_write,
+	},
+	{
+		.name = "cgroup.priority",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = cgroup_priority_show,
+		.write = cgroup_priority_write,
 	},
 	{
 		.name = "cgroup.stat",
@@ -5481,6 +5645,7 @@ static struct cgroup *cgroup_create(struct cgroup *parent)
 	cgrp->self.parent = &parent->self;
 	cgrp->root = root;
 	cgrp->level = level;
+	cgrp->priority = parent->priority;
 
 	ret = psi_cgroup_alloc(cgrp);
 	if (ret)
@@ -6173,6 +6338,24 @@ void cgroup_fork(struct task_struct *child)
 	INIT_LIST_HEAD(&child->cg_list);
 }
 
+void cgroup_css_set_fork(struct kernel_clone_args *kargs)
+{
+	spin_lock_irq(&css_set_lock);
+	kargs->cset = task_css_set(current);
+	get_css_set(kargs->cset);
+	spin_unlock_irq(&css_set_lock);
+}
+
+void cgroup_css_put_fork(struct kernel_clone_args *kargs)
+{
+	struct css_set *cset;
+
+	cset = kargs->cset;
+	kargs->cset = NULL;
+	if (cset)
+		put_css_set(cset);
+}
+
 /**
  * cgroup_can_fork - called on a new task before the process is exposed
  * @child: the task in question.
@@ -6181,10 +6364,12 @@ void cgroup_fork(struct task_struct *child)
  * returns an error, the fork aborts with that error code. This allows for
  * a cgroup subsystem to conditionally allow or deny new forks.
  */
-int cgroup_can_fork(struct task_struct *child)
+int cgroup_can_fork(struct task_struct *child, struct kernel_clone_args *kargs)
 {
 	struct cgroup_subsys *ss;
 	int i, j, ret;
+
+	cgroup_css_set_fork(kargs);
 
 	do_each_subsys_mask(ss, i, have_canfork_callback) {
 		ret = ss->can_fork(child);
@@ -6202,6 +6387,8 @@ out_revert:
 			ss->cancel_fork(child);
 	}
 
+	cgroup_css_put_fork(kargs);
+
 	return ret;
 }
 
@@ -6212,7 +6399,8 @@ out_revert:
  * This calls the cancel_fork() callbacks if a fork failed *after*
  * cgroup_can_fork() succeded.
  */
-void cgroup_cancel_fork(struct task_struct *child)
+void cgroup_cancel_fork(struct task_struct *child,
+			struct kernel_clone_args *kargs)
 {
 	struct cgroup_subsys *ss;
 	int i;
@@ -6220,6 +6408,8 @@ void cgroup_cancel_fork(struct task_struct *child)
 	for_each_subsys(ss, i)
 		if (ss->cancel_fork)
 			ss->cancel_fork(child);
+
+	cgroup_css_put_fork(kargs);
 }
 
 /**
@@ -6232,7 +6422,8 @@ void cgroup_cancel_fork(struct task_struct *child)
  * cgroup_task_iter_start() - to guarantee that the new task ends up on its
  * list.
  */
-void cgroup_post_fork(struct task_struct *child)
+void cgroup_post_fork(struct task_struct *child,
+		      struct kernel_clone_args *kargs)
 {
 	struct cgroup_subsys *ss;
 	int i;
@@ -6261,12 +6452,13 @@ void cgroup_post_fork(struct task_struct *child)
 	if (use_task_css_set_links) {
 		struct css_set *cset;
 
+		cset = kargs->cset;
 		spin_lock_irq(&css_set_lock);
-		cset = task_css_set(current);
 		if (list_empty(&child->cg_list)) {
-			get_css_set(cset);
 			cset->nr_tasks++;
+			do_css_account_procs(child, cset, 1);
 			css_set_move_task(child, NULL, cset, false);
+			kargs->cset = NULL;
 		}
 
 		/*
@@ -6299,6 +6491,8 @@ void cgroup_post_fork(struct task_struct *child)
 	do_each_subsys_mask(ss, i, have_fork_callback) {
 		ss->fork(child);
 	} while_each_subsys_mask();
+
+	cgroup_css_put_fork(kargs);
 }
 
 /**
@@ -6337,6 +6531,7 @@ void cgroup_exit(struct task_struct *tsk)
 		css_set_move_task(tsk, cset, NULL, false);
 		list_add_tail(&tsk->cg_list, &cset->dying_tasks);
 		cset->nr_tasks--;
+		do_css_account_procs(tsk, cset, -1);
 
 		WARN_ON_ONCE(cgroup_task_frozen(tsk));
 		if (unlikely(cgroup_task_freeze(tsk)))
@@ -6394,6 +6589,13 @@ static int __init cgroup_disable(char *str)
 			static_branch_disable(cgroup_subsys_enabled_key[i]);
 			pr_info("Disabling %s control group subsystem\n",
 				ss->name);
+
+#ifdef CONFIG_CGROUP_WRITEBACK
+			if ((i == memory_cgrp_id) || (i == io_cgrp_id)) {
+				pr_info("Disable cgv1 buffer IO writeback\n");
+				sysctl_io_cgv1_buff_wb_enabled = 0;
+			}
+#endif
 		}
 
 		for (i = 0; i < OPT_FEATURE_COUNT; i++) {

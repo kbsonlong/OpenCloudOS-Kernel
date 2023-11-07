@@ -23,6 +23,7 @@
  *  yields the worst case search is fairly contrived.
  */
 #include "sched.h"
+#include <linux/sched/batch.h>
 
 /* Convert between a 140 based task->prio, and our 102 based cpupri */
 static int convert_prio(int prio)
@@ -31,7 +32,11 @@ static int convert_prio(int prio)
 
 	if (prio == CPUPRI_INVALID)
 		cpupri = CPUPRI_INVALID;
+#ifdef CONFIG_BT_SCHED
+	else if (prio >= MAX_PRIO - NICE_WIDTH)
+#else
 	else if (prio == MAX_PRIO)
+#endif
 		cpupri = CPUPRI_IDLE;
 	else if (prio >= MAX_RT_PRIO)
 		cpupri = CPUPRI_NORMAL;

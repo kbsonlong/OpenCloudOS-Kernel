@@ -16,16 +16,34 @@ enum wbt_flags {
 	WBT_READ		= 2,	/* read */
 	WBT_KSWAPD		= 4,	/* write, from kswapd */
 	WBT_DISCARD		= 8,	/* discard */
-
+#ifndef CONFIG_BLK_CGROUP
 	WBT_NR_BITS		= 4,	/* number of bits */
+#else
+	WBT_CLASS_TRACKED = 16, /*bio tracked wbt class*/
+
+	WBT_NR_BITS		= 5,	/* number of bits */
+#endif
 };
 
-enum {
-	WBT_RWQ_BG		= 0,
-	WBT_RWQ_KSWAPD,
-	WBT_RWQ_DISCARD,
-	WBT_NUM_RWQ,
-};
+#ifdef CONFIG_BLK_CGROUP
+#define WBT_CLASS_NR 3
+#define WBT_CLASS_BITS 2
+#define WBT_CLASS_OFFSET WBT_NR_BITS
+#define WBT_CLASS_MASK (((1 << WBT_CLASS_BITS) - 1) << WBT_CLASS_OFFSET)
+static inline enum wbt_flags bio_flags_to_wbt_class(enum wbt_flags wbt_acct)
+{
+	return (wbt_acct & WBT_CLASS_MASK) >> WBT_CLASS_OFFSET;
+}
+
+static inline void bio_flags_set_wbt_class(enum wbt_flags *wbt_acct, u16 wbt_class)
+{
+	enum wbt_flags tmp = 0;
+
+	tmp = (*wbt_acct) & (~WBT_CLASS_MASK);
+	tmp |= wbt_class << WBT_CLASS_OFFSET;
+	*wbt_acct = tmp;
+}
+#endif
 
 /*
  * Enable states. Either off, or on by default (done at init time),
@@ -68,6 +86,11 @@ struct rq_wb {
 	struct rq_qos rqos;
 	struct rq_wait rq_wait[WBT_NUM_RWQ];
 	struct rq_depth rq_depth;
+
+#ifdef CONFIG_BLK_CGROUP
+	struct timer_list wbt_class_timer; /*cooridnate all wbt classes*/
+	struct wbt_throtl_info class_throtl_infos[WBT_CLASS_NR];
+#endif
 };
 
 static inline struct rq_wb *RQWB(struct rq_qos *rqos)
@@ -99,6 +122,13 @@ void wbt_set_min_lat(struct request_queue *q, u64 val);
 void wbt_set_write_cache(struct request_queue *, bool);
 
 u64 wbt_default_latency_nsec(struct request_queue *);
+
+#ifdef CONFIG_BLK_CGROUP
+ssize_t queue_wbt_class_lat_show(struct request_queue *q, char *page);
+ssize_t queue_wbt_class_lat_store(struct request_queue *q, const char *page, size_t count);
+ssize_t queue_wbt_class_conf_show(struct request_queue *q, char *page);
+ssize_t queue_wbt_class_conf_store(struct request_queue *q, const char *page, size_t count);
+#endif
 
 #else
 
@@ -133,6 +163,29 @@ static inline u64 wbt_default_latency_nsec(struct request_queue *q)
 	return 0;
 }
 
+static inline ssize_t queue_wbt_class_lat_show(struct request_queue *q,
+		char *page)
+{
+	return 0;
+}
+
+static inline ssize_t queue_wbt_class_lat_store(struct request_queue *q,
+		const char *page, size_t count)
+{
+	return 0;
+}
+
+static inline ssize_t queue_wbt_class_conf_show(struct request_queue *q,
+		char *page)
+{
+	return 0;
+}
+
+static inline ssize_t queue_wbt_class_conf_store(struct request_queue *q,
+		const char *page, size_t count)
+{
+	return 0;
+}
 #endif /* CONFIG_BLK_WBT */
 
 #endif
