@@ -462,6 +462,12 @@ static void __init dmi_decode(const struct dmi_header *dm, void *dummy)
 		dmi_save_ident(dm, DMI_CHASSIS_SERIAL, 7);
 		dmi_save_ident(dm, DMI_CHASSIS_ASSET_TAG, 8);
 		break;
+#ifdef CONFIG_ARM64
+	case 4:		/* Processor Information */
+		dmi_save_ident(dm, DMI_PROCESSOR_VENDOR, 7);
+		dmi_save_ident(dm, DMI_SOCKET_DESIGNATION, 4);
+		break;
+#endif
 	case 9:		/* System Slots */
 		dmi_save_system_slot(dm);
 		break;
@@ -912,6 +918,24 @@ int dmi_name_in_serial(const char *str)
 		return 1;
 	return 0;
 }
+
+#ifdef CONFIG_ARM64
+int dmi_name_in_processor_vendor(const char *str)
+{
+	int f = DMI_PROCESSOR_VENDOR;
+	if (dmi_ident[f] && strstr(dmi_ident[f], str))
+		return 1;
+	return 0;
+}
+
+int dmi_name_in_socket_designation(const char *str)
+{
+	int f = DMI_SOCKET_DESIGNATION;
+	if (dmi_ident[f] && strstr(dmi_ident[f], str))
+		return 1;
+	return 0;
+}
+#endif
 
 /**
  *	dmi_name_in_vendors - Check if string is in the DMI system or board vendor name

@@ -24,6 +24,8 @@
 #include <linux/sched.h>
 #include <linux/smp.h>
 #include <linux/delay.h>
+#include <linux/processor-type.h>
+#include <linux/dmi.h>
 
 /*
  * In case the boot CPU is hotpluggable, we record its initial state and
@@ -139,9 +141,25 @@ static int c_show(struct seq_file *m, void *v)
 		 * "processor".  Give glibc what it expects.
 		 */
 		seq_printf(m, "processor\t: %d\n", i);
+
+		if (is_phytium2000())
+			seq_puts(m, "model name\t: Phytium 2000 Series\n");
+		else if (is_phytium1500())
+			seq_puts(m, "model name\t: Phytium 1500 Series\n");
+		else if (is_virtual())
+			seq_puts(m, "model name\t: Virtual\n");
+		else if (is_huawei())
+			seq_printf(m, "model name\t: %s %s\n",
+				dmi_get_system_info(DMI_SYS_VENDOR),
+				dmi_get_system_info(DMI_PRODUCT_NAME));
+		else
+			seq_puts(m, "model name\t: Unknown(jws) Model\n");
+
 		if (compat)
-			seq_printf(m, "model name\t: ARMv8 Processor rev %d (%s)\n",
+			seq_printf(m, "model type\t: ARMv8 Processor rev %d (%s)\n",
 				   MIDR_REVISION(midr), COMPAT_ELF_PLATFORM);
+		else
+			seq_puts(m, "model type\t: General Arm64 Type(jws)\n");
 
 		seq_printf(m, "BogoMIPS\t: %lu.%02lu\n",
 			   loops_per_jiffy / (500000UL/HZ),
@@ -153,7 +171,7 @@ static int c_show(struct seq_file *m, void *v)
 		 * rather than attempting to parse this, but there's a body of
 		 * software which does already (at least for 32-bit).
 		 */
-		seq_puts(m, "Features\t:");
+		seq_puts(m, "flags\t\t:");
 		if (compat) {
 #ifdef CONFIG_COMPAT
 			for (j = 0; compat_hwcap_str[j]; j++)

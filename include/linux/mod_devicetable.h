@@ -549,6 +549,10 @@ enum dmi_field {
 	DMI_CHASSIS_VERSION,
 	DMI_CHASSIS_SERIAL,
 	DMI_CHASSIS_ASSET_TAG,
+#ifdef CONFIG_ARM64
+	DMI_PROCESSOR_VENDOR,
+	DMI_SOCKET_DESIGNATION,
+#endif
 	DMI_STRING_MAX,
 	DMI_OEM_STRING,	/* special case - will not be in dmi_ident */
 };

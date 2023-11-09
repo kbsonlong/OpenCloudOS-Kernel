@@ -345,6 +345,13 @@ struct klp_modinfo {
 };
 #endif
 
+struct kpatch_modinfo {
+	Elf_Ehdr hdr;
+	Elf_Shdr *sechdrs;
+	char *secstrings;
+	unsigned int symndx;
+};
+
 struct module {
 	enum module_state state;
 
@@ -492,6 +499,11 @@ struct module {
 	struct klp_modinfo *klp_info;
 #endif
 
+#if IS_ENABLED(CONFIG_KPATCH)
+	bool is_kpatch_mod;
+	struct kpatch_modinfo *kpatch_info;
+#endif
+
 #ifdef CONFIG_MODULE_UNLOAD
 	/* What modules depend on me? */
 	struct list_head source_list;
@@ -575,6 +587,17 @@ struct symsearch {
 	} license;
 	bool unused;
 };
+
+/*
+ * Search for an exported symbol by name.
+ *
+ * Must be called with module_mutex held or preemption disabled.
+ */
+const struct kernel_symbol *find_symbol(const char *name,
+					struct module **owner,
+					const s32 **crc,
+					bool gplok,
+					bool warn);
 
 /* Returns 0 and fills in value, defined and namebuf, or -ERANGE if
    symnum out of range. */
@@ -666,6 +689,18 @@ static inline bool is_livepatch_module(struct module *mod)
 	return false;
 }
 #endif /* CONFIG_LIVEPATCH */
+
+#if IS_ENABLED(CONFIG_KPATCH)
+static inline bool is_kpatch_module(struct module *mod)
+{
+	return mod->is_kpatch_mod;
+}
+#else /* !CONFIG_KPATCH */
+static inline bool is_kpatch_module(struct module *mod)
+{
+	return false;
+}
+#endif /* CONFIG_KPATCH */
 
 bool is_module_sig_enforced(void);
 void set_module_sig_enforced(void);

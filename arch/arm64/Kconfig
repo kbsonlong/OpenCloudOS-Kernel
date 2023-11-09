@@ -144,6 +144,8 @@ config ARM64
 	select HAVE_DEBUG_KMEMLEAK
 	select HAVE_DMA_CONTIGUOUS
 	select HAVE_DYNAMIC_FTRACE
+	select HAVE_DYNAMIC_FTRACE_WITH_REGS \
+		if $(cc-option,-fpatchable-function-entry=2)
 	select HAVE_EFFICIENT_UNALIGNED_ACCESS
 	select HAVE_FAST_GUP
 	select HAVE_FTRACE_MCOUNT_RECORD
@@ -313,6 +315,7 @@ config KASAN_SHADOW_OFFSET
 	default 0xffffffffffffffff
 
 source "arch/arm64/Kconfig.platforms"
+source "kernel/tkernel/kpatch/Kconfig"
 
 menu "Kernel Features"
 
@@ -1593,6 +1596,7 @@ endif
 config RELOCATABLE
 	bool
 	select ARCH_HAS_RELR
+	default y
 	help
 	  This builds the kernel as a Position Independent Executable (PIE),
 	  which retains all relocation metadata required to relocate the
