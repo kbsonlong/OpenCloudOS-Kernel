@@ -144,8 +144,6 @@ void lock_two_inodes(struct inode *inode1, struct inode *inode2,
 /*
  * fs-writeback.c
  */
-extern void inode_io_list_del(struct inode *inode);
-
 extern long get_nr_dirty_inodes(void);
 extern int invalidate_inodes(struct super_block *, bool);
 
