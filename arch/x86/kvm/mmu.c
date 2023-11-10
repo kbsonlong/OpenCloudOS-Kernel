@@ -6314,11 +6314,15 @@ static int set_nx_huge_pages(const char *val, const struct kernel_param *kp)
 		mutex_lock(&kvm_lock);
 
 		list_for_each_entry(kvm, &vm_list, vm_list) {
+			if (!kvm->arch.nx_lpage_recovery_thread)
+				continue;
+
 			mutex_lock(&kvm->slots_lock);
 			kvm_mmu_zap_all_fast(kvm);
 			mutex_unlock(&kvm->slots_lock);
 
-			wake_up_process(kvm->arch.nx_lpage_recovery_thread);
+			wake_up_process(
+				kvm->arch.nx_lpage_recovery_thread);
 		}
 		mutex_unlock(&kvm_lock);
 	}
@@ -6430,7 +6434,9 @@ static int set_nx_huge_pages_recovery_ratio(const char *val, const struct kernel
 		mutex_lock(&kvm_lock);
 
 		list_for_each_entry(kvm, &vm_list, vm_list)
-			wake_up_process(kvm->arch.nx_lpage_recovery_thread);
+			if (kvm->arch.nx_lpage_recovery_thread)
+				wake_up_process(
+					kvm->arch.nx_lpage_recovery_thread);
 
 		mutex_unlock(&kvm_lock);
 	}
@@ -6508,9 +6514,12 @@ static int kvm_nx_lpage_recovery_worker(struct kvm *kvm, uintptr_t data)
 	}
 }
 
-int kvm_mmu_post_init_vm(struct kvm *kvm)
+int kvm_mmu_post_init_vm(struct kvm *kvm, unsigned long type)
 {
 	int err;
+
+	if (cube_vm_enable && (type & KVM_VM_CUBE_VM_FLAG))
+		return 0;
 
 	err = kvm_vm_create_worker_thread(kvm, kvm_nx_lpage_recovery_worker, 0,
 					  "kvm-nx-lpage-recovery",

@@ -211,7 +211,7 @@ bool kvm_mmu_slot_gfn_write_protect(struct kvm *kvm,
 				    struct kvm_memory_slot *slot, u64 gfn);
 int kvm_arch_write_log_dirty(struct kvm_vcpu *vcpu, gpa_t l2_gpa);
 
-int kvm_mmu_post_init_vm(struct kvm *kvm);
+int kvm_mmu_post_init_vm(struct kvm *kvm, unsigned long type);
 void kvm_mmu_pre_destroy_vm(struct kvm *kvm);
 
 #endif

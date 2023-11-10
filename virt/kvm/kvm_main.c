@@ -90,6 +90,10 @@ unsigned int halt_poll_ns_shrink;
 module_param(halt_poll_ns_shrink, uint, 0644);
 EXPORT_SYMBOL_GPL(halt_poll_ns_shrink);
 
+/* Global knob to allow VMM to disable irq_bypass via FLAG_NO_BYPASS. */
+bool allow_irqfd_bypass_dis;
+module_param_named(cube_irqfd_bypass_dis, allow_irqfd_bypass_dis, bool, 0444);
+
 /*
  * Ordering of locks:
  *
@@ -686,7 +690,7 @@ static int kvm_create_vm_debugfs(struct kvm *kvm, int fd)
  * Called after the VM is otherwise initialized, but just before adding it to
  * the vm_list.
  */
-int __weak kvm_arch_post_init_vm(struct kvm *kvm)
+int __weak kvm_arch_post_init_vm(struct kvm *kvm, unsigned long type)
 {
 	return 0;
 }
@@ -758,7 +762,7 @@ static struct kvm *kvm_create_vm(unsigned long type)
 	if (r)
 		goto out_err_no_mmu_notifier;
 
-	r = kvm_arch_post_init_vm(kvm);
+	r = kvm_arch_post_init_vm(kvm, type);
 	if (r)
 		goto out_err;
 
