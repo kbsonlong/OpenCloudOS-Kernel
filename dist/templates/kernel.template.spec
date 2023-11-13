@@ -144,6 +144,10 @@ BuildRequires: gcc-plugin-devel
 # glibc-static is required for a consistent build environment (specifically
 # CONFIG_CC_CAN_LINK_STATIC=y).
 BuildRequires: glibc-static
+%ifarch x86_64
+# To compile the mlnx driver
+BuildRequires: autoconf, automake, libtool
+%endif
 
 %if %{with_perf}
 BuildRequires: zlib-devel binutils-devel newt-devel perl(ExtUtils::Embed) bison flex xz-devel
@@ -205,9 +209,13 @@ Source2002: tlinux_cciss_link_compat.modules
 
 ### TK4 Legacy MLNX OFED
 Source3000: MLNX_OFED_SRC-5.8-2.0.3.0.tgz
+%ifarch x86_64
+Source3001: MLNX_OFED_LINUX-5.8-3.0.7.0-rhel7.9-x86_64.tgz
+Source3002: install.sh
+%endif
 
 ### TK4 Tools Key
-Source3001: tools_key.pub
+Source4000: tools_key.pub
 
 ###### Kernel package definations ##############################################
 ### Main meta package
@@ -509,6 +517,14 @@ This package provides debug information for the bpftool package.
 # with_bpftool
 %endif
 
+%ifarch x86_64
+%package -n mlnx-ofed-dist
+Summary: Mellonax ofed rpms installation
+License: GPLv2
+%description -n mlnx-ofed-dist
+This package contains all the signed ko files.
+%endif
+
 ###### common macros for build and install #####################################
 ### Signing scripts
 # If externel module signer and keygen provided, ignore built-in keygen and
@@ -692,7 +708,7 @@ BuildKernel() {
 	pushd $_KernBuild
 
 	# TK4: Prepare tools key
-	cp %{SOURCE3001} ./
+	cp %{SOURCE4000} ./
 
 	%if %{with_modsign}
 	# Call keygen here, if it generate the module keys, it should come before kbuild,
@@ -1201,12 +1217,79 @@ BuildInstMLNXOFED() {
 
 	# get all kernel module rpms that were built against target kernel
 	find RPMS -name "*.rpm" -type f | while read -r pkg; do
-		if rpm -qlp $pkg | grep "\.ko" | grep -q "$KernelUnameR"; then
+		if rpm -qlp $pkg | grep "\.ko"; then
 			handle_rpm "$(realpath $pkg)"
 		fi
 	done
 
 	popd
+
+	%if %{with_modsign}
+	%ifarch x86_64
+	# The purpose is to reorgnise the mlnx tgz files for our TencentOS
+	# Build the full packages of mlnx ofed.
+	tar -xzvf %{SOURCE3001}
+	# change to build/
+	tmp=%{buildroot}/tmp
+	mkdir $tmp
+	tmppath=$(realpath $tmp)
+
+	pushd MLNX_OFED_LINUX-*
+	# We need to jump the root privilege because we'll assign a normal tmpdir
+	sed -i 's/$UID -ne 0/! -z $JUMP_ROOT/g' mlnx_add_kernel_support.sh
+	# unset home
+	#HOME= ./mlnx_add_kernel_support.sh -m ./ --distro $DISTRO --make-tgz -y \
+	HOME= ./mlnx_add_kernel_support.sh -m ./ --distro rhel7.9 --make-tgz -y \
+	--kernel $KernUnameR --kernel-sources $KernDevel --skip-repo --tmpdir $tmppath --without-depcheck
+	popd # MLNX_OFED_LINUX-*
+	rm -rf MLNX_OFED_LINUX-*
+
+	# Prepare first
+	pushd $tmppath
+	tar -xzvf MLNX_OFED_LINUX-*
+	touch ko.location
+	# compatible with module signer script
+	signed=ko_files/lib/modules/$KernUnameR
+	mkdir -p workdir $signed
+
+	# Extract all the rpms containing ko files to workdir
+	rpm_rp=$(realpath MLNX_OFED_LINUX-*/RPMS)
+	pushd workdir
+	find $rpm_rp -name "*.rpm" -type f | while read -r pkg; do
+		if rpm -qlp $pkg | grep "\.ko$" | grep "5.4" >> ../ko.location; then
+			rpm_bn=$(basename $pkg)
+			mkdir $rpm_bn && pushd $rpm_bn
+			rpm2cpio $rpm_rp/$rpm_bn | cpio -id
+			popd # $rpm_bn
+		fi
+	done
+	popd # workdir
+
+	# Start collecting all the ko files
+	find workdir/ -name "*.ko" | while read -r mod; do
+		mv $mod $signed/
+	done
+
+	# Now we're about to sign them.
+	%{_module_signer} "$KernUnameR" "$_KernBuild" "ko_files" x509 || exit $?
+
+	# Compress it into a new tgz file.
+	mlnxfulname=$(basename %{SOURCE3001})
+	mlnxrelease=${mlnxfulname%.*}
+	mv $mlnxrelease-ext  $mlnxrelease-ext.$KernUnameR/
+	# Turn it back to the original file
+	sed -i 's/! -z $JUMP_ROOT/$UID -ne 0/g' $mlnxrelease-ext.$KernUnameR/mlnx_add_kernel_support.sh
+	cp -r $signed $mlnxrelease-ext.$KernUnameR/ko_files.signed
+	sed -i "s/KERNELMODULE_REPLACE/$KernUnameR/g" %{SOURCE3002}
+	cp -r ko.location %{SOURCE3002} $mlnxrelease-ext.$KernUnameR/
+	tar -zcvf $mlnxrelease-ext.$KernUnameR.tgz $mlnxrelease-ext.$KernUnameR
+	mkdir %{buildroot}/mlnx/
+	install -m 755 $mlnxrelease-ext.$KernUnameR.tgz %{buildroot}/mlnx/
+
+	popd # $tmppath
+	rm -rf $tmppath
+	%endif # arch x86_64
+	%endif # with_modsign
 
 	popd
 }
@@ -1576,6 +1659,11 @@ fi
 %defattr(-,root,root)
 %endif
 # with_bpftool
+%endif
+
+%ifarch x86_64
+%files -n mlnx-ofed-dist
+/mlnx/MLNX_OFED_LINUX-5.8-3.0.7.0-rhel7.9-x86_64-ext.%{kernel_unamer}.tgz
 %endif
 
 ###### Changelog ###############################################################
