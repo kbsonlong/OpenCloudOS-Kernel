@@ -457,7 +457,7 @@ Date:   Mon Nov 1 22:03:12 2021 -0400
     bnxt_en: avoid newline at end of message in NL_SET_ERR_MSG_MOD
     
     Fix following coccicheck warning:
-    ./drivers/thirdparty/bnxt/bnxt_devlink.c:446:8-56: WARNING
+    ./drivers/net/ethernet/broadcom/bnxt/bnxt_devlink.c:446:8-56: WARNING
     avoid newline at end of message in NL_SET_ERR_MSG_MOD.
     
     Signed-off-by: Wan Jiabing <wanjiabing@vivo.com>
@@ -6120,11 +6120,11 @@ Date:   Tue May 5 15:46:08 2020 +0800
     
     Fix the following coccicheck warning:
     
-    drivers/thirdparty/bnxt/bnxt_ethtool.c:1991:5-46: WARNING:
+    drivers/net/ethernet/broadcom/bnxt/bnxt_ethtool.c:1991:5-46: WARNING:
     Comparison to bool
-    drivers/thirdparty/bnxt/bnxt_ethtool.c:1993:10-54: WARNING:
+    drivers/net/ethernet/broadcom/bnxt/bnxt_ethtool.c:1993:10-54: WARNING:
     Comparison to bool
-    drivers/thirdparty/bnxt/bnxt_ethtool.c:2380:5-38: WARNING:
+    drivers/net/ethernet/broadcom/bnxt/bnxt_ethtool.c:2380:5-38: WARNING:
     Comparison to bool
     
     Signed-off-by: Jason Yan <yanaijie@huawei.com>
@@ -7431,16 +7431,16 @@ Date:   Tue Dec 10 09:23:51 2019 -0500
     ["drivers/net/ethernet/atheros/atlx/atl.c", "atlx_tx_timeout"],
     ["drivers/net/ethernet/atheros/atlx/atl1.c", "atlx_tx_timeout"],
     ["drivers/net/ethernet/atheros/atlx/atl2.c", "atl2_tx_timeout"],
-    ["drivers/thirdparty/b44.c", "b44_tx_timeout"],
-    ["drivers/thirdparty/bcmsysport.c", "bcm_sysport_tx_timeout"],
-    ["drivers/thirdparty/bnx2.c", "bnx2_tx_timeout"],
-    ["drivers/thirdparty/bnx2x/bnx2x_cmn.h", "bnx2x_tx_timeout"],
-    ["drivers/thirdparty/bnx2x/bnx2x_cmn.c", "bnx2x_tx_timeout"],
-    ["drivers/thirdparty/bnx2x/bnx2x_main.c", "bnx2x_tx_timeout"],
-    ["drivers/thirdparty/bnxt/bnxt.c", "bnxt_tx_timeout"],
-    ["drivers/thirdparty/genet/bcmgenet.c", "bcmgenet_timeout"],
-    ["drivers/thirdparty/sb1250-mac.c", "sbmac_tx_timeout"],
-    ["drivers/thirdparty/tg3.c", "tg3_tx_timeout"],
+    ["drivers/net/ethernet/broadcom/b44.c", "b44_tx_timeout"],
+    ["drivers/net/ethernet/broadcom/bcmsysport.c", "bcm_sysport_tx_timeout"],
+    ["drivers/net/ethernet/broadcom/bnx2.c", "bnx2_tx_timeout"],
+    ["drivers/net/ethernet/broadcom/bnx2x/bnx2x_cmn.h", "bnx2x_tx_timeout"],
+    ["drivers/net/ethernet/broadcom/bnx2x/bnx2x_cmn.c", "bnx2x_tx_timeout"],
+    ["drivers/net/ethernet/broadcom/bnx2x/bnx2x_main.c", "bnx2x_tx_timeout"],
+    ["drivers/net/ethernet/broadcom/bnxt/bnxt.c", "bnxt_tx_timeout"],
+    ["drivers/net/ethernet/broadcom/genet/bcmgenet.c", "bcmgenet_timeout"],
+    ["drivers/net/ethernet/broadcom/sb1250-mac.c", "sbmac_tx_timeout"],
+    ["drivers/net/ethernet/broadcom/tg3.c", "tg3_tx_timeout"],
     ["drivers/net/ethernet/calxeda/xgmac.c", "xgmac_tx_timeout"],
     ["drivers/net/ethernet/cavium/liquidio/lio_main.c", "liquidio_tx_timeout"],
     ["drivers/net/ethernet/cavium/liquidio/lio_vf_main.c", "liquidio_tx_timeout"],
@@ -11725,7 +11725,7 @@ Date:   Tue Sep 18 15:15:44 2018 +0800
     
     Fix the following compile warning:
     
-    drivers/thirdparty/bnxt/bnxt_devlink.c:49:5: warning: nvm_param.dir_type may be used uninitialized in this function [-Wmaybe-uninitialized]
+    drivers/net/ethernet/broadcom/bnxt/bnxt_devlink.c:49:5: warning: nvm_param.dir_type may be used uninitialized in this function [-Wmaybe-uninitialized]
       if (nvm_param.dir_type == BNXT_NVM_PORT_CFG)
     
     Signed-off-by: zhong jiang <zhongjiang@huawei.com>
@@ -11764,8 +11764,8 @@ Date:   Wed Sep 5 11:44:10 2018 +0000
     
     Fixes gcc '-Wunused-but-set-variable' warning:
     
-    drivers/thirdparty/bnxt/bnxt_tc.c: In function 'bnxt_tc_parse_flow':
-    drivers/thirdparty/bnxt/bnxt_tc.c:186:6: warning:
+    drivers/net/ethernet/broadcom/bnxt/bnxt_tc.c: In function 'bnxt_tc_parse_flow':
+    drivers/net/ethernet/broadcom/bnxt/bnxt_tc.c:186:6: warning:
      variable 'addr_type' set but not used [-Wunused-but-set-variable]
     
     Signed-off-by: YueHaibing <yuehaibing@huawei.com>
@@ -11828,8 +11828,8 @@ Date:   Fri Aug 31 04:08:01 2018 +0000
     
     Fixes gcc '-Wunused-but-set-variable' warning:
     
-    drivers/thirdparty/bnxt/bnxt_vfr.c: In function 'bnxt_vf_rep_rx':
-    drivers/thirdparty/bnxt/bnxt_vfr.c:212:28: warning:
+    drivers/net/ethernet/broadcom/bnxt/bnxt_vfr.c: In function 'bnxt_vf_rep_rx':
+    drivers/net/ethernet/broadcom/bnxt/bnxt_vfr.c:212:28: warning:
      variable 'rx_stats' set but not used [-Wunused-but-set-variable]
       struct bnxt_vf_rep_stats *rx_stats;
     
@@ -11861,8 +11861,8 @@ Date:   Tue Aug 14 00:12:45 2018 +0200
     The bnxt_coredump_record structure is very long, causing a warning
     about possible stack overflow on 32-bit architectures:
     
-    drivers/thirdparty/bnxt/bnxt_ethtool.c: In function 'bnxt_get_coredump':
-    drivers/thirdparty/bnxt/bnxt_ethtool.c:2989:1: error: the frame size of 1188 bytes is larger than 1024 bytes [-Werror=frame-larger-than=]
+    drivers/net/ethernet/broadcom/bnxt/bnxt_ethtool.c: In function 'bnxt_get_coredump':
+    drivers/net/ethernet/broadcom/bnxt/bnxt_ethtool.c:2989:1: error: the frame size of 1188 bytes is larger than 1024 bytes [-Werror=frame-larger-than=]
     
     I could not see any reason to operate on an on-stack copy of the
     structure before copying it back into the caller-provided buffer, which
@@ -11884,9 +11884,9 @@ Date:   Mon Aug 13 23:26:54 2018 +0200
     
     In file included from include/linux/bitmap.h:9,
                      from include/linux/ethtool.h:16,
-                     from drivers/thirdparty/bnxt/bnxt_ethtool.c:13:
+                     from drivers/net/ethernet/broadcom/bnxt/bnxt_ethtool.c:13:
     In function 'strncpy',
-        inlined from 'bnxt_fill_coredump_record' at drivers/thirdparty/bnxt/bnxt_ethtool.c:2863:2:
+        inlined from 'bnxt_fill_coredump_record' at drivers/net/ethernet/broadcom/bnxt/bnxt_ethtool.c:2863:2:
     include/linux/string.h:254:9: error: '__builtin_strncpy' output truncated before terminating nul copying as many bytes from a string as its length [-Werror=stringop-truncation]
     
     Using strlcpy() at least avoids overflowing the destination buffer
@@ -11906,9 +11906,9 @@ Date:   Fri Aug 10 18:24:43 2018 -0400
     
     This patch fixes following smatch warnings:
     
-    drivers/thirdparty/bnxt/bnxt_ethtool.c:2826 bnxt_fill_coredump_seg_hdr() error: strcpy() '"sEgM"' too large for 'seg_hdr->signature' (5 vs 4)
-    drivers/thirdparty/bnxt/bnxt_ethtool.c:2858 bnxt_fill_coredump_record() error: strcpy() '"cOrE"' too large for 'record->signature' (5 vs 4)
-    drivers/thirdparty/bnxt/bnxt_ethtool.c:2879 bnxt_fill_coredump_record() error: strcpy() 'utsname()->sysname' too large for 'record->os_name' (65 vs 32)
+    drivers/net/ethernet/broadcom/bnxt/bnxt_ethtool.c:2826 bnxt_fill_coredump_seg_hdr() error: strcpy() '"sEgM"' too large for 'seg_hdr->signature' (5 vs 4)
+    drivers/net/ethernet/broadcom/bnxt/bnxt_ethtool.c:2858 bnxt_fill_coredump_record() error: strcpy() '"cOrE"' too large for 'record->signature' (5 vs 4)
+    drivers/net/ethernet/broadcom/bnxt/bnxt_ethtool.c:2879 bnxt_fill_coredump_record() error: strcpy() 'utsname()->sysname' too large for 'record->os_name' (65 vs 32)
     
     Fixes: 6c5657d085ae ("bnxt_en: Add support for ethtool get dump.")
     Reported-by: Dan Carpenter <dan.carpenter@oracle.com>
@@ -14111,7 +14111,7 @@ Date:   Tue Dec 5 17:37:52 2017 +0300
     
     Smatch warns that:
     
-        drivers/thirdparty/bnxt/bnxt_tc.c:160 bnxt_tc_parse_actions()
+        drivers/net/ethernet/broadcom/bnxt/bnxt_tc.c:160 bnxt_tc_parse_actions()
         error: uninitialized symbol 'rc'.
     
     "rc" is either uninitialized or set to zero here so we can just remove
@@ -15623,7 +15623,7 @@ Date:   Tue Jul 25 13:28:39 2017 -0400
     defined.
     
     This fixes build error when CONFIG_BNXT_SRIOV is switched off:
-    >> drivers/thirdparty/bnxt/bnxt_vfr.c:165:16: error: 'struct
+    >> drivers/net/ethernet/broadcom/bnxt/bnxt_vfr.c:165:16: error: 'struct
     >> bnxt' has no member named 'sriov_lock'
     
     Reported-by: kbuild test robot <lkp@intel.com>
@@ -16965,12 +16965,12 @@ Date:   Fri Jan 13 01:32:00 2017 -0500
 
     bnxt_en: Fix compiler warnings when CONFIG_RFS_ACCEL is not defined.
     
-    CC [M]  drivers/thirdparty/bnxt/bnxt.o
-    drivers/thirdparty/bnxt/bnxt.c:4947:21: warning: ‘bnxt_get_max_func_rss_ctxs’ defined but not used [-Wunused-function]
+    CC [M]  drivers/net/ethernet/broadcom/bnxt/bnxt.o
+    drivers/net/ethernet/broadcom/bnxt/bnxt.c:4947:21: warning: ‘bnxt_get_max_func_rss_ctxs’ defined but not used [-Wunused-function]
      static unsigned int bnxt_get_max_func_rss_ctxs(struct bnxt *bp)
                          ^
-      CC [M]  drivers/thirdparty/bnxt/bnxt.o
-    drivers/thirdparty/bnxt/bnxt.c:4956:21: warning: ‘bnxt_get_max_func_vnics’ defined but not used [-Wunused-function]
+      CC [M]  drivers/net/ethernet/broadcom/bnxt/bnxt.o
+    drivers/net/ethernet/broadcom/bnxt/bnxt.c:4956:21: warning: ‘bnxt_get_max_func_vnics’ defined but not used [-Wunused-function]
      static unsigned int bnxt_get_max_func_vnics(struct bnxt *bp)
                          ^
     
@@ -19291,12 +19291,12 @@ Date:   Tue Jan 12 16:05:08 2016 +0100
     
     In file included from include/linux/list.h:8:0,
                      from include/linux/module.h:9,
-                     from drivers/thirdparty/bnxt/bnxt.c:10:
-    drivers/thirdparty/bnxt/bnxt.c: In function 'bnxt_get_max_rings':
+                     from drivers/net/ethernet/broadcom/bnxt/bnxt.c:10:
+    drivers/net/ethernet/broadcom/bnxt/bnxt.c: In function 'bnxt_get_max_rings':
     include/linux/kernel.h:794:26: warning: 'cp' may be used uninitialized in this function [-Wmaybe-uninitialized]
     include/linux/kernel.h:794:26: warning: 'tx' may be used uninitialized in this function [-Wmaybe-uninitialized]
-    drivers/thirdparty/bnxt/bnxt.c:5730:11: warning: 'rx' may be used uninitialized in this function [-Wmaybe-uninitialized]
-    drivers/thirdparty/bnxt/bnxt.c:5736:6: note: 'rx' was declared here
+    drivers/net/ethernet/broadcom/bnxt/bnxt.c:5730:11: warning: 'rx' may be used uninitialized in this function [-Wmaybe-uninitialized]
+    drivers/net/ethernet/broadcom/bnxt/bnxt.c:5736:6: note: 'rx' was declared here
     
     This changes the condition so that we fall back to using the PF
     data if VF is not available, and always initialize the variables

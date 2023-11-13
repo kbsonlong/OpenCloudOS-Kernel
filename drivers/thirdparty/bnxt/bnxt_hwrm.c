@@ -419,7 +419,9 @@ hwrm_update_token(struct bnxt *bp, u16 seq_id, enum bnxt_hwrm_wait_state state)
 		}
 	}
 	rcu_read_unlock();
-	netdev_err(bp->dev, "Invalid hwrm seq id %d\n", seq_id);
+	/* hwrm may have completed when we receive deferred event */
+	if (state != BNXT_HWRM_DEFERRED)
+		netdev_err(bp->dev, "Invalid hwrm seq id %d\n", seq_id);
 }
 
 static void hwrm_req_dbg(struct bnxt *bp, struct input *req)
@@ -726,6 +728,8 @@ exit:
  *	ENOMEM: HWRM has no buffers.
  *	EAGAIN: HWRM busy or reset in progress.
  *	EOPNOTSUPP: Invalid request type.
+ *	ENODEV: PCI device is disabled or parent PF is down when issued on VFs.
+ *	EROFS: The request is not allowed due to a secure lock violation.
  *	EIO: Any other error.
  * Error handling is orthogonal to request ownership. An unowned request will
  * still be consumed on error. If the caller owns the request, then the caller

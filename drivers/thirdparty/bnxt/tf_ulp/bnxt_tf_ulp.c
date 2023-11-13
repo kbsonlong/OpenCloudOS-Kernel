@@ -1335,25 +1335,29 @@ bnxt_ulp_cntxt_list_del(struct bnxt_ulp_context *ulp_ctx)
 }
 
 struct bnxt_ulp_context *
-bnxt_ulp_cntxt_entry_acquire(void *cfg_data)
+bnxt_ulp_cntxt_entry_lookup(void *cfg_data)
 {
 	struct ulp_context_list_entry	*entry;
 	struct hlist_node *node;
 
-	mutex_lock(&bnxt_ulp_ctxt_lock);
 	/* take a lock and get the first ulp context available */
 	hlist_for_each_entry_safe(entry, node, &ulp_cntx_list, next) {
 		if (entry && entry->ulp_ctx &&
 		    entry->ulp_ctx->cfg_data == cfg_data)
 			return entry->ulp_ctx;
 	}
-	mutex_unlock(&bnxt_ulp_ctxt_lock);
 
 	return NULL;
 }
 
 void
-bnxt_ulp_cntxt_entry_release(void)
+bnxt_ulp_cntxt_lock_acquire(void)
+{
+	mutex_lock(&bnxt_ulp_ctxt_lock);
+}
+
+void
+bnxt_ulp_cntxt_lock_release(void)
 {
 	mutex_unlock(&bnxt_ulp_ctxt_lock);
 }

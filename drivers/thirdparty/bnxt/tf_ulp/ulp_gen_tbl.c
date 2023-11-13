@@ -322,9 +322,10 @@ ulp_mapper_gen_tbl_res_free(struct bnxt_ulp_context *ulp_ctx,
 		}
 		/* Decrement the reference count */
 		if (!ULP_GEN_TBL_REF_CNT(&entry)) {
-			netdev_dbg(ulp_ctx->bp->dev, "generic table corrupt %x: %llu\n",
+			netdev_dbg(ulp_ctx->bp->dev,
+				   "generic table entry already free %x: %llu\n",
 				   tbl_idx, res->resource_hndl);
-			return -EINVAL;
+			return 0;
 		}
 		ULP_GEN_TBL_REF_CNT_DEC(&entry);
 

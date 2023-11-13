@@ -121,7 +121,13 @@ static int32_t bnxt_lfc_probe_and_reg(struct bnxt_lfc_dev *blfc_dev)
 
 static void bnxt_lfc_unreg(struct bnxt_lfc_dev *blfc_dev)
 {
+	struct bnxt *bp = blfc_dev->bp;
 	int32_t rc;
+
+	if (!bp->edev) {
+		BNXT_LFC_DEBUG(&blfc_dev->pdev->dev, "bp->edev is freed already!\n");
+		return;
+	}
 
 	rc = blfc_dev->en_dev->en_ops->bnxt_unregister_device(
 					blfc_dev->en_dev,
@@ -1072,7 +1078,8 @@ static long bnxt_lfc_ioctl(struct file *flip, unsigned int cmd,
 		index = bnxt_lfc_get_hash_key(lfc_req.hdr.bus, lfc_req.hdr.devfn);
 		if (blfc_array[index].taken) {
 			if (lfc_req.hdr.devfn != blfc_array[index].bnxt_lfc_dev->devfn ||
-			    lfc_req.hdr.bus != blfc_array[index].bnxt_lfc_dev->bus) {
+			    lfc_req.hdr.bus != blfc_array[index].bnxt_lfc_dev->bus ||
+			    domain_no != blfc_array[index].bnxt_lfc_dev->domain) {
 				/* we have a false hit. Free the older blfc device
 				   store the new one */
 				rtnl_lock();
@@ -1136,6 +1143,7 @@ not_taken:
 
 			blfc_dev->bus = lfc_req.hdr.bus;
 			blfc_dev->devfn = lfc_req.hdr.devfn;
+			blfc_dev->domain = domain_no;
 			rtnl_lock();
 			blfc_array[index].bnxt_lfc_dev = blfc_dev;
 			blfc_array[index].taken = 1;

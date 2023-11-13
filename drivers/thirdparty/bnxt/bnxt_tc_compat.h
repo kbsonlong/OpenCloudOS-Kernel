@@ -30,18 +30,34 @@ flow_action_basic_hw_stats_check(const struct flow_action *action,
 #endif /* HAVE_FLOW_ACTION_BASIC_HW_STATS_CHECK */
 
 #ifndef HAVE_FLOW_INDR_BLOCK_CLEANUP
+#ifdef HAVE_FLOW_INDR_BLOCK_CB_QDISC
 #define bnxt_tc_setup_indr_block(netdev, sch, bp, f, data, cleanup)	\
 	bnxt_tc_setup_indr_block(netdev, bp, f)
+#else
+#define bnxt_tc_setup_indr_block(netdev, bp, f, data, cleanup)	\
+	bnxt_tc_setup_indr_block(netdev, bp, f)
+#endif
 
+#ifdef HAVE_FLOW_INDR_BLOCK_CB_QDISC
 #define flow_indr_block_cb_alloc(cb, cb_ident, cb_priv, bnxt_tc_setup_indr_rel,	\
 				 f, netdev, sch, data, bp, cleanup)			\
 	flow_block_cb_alloc(cb, cb_ident, cb_priv, bnxt_tc_setup_indr_rel)
+#else
+#define flow_indr_block_cb_alloc(cb, cb_ident, cb_priv, bnxt_tc_setup_indr_rel,	\
+				 f, netdev, data, bp, cleanup)			\
+	flow_block_cb_alloc(cb, cb_ident, cb_priv, bnxt_tc_setup_indr_rel)
+#endif
 
 #define flow_indr_block_cb_remove(block_cb, f)	\
 	flow_block_cb_remove(block_cb, f)
 
+#ifdef HAVE_FLOW_INDR_BLOCK_CB_QDISC
 #define bnxt_tc_setup_indr_cb(netdev, sch, cb_priv, type, type_data, data, cleanup)	\
 	bnxt_tc_setup_indr_cb(netdev, cb_priv, type, type_data)
+#else
+#define bnxt_tc_setup_indr_cb(netdev, cb_priv, type, type_data, data, cleanup)	\
+	bnxt_tc_setup_indr_cb(netdev, cb_priv, type, type_data)
+#endif
 #endif /* HAVE_FLOW_INDR_BLOCK_CLEANUP */
 #endif /* HAVE_FLOW_OFFLOAD_H */
 

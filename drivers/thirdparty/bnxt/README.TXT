@@ -101,6 +101,11 @@ occurs before capture, whereas devlink has the opposite semantics, retaining
 the earliest dump while dropping subsequent events. Improved firmware support
 for more accurate devlink health semantics is planned.
 
+7. The socket configuration control ioctls, viz SIOCGMIIPHY, SIOCGMIIREG and
+SIOCSMIIREG, are valid only when used for an external PHY connected to the
+adapter. Users should not rely on the information returned by these when used
+for embedded PHY.
+
 Port Speeds
 ===========
 
@@ -173,6 +178,10 @@ distributions, notably Red Hat Enterprise Linux, backport certain features to
 earlier kernels. For example, certain 3.10 RHEL kernels also provide a devlink
 module. Note that in such cases, the feature may not be fully supported. Please
 consult distribution release notes and documentation for comprehensive details.
+
+Using kernel versions 5.4 or higher (or distribution kernels such as RHEL8.x
+with TLS backports), the tls.ko module may need to be loaded first if
+CONFIG_TLS and CONFIG_TLS_DEVICE are enabled as module options in the kernel.
 
 BNXT_EN Driver Compilation
 ==========================

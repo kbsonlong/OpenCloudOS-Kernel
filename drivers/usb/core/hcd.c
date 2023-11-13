@@ -2172,6 +2172,15 @@ int hcd_bus_suspend(struct usb_device *rhdev, pm_message_t msg)
 			}
 		}
 	} else {
+		int delay = READ_ONCE(rhdev->dev.power.autosuspend_delay);
+
+		/*
+		 * If hcd_bus_suspend fail, increase autosuspend_delay 100ms every time.
+		 * This will reduce cpu usage about usb suspend too frequent.
+		 */
+		delay = min(delay + 100, max(2000, CONFIG_USB_AUTOSUSPEND_DELAY * 1000));
+		pm_runtime_set_autosuspend_delay(&rhdev->dev, delay);
+
 		spin_lock_irq(&hcd_root_hub_lock);
 		if (!HCD_DEAD(hcd)) {
 			set_bit(HCD_FLAG_RH_RUNNING, &hcd->flags);

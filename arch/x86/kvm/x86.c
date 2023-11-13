@@ -10012,8 +10012,13 @@ void kvm_arch_commit_memory_region(struct kvm *kvm,
 	 *
 	 * FIXME: const-ify all uses of struct kvm_memory_slot.
 	 */
-	if (change != KVM_MR_DELETE)
-		kvm_mmu_slot_apply_flags(kvm, (struct kvm_memory_slot *) new);
+    if (!cube_vm_enable) {
+        if (change != KVM_MR_DELETE)
+            kvm_mmu_slot_apply_flags(kvm, (struct kvm_memory_slot *) new);
+    } else {
+        if (change == KVM_MR_FLAGS_ONLY)
+            kvm_mmu_slot_apply_flags(kvm, (struct kvm_memory_slot *) new);
+    }
 }
 
 void kvm_arch_flush_shadow_all(struct kvm *kvm)

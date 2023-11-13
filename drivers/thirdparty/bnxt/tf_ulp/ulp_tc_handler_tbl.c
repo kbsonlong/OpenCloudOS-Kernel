@@ -92,6 +92,10 @@ struct bnxt_ulp_tc_act_info ulp_act_info[] = {
 	.act_type                = BNXT_ULP_ACT_TYPE_SUPPORTED,
 	.proto_act_func          = ulp_tc_drop_act_handler
 	},
+	[FLOW_ACTION_GOTO] = {
+	.act_type                = BNXT_ULP_ACT_TYPE_SUPPORTED,
+	.proto_act_func          = ulp_tc_goto_act_handler
+	},
 	[FLOW_ACTION_TUNNEL_ENCAP] = {
 	.act_type                = BNXT_ULP_ACT_TYPE_SUPPORTED,
 	.proto_act_func          = ulp_tc_tunnel_encap_act_handler

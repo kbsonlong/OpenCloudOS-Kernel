@@ -41,6 +41,9 @@
 #include "bnxt_sriov.h"
 #include "bnxt_nvm_defs.h"	/* NVRAM content constant and structure defs */
 #include "bnxt_fw_hdr.h"	/* Firmware hdr constant and structure defs */
+#include "bnxt_mpc.h"
+#include "bnxt_ktls.h"
+
 #define FLASH_NVRAM_TIMEOUT	(bp->hwrm_cmd_max_timeout)
 #define FLASH_PACKAGE_TIMEOUT	(bp->hwrm_cmd_max_timeout)
 #define INSTALL_PACKAGE_TIMEOUT	(bp->hwrm_cmd_max_timeout)
@@ -449,6 +452,15 @@ static struct {
 	{0, "rx_total_netpoll_discards"},
 };
 
+static const char *const bnxt_ktls_stats[] = {
+	"ktls_tx_add",
+	"ktls_tx_del",
+	"ktls_tx_pkt",
+	"ktls_rx_add",
+	"ktls_rx_del",
+	"ktls_rx_pkt",
+};
+
 static const char *const bnxt_generic_stats[] = {
 	"pcie_statistics_tx_tlp",
 	"pcie_statistics_rx_tlp",
@@ -626,6 +638,7 @@ static const struct {
 
 #define BNXT_NUM_ECN_PORT_STATS	ARRAY_SIZE(bnxt_ecn_port_stats_arr)
 #define BNXT_NUM_SW_FUNC_STATS	ARRAY_SIZE(bnxt_sw_func_stats)
+#define BNXT_NUM_KTLS_STATS	ARRAY_SIZE(bnxt_ktls_stats)
 #define BNXT_NUM_PORT_STATS ARRAY_SIZE(bnxt_port_stats_arr)
 #define BNXT_NUM_STATS_PRI			\
 	(ARRAY_SIZE(bnxt_rx_bytes_pri_arr) +	\
@@ -647,13 +660,20 @@ static int bnxt_get_num_tpa_ring_stats(struct bnxt *bp)
 	return 0;
 }
 
+static int bnxt_get_num_tx_sw_stats(struct bnxt *bp)
+{
+	if (bp->tx_push_mode == BNXT_PUSH_MODE_NONE)
+		return 0;
+	return NUM_RING_TX_SW_STATS;
+}
+
 static int bnxt_get_num_ring_stats(struct bnxt *bp)
 {
 	int rx, tx, cmn;
 
 	rx = NUM_RING_RX_HW_STATS + NUM_RING_RX_SW_STATS +
 	     bnxt_get_num_tpa_ring_stats(bp);
-	tx = NUM_RING_TX_HW_STATS + NUM_RING_TX_SW_STATS;
+	tx = NUM_RING_TX_HW_STATS + bnxt_get_num_tx_sw_stats(bp);
 	cmn = NUM_RING_CMN_SW_STATS;
 	return rx * bp->rx_nr_rings +
 	       tx * (bp->tx_nr_rings_xdp + bp->tx_nr_rings_per_tc) +
@@ -710,6 +730,9 @@ static int bnxt_get_num_stats(struct bnxt *bp)
 	int len;
 
 	num_stats += BNXT_NUM_SW_FUNC_STATS;
+
+	if (bp->ktls_info)
+		num_stats += BNXT_NUM_KTLS_STATS;
 
 	if (bp->flags & BNXT_FLAG_PORT_STATS)
 		num_stats += BNXT_NUM_PORT_STATS;
@@ -826,7 +849,7 @@ skip_tpa_ring_stats:
 
 		sw = (u64 *)&cpr->sw_stats->tx;
 		if (is_tx_ring(bp, i)) {
-			for (k = 0; k < NUM_RING_TX_SW_STATS; j++, k++)
+			for (k = 0; k < bnxt_get_num_tx_sw_stats(bp); j++, k++)
 				buf[j] = sw[k];
 		}
 
@@ -847,6 +870,12 @@ skip_tpa_ring_stats:
 	for (i = 0; i < BNXT_NUM_SW_FUNC_STATS; i++, j++)
 		buf[j] = bnxt_sw_func_stats[i].counter;
 
+	if (bp->ktls_info) {
+		atomic64_t *ktls_stats = &bp->ktls_info->ktls_tx_add_count;
+
+		for (i = 0; i < BNXT_NUM_KTLS_STATS; i++, j++, ktls_stats++)
+			buf[j] = atomic64_read(ktls_stats);
+	}
 skip_ring_stats:
 	if (bp->flags & BNXT_FLAG_PORT_STATS) {
 		u64 *port_stats = bp->port_stats.sw_stats;
@@ -988,7 +1017,7 @@ skip_tpa_stats:
 				}
 			}
 			if (is_tx_ring(bp, i)) {
-				num_str = NUM_RING_TX_SW_STATS;
+				num_str = bnxt_get_num_tx_sw_stats(bp);
 				for (j = 0; j < num_str; j++) {
 					sprintf(buf, "[%d]: %s", i,
 						bnxt_tx_sw_stats_str[j]);
@@ -1006,7 +1035,12 @@ skip_tpa_stats:
 			strcpy(buf, bnxt_sw_func_stats[i].string);
 			buf += ETH_GSTRING_LEN;
 		}
-
+		if (bp->ktls_info) {
+			for (i = 0; i < BNXT_NUM_KTLS_STATS; i++) {
+				strcpy(buf, bnxt_ktls_stats[i]);
+				buf += ETH_GSTRING_LEN;
+			}
+		}
 		if (bp->flags & BNXT_FLAG_PORT_STATS) {
 			for (i = 0; i < BNXT_NUM_PORT_STATS; i++) {
 				strcpy(buf, bnxt_port_stats_arr[i].string);
@@ -1283,6 +1317,8 @@ static int bnxt_set_channels(struct net_device *dev,
 	tx_cp = bnxt_num_tx_to_cp(bp, bp->tx_nr_rings);
 	bp->cp_nr_rings = sh ? max_t(int, tx_cp, bp->rx_nr_rings) :
 			       tx_cp + bp->rx_nr_rings;
+
+	bnxt_set_dflt_mpc_rings(bp);
 
 	/* After changing number of rx channels, update NTUPLE feature. */
 	netdev_update_features(dev);
@@ -2359,6 +2395,7 @@ bnxt_link_modes[__BNXT_LINK_SPEED_END][2][__BNXT_MEDIA_END] = {
 			[BNXT_MEDIA_CR] = ETHTOOL_LINK_MODE_1000baseX_Full_BIT,
 			[BNXT_MEDIA_KX] = ETHTOOL_LINK_MODE_1000baseKX_Full_BIT,
 			[BNXT_MEDIA_X] = ETHTOOL_LINK_MODE_1000baseX_Full_BIT,
+			[BNXT_MEDIA_KR] = ETHTOOL_LINK_MODE_1000baseKX_Full_BIT,
 		},
 	},
 	[BNXT_LINK_SPEED_10GB_IDX] = {
@@ -3304,14 +3341,14 @@ static void bnxt_print_admin_err(struct bnxt *bp)
 	netdev_info(bp->dev, "PF does not have admin privileges to flash the device\n");
 }
 
-static int bnxt_find_nvram_item(struct net_device *dev, u16 type, u16 ordinal,
-				u16 ext, u16 *index, u32 *item_length,
-				u32 *data_length);
+int bnxt_find_nvram_item(struct net_device *dev, u16 type, u16 ordinal,
+			 u16 ext, u16 *index, u32 *item_length,
+			 u32 *data_length);
 
-static int bnxt_flash_nvram(struct net_device *dev, u16 dir_type,
-			    u16 dir_ordinal, u16 dir_ext, u16 dir_attr,
-			    u32 dir_item_len, const u8 *data,
-			    size_t data_len)
+int bnxt_flash_nvram(struct net_device *dev, u16 dir_type,
+		     u16 dir_ordinal, u16 dir_ext, u16 dir_attr,
+		     u32 dir_item_len, const u8 *data,
+		     size_t data_len)
 {
 	struct bnxt *bp = netdev_priv(dev);
 	struct hwrm_nvm_write_input *req;
@@ -3993,8 +4030,8 @@ static int bnxt_get_nvram_directory(struct net_device *dev, u32 len, u8 *data)
 	return rc;
 }
 
-static int bnxt_get_nvram_item(struct net_device *dev, u32 index, u32 offset,
-			       u32 length, u8 *data)
+int bnxt_get_nvram_item(struct net_device *dev, u32 index, u32 offset,
+			u32 length, u8 *data)
 {
 	struct bnxt *bp = netdev_priv(dev);
 	struct hwrm_nvm_read_input *req;
@@ -4028,9 +4065,9 @@ static int bnxt_get_nvram_item(struct net_device *dev, u32 index, u32 offset,
 	return rc;
 }
 
-static int bnxt_find_nvram_item(struct net_device *dev, u16 type, u16 ordinal,
-				u16 ext, u16 *index, u32 *item_length,
-				u32 *data_length)
+int bnxt_find_nvram_item(struct net_device *dev, u16 type, u16 ordinal,
+			 u16 ext, u16 *index, u32 *item_length,
+			 u32 *data_length)
 {
 	struct hwrm_nvm_find_dir_entry_output *output;
 	struct hwrm_nvm_find_dir_entry_input *req;
@@ -4350,8 +4387,8 @@ static int bnxt_get_eee(struct net_device *dev, struct ethtool_eee *edata)
 	defined(HAVE_MODULE_EEPROM_BY_PAGE)
 static int bnxt_read_sfp_module_eeprom_info(struct bnxt *bp, u16 i2c_addr,
 					    u16 page_number, u8 bank,
-					    bool bank_sel_en, u16 start_addr,
-					    u16 data_length, u8 *buf)
+					    u16 start_addr, u16 data_length,
+					    u8 *buf)
 {
 	struct hwrm_port_phy_i2c_read_output *output;
 	struct hwrm_port_phy_i2c_read_input *req;
@@ -4372,11 +4409,13 @@ static int bnxt_read_sfp_module_eeprom_info(struct bnxt *bp, u16 i2c_addr,
 		data_length -= xfer_size;
 		req->page_offset = cpu_to_le16(start_addr + byte_offset);
 		req->data_length = xfer_size;
-		req->bank_number = bank;
-		req->enables = cpu_to_le32((start_addr + byte_offset ?
-				PORT_PHY_I2C_READ_REQ_ENABLES_PAGE_OFFSET : 0) |
-				(bank_sel_en ?
-				PORT_PHY_I2C_READ_REQ_ENABLES_BANK_NUMBER : 0));
+		req->enables =
+			cpu_to_le32((start_addr + byte_offset ?
+				     PORT_PHY_I2C_READ_REQ_ENABLES_PAGE_OFFSET :
+				     0) |
+				    (bank ?
+				     PORT_PHY_I2C_READ_REQ_ENABLES_BANK_NUMBER :
+				     0));
 		rc = hwrm_req_send(bp, req);
 		if (!rc)
 			memcpy(buf + byte_offset, output->data, xfer_size);
@@ -4387,8 +4426,13 @@ static int bnxt_read_sfp_module_eeprom_info(struct bnxt *bp, u16 i2c_addr,
 	return rc;
 }
 
-static int bnxt_module_status_check(struct bnxt *bp)
+static int bnxt_get_module_info(struct net_device *dev,
+				struct ethtool_modinfo *modinfo)
 {
+	u8 data[SFF_DIAG_SUPPORT_OFFSET + 1];
+	struct bnxt *bp = netdev_priv(dev);
+	int rc;
+
 	/* No point in going further if phy status indicates
 	 * module is not inserted or if it is powered down or
 	 * if it is of type 10GBase-T
@@ -4401,22 +4445,8 @@ static int bnxt_module_status_check(struct bnxt *bp)
 	if (bp->hwrm_spec_code < 0x10202)
 		return -EOPNOTSUPP;
 
-	return 0;
-}
-
-static int bnxt_get_module_info(struct net_device *dev,
-				struct ethtool_modinfo *modinfo)
-{
-	u8 data[SFF_DIAG_SUPPORT_OFFSET + 1];
-	struct bnxt *bp = netdev_priv(dev);
-	int rc;
-
-	rc = bnxt_module_status_check(bp);
-	if (rc)
-		return rc;
-
-	rc = bnxt_read_sfp_module_eeprom_info(bp, I2C_DEV_ADDR_A0, 0, 0, false,
-					      0, SFF_DIAG_SUPPORT_OFFSET + 1,
+	rc = bnxt_read_sfp_module_eeprom_info(bp, I2C_DEV_ADDR_A0, 0, 0, 0,
+					      SFF_DIAG_SUPPORT_OFFSET + 1,
 					      data);
 	if (!rc) {
 		u8 module_id = data[0];
@@ -4436,9 +4466,7 @@ static int bnxt_get_module_info(struct net_device *dev,
 			break;
 		case SFF_MODULE_ID_QSFP28:
 			modinfo->type = ETH_MODULE_SFF_8636;
-			modinfo->eeprom_len = ETH_MODULE_SFF_8636_MAX_LEN;
-			if (data[SFF8636_FLATMEM_OFFSET] & SFF8636_FLATMEM_MASK)
-				modinfo->eeprom_len = ETH_MODULE_SFF_8636_LEN;
+			modinfo->eeprom_len = ETH_MODULE_SFF_8636_LEN;
 			break;
 		default:
 			rc = -EOPNOTSUPP;
@@ -4452,174 +4480,90 @@ static int bnxt_get_module_eeprom(struct net_device *dev,
 				  struct ethtool_eeprom *eeprom,
 				  u8 *data)
 {
-	u8 pg_addr[5] = { I2C_DEV_ADDR_A0, I2C_DEV_ADDR_A0 };
-	u16 offset = eeprom->offset, length = eeprom->len;
-	u8 module_info[SFF_DIAG_SUPPORT_OFFSET + 1];
 	struct bnxt *bp = netdev_priv(dev);
-	u8 page = offset >> 7;
-	u8 max_pages = 2;
+	u16  start = eeprom->offset, length = eeprom->len;
 	int rc = 0;
-
-	rc = bnxt_read_sfp_module_eeprom_info(bp, I2C_DEV_ADDR_A0, 0, 0, false,
-					      0, SFF_DIAG_SUPPORT_OFFSET + 1,
-					      module_info);
-	if (rc)
-		return rc;
-
-	switch (module_info[0]) {
-	case SFF_MODULE_ID_SFP:
-		if (module_info[SFF_DIAG_SUPPORT_OFFSET]) {
-			pg_addr[2] = I2C_DEV_ADDR_A2;
-			pg_addr[3] = I2C_DEV_ADDR_A2;
-			max_pages = 4;
-		}
-		break;
-	case SFF_MODULE_ID_QSFP28: {
-		u8 opt_pages;
-
-		rc = bnxt_read_sfp_module_eeprom_info(bp, I2C_DEV_ADDR_A0, 0, 0,
-						      false,
-						      SFF8636_OPT_PAGES_OFFSET,
-						      1, &opt_pages);
-		if (rc)
-			return rc;
-
-		if (opt_pages & SFF8636_PAGE1_MASK) {
-			pg_addr[2] = I2C_DEV_ADDR_A0;
-			max_pages = 3;
-		}
-		if (opt_pages & SFF8636_PAGE2_MASK) {
-			pg_addr[3] = I2C_DEV_ADDR_A0;
-			max_pages = 4;
-		}
-		if (~module_info[SFF8636_FLATMEM_OFFSET] & SFF8636_FLATMEM_MASK) {
-			pg_addr[4] = I2C_DEV_ADDR_A0;
-			max_pages = 5;
-		}
-		break;
-	}
-	default:
-		break;
-	}
 
 	memset(data, 0, eeprom->len);
 
-	/* Read the two 128B base pages in a single pass, since they are
-	 * always supported and both sourced from I2C_DEV_ADDR_A0. Then,
-	 * read individual 128B or 256B chunks as appropriate, according
-	 * to the mappings defined in pg_addr[], which is setup based on
-	 * module capabilities.
-	 *
-	 * The first two pages are both numbered page zero, lower page 0
-	 * and upper page 0 respectively. Raw device pages are numbered
-	 * sequentially thereafter. For SFP modules, reads are always
-	 * from page zero. In this case, the A2 base address is used in
-	 * lieu of the page number to signal reading the upper 256B, with
-	 * offsets relative to the base of this larger I2C region.
-	 *
-	 * Note there may be gaps in the linear ethtool mapping that are
-	 * not backed by raw module pages. Reads to such pages should not
-	 * be attempted because the HWRM call would fail. The caller will
-	 * simply see the preinitialized zeroes in these holes.
-	 *
-	 * Also note, the implementation below depends on pages mapped as
-	 * I2C_DEV_ADDR_A2 in pg_addr[] appearing as 256B aligned pairs.
-	 * This constraint means that it doesn't matter whether the even
-	 * or odd page is used in determining the I2C base address of a
-	 * given region. This allows for larger chunk sizes to be read
-	 * for A2 pages and happens to correspond nicely with the memory
-	 * maps of all currently supported modules. The optional 128B
-	 * A0 pages need to be read relative to an offset of 128B, which
-	 * is where they appear in module memory maps, while the 256B A2
-	 * page pair regions are interpreted by firmware relative to
-	 * offset 0.
-	 */
-	offset &= 0xff;
-	while (length && page < max_pages) {
-		u8 raw_page = page ? page - 1 : 0;
-		u16 chunk;
-
-		if (pg_addr[page] == I2C_DEV_ADDR_A2)
-			raw_page = 0;
-		else if (page)
-			offset |= 0x80;
-		chunk = min_t(u16, length, 256 - offset);
-
-		if (pg_addr[page]) {
-			rc = bnxt_read_sfp_module_eeprom_info(bp, pg_addr[page],
-							      raw_page, 0,
-							      false, offset,
-							      chunk, data);
-			if (rc)
-				return rc;
-		}
-
-		data += chunk;
-		length -= chunk;
-		offset = 0;
-		page += 1 + (chunk > 128);
+	/* Read A0 portion of the EEPROM */
+	if (start < ETH_MODULE_SFF_8436_LEN) {
+		if (start + eeprom->len > ETH_MODULE_SFF_8436_LEN)
+			length = ETH_MODULE_SFF_8436_LEN - start;
+		rc = bnxt_read_sfp_module_eeprom_info(bp, I2C_DEV_ADDR_A0, 0, 0,
+						      start, length, data);
+		if (rc)
+			return rc;
+		start += length;
+		data += start;
+		length = eeprom->len - length;
 	}
 
-	if (length)
-		return -EINVAL;
-
-	return 0;
+	/* Read A2 portion of the EEPROM */
+	if (length) {
+		start -= ETH_MODULE_SFF_8436_LEN;
+		rc = bnxt_read_sfp_module_eeprom_info(bp, I2C_DEV_ADDR_A2, 0, 0,
+						      start, length, data);
+	}
+	return rc;
 }
 #endif
 
 #if defined(HAVE_MODULE_EEPROM_BY_PAGE)
+static int bnxt_get_module_status(struct bnxt *bp, struct netlink_ext_ack *extack)
+{
+	if (bp->link_info.module_status <=
+	    PORT_PHY_QCFG_RESP_MODULE_STATUS_WARNINGMSG)
+		return 0;
+
+	switch (bp->link_info.module_status) {
+	case PORT_PHY_QCFG_RESP_MODULE_STATUS_PWRDOWN:
+		NL_SET_ERR_MSG_MOD(extack, "Transceiver module is powering down");
+		break;
+	case PORT_PHY_QCFG_RESP_MODULE_STATUS_NOTINSERTED:
+		NL_SET_ERR_MSG_MOD(extack, "Transceiver module not inserted");
+		break;
+	case PORT_PHY_QCFG_RESP_MODULE_STATUS_CURRENTFAULT:
+		NL_SET_ERR_MSG_MOD(extack, "Transceiver module disabled due to current fault");
+		break;
+	default:
+		NL_SET_ERR_MSG_MOD(extack, "Unknown error");
+		break;
+	}
+	return -EINVAL;
+}
+
 static int bnxt_get_module_eeprom_by_page(struct net_device *dev,
 					  const struct ethtool_module_eeprom *page_data,
 					  struct netlink_ext_ack *extack)
 {
 	struct bnxt *bp = netdev_priv(dev);
-	u16 length = page_data->length;
-	u8 *data = page_data->data;
-	u8 page = page_data->page;
-	u8 bank = page_data->bank;
-	u16 bytes_copied = 0;
-	u8 module_id;
 	int rc;
 
-	/* Return -EOPNOTSUPP to fallback on .get_module_eeprom */
-	if (!(bp->phy_flags & BNXT_PHY_FL_BANK_SEL))
-		return -EOPNOTSUPP;
-
-	rc = bnxt_module_status_check(bp);
+	rc = bnxt_get_module_status(bp, extack);
 	if (rc)
 		return rc;
 
-	rc = bnxt_read_sfp_module_eeprom_info(bp, I2C_DEV_ADDR_A0, 0, 0, false,
-					      0, 1, &module_id);
-	if (rc)
-		return rc;
-
-	if (!BNXT_SFF_MODULE_BANK_SUPPORTED(module_id))
-		return -EOPNOTSUPP;
-
-	while (length > 0) {
-		u16 chunk = ETH_MODULE_EEPROM_PAGE_LEN;
-		int rc;
-
-		/* Do not access more than required */
-		if (length < ETH_MODULE_EEPROM_PAGE_LEN)
-			chunk = length;
-
-		rc = bnxt_read_sfp_module_eeprom_info(bp,
-						      I2C_DEV_ADDR_A0,
-						      page, bank,
-						      true, page_data->offset,
-						      chunk, data);
-		if (rc)
-			return rc;
-
-		data += chunk;
-		length -= chunk;
-		bytes_copied += chunk;
-		page++;
+	if (bp->hwrm_spec_code < 0x10202) {
+		NL_SET_ERR_MSG_MOD(extack, "Firmware version too old");
+		return -EINVAL;
 	}
 
-	return bytes_copied;
+	if (page_data->bank && !(bp->phy_flags & BNXT_PHY_FL_BANK_SEL)) {
+		NL_SET_ERR_MSG_MOD(extack, "Firmware not capable for bank selection");
+		return -EINVAL;
+	}
+
+	rc = bnxt_read_sfp_module_eeprom_info(bp, page_data->i2c_address << 1,
+					      page_data->page, page_data->bank,
+					      page_data->offset,
+					      page_data->length,
+					      page_data->data);
+	if (rc) {
+		NL_SET_ERR_MSG_MOD(extack, "Module`s eeprom read failed");
+		return rc;
+	}
+	return page_data->length;
 }
 #endif
 
@@ -5049,6 +4993,7 @@ static void bnxt_self_test(struct net_device *dev, struct ethtool_test *etest,
 		bnxt_ulp_stop(bp);
 		rc = bnxt_close_nic(bp, true, false);
 		if (rc) {
+			etest->flags |= ETH_TEST_FL_FAILED;
 			bnxt_ulp_start(bp, rc);
 			return;
 		}
@@ -5278,8 +5223,6 @@ static int bnxt_get_dump_data(struct net_device *dev, struct ethtool_dump *dump,
 
 	dump->flag = bp->dump_flag;
 	return bnxt_get_coredump(bp, dump->flag, buf, &dump->len);
-
-	return 0;
 }
 #endif /* ETHTOOL_GET_DUMP_FLAG */
 
