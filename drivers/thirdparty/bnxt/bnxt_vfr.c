@@ -367,15 +367,12 @@ static int bnxt_vf_rep_get_phys_port_name(struct net_device *dev, char *buf,
 					  size_t len)
 {
 	struct bnxt_vf_rep *vf_rep = netdev_priv(dev);
-	struct pci_dev *pf_pdev;
 	int rc;
 
 	if (!vf_rep || !vf_rep->bp || !vf_rep->bp->pdev)
 		return -EINVAL;
 
-	pf_pdev = vf_rep->bp->pdev;
-
-	rc = snprintf(buf, len, "pf%dvf%d", PCI_FUNC(pf_pdev->devfn),
+	rc = snprintf(buf, len, "pf%dvf%d", vf_rep->bp->pf.fw_fid - 1,
 		      vf_rep->vf_idx);
 	if (rc >= len)
 		return -EOPNOTSUPP;
@@ -972,8 +969,17 @@ int bnxt_dl_eswitch_mode_set(struct devlink *devlink, u16 mode)
 	/* If we are going to enable switchdev mode,
 	 * allocate memory for VF stats before that.
 	 */
-	if (mode == DEVLINK_ESWITCH_MODE_SWITCHDEV)
+	if (mode == DEVLINK_ESWITCH_MODE_SWITCHDEV) {
+		rtnl_lock();
+		if (!netif_running(bp->dev)) {
+			netdev_info(bp->dev,
+				    "Bring up the interface before setting switchdev mode\n");
+			rtnl_unlock();
+			return -EINVAL;
+		}
+		rtnl_unlock();
 		bnxt_alloc_vf_stats_mem(bp);
+	}
 
 	mutex_lock(&bp->vf_rep_lock);
 	if (bp->eswitch_mode == mode) {

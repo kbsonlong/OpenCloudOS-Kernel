@@ -59,8 +59,11 @@ int auxiliary_device_init(struct auxiliary_device *auxdev);
 int auxiliary_device_add(struct auxiliary_device *auxdev);
 void auxiliary_device_uninit(struct auxiliary_device *auxdev);
 void auxiliary_device_delete(struct auxiliary_device *auxdev);
-int auxiliary_driver_register(struct auxiliary_driver *auxdrv);
-void auxiliary_driver_unregister(struct auxiliary_driver *auxdrv);
+int bnxt_auxiliary_driver_register(struct auxiliary_driver *auxdrv);
+void bnxt_auxiliary_driver_unregister(struct auxiliary_driver *auxdrv);
+
+#define auxiliary_driver_register bnxt_auxiliary_driver_register
+#define auxiliary_driver_unregister bnxt_auxiliary_driver_unregister
 
 #endif /* HAVE_AUXILIARY_DRIVER */
 

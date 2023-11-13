@@ -1237,6 +1237,14 @@ static int move_expired_inodes(struct list_head *delaying_queue,
 
 	while (!list_empty(delaying_queue)) {
 		inode = wb_inode(delaying_queue->prev);
+		if (unlikely(inode_to_wb(inode) == NULL)) {
+			list_del_init(&inode->i_io_list);
+			pr_info("An inode with null wb, don't put into dispatch_queue.\n");
+			pr_info("i_state %lx, dirtied_when %lx, dirtied_time_when %lx.\n",
+				inode->i_state, inode->dirtied_when,
+				inode->dirtied_time_when);
+			continue;
+		}
 		if (inode_dirtied_after(inode, dirtied_before))
 			break;
 		list_move(&inode->i_io_list, &tmp);

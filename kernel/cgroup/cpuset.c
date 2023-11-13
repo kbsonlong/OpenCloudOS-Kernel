@@ -2566,7 +2566,7 @@ static u64 get_iowait_time(int cpu)
 		/* !NO_HZ or cpu offline so we can rely on cpustat.iowait */
 		iowait = kcpustat_cpu(cpu).cpustat[CPUTIME_IOWAIT];
 	else
-		iowait = div_u64(iowait_time, NSEC_PER_USEC);
+		iowait = iowait_time * NSEC_PER_USEC;
 
 	return iowait;
 }

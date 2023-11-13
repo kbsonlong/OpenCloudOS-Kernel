@@ -256,6 +256,7 @@ extern int sysctl_tcp_init_rto;
 extern int sysctl_tcp_synack_rto_interval;
 extern int sysctl_tcp_rto_min;
 extern int sysctl_tcp_rto_max;
+extern int sysctl_tcp_proc_sched;
 
 #define TCP_RACK_LOSS_DETECTION  0x1 /* Use RACK to detect losses */
 #define TCP_RACK_STATIC_REO_WND  0x2 /* Use static RACK reo wnd */

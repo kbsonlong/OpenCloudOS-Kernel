@@ -3,7 +3,7 @@
  * All rights reserved.
  */
 
-/* date: Wed Apr  6 11:15:00 2022 */
+/* date: Thu Sep 29 09:40:23 2022 */
 
 #include "ulp_template_db_enum.h"
 #include "ulp_template_db_field.h"
@@ -251,6 +251,26 @@ struct bnxt_ulp_generic_tbl_params ulp_generic_tbl_params[] = {
 	.num_buckets             = 8,
 	.hash_tbl_entries        = 0,
 	.result_byte_order       = BNXT_ULP_BYTE_ORDER_LE
+	},
+	[BNXT_ULP_RESOURCE_SUB_TYPE_GENERIC_TABLE_CHAIN_ID_CACHE << 1 |
+		BNXT_ULP_DIRECTION_INGRESS] = {
+	.name                    = "INGRESS GEN_TABLE_CHAIN_ID_CACHE",
+	.result_num_entries      = 0,
+	.result_num_bytes        = 4,
+	.key_num_bytes           = 4,
+	.num_buckets             = 4,
+	.hash_tbl_entries        = 0,
+	.result_byte_order       = BNXT_ULP_BYTE_ORDER_LE
+	},
+	[BNXT_ULP_RESOURCE_SUB_TYPE_GENERIC_TABLE_CHAIN_ID_CACHE << 1 |
+		BNXT_ULP_DIRECTION_EGRESS] = {
+	.name                    = "EGRESS GEN_TABLE_CHAIN_ID_CACHE",
+	.result_num_entries      = 64,
+	.result_num_bytes        = 4,
+	.key_num_bytes           = 4,
+	.num_buckets             = 4,
+	.hash_tbl_entries        = 256,
+	.result_byte_order       = BNXT_ULP_BYTE_ORDER_LE
 	}
 };
 
@@ -340,7 +360,8 @@ struct bnxt_ulp_device_params ulp_device_params[BNXT_ULP_DEVICE_ID_LAST] = {
 	.packet_count_mask       = 0xfffffff000000000,
 	.byte_count_shift        = 0,
 	.packet_count_shift      = 36,
-	.dynamic_pad_en          = 0,
+	.wc_dynamic_pad_en       = 0,
+	.em_dynamic_pad_en       = 0,
 	.dynamic_sram_en         = 0,
 	.dev_tbls                = ulp_template_wh_plus_tbls
 	},
@@ -364,7 +385,8 @@ struct bnxt_ulp_device_params ulp_device_params[BNXT_ULP_DEVICE_ID_LAST] = {
 	.packet_count_mask       = 0xfffffff800000000,
 	.byte_count_shift        = 0,
 	.packet_count_shift      = 35,
-	.dynamic_pad_en          = 1,
+	.wc_dynamic_pad_en       = 1,
+	.em_dynamic_pad_en       = 1,
 	.dynamic_sram_en         = 1,
 	.dyn_encap_list_size     = 4,
 	.dyn_encap_sizes         = {{64, TF_TBL_TYPE_ACT_ENCAP_8B},
@@ -1181,6 +1203,22 @@ struct bnxt_ulp_glb_resource_info ulp_glb_resource_tbl[] = {
 	.resource_func           = BNXT_ULP_RESOURCE_FUNC_IDENTIFIER,
 	.resource_type           = TF_IDENT_TYPE_WC_PROF,
 	.glb_regfile_index       = BNXT_ULP_GLB_RF_IDX_GLB_WC_PROFILE_ID_1,
+	.direction               = TF_DIR_TX
+	},
+	{
+	.app_id                  = 1,
+	.device_id               = BNXT_ULP_DEVICE_ID_THOR,
+	.resource_func           = BNXT_ULP_RESOURCE_FUNC_IDENTIFIER,
+	.resource_type           = TF_IDENT_TYPE_WC_PROF,
+	.glb_regfile_index       = BNXT_ULP_GLB_RF_IDX_GLB_WC_PROFILE_ID_2,
+	.direction               = TF_DIR_TX
+	},
+	{
+	.app_id                  = 1,
+	.device_id               = BNXT_ULP_DEVICE_ID_THOR,
+	.resource_func           = BNXT_ULP_RESOURCE_FUNC_IDENTIFIER,
+	.resource_type           = TF_IDENT_TYPE_WC_PROF,
+	.glb_regfile_index       = BNXT_ULP_GLB_RF_IDX_GLB_WC_PROFILE_ID_3,
 	.direction               = TF_DIR_TX
 	},
 	{
@@ -2480,6 +2518,8 @@ uint32_t ulp_act_prop_map_table[] = {
 		BNXT_ULP_ACT_PROP_SZ_RSS_QUEUE,
 	[BNXT_ULP_ACT_PROP_IDX_QUEUE_INDEX] =
 		BNXT_ULP_ACT_PROP_SZ_QUEUE_INDEX,
+	[BNXT_ULP_ACT_PROP_IDX_GOTO_CHAINID] =
+		BNXT_ULP_ACT_PROP_SZ_GOTO_CHAINID,
 	[BNXT_ULP_ACT_PROP_IDX_LAST] =
 		BNXT_ULP_ACT_PROP_SZ_LAST
 };

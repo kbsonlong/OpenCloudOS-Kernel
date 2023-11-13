@@ -28,6 +28,8 @@ int
 bnxt_ulp_update_flow_encap_record(struct bnxt *bp, u8 *tnl_dmac, void *cparms,
 				  u32 *flow_id);
 void bnxt_ulp_free_mapper_encap_cparams(void *cparms);
+bool bnxt_ulp_flow_chain_validate(struct bnxt *bp, u16 src_fid,
+				  struct flow_cls_offload *tc_flow_cmd);
 
 #ifdef CONFIG_VF_REPS
 

@@ -254,6 +254,8 @@ struct cmd_nums {
 	#define HWRM_PORT_DSC_DUMP                        0xd9UL
 	#define HWRM_PORT_EP_TX_QCFG                      0xdaUL
 	#define HWRM_PORT_EP_TX_CFG                       0xdbUL
+	#define HWRM_PORT_CFG                             0xdcUL
+	#define HWRM_PORT_QCFG                            0xddUL
 	#define HWRM_TEMP_MONITOR_QUERY                   0xe0UL
 	#define HWRM_REG_POWER_QUERY                      0xe1UL
 	#define HWRM_CORE_FREQUENCY_QUERY                 0xe2UL
@@ -419,6 +421,8 @@ struct cmd_nums {
 	#define HWRM_TF_SESSION_RESC_FREE                 0x2ceUL
 	#define HWRM_TF_SESSION_RESC_FLUSH                0x2cfUL
 	#define HWRM_TF_SESSION_RESC_INFO                 0x2d0UL
+	#define HWRM_TF_SESSION_HOTUP_STATE_SET           0x2d1UL
+	#define HWRM_TF_SESSION_HOTUP_STATE_GET           0x2d2UL
 	#define HWRM_TF_TBL_TYPE_GET                      0x2daUL
 	#define HWRM_TF_TBL_TYPE_SET                      0x2dbUL
 	#define HWRM_TF_TBL_TYPE_BULK_GET                 0x2dcUL
@@ -442,6 +446,25 @@ struct cmd_nums {
 	#define HWRM_TF_GLOBAL_CFG_GET                    0x2fdUL
 	#define HWRM_TF_IF_TBL_SET                        0x2feUL
 	#define HWRM_TF_IF_TBL_GET                        0x2ffUL
+	#define HWRM_TFC_TBL_SCOPE_QCAPS                  0x380UL
+	#define HWRM_TFC_TBL_SCOPE_ID_ALLOC               0x381UL
+	#define HWRM_TFC_TBL_SCOPE_CONFIG                 0x382UL
+	#define HWRM_TFC_TBL_SCOPE_DECONFIG               0x383UL
+	#define HWRM_TFC_TBL_SCOPE_FID_ADD                0x384UL
+	#define HWRM_TFC_TBL_SCOPE_FID_REM                0x385UL
+	#define HWRM_TFC_TBL_SCOPE_POOL_ALLOC             0x386UL
+	#define HWRM_TFC_TBL_SCOPE_POOL_FREE              0x387UL
+	#define HWRM_TFC_SESSION_ID_ALLOC                 0x388UL
+	#define HWRM_TFC_SESSION_FID_ADD                  0x389UL
+	#define HWRM_TFC_SESSION_FID_REM                  0x38aUL
+	#define HWRM_TFC_IDENT_ALLOC                      0x38bUL
+	#define HWRM_TFC_IDENT_FREE                       0x38cUL
+	#define HWRM_TFC_IDX_TBL_ALLOC                    0x38dUL
+	#define HWRM_TFC_IDX_TBL_ALLOC_SET                0x38eUL
+	#define HWRM_TFC_IDX_TBL_SET                      0x38fUL
+	#define HWRM_TFC_IDX_TBL_GET                      0x390UL
+	#define HWRM_TFC_IDX_TBL_FREE                     0x391UL
+	#define HWRM_TFC_GLOBAL_ID_ALLOC                  0x392UL
 	#define HWRM_SV                                   0x400UL
 	#define HWRM_DBG_READ_DIRECT                      0xff10UL
 	#define HWRM_DBG_READ_INDIRECT                    0xff11UL
@@ -548,8 +571,8 @@ struct hwrm_err_output {
 #define HWRM_VERSION_MAJOR 1
 #define HWRM_VERSION_MINOR 10
 #define HWRM_VERSION_UPDATE 2
-#define HWRM_VERSION_RSVD 103
-#define HWRM_VERSION_STR "1.10.2.103"
+#define HWRM_VERSION_RSVD 118
+#define HWRM_VERSION_STR "1.10.2.118"
 
 /* hwrm_ver_get_input (size:192b/24B) */
 struct hwrm_ver_get_input {
@@ -2422,6 +2445,7 @@ struct hwrm_func_qcaps_output {
 	#define FUNC_QCAPS_RESP_FLAGS_EXT2_UDP_GSO_SUPPORTED                    0x40UL
 	#define FUNC_QCAPS_RESP_FLAGS_EXT2_SYNCE_SUPPORTED                      0x80UL
 	#define FUNC_QCAPS_RESP_FLAGS_EXT2_DBR_PACING_V0_SUPPORTED              0x100UL
+	#define FUNC_QCAPS_RESP_FLAGS_EXT2_TX_PKT_TS_CMPL_SUPPORTED             0x200UL
 	__le16	tunnel_disable_flag;
 	#define FUNC_QCAPS_RESP_TUNNEL_DISABLE_FLAG_DISABLE_VXLAN      0x1UL
 	#define FUNC_QCAPS_RESP_TUNNEL_DISABLE_FLAG_DISABLE_NGE        0x2UL
@@ -2569,7 +2593,20 @@ struct hwrm_func_qcfg_output {
 	#define FUNC_QCFG_RESP_MPC_CHNLS_TE_CFA_ENABLED      0x4UL
 	#define FUNC_QCFG_RESP_MPC_CHNLS_RE_CFA_ENABLED      0x8UL
 	#define FUNC_QCFG_RESP_MPC_CHNLS_PRIMATE_ENABLED     0x10UL
-	u8	unused_2[3];
+	u8	db_page_size;
+	#define FUNC_QCFG_RESP_DB_PAGE_SIZE_4KB   0x0UL
+	#define FUNC_QCFG_RESP_DB_PAGE_SIZE_8KB   0x1UL
+	#define FUNC_QCFG_RESP_DB_PAGE_SIZE_16KB  0x2UL
+	#define FUNC_QCFG_RESP_DB_PAGE_SIZE_32KB  0x3UL
+	#define FUNC_QCFG_RESP_DB_PAGE_SIZE_64KB  0x4UL
+	#define FUNC_QCFG_RESP_DB_PAGE_SIZE_128KB 0x5UL
+	#define FUNC_QCFG_RESP_DB_PAGE_SIZE_256KB 0x6UL
+	#define FUNC_QCFG_RESP_DB_PAGE_SIZE_512KB 0x7UL
+	#define FUNC_QCFG_RESP_DB_PAGE_SIZE_1MB   0x8UL
+	#define FUNC_QCFG_RESP_DB_PAGE_SIZE_2MB   0x9UL
+	#define FUNC_QCFG_RESP_DB_PAGE_SIZE_4MB   0xaUL
+	#define FUNC_QCFG_RESP_DB_PAGE_SIZE_LAST FUNC_QCFG_RESP_DB_PAGE_SIZE_4MB
+	u8	unused_2[2];
 	__le32	partition_min_bw;
 	#define FUNC_QCFG_RESP_PARTITION_MIN_BW_BW_VALUE_MASK             0xfffffffUL
 	#define FUNC_QCFG_RESP_PARTITION_MIN_BW_BW_VALUE_SFT              0
@@ -2787,12 +2824,26 @@ struct hwrm_func_cfg_input {
 	__le16	num_tx_key_ctxs;
 	__le16	num_rx_key_ctxs;
 	__le32	enables2;
-	#define FUNC_CFG_REQ_ENABLES2_KDNET     0x1UL
+	#define FUNC_CFG_REQ_ENABLES2_KDNET            0x1UL
+	#define FUNC_CFG_REQ_ENABLES2_DB_PAGE_SIZE     0x2UL
 	u8	port_kdnet_mode;
 	#define FUNC_CFG_REQ_PORT_KDNET_MODE_DISABLED 0x0UL
 	#define FUNC_CFG_REQ_PORT_KDNET_MODE_ENABLED  0x1UL
 	#define FUNC_CFG_REQ_PORT_KDNET_MODE_LAST    FUNC_CFG_REQ_PORT_KDNET_MODE_ENABLED
-	u8	unused_0[7];
+	u8	db_page_size;
+	#define FUNC_CFG_REQ_DB_PAGE_SIZE_4KB   0x0UL
+	#define FUNC_CFG_REQ_DB_PAGE_SIZE_8KB   0x1UL
+	#define FUNC_CFG_REQ_DB_PAGE_SIZE_16KB  0x2UL
+	#define FUNC_CFG_REQ_DB_PAGE_SIZE_32KB  0x3UL
+	#define FUNC_CFG_REQ_DB_PAGE_SIZE_64KB  0x4UL
+	#define FUNC_CFG_REQ_DB_PAGE_SIZE_128KB 0x5UL
+	#define FUNC_CFG_REQ_DB_PAGE_SIZE_256KB 0x6UL
+	#define FUNC_CFG_REQ_DB_PAGE_SIZE_512KB 0x7UL
+	#define FUNC_CFG_REQ_DB_PAGE_SIZE_1MB   0x8UL
+	#define FUNC_CFG_REQ_DB_PAGE_SIZE_2MB   0x9UL
+	#define FUNC_CFG_REQ_DB_PAGE_SIZE_4MB   0xaUL
+	#define FUNC_CFG_REQ_DB_PAGE_SIZE_LAST FUNC_CFG_REQ_DB_PAGE_SIZE_4MB
+	u8	unused_0[6];
 };
 
 /* hwrm_func_cfg_output (size:128b/16B) */
@@ -5659,7 +5710,7 @@ struct hwrm_port_phy_qcfg_input {
 	u8	unused_0[6];
 };
 
-/* hwrm_port_phy_qcfg_output (size:768b/96B) */
+/* hwrm_port_phy_qcfg_output (size:832b/104B) */
 struct hwrm_port_phy_qcfg_output {
 	__le16	error_code;
 	__le16	req_type;
@@ -5956,6 +6007,9 @@ struct hwrm_port_phy_qcfg_output {
 	#define PORT_PHY_QCFG_RESP_LINK_PARTNER_PAM4_ADV_SPEEDS_50GB      0x1UL
 	#define PORT_PHY_QCFG_RESP_LINK_PARTNER_PAM4_ADV_SPEEDS_100GB     0x2UL
 	#define PORT_PHY_QCFG_RESP_LINK_PARTNER_PAM4_ADV_SPEEDS_200GB     0x4UL
+	u8	link_down_reason;
+	#define PORT_PHY_QCFG_RESP_LINK_DOWN_REASON_RF     0x1UL
+	u8	unused_0[7];
 	u8	valid;
 };
 
@@ -7269,6 +7323,8 @@ struct hwrm_port_prbs_test_input {
 	#define PORT_PRBS_TEST_REQ_PRBS_CONFIG_START_STOP            0x1UL
 	#define PORT_PRBS_TEST_REQ_PRBS_CONFIG_TX_LANE_MAP_VALID     0x2UL
 	#define PORT_PRBS_TEST_REQ_PRBS_CONFIG_RX_LANE_MAP_VALID     0x4UL
+	#define PORT_PRBS_TEST_REQ_PRBS_CONFIG_FEC_STAT_T0_T7        0x8UL
+	#define PORT_PRBS_TEST_REQ_PRBS_CONFIG_FEC_STAT_T8_T15       0x10UL
 	__le16	timeout;
 	__le32	tx_lane_map;
 	__le32	rx_lane_map;
@@ -7281,7 +7337,11 @@ struct hwrm_port_prbs_test_output {
 	__le16	seq_id;
 	__le16	resp_len;
 	__le16	total_data_len;
-	__le16	unused_0;
+	u8	ber_format;
+	#define PORT_PRBS_TEST_RESP_BER_FORMAT_PRBS 0x0UL
+	#define PORT_PRBS_TEST_RESP_BER_FORMAT_FEC  0x1UL
+	#define PORT_PRBS_TEST_RESP_BER_FORMAT_LAST PORT_PRBS_TEST_RESP_BER_FORMAT_FEC
+	u8	unused_0;
 	u8	unused_1[3];
 	u8	valid;
 };
@@ -7587,6 +7647,57 @@ struct hwrm_port_ep_tx_qcfg_output {
 	u8	ep3_min_bw;
 	u8	ep3_max_bw;
 	u8	unused_0[7];
+	u8	valid;
+};
+
+/* hwrm_port_cfg_input (size:256b/32B) */
+struct hwrm_port_cfg_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+	__le32	flags;
+	__le32	enables;
+	#define PORT_CFG_REQ_ENABLES_TX_RATE_LIMIT     0x1UL
+	__le16	port_id;
+	__le16	unused_0;
+	__le32	tx_rate_limit;
+};
+
+/* hwrm_port_cfg_output (size:128b/16B) */
+struct hwrm_port_cfg_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	u8	unused_0[7];
+	u8	valid;
+};
+
+/* hwrm_port_qcfg_input (size:192b/24B) */
+struct hwrm_port_qcfg_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+	__le16	port_id;
+	u8	unused_0[6];
+};
+
+/* hwrm_port_qcfg_output (size:192b/24B) */
+struct hwrm_port_qcfg_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	__le32	supported;
+	#define PORT_QCFG_RESP_SUPPORTED_TX_RATE_LIMIT     0x1UL
+	__le32	enabled;
+	#define PORT_QCFG_RESP_ENABLED_TX_RATE_LIMIT     0x1UL
+	__le32	tx_rate_limit;
+	u8	unused_0[3];
 	u8	valid;
 };
 
@@ -9232,6 +9343,7 @@ struct hwrm_vnic_qcaps_output {
 	#define VNIC_QCAPS_RESP_FLAGS_RSS_IPSEC_ESP_SPI_IPV4_CAP              0x400000UL
 	#define VNIC_QCAPS_RESP_FLAGS_RSS_IPSEC_AH_SPI_IPV6_CAP               0x800000UL
 	#define VNIC_QCAPS_RESP_FLAGS_RSS_IPSEC_ESP_SPI_IPV6_CAP              0x1000000UL
+	#define VNIC_QCAPS_RESP_FLAGS_OUTERMOST_RSS_TRUSTED_VF_CAP            0x2000000UL
 	__le16	max_aggs_supported;
 	u8	unused_1[5];
 	u8	valid;
@@ -9603,6 +9715,7 @@ struct hwrm_ring_alloc_input {
 	#define RING_ALLOC_REQ_FLAGS_RX_SOP_PAD                        0x1UL
 	#define RING_ALLOC_REQ_FLAGS_DISABLE_CQ_OVERFLOW_DETECTION     0x2UL
 	#define RING_ALLOC_REQ_FLAGS_NQ_DBR_PACING                     0x4UL
+	#define RING_ALLOC_REQ_FLAGS_TX_PKT_TS_CMPL_ENABLE             0x8UL
 	__le64	page_tbl_addr;
 	__le32	fbo;
 	u8	page_size;
@@ -14268,6 +14381,585 @@ struct hwrm_tf_tbl_type_bulk_get_output {
 	__le32	resp_code;
 	__le16	size;
 	u8	unused0;
+	u8	valid;
+};
+
+/* hwrm_tf_session_hotup_state_set_input (size:192b/24B) */
+struct hwrm_tf_session_hotup_state_set_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+	__le32	fw_session_id;
+	__le16	state;
+	__le16	flags;
+	#define TF_SESSION_HOTUP_STATE_SET_REQ_FLAGS_DIR     0x1UL
+	#define TF_SESSION_HOTUP_STATE_SET_REQ_FLAGS_DIR_RX    0x0UL
+	#define TF_SESSION_HOTUP_STATE_SET_REQ_FLAGS_DIR_TX    0x1UL
+	#define TF_SESSION_HOTUP_STATE_SET_REQ_FLAGS_DIR_LAST TF_SESSION_HOTUP_STATE_SET_REQ_FLAGS_DIR_TX
+};
+
+/* hwrm_tf_session_hotup_state_set_output (size:128b/16B) */
+struct hwrm_tf_session_hotup_state_set_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	u8	unused0[7];
+	u8	valid;
+};
+
+/* hwrm_tf_session_hotup_state_get_input (size:192b/24B) */
+struct hwrm_tf_session_hotup_state_get_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+	__le32	fw_session_id;
+	__le16	flags;
+	#define TF_SESSION_HOTUP_STATE_GET_REQ_FLAGS_DIR     0x1UL
+	#define TF_SESSION_HOTUP_STATE_GET_REQ_FLAGS_DIR_RX    0x0UL
+	#define TF_SESSION_HOTUP_STATE_GET_REQ_FLAGS_DIR_TX    0x1UL
+	#define TF_SESSION_HOTUP_STATE_GET_REQ_FLAGS_DIR_LAST TF_SESSION_HOTUP_STATE_GET_REQ_FLAGS_DIR_TX
+	u8	unused0[2];
+};
+
+/* hwrm_tf_session_hotup_state_get_output (size:128b/16B) */
+struct hwrm_tf_session_hotup_state_get_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	__le16	state;
+	__le16	ref_cnt;
+	u8	unused0[3];
+	u8	valid;
+};
+
+/* hwrm_tfc_tbl_scope_qcaps_input (size:128b/16B) */
+struct hwrm_tfc_tbl_scope_qcaps_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+};
+
+/* hwrm_tfc_tbl_scope_qcaps_output (size:128b/16B) */
+struct hwrm_tfc_tbl_scope_qcaps_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	__le32	tbl_scope_max_size;
+	u8	tbl_scope_capable;
+	u8	tbl_scope_max_buckets;
+	u8	unused0;
+	u8	valid;
+};
+
+/* hwrm_tfc_tbl_scope_id_alloc_input (size:192b/24B) */
+struct hwrm_tfc_tbl_scope_id_alloc_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+	__le16	fid;
+	__le16	max_pools;
+	u8	shared;
+	u8	lkup_pool_sz_exp;
+	u8	act_pool_sz_exp;
+	u8	unused0;
+};
+
+/* hwrm_tfc_tbl_scope_id_alloc_output (size:128b/16B) */
+struct hwrm_tfc_tbl_scope_id_alloc_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	u8	tsid;
+	u8	first;
+	u8	unused0[5];
+	u8	valid;
+};
+
+/* hwrm_tfc_tbl_scope_config_input (size:704b/88B) */
+struct hwrm_tfc_tbl_scope_config_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+	__le64	lkup_base_addr[2];
+	__le64	act_base_addr[2];
+	__le32	lkup_rec_cnt[2];
+	__le32	act_rec_cnt[2];
+	__le32	lkup_static_bucket_cnt[2];
+	__le32	pbl_page_sz;
+	__le16	fid;
+	u8	lkup_pbl_level[2];
+	u8	act_pbl_level[2];
+	u8	tsid;
+	u8	unused0[5];
+};
+
+/* hwrm_tfc_tbl_scope_config_output (size:128b/16B) */
+struct hwrm_tfc_tbl_scope_config_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	u8	unused0[7];
+	u8	valid;
+};
+
+/* hwrm_tfc_tbl_scope_deconfig_input (size:192b/24B) */
+struct hwrm_tfc_tbl_scope_deconfig_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+	__le16	fid;
+	u8	tsid;
+	u8	unused0[5];
+};
+
+/* hwrm_tfc_tbl_scope_deconfig_output (size:128b/16B) */
+struct hwrm_tfc_tbl_scope_deconfig_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	u8	unused0[7];
+	u8	valid;
+};
+
+/* hwrm_tfc_tbl_scope_fid_add_input (size:192b/24B) */
+struct hwrm_tfc_tbl_scope_fid_add_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+	__le16	fid;
+	u8	tsid;
+	u8	unused0[5];
+};
+
+/* hwrm_tfc_tbl_scope_fid_add_output (size:128b/16B) */
+struct hwrm_tfc_tbl_scope_fid_add_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	u8	fid_cnt;
+	u8	unused0[6];
+	u8	valid;
+};
+
+/* hwrm_tfc_tbl_scope_fid_rem_input (size:192b/24B) */
+struct hwrm_tfc_tbl_scope_fid_rem_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+	__le16	fid;
+	u8	tsid;
+	u8	unused0[5];
+};
+
+/* hwrm_tfc_tbl_scope_fid_rem_output (size:128b/16B) */
+struct hwrm_tfc_tbl_scope_fid_rem_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	__le16	fid_cnt;
+	u8	unused0[5];
+	u8	valid;
+};
+
+/* hwrm_tfc_tbl_scope_pool_alloc_input (size:192b/24B) */
+struct hwrm_tfc_tbl_scope_pool_alloc_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+	__le16	fid;
+	u8	tsid;
+	u8	flags;
+	#define TFC_TBL_SCOPE_POOL_ALLOC_REQ_FLAGS_DIR        0x1UL
+	#define TFC_TBL_SCOPE_POOL_ALLOC_REQ_FLAGS_DIR_RX       0x0UL
+	#define TFC_TBL_SCOPE_POOL_ALLOC_REQ_FLAGS_DIR_TX       0x1UL
+	#define TFC_TBL_SCOPE_POOL_ALLOC_REQ_FLAGS_DIR_LAST    TFC_TBL_SCOPE_POOL_ALLOC_REQ_FLAGS_DIR_TX
+	#define TFC_TBL_SCOPE_POOL_ALLOC_REQ_FLAGS_TYPE       0x2UL
+	#define TFC_TBL_SCOPE_POOL_ALLOC_REQ_FLAGS_TYPE_LOOKUP  (0x0UL << 1)
+	#define TFC_TBL_SCOPE_POOL_ALLOC_REQ_FLAGS_TYPE_ACTION  (0x1UL << 1)
+	#define TFC_TBL_SCOPE_POOL_ALLOC_REQ_FLAGS_TYPE_LAST   TFC_TBL_SCOPE_POOL_ALLOC_REQ_FLAGS_TYPE_ACTION
+	u8	unused[4];
+};
+
+/* hwrm_tfc_tbl_scope_pool_alloc_output (size:128b/16B) */
+struct hwrm_tfc_tbl_scope_pool_alloc_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	__le16	pool_id;
+	u8	pool_sz_exp;
+	u8	unused1[4];
+	u8	valid;
+};
+
+/* hwrm_tfc_tbl_scope_pool_free_input (size:192b/24B) */
+struct hwrm_tfc_tbl_scope_pool_free_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+	__le16	fid;
+	u8	tsid;
+	u8	flags;
+	#define TFC_TBL_SCOPE_POOL_FREE_REQ_FLAGS_DIR        0x1UL
+	#define TFC_TBL_SCOPE_POOL_FREE_REQ_FLAGS_DIR_RX       0x0UL
+	#define TFC_TBL_SCOPE_POOL_FREE_REQ_FLAGS_DIR_TX       0x1UL
+	#define TFC_TBL_SCOPE_POOL_FREE_REQ_FLAGS_DIR_LAST    TFC_TBL_SCOPE_POOL_FREE_REQ_FLAGS_DIR_TX
+	#define TFC_TBL_SCOPE_POOL_FREE_REQ_FLAGS_TYPE       0x2UL
+	#define TFC_TBL_SCOPE_POOL_FREE_REQ_FLAGS_TYPE_LOOKUP  (0x0UL << 1)
+	#define TFC_TBL_SCOPE_POOL_FREE_REQ_FLAGS_TYPE_ACTION  (0x1UL << 1)
+	#define TFC_TBL_SCOPE_POOL_FREE_REQ_FLAGS_TYPE_LAST   TFC_TBL_SCOPE_POOL_FREE_REQ_FLAGS_TYPE_ACTION
+	__le16	pool_id;
+	u8	unused[2];
+};
+
+/* hwrm_tfc_tbl_scope_pool_free_output (size:128b/16B) */
+struct hwrm_tfc_tbl_scope_pool_free_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	u8	unused1[7];
+	u8	valid;
+};
+
+/* hwrm_tfc_session_id_alloc_input (size:192b/24B) */
+struct hwrm_tfc_session_id_alloc_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+	__le16	fid;
+	u8	unused0[6];
+};
+
+/* hwrm_tfc_session_id_alloc_output (size:128b/16B) */
+struct hwrm_tfc_session_id_alloc_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	__le16	sid;
+	u8	unused0[5];
+	u8	valid;
+};
+
+/* hwrm_tfc_session_fid_add_input (size:192b/24B) */
+struct hwrm_tfc_session_fid_add_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+	__le16	sid;
+	__le16	fid;
+	u8	unused0[4];
+};
+
+/* hwrm_tfc_session_fid_add_output (size:128b/16B) */
+struct hwrm_tfc_session_fid_add_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	__le16	fid_cnt;
+	u8	unused0[5];
+	u8	valid;
+};
+
+/* hwrm_tfc_session_fid_rem_input (size:192b/24B) */
+struct hwrm_tfc_session_fid_rem_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+	__le16	sid;
+	__le16	fid;
+	u8	unused0[4];
+};
+
+/* hwrm_tfc_session_fid_rem_output (size:128b/16B) */
+struct hwrm_tfc_session_fid_rem_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	__le16	fid_cnt;
+	u8	unused0[5];
+	u8	valid;
+};
+
+/* hwrm_tfc_ident_alloc_output (size:128b/16B) */
+struct hwrm_tfc_ident_alloc_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	__le16	ident_id;
+	u8	unused0[5];
+	u8	valid;
+};
+
+/* hwrm_tfc_ident_free_input (size:192b/24B) */
+struct hwrm_tfc_ident_free_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+	__le16	fid;
+	__le16	sid;
+	u8	resource_subtype;
+	u8	dir;
+	#define TFC_IDENT_FREE_REQ_DIR_RX 0x0UL
+	#define TFC_IDENT_FREE_REQ_DIR_TX 0x1UL
+	#define TFC_IDENT_FREE_REQ_DIR_LAST TFC_IDENT_FREE_REQ_DIR_TX
+	__le16	ident_id;
+};
+
+/* hwrm_tfc_ident_free_output (size:128b/16B) */
+struct hwrm_tfc_ident_free_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	u8	unused0[7];
+	u8	valid;
+};
+
+/* hwrm_tfc_idx_tbl_alloc_input (size:256b/32B) */
+struct hwrm_tfc_idx_tbl_alloc_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+	__le32	flags;
+	#define TFC_IDX_TBL_ALLOC_REQ_FLAGS_DIR     0x1UL
+	#define TFC_IDX_TBL_ALLOC_REQ_FLAGS_DIR_RX    0x0UL
+	#define TFC_IDX_TBL_ALLOC_REQ_FLAGS_DIR_TX    0x1UL
+	#define TFC_IDX_TBL_ALLOC_REQ_FLAGS_DIR_LAST TFC_IDX_TBL_ALLOC_REQ_FLAGS_DIR_TX
+	__le16	fid;
+	__le16	sid;
+	u8	subtype;
+	u8	track_type;
+	#define TFC_IDX_TBL_ALLOC_REQ_TRACK_TYPE_TRACK_TYPE_INVALID 0x0UL
+	#define TFC_IDX_TBL_ALLOC_REQ_TRACK_TYPE_TRACK_TYPE_SID     0x1UL
+	#define TFC_IDX_TBL_ALLOC_REQ_TRACK_TYPE_TRACK_TYPE_FID     0x2UL
+	#define TFC_IDX_TBL_ALLOC_REQ_TRACK_TYPE_LAST              TFC_IDX_TBL_ALLOC_REQ_TRACK_TYPE_TRACK_TYPE_FID
+	u8	unused0[6];
+};
+
+/* hwrm_tfc_idx_tbl_alloc_output (size:128b/16B) */
+struct hwrm_tfc_idx_tbl_alloc_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	__le16	idx_tbl_id;
+	u8	unused0[5];
+	u8	valid;
+};
+
+/* hwrm_tfc_idx_tbl_alloc_set_input (size:1152b/144B) */
+struct hwrm_tfc_idx_tbl_alloc_set_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+	__le32	flags;
+	#define TFC_IDX_TBL_ALLOC_SET_REQ_FLAGS_DIR     0x1UL
+	#define TFC_IDX_TBL_ALLOC_SET_REQ_FLAGS_DIR_RX    0x0UL
+	#define TFC_IDX_TBL_ALLOC_SET_REQ_FLAGS_DIR_TX    0x1UL
+	#define TFC_IDX_TBL_ALLOC_SET_REQ_FLAGS_DIR_LAST TFC_IDX_TBL_ALLOC_SET_REQ_FLAGS_DIR_TX
+	#define TFC_IDX_TBL_ALLOC_SET_REQ_FLAGS_DMA     0x2UL
+	__le16	fid;
+	__le16	sid;
+	u8	subtype;
+	u8	track_type;
+	#define TFC_IDX_TBL_ALLOC_SET_REQ_TRACK_TYPE_TRACK_TYPE_INVALID 0x0UL
+	#define TFC_IDX_TBL_ALLOC_SET_REQ_TRACK_TYPE_TRACK_TYPE_SID     0x1UL
+	#define TFC_IDX_TBL_ALLOC_SET_REQ_TRACK_TYPE_TRACK_TYPE_FID     0x2UL
+	#define TFC_IDX_TBL_ALLOC_SET_REQ_TRACK_TYPE_LAST              TFC_IDX_TBL_ALLOC_SET_REQ_TRACK_TYPE_TRACK_TYPE_FID
+	__le16	data_size;
+	u8	unused0[4];
+	u8	dev_data[112];
+};
+
+/* hwrm_tfc_idx_tbl_alloc_set_output (size:128b/16B) */
+struct hwrm_tfc_idx_tbl_alloc_set_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	__le16	idx_tbl_id;
+	u8	unused0[5];
+	u8	valid;
+};
+
+/* hwrm_tfc_idx_tbl_set_input (size:1152b/144B) */
+struct hwrm_tfc_idx_tbl_set_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+	__le32	flags;
+	#define TFC_IDX_TBL_SET_REQ_FLAGS_DIR     0x1UL
+	#define TFC_IDX_TBL_SET_REQ_FLAGS_DIR_RX    0x0UL
+	#define TFC_IDX_TBL_SET_REQ_FLAGS_DIR_TX    0x1UL
+	#define TFC_IDX_TBL_SET_REQ_FLAGS_DIR_LAST TFC_IDX_TBL_SET_REQ_FLAGS_DIR_TX
+	#define TFC_IDX_TBL_SET_REQ_FLAGS_DMA     0x2UL
+	__le16	fid;
+	__le16	sid;
+	__le16	idx_tbl_id;
+	__le16	data_size;
+	u8	subtype;
+	u8	unused0[3];
+	u8	dev_data[112];
+};
+
+/* hwrm_tfc_idx_tbl_set_output (size:128b/16B) */
+struct hwrm_tfc_idx_tbl_set_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	u8	unused0[7];
+	u8	valid;
+};
+
+/* hwrm_tfc_idx_tbl_get_input (size:320b/40B) */
+struct hwrm_tfc_idx_tbl_get_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+	__le32	flags;
+	#define TFC_IDX_TBL_GET_REQ_FLAGS_DIR               0x1UL
+	#define TFC_IDX_TBL_GET_REQ_FLAGS_DIR_RX              0x0UL
+	#define TFC_IDX_TBL_GET_REQ_FLAGS_DIR_TX              0x1UL
+	#define TFC_IDX_TBL_GET_REQ_FLAGS_DIR_LAST           TFC_IDX_TBL_GET_REQ_FLAGS_DIR_TX
+	#define TFC_IDX_TBL_GET_REQ_FLAGS_CLEAR_ON_READ     0x2UL
+	__le16	fid;
+	__le16	sid;
+	__le16	idx_tbl_id;
+	__le16	buffer_size;
+	u8	subtype;
+	u8	unused0[3];
+	__le64	dma_addr;
+};
+
+/* hwrm_tfc_idx_tbl_get_output (size:128b/16B) */
+struct hwrm_tfc_idx_tbl_get_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	__le16	data_size;
+	u8	unused1[5];
+	u8	valid;
+};
+
+/* hwrm_tfc_idx_tbl_free_input (size:256b/32B) */
+struct hwrm_tfc_idx_tbl_free_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+	__le32	flags;
+	#define TFC_IDX_TBL_FREE_REQ_FLAGS_DIR     0x1UL
+	#define TFC_IDX_TBL_FREE_REQ_FLAGS_DIR_RX    0x0UL
+	#define TFC_IDX_TBL_FREE_REQ_FLAGS_DIR_TX    0x1UL
+	#define TFC_IDX_TBL_FREE_REQ_FLAGS_DIR_LAST TFC_IDX_TBL_FREE_REQ_FLAGS_DIR_TX
+	__le16	fid;
+	__le16	sid;
+	__le16	idx_tbl_id;
+	u8	subtype;
+	u8	unused0[5];
+};
+
+/* hwrm_tfc_idx_tbl_free_output (size:128b/16B) */
+struct hwrm_tfc_idx_tbl_free_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	u8	unused0[7];
+	u8	valid;
+};
+
+/* tfc_global_id_req (size:64b/8B) */
+struct tfc_global_id_req {
+	__le16	rtype;
+	__le16	dir;
+	__le16	subtype;
+	__le16	cnt;
+};
+
+/* tfc_global_id_rsp (size:64b/8B) */
+struct tfc_global_id_rsp {
+	__le16	rtype;
+	__le16	dir;
+	__le16	subtype;
+	__le16	id;
+};
+
+/* hwrm_tfc_global_id_alloc_input (size:320b/40B) */
+struct hwrm_tfc_global_id_alloc_input {
+	__le16	req_type;
+	__le16	cmpl_ring;
+	__le16	seq_id;
+	__le16	target_id;
+	__le64	resp_addr;
+	__le16	fw_session_id;
+	__le16	global_id;
+	__le16	req_cnt;
+	u8	unused0[2];
+	__le64	req_addr;
+	__le64	resc_addr;
+};
+
+/* hwrm_tfc_global_id_alloc_output (size:128b/16B) */
+struct hwrm_tfc_global_id_alloc_output {
+	__le16	error_code;
+	__le16	req_type;
+	__le16	seq_id;
+	__le16	resp_len;
+	__le16	rsp_cnt;
+	u8	unused0[5];
 	u8	valid;
 };
 

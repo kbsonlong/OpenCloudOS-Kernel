@@ -64,9 +64,6 @@
 #define	BNXT_ULP_PARSER_IPV6_FLOW_LABEL		0x000fffff
 #define BNXT_ULP_DEFAULT_TTL                    64
 
-#define BNXT_ULP_TC_ACTION_FLAG_NAT_XLATE		BIT(0)
-#define BNXT_ULP_TC_ACTION_FLAG_NAT_SRC			BIT(1)
-
 enum bnxt_ulp_prsr_action {
 	ULP_PRSR_ACT_DEFAULT = 0,
 	ULP_PRSR_ACT_MATCH_IGNORE = 1,
@@ -121,6 +118,9 @@ int ulp_tc_csum_act_handler(struct bnxt *bp,
 			    struct ulp_tc_parser_params *params,
 			    void *act);
 int ulp_tc_drop_act_handler(struct bnxt *bp,
+			    struct ulp_tc_parser_params *params,
+			    void *act);
+int ulp_tc_goto_act_handler(struct bnxt *bp,
 			    struct ulp_tc_parser_params *params,
 			    void *act);
 int ulp_tc_tnl_control_key_handler(struct bnxt *bp,

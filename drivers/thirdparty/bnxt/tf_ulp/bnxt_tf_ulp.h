@@ -264,10 +264,13 @@ bool
 bnxt_ulp_cntxt_ha_enabled(struct bnxt_ulp_context *ulp_ctx);
 
 struct bnxt_ulp_context *
-bnxt_ulp_cntxt_entry_acquire(void *cfg_data);
+bnxt_ulp_cntxt_entry_lookup(void *cfg_data);
 
 void
-bnxt_ulp_cntxt_entry_release(void);
+bnxt_ulp_cntxt_lock_acquire(void);
+
+void
+bnxt_ulp_cntxt_lock_release(void);
 
 u8
 bnxt_ulp_cntxt_num_shared_clients_get(struct bnxt_ulp_context *ulp_ctx);

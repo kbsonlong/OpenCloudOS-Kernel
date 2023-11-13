@@ -70,6 +70,7 @@ struct ulp_tc_parser_params {
 	struct ulp_tc_act_prop		act_prop;
 	u32				dir_attr;
 	u32				priority;
+	u32				match_chain_id;
 	u32				fid;
 	u16				func_id;
 	u16				port_id;
@@ -234,7 +235,8 @@ struct bnxt_ulp_device_params {
 	u64			packet_count_mask;
 	u32			byte_count_shift;
 	u32			packet_count_shift;
-	u32			dynamic_pad_en;
+	u32			wc_dynamic_pad_en;
+	u32			em_dynamic_pad_en;
 	u32			dynamic_sram_en;
 	u32			dyn_encap_list_size;
 	struct bnxt_ulp_dyn_size_map	dyn_encap_sizes[4];

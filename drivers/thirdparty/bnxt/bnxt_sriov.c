@@ -916,7 +916,7 @@ static int bnxt_hwrm_func_vf_resc_cfg(struct bnxt *bp, int num_vfs, bool reset)
 		vf_rx_rings = hw_resc->max_rx_rings - bp->rx_nr_rings * 2;
 	else
 		vf_rx_rings = hw_resc->max_rx_rings - bp->rx_nr_rings;
-	vf_tx_rings = hw_resc->max_tx_rings - bp->tx_nr_rings;
+	vf_tx_rings = hw_resc->max_tx_rings - bnxt_total_tx_rings(bp);
 	vf_vnics = hw_resc->max_vnics - bp->nr_vnics;
 	vf_vnics = min_t(u16, vf_vnics, vf_rx_rings);
 	vf_rss = hw_resc->max_rsscos_ctxs - bp->rsscos_nr_ctxs;
@@ -1156,17 +1156,23 @@ static int bnxt_get_msix_vec_per_vf(struct bnxt *bp, u32 *msix_per_vf)
 	u16 dim = 1;
 	int rc;
 
+	/* On older FW, this will be 0, in which case fetch it from NVM */
+	if (bp->pf.max_msix_vfs) {
+		*msix_per_vf = bp->pf.max_msix_vfs;
+		return 0;
+	}
+
 	data = dma_zalloc_coherent(&bp->pdev->dev, sizeof(*data),
 				   &data_dma_addr, GFP_KERNEL);
 	if (!data)
 		return -ENOMEM;
 
-	rc = bnxt_hwrm_nvm_get_var(bp, data_dma_addr,
-				   NVM_OFF_MSIX_VEC_PER_VF, dim, 0, bits);
+	rc = bnxt_hwrm_nvm_get_var(bp, data_dma_addr, NVM_OFF_MSIX_VEC_PER_VF,
+				   dim, bp->pf.fw_fid - 1, bits);
 	if (rc)
 		*msix_per_vf = 1; /* At least 1 MSI-X per VF */
-
-	*msix_per_vf = le32_to_cpu(data->val32);
+	else
+		*msix_per_vf = le32_to_cpu(data->val32);
 
 	dma_free_coherent(&bp->pdev->dev, sizeof(*data), data, data_dma_addr);
 
@@ -1227,8 +1233,8 @@ static int bnxt_sriov_enable(struct bnxt *bp, int *num_vfs)
 		    (avail_cp < min_rx_rings))
 			rx_ok = 0;
 
-		if ((hw_resc->max_tx_rings - bp->tx_nr_rings >= min_tx_rings) &&
-		    (avail_cp >= min_tx_rings))
+		if ((hw_resc->max_tx_rings - bnxt_total_tx_rings(bp) >=
+		     min_tx_rings) && (avail_cp >= min_tx_rings))
 			tx_ok = 1;
 
 		if (hw_resc->max_rsscos_ctxs - bp->rsscos_nr_ctxs >=
@@ -1919,7 +1925,7 @@ void bnxt_reset_vf_stats(struct bnxt *bp)
 
 	for (vf_idx = 0; vf_idx < num_vfs; vf_idx++) {
 		vfp = &vf[vf_idx];
-		if (vfp->vnic_state != EVENT_DATA1_VNIC_CHNG_VNIC_STATE_FREE)
+		if (vfp->vnic_state)	/* !free */
 			continue;
 
 		sw = vfp->stats.sw_stats;

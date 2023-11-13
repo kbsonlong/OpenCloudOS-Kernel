@@ -216,7 +216,6 @@ ulp_tf_fc_tf_flow_stat_get(struct bnxt_ulp_context *ctxt,
 	dparms = bnxt_ulp_device_params_get(dev_id);
 	if (!dparms) {
 		netdev_dbg(bp->dev, "Failed to device parms\n");
-		bnxt_ulp_cntxt_entry_release();
 		return -EINVAL;
 	}
 	parms.dir = res->direction;
@@ -308,8 +307,11 @@ ulp_fc_mgr_alarm_cb(struct work_struct *work)
 	cfg_data = container_of(work, struct bnxt_ulp_data, fc_work.work);
 	fc_work = &cfg_data->fc_work;
 
-	ctxt = bnxt_ulp_cntxt_entry_acquire(cfg_data);
-	if (!ctxt || !ctxt->cfg_data)
+	bnxt_ulp_cntxt_lock_acquire();
+	ctxt = bnxt_ulp_cntxt_entry_lookup(cfg_data);
+	if (!ctxt)
+		goto err;
+	if (!ctxt->cfg_data)
 		goto err;
 
 	bp = ctxt->bp;
@@ -357,7 +359,7 @@ ulp_fc_mgr_alarm_cb(struct work_struct *work)
 
 	mutex_unlock(&ulp_fc_info->fc_lock);
 err:
-	bnxt_ulp_cntxt_entry_release();
+	bnxt_ulp_cntxt_lock_release();
 	if (fc_work)
 		schedule_delayed_work(fc_work, msecs_to_jiffies(1000));
 }

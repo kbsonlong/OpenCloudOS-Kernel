@@ -31,14 +31,13 @@ void
 bnxt_get_iface_mac(struct bnxt *bp, enum bnxt_ulp_intf_type type,
 		   u8 *mac, u8 *parent_mac)
 {
-	if (type != BNXT_ULP_INTF_TYPE_TRUSTED_VF &&
-	    type != BNXT_ULP_INTF_TYPE_PF)
-		return;
-
-	memcpy(mac, bp->mac_addr, ETH_ALEN);
-
-	if (type == BNXT_ULP_INTF_TYPE_TRUSTED_VF)
+	if (type == BNXT_ULP_INTF_TYPE_PF) {
+		memcpy(mac, bp->pf.mac_addr, ETH_ALEN);
+	} else if (type == BNXT_ULP_INTF_TYPE_TRUSTED_VF) {
+		memcpy(mac, bp->vf.mac_addr, ETH_ALEN);
 		memcpy(parent_mac, bp->pf.mac_addr, ETH_ALEN);
+	}
+	return;
 }
 
 u16

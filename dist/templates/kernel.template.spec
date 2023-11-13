@@ -106,6 +106,9 @@
 # We may patch `crash` to fix that or find a better way, since this stops the unique
 # debug file renaming for userspace packages too.
 %undefine _unique_debug_names
+# Build id
+%undefine _unique_build_ids
+%global _no_recompute_build_ids 1
 # Pass --reloc-debug-sections to eu-strip, .ko files are ET_REL files. So they have relocation
 # sections for debug sections. Those sections will not be relinked. This help create .debug files
 # that has cross debug section relocations resolved.
@@ -278,16 +281,29 @@ Requires(postun): kmod
 This package provides commonly used kernel modules for the %{?2:%{2}-}core kernel package.
 
 ### Kernel removable media module package
-%package modules-removable-media
+%package modules-public-removable-media
 Summary: %{rpm_vendor} Kernel removable modules to match the %{rpm_name}-core kernel
-Provides: installonlypkg(kernel-module-removable-media)
+Provides: installonlypkg(kernel-module-public-removable-media)
 Requires: %{rpm_name} = %{version}-%{release}
 AutoReq: no
 AutoProv: yes
 Requires(pre): kmod
 Requires(postun): kmod
-%description modules-removable-media
+%description modules-public-removable-media
 This package provides drivers for removable media, e.g. USB disks and CD-ROM,
+for %{name} of version %{version}-%{release}.
+
+### Kernel module public package
+%package modules-public
+Summary: %{rpm_vendor} Kernel modules public to match the %{rpm_name}-core kernel
+Provides: installonlypkg(kernel-module-public)
+Requires: %{rpm_name} = %{version}-%{release}
+AutoReq: no
+AutoProv: yes
+Requires(pre): kmod
+Requires(postun): kmod
+%description modules-public
+This package provides drivers for public release, e.g. nouveau.ko,
 for %{name} of version %{version}-%{release}.
 
 ### Kernel devel package
@@ -1108,12 +1124,18 @@ CollectKernelFile() {
 	%SOURCE10 "%{buildroot}" "$KernUnameR" "%{_target_cpu}" "$_KernBuild/System.map" non-core-modules >> modules.list || exit $?
 
 	# Do module splitting for removable-media-modules
-	%SOURCE10 "%{buildroot}" "$KernUnameR" "%{_target_cpu}" "$_KernBuild/System.map" modules-removable-media >> modules-removable-media.list || exit $?
+	%SOURCE10 "%{buildroot}" "$KernUnameR" "%{_target_cpu}" "$_KernBuild/System.map" modules-public-removable-media >> modules-public-removable-media.list || exit $?
+
+	# Do module splitting for public release modules
+	%SOURCE10 "%{buildroot}" "$KernUnameR" "%{_target_cpu}" "$_KernBuild/System.map" modules-public >> modules-public.list || exit $?
 
 	comm -23 core.list modules.list > core.list.tmp
 	mv core.list.tmp core.list
 
-	comm -23 core.list modules-removable-media.list > core.list.tmp
+	comm -23 core.list modules-public-removable-media.list > core.list.tmp
+	mv core.list.tmp core.list
+
+	comm -23 core.list modules-public.list > core.list.tmp
 	mv core.list.tmp core.list
 
 	popd
@@ -1354,10 +1376,16 @@ fi
 depmod -a %{kernel_unamer}
 
 ### Module package
-%post modules-removable-media
+%post modules-public-removable-media
 depmod -a %{kernel_unamer}
 
-%postun modules-removable-media
+%postun modules-public-removable-media
+depmod -a %{kernel_unamer}
+
+%post modules-public
+depmod -a %{kernel_unamer}
+
+%postun modules-public
 depmod -a %{kernel_unamer}
 
 ### Devel package
@@ -1425,7 +1453,9 @@ fi
 %endif
 %defattr(-,root,root)
 
-%files modules-removable-media -f modules-removable-media.list
+%files modules-public-removable-media -f modules-public-removable-media.list
+
+%files modules-public -f modules-public.list
 
 %if %{with_keypkg}
 %files signing-keys -f signing-keys.list

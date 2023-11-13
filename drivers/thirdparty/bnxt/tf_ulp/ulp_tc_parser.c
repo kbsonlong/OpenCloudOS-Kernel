@@ -185,7 +185,7 @@ static void bnxt_ulp_comp_fld_intf_update(struct ulp_tc_parser_params
 					  *params)
 {
 	enum bnxt_ulp_direction_type dir;
-	u16 port_id, parif;
+	u16 port_id, parif, svif;
 	u32 ifindex;
 	u32 mtype;
 
@@ -211,6 +211,13 @@ static void bnxt_ulp_comp_fld_intf_update(struct ulp_tc_parser_params
 		}
 		ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_PHY_PORT_PARIF,
 				    parif);
+
+		/* Set port SVIF */
+		if (ulp_port_db_svif_get(params->ulp_ctx, ifindex, BNXT_ULP_PHY_PORT_SVIF, &svif)) {
+			netdev_dbg(params->ulp_ctx->bp->dev, "ParseErr:ifindex is not valid\n");
+			return;
+		}
+		ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_PHY_PORT_SVIF, svif);
 	} else {
 		/* Get the match port type */
 		mtype = ULP_COMP_FLD_IDX_RD(params,
@@ -1156,6 +1163,8 @@ static enum flow_action_id tcf_exts_to_act_id(const struct tc_action *tc_act)
 			act_id = FLOW_ACTION_INVALID;
 			break;
 		}
+	} else if (is_tcf_gact_goto_chain(tc_act)) {
+		act_id = FLOW_ACTION_GOTO;
 	} else {
 		act_id = FLOW_ACTION_INVALID;
 	}
@@ -1942,7 +1951,8 @@ int ulp_tc_udp_handler(struct bnxt *bp, struct ulp_tc_parser_params *params,
 
 	/* Set the udp header bitmap and computed l4 header bitmaps */
 	if (ULP_BITMAP_ISSET(hdr_bitmap->bits, BNXT_ULP_HDR_BIT_O_UDP) ||
-	    ULP_BITMAP_ISSET(hdr_bitmap->bits, BNXT_ULP_HDR_BIT_O_TCP))
+	    ULP_BITMAP_ISSET(hdr_bitmap->bits, BNXT_ULP_HDR_BIT_O_TCP) ||
+	    ULP_COMP_FLD_IDX_RD(params, BNXT_ULP_CF_IDX_L3_TUN))
 		out_l4 = BNXT_ULP_HDR_BIT_I_UDP;
 
 	ulp_tc_l4_proto_type_update(params, sport, sport_mask, dport,
@@ -2060,7 +2070,8 @@ int ulp_tc_tcp_ports_handler(struct bnxt *bp,
 			     &match->mask->dst, ULP_PRSR_ACT_DEFAULT);
 
 	if (ULP_BITMAP_ISSET(hdr_bitmap->bits, BNXT_ULP_HDR_BIT_O_UDP) ||
-	    ULP_BITMAP_ISSET(hdr_bitmap->bits, BNXT_ULP_HDR_BIT_O_TCP))
+	    ULP_BITMAP_ISSET(hdr_bitmap->bits, BNXT_ULP_HDR_BIT_O_TCP) ||
+	    ULP_COMP_FLD_IDX_RD(params, BNXT_ULP_CF_IDX_L3_TUN))
 		out_l4 = BNXT_ULP_HDR_BIT_I_TCP;
 
 	ulp_tc_l4_proto_type_update(params, sport, sport_mask, dport,
@@ -2727,19 +2738,54 @@ int ulp_tc_vlan_pop_act_handler(struct bnxt *bp,
 	return BNXT_TF_RC_SUCCESS;
 }
 
-static int
-bnxt_tc_set_l3_action_params(struct bnxt *bp, struct ulp_tc_parser_params *params,
-			     u32 offset, u32 val)
+static u32 ulp_tc_get_chain_index(void *action_arg)
 {
-	params->action_flags |= BNXT_ULP_TC_ACTION_FLAG_NAT_XLATE;
+#ifdef HAVE_FLOW_OFFLOAD_H
+	struct flow_action_entry *action = action_arg;
+
+	return action->chain_index;
+#else
+	struct tc_action *action = action_arg;
+
+	return tcf_gact_goto_chain_index(action);
+#endif
+}
+
+int ulp_tc_goto_act_handler(struct bnxt *bp,
+			    struct ulp_tc_parser_params *params,
+			    void *action_arg)
+{
+	u32 chain_id = ulp_tc_get_chain_index(action_arg);
+	struct ulp_tc_act_prop *act_prop = &params->act_prop;
+
+	/* Check for valid chain id range */
+	if (chain_id < 1 || chain_id > 4095) {
+		netdev_dbg(bp->dev,
+			   "%s: goto chain: %u is out of range: 1-4095\n",
+			   __func__, chain_id);
+		return BNXT_TF_RC_ERROR;
+	}
+	netdev_dbg(bp->dev, "%s: goto chain: %u\n", __func__, chain_id);
+
+	/* Set goto action in the action bitmap */
+	ULP_BITMAP_SET(params->act_bitmap.bits, BNXT_ULP_ACT_BIT_GOTO_CHAIN);
+	chain_id = cpu_to_be16(ULP_THOR_SYM_CHAIN_META_VAL +
+			       (0xfff & chain_id));
+	memcpy(&act_prop->act_details[BNXT_ULP_ACT_PROP_IDX_GOTO_CHAINID],
+	       &chain_id, BNXT_ULP_ACT_PROP_SZ_GOTO_CHAINID);
+
+	return BNXT_TF_RC_SUCCESS;
+}
+
+static int bnxt_tc_set_l3_v4_action_params(struct bnxt *bp, struct ulp_tc_parser_params *params,
+					   u32 offset, u32 val)
+{
 	if (offset ==  offsetof(struct iphdr, saddr)) {
-		params->action_flags |= BNXT_ULP_TC_ACTION_FLAG_NAT_SRC;
 		memcpy(&params->act_prop.act_details[BNXT_ULP_ACT_PROP_IDX_SET_IPV4_SRC],
 		       &val, BNXT_ULP_ACT_PROP_SZ_SET_IPV4_SRC);
 		/* Update the hdr_bitmap with set ipv4 src */
 		ULP_BITMAP_SET(params->act_bitmap.bits, BNXT_ULP_ACT_BIT_SET_IPV4_SRC);
 	} else if (offset ==  offsetof(struct iphdr, daddr)) {
-		params->action_flags &= ~BNXT_ULP_TC_ACTION_FLAG_NAT_SRC;
 		memcpy(&params->act_prop.act_details[BNXT_ULP_ACT_PROP_IDX_SET_IPV4_DST],
 		       &val, BNXT_ULP_ACT_PROP_SZ_SET_IPV4_DST);
 		/* Update the hdr_bitmap with set ipv4 dst */
@@ -2751,42 +2797,101 @@ bnxt_tc_set_l3_action_params(struct bnxt *bp, struct ulp_tc_parser_params *param
 		return -EINVAL;
 	}
 
-	netdev_dbg(bp->dev, "nat.src_xlate = %lu src IP: %pI4 dst ip : %pI4\n",
-		   params->action_flags & BNXT_ULP_TC_ACTION_FLAG_NAT_SRC,
+	netdev_dbg(bp->dev, "Actions NAT src IP: %pI4 dst ip : %pI4\n",
 		   &params->act_prop.act_details[BNXT_ULP_ACT_PROP_IDX_SET_IPV4_SRC],
 		   &params->act_prop.act_details[BNXT_ULP_ACT_PROP_IDX_SET_IPV4_DST]);
 
 	return 0;
 }
 
-static int
-bnxt_tc_set_l4_action_params(struct bnxt *bp, struct ulp_tc_parser_params *params,
-			     u32 mask, u32 val)
+#define	BNXT_TC_FIRST_WORD_SRC_IPV6		0x8
+#define	BNXT_TC_SECOND_WORD_SRC_IPV6		0xC
+#define	BNXT_TC_THIRD_WORD_SRC_IPV6		0x10
+#define	BNXT_TC_FOURTH_WORD_SRC_IPV6		0x14
+#define	BNXT_TC_FIRST_WORD_DST_IPV6		0x18
+#define	BNXT_TC_SECOND_WORD_DST_IPV6		0x1C
+#define	BNXT_TC_THIRD_WORD_DST_IPV6		0x20
+#define	BNXT_TC_FOURTH_WORD_DST_IPV6		0x24
+#define	BNXT_TC_IPV6_SIZE_IN_EACH_ITERATION	4
+static int bnxt_tc_set_l3_v6_action_params(struct bnxt *bp, struct ulp_tc_parser_params *params,
+					   u32 offset, u32 val)
 {
-	/* HW does not support L4 rewrite alone without L3
-	 * rewrite
+	/* The number of bytes getting copied must be BNXT_TC_IPV6_SIZE_IN_EACH_ITERATION
+	 * i.e., 4 bytes only even though this is IPv6 address. Because the IPv6 address
+	 * comes from the stack in 4 iterations with each iteration carrying 4 bytes.
 	 */
-	if (!(params->action_flags & BNXT_ULP_TC_ACTION_FLAG_NAT_XLATE)) {
-		netdev_dbg(bp->dev, "Need to specify L3 rewrite as well\n");
+
+	switch (offset) {
+	case BNXT_TC_FIRST_WORD_SRC_IPV6:
+		memcpy(&params->act_prop.act_details[BNXT_ULP_ACT_PROP_IDX_SET_IPV6_SRC],
+		       &val, BNXT_TC_IPV6_SIZE_IN_EACH_ITERATION);
+		break;
+	case BNXT_TC_SECOND_WORD_SRC_IPV6:
+		memcpy(&params->act_prop.act_details[BNXT_ULP_ACT_PROP_IDX_SET_IPV6_SRC + 4],
+		       &val, BNXT_TC_IPV6_SIZE_IN_EACH_ITERATION);
+		break;
+	case BNXT_TC_THIRD_WORD_SRC_IPV6:
+		memcpy(&params->act_prop.act_details[BNXT_ULP_ACT_PROP_IDX_SET_IPV6_SRC + 8],
+		       &val, BNXT_TC_IPV6_SIZE_IN_EACH_ITERATION);
+		break;
+	case BNXT_TC_FOURTH_WORD_SRC_IPV6:
+		memcpy(&params->act_prop.act_details[BNXT_ULP_ACT_PROP_IDX_SET_IPV6_SRC + 12],
+		       &val, BNXT_TC_IPV6_SIZE_IN_EACH_ITERATION);
+		ULP_BITMAP_SET(params->act_bitmap.bits, BNXT_ULP_ACT_BIT_SET_IPV6_SRC);
+		netdev_dbg(bp->dev, "Actions NAT src IPv6 addr: %pI6\n",
+			   &params->act_prop.act_details[BNXT_ULP_ACT_PROP_IDX_SET_IPV6_SRC]);
+		break;
+	case BNXT_TC_FIRST_WORD_DST_IPV6:
+		memcpy(&params->act_prop.act_details[BNXT_ULP_ACT_PROP_IDX_SET_IPV6_DST],
+		       &val, BNXT_TC_IPV6_SIZE_IN_EACH_ITERATION);
+		break;
+	case BNXT_TC_SECOND_WORD_DST_IPV6:
+		memcpy(&params->act_prop.act_details[BNXT_ULP_ACT_PROP_IDX_SET_IPV6_DST + 4],
+		       &val, BNXT_TC_IPV6_SIZE_IN_EACH_ITERATION);
+		break;
+	case BNXT_TC_THIRD_WORD_DST_IPV6:
+		memcpy(&params->act_prop.act_details[BNXT_ULP_ACT_PROP_IDX_SET_IPV6_DST + 8],
+		       &val, BNXT_TC_IPV6_SIZE_IN_EACH_ITERATION);
+		break;
+	case BNXT_TC_FOURTH_WORD_DST_IPV6:
+		memcpy(&params->act_prop.act_details[BNXT_ULP_ACT_PROP_IDX_SET_IPV6_DST + 12],
+		       &val, BNXT_TC_IPV6_SIZE_IN_EACH_ITERATION);
+		ULP_BITMAP_SET(params->act_bitmap.bits, BNXT_ULP_ACT_BIT_SET_IPV6_DST);
+		netdev_dbg(bp->dev, "Actions NAT dst IPv6 addr: %pI6\n",
+			   &params->act_prop.act_details[BNXT_ULP_ACT_PROP_IDX_SET_IPV6_DST]);
+		break;
+	default:
 		return -EINVAL;
 	}
 
-	/* If source port */
+	return 0;
+}
+
+#define	BNXT_TC_L4_PORT_TYPE_SRC	1
+#define	BNXT_TC_L4_PORT_TYPE_DST	2
+static int bnxt_tc_set_l4_action_params(struct bnxt *bp, struct ulp_tc_parser_params *params,
+					u32 mask, u32 val, u8 port_type)
+{
+	/* val is a u32 that can carry either src port or dst port value which are u16 each.
+	 * If src port extract the value correctly.
+	 */
 	if (~mask & 0xffff)
 		val = val >> 16;
 
-	if (params->action_flags & BNXT_ULP_TC_ACTION_FLAG_NAT_SRC) {
+	if (port_type == BNXT_TC_L4_PORT_TYPE_SRC) {
 		memcpy(&params->act_prop.act_details[BNXT_ULP_ACT_PROP_IDX_SET_TP_SRC],
 		       &val, BNXT_ULP_ACT_PROP_SZ_SET_TP_SRC);
 		/* Update the hdr_bitmap with set tp src */
 		ULP_BITMAP_SET(params->act_bitmap.bits, BNXT_ULP_ACT_BIT_SET_TP_SRC);
-		netdev_dbg(bp->dev, "Actions nat sport = %d\n", htons(val));
-	} else {
+		netdev_dbg(bp->dev, "Actions NAT sport = %d\n", htons(val));
+	} else if (port_type == BNXT_TC_L4_PORT_TYPE_DST) {
 		memcpy(&params->act_prop.act_details[BNXT_ULP_ACT_PROP_IDX_SET_TP_DST],
 		       &val, BNXT_ULP_ACT_PROP_SZ_SET_TP_DST);
 		/* Update the hdr_bitmap with set tp dst */
 		ULP_BITMAP_SET(params->act_bitmap.bits, BNXT_ULP_ACT_BIT_SET_TP_DST);
-		netdev_dbg(bp->dev, "Actions nat dport = %d\n", htons(val));
+		netdev_dbg(bp->dev, "Actions NAT dport = %d\n", htons(val));
+	} else {
+		return -EINVAL;
 	}
 
 	return 0;
@@ -2809,9 +2914,8 @@ bnxt_tc_set_l4_action_params(struct bnxt *bp, struct ulp_tc_parser_params *param
  *	src mac:	0x010203040506
  *	dst mac:	0x0708090a0b0c
  */
-static int
-bnxt_tc_set_l2_action_params(struct bnxt *bp, struct ulp_tc_parser_params
-			     *params, u32 mask, u32 val, u32 offset)
+static int bnxt_tc_set_l2_action_params(struct bnxt *bp, struct ulp_tc_parser_params *params,
+					u32 mask, u32 val, u32 offset)
 {
 	u32 act_offset, size;
 	u8 *act_ptr;
@@ -2856,9 +2960,8 @@ bnxt_tc_set_l2_action_params(struct bnxt *bp, struct ulp_tc_parser_params
 
 #ifdef HAVE_FLOW_OFFLOAD_H
 
-static int
-bnxt_tc_parse_pedit(struct bnxt *bp, struct ulp_tc_parser_params *params,
-		    void *action)
+static int bnxt_tc_parse_pedit(struct bnxt *bp, struct ulp_tc_parser_params *params,
+			       void *action)
 {
 	struct flow_action_entry *act = action;
 	u32 mask, val, offset;
@@ -2878,17 +2981,33 @@ bnxt_tc_parse_pedit(struct bnxt *bp, struct ulp_tc_parser_params *params,
 			return rc;
 		break;
 	case FLOW_ACT_MANGLE_HDR_TYPE_IP4:
-		rc = bnxt_tc_set_l3_action_params(bp, params, offset, val);
+		rc = bnxt_tc_set_l3_v4_action_params(bp, params, offset, val);
 		if (rc)
 			return rc;
 		break;
 	case FLOW_ACT_MANGLE_HDR_TYPE_IP6:
-		return -EOPNOTSUPP;
-	case FLOW_ACT_MANGLE_HDR_TYPE_TCP:
-	case FLOW_ACT_MANGLE_HDR_TYPE_UDP:
-		rc = bnxt_tc_set_l4_action_params(bp, params, mask, val);
+		rc = bnxt_tc_set_l3_v6_action_params(bp, params, offset, val);
 		if (rc)
 			return rc;
+		break;
+	case FLOW_ACT_MANGLE_HDR_TYPE_TCP:
+	case FLOW_ACT_MANGLE_HDR_TYPE_UDP:
+		/* offset == 0 means TCP/UDP SPORT/DPORT.
+		 * PEDIT on rest of the TCP/UDP headers is not supported.
+		 */
+		if (offset)
+			return -EOPNOTSUPP;
+		if (mask & 0xffff) {
+			rc = bnxt_tc_set_l4_action_params(bp, params, mask, val,
+							  BNXT_TC_L4_PORT_TYPE_SRC);
+			if (rc)
+				return rc;
+		} else {
+			rc = bnxt_tc_set_l4_action_params(bp, params, mask, val,
+							  BNXT_TC_L4_PORT_TYPE_DST);
+			if (rc)
+				return rc;
+		}
 		break;
 	default:
 		netdev_dbg(bp->dev, "%s: Unsupported pedit hdr type\n",
@@ -2901,9 +3020,8 @@ bnxt_tc_parse_pedit(struct bnxt *bp, struct ulp_tc_parser_params *params,
 
 #else	/* HAVE_FLOW_OFFLOAD_H */
 
-static int
-bnxt_tc_parse_pedit(struct bnxt *bp, struct ulp_tc_parser_params *params,
-		    void *action)
+static int bnxt_tc_parse_pedit(struct bnxt *bp, struct ulp_tc_parser_params *params,
+			       void *action)
 {
 	struct tc_action *tc_act = action;
 	u32 mask, val, offset;
@@ -2929,28 +3047,40 @@ bnxt_tc_parse_pedit(struct bnxt *bp, struct ulp_tc_parser_params *params,
 
 		switch (htype) {
 		case TCA_PEDIT_KEY_EX_HDR_TYPE_ETH:
-			rc = bnxt_tc_set_l2_action_params(bp, params, mask,
-							  val, offset);
+			rc = bnxt_tc_set_l2_action_params(bp, params, mask, val, offset);
 			if (rc)
 				return rc;
 			break;
 
 		case TCA_PEDIT_KEY_EX_HDR_TYPE_IP4:
-			rc = bnxt_tc_set_l3_action_params(bp, params, offset,
-							  val);
+			rc = bnxt_tc_set_l3_v4_action_params(bp, params, offset, val);
 			if (rc)
 				return rc;
 			break;
 
 		case TCA_PEDIT_KEY_EX_HDR_TYPE_IP6:
-			return -EOPNOTSUPP;
-
-		case TCA_PEDIT_KEY_EX_HDR_TYPE_TCP:
-		case TCA_PEDIT_KEY_EX_HDR_TYPE_UDP:
-			rc = bnxt_tc_set_l4_action_params(bp, params, mask,
-							  val);
+			rc = bnxt_tc_set_l3_v6_action_params(bp, params, offset, val);
 			if (rc)
 				return rc;
+			break;
+		case TCA_PEDIT_KEY_EX_HDR_TYPE_TCP:
+		case TCA_PEDIT_KEY_EX_HDR_TYPE_UDP:
+			/* offset == 0 means TCP/UDP SPORT/DPORT.
+			 * PEDIT on rest of the TCP/UDP headers is not supported.
+			 */
+			if (offset)
+				return -EOPNOTSUPP;
+			if (mask & 0xffff) {
+				rc = bnxt_tc_set_l4_action_params(bp, params, mask, val,
+								  BNXT_TC_L4_PORT_TYPE_SRC);
+				if (rc)
+					return rc;
+			} else {
+				rc = bnxt_tc_set_l4_action_params(bp, params, mask, val,
+								  BNXT_TC_L4_PORT_TYPE_DST);
+				if (rc)
+					return rc;
+			}
 			break;
 		default:
 			netdev_dbg(bp->dev, "%s: Unsupported pedit hdr type\n",

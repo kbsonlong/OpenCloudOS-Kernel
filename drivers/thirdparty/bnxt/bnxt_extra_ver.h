@@ -12,7 +12,7 @@
 #define BNXT_EXTRA_VER_H
 
 #ifndef DRV_MODULE_EXTRA_VER
-#define DRV_MODULE_EXTRA_VER  "-224.0.155.1"
+#define DRV_MODULE_EXTRA_VER  "-225.2.5.0"
 #endif
 
 #endif

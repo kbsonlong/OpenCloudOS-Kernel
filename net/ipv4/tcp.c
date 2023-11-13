@@ -4024,7 +4024,7 @@ void __init tcp_init(void)
 		alloc_large_system_hash("TCP established",
 					sizeof(struct inet_ehash_bucket),
 					thash_entries,
-					((unsigned long)totalram_pages >= 128 * 1024) ?
+					(totalram_pages() >= 128 * 1024) ?
 					13 : 15,
 					0,
 					NULL,

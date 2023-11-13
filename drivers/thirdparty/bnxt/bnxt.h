@@ -60,6 +60,7 @@ struct tx_bd {
 	__le32 tx_bd_len_flags_type;
 	#define TX_BD_TYPE					(0x3f << 0)
 	 #define TX_BD_TYPE_SHORT_TX_BD				 (0x00 << 0)
+	 #define TX_BD_TYPE_MPC_TX_BD				 (0x08 << 0)
 	 #define TX_BD_TYPE_LONG_TX_BD				 (0x10 << 0)
 	 #define TX_BD_TYPE_LONG_TX_BD_INLINE			 (0x11 << 0)
 	#define TX_BD_FLAGS_PACKET_END				(1 << 6)
@@ -163,6 +164,7 @@ struct tx_cmp {
 	 #define CMP_TYPE_RX_TPA_AGG_CMP			 22
 	 #define CMP_TYPE_RX_L2_V3_CMP				 23
 	 #define CMP_TYPE_RX_L2_TPA_START_V3_CMP		 25
+	 #define CMP_TYPE_MPC_CMP				 30
 	 #define CMP_TYPE_STATUS_CMP				 32
 	 #define CMP_TYPE_REMOTE_DRIVER_REQ			 34
 	 #define CMP_TYPE_REMOTE_DRIVER_RESP			 36
@@ -690,6 +692,21 @@ struct rx_tpa_end_cmp_ext {
 	  ASYNC_EVENT_CMPL_ERROR_REPORT_INVALID_SIGNAL_EVENT_DATA2_PIN_ID_MASK) >>\
 	 ASYNC_EVENT_CMPL_ERROR_REPORT_INVALID_SIGNAL_EVENT_DATA2_PIN_ID_SFT)
 
+#define EVENT_DATA2_NVM_ERR_ADDR(data2)						\
+	(((data2) &								\
+	  ASYNC_EVENT_CMPL_ERROR_REPORT_NVM_EVENT_DATA2_ERR_ADDR_MASK) >>	\
+	 ASYNC_EVENT_CMPL_ERROR_REPORT_NVM_EVENT_DATA2_ERR_ADDR_SFT)
+
+#define EVENT_DATA1_NVM_ERR_TYPE_WRITE(data1)					\
+	(((data1) &								\
+	  ASYNC_EVENT_CMPL_ERROR_REPORT_NVM_EVENT_DATA1_NVM_ERR_TYPE_MASK) ==	\
+	 ASYNC_EVENT_CMPL_ERROR_REPORT_NVM_EVENT_DATA1_NVM_ERR_TYPE_WRITE)
+
+#define EVENT_DATA1_NVM_ERR_TYPE_ERASE(data1)					\
+	(((data1) &								\
+	  ASYNC_EVENT_CMPL_ERROR_REPORT_NVM_EVENT_DATA1_NVM_ERR_TYPE_MASK) ==	\
+	 ASYNC_EVENT_CMPL_ERROR_REPORT_NVM_EVENT_DATA1_NVM_ERR_TYPE_ERASE)
+
 #define EVENT_DATA1_VNIC_CHNG_VNIC_STATE_ALLOC	1
 #define EVENT_DATA1_VNIC_CHNG_VNIC_STATE_FREE	2
 
@@ -713,6 +730,7 @@ struct nqe_cn {
 #define BNXT_NQ_HDL_TYPE_SHIFT	24
 #define BNXT_NQ_HDL_TYPE_RX	0x00
 #define BNXT_NQ_HDL_TYPE_TX	0x01
+#define BNXT_NQ_HDL_TYPE_MP	0x02
 
 #define BNXT_NQ_HDL_IDX(hdl)	((hdl) & BNXT_NQ_HDL_IDX_MASK)
 #define BNXT_NQ_HDL_TYPE(hdl)	(((hdl) & BNXT_NQ_HDL_TYPE_MASK) >>	\
@@ -977,6 +995,8 @@ struct bnxt_ring_struct {
 	};
 	u32			handle;
 	u8			queue_id;
+#define BNXT_MPC_QUEUE_ID	0xff
+	u8			mpc_chnl_type;
 	u8			push_idx;
 	u32			seed; /* seed for DBR pacing */
 };
@@ -1032,7 +1052,10 @@ struct bnxt_tx_ring_info {
 	struct bnxt_db_info	tx_db;
 
 	struct tx_bd		*tx_desc_ring[MAX_TX_PAGES];
-	struct bnxt_sw_tx_bd	*tx_buf_ring;
+	union {
+		struct bnxt_sw_tx_bd	*tx_buf_ring;
+		struct bnxt_sw_mpc_tx_bd	*tx_mpc_buf_ring;
+	};
 
 	dma_addr_t		tx_desc_mapping[MAX_TX_PAGES];
 
@@ -1046,10 +1069,9 @@ struct bnxt_tx_ring_info {
 	u32			dev_state;
 
 	struct bnxt_ring_struct	tx_ring_struct;
-#ifdef HAVE_XDP_FRAME
-	/* Synchronize simultaneous xdp_xmit on same ring */
-	spinlock_t		xdp_tx_lock;
-#endif
+
+	/* Synchronize simultaneous xdp_xmit on same ring or for MPC ring */
+	spinlock_t		tx_lock;
 };
 
 #define BNXT_LEGACY_COAL_CMPL_PARAMS					\
@@ -1145,12 +1167,13 @@ struct bnxt_rx_ring_info {
 	u16			rx_agg_prod;
 	u16			rx_sw_agg_prod;
 	u16			rx_next_cons;
+#ifdef CONFIG_NETMAP
+	u32			netmap_idx;
+#endif
 	struct bnxt_db_info	rx_db;
 	struct bnxt_db_info	rx_agg_db;
 
-#ifdef HAVE_NDO_XDP
 	struct bpf_prog		*xdp_prog;
-#endif
 
 	struct rx_bd		*rx_desc_ring[MAX_RX_PAGES];
 	struct bnxt_sw_rx_bd	*rx_buf_ring;
@@ -1248,6 +1271,9 @@ struct bnxt_cp_ring_info {
 
 	int			cp_ring_count;
 	struct bnxt_cp_ring_info *cp_ring_arr;
+#ifdef CONFIG_NETMAP
+	u8			netmapped;
+#endif
 };
 
 #define BNXT_MAX_QUEUE		8
@@ -1266,6 +1292,7 @@ struct bnxt_napi {
 	struct bnxt_cp_ring_info	cp_ring;
 	struct bnxt_rx_ring_info	*rx_ring;
 	struct bnxt_tx_ring_info	*tx_ring[BNXT_MAX_TXR_PER_NAPI];
+	struct bnxt_tx_ring_info	**tx_mpc_ring;
 
 	void			(*tx_int)(struct bnxt *bp,
 					  struct bnxt_napi *bnapi);
@@ -1356,6 +1383,16 @@ struct bnxt_vnic_info {
 #define BNXT_VNIC_RFS_NEW_RSS_FLAG	0x10
 };
 
+struct bnxt_hw_rings {
+	int tx;
+	int rx;
+	int grp;
+	int cp;
+	int cp_p5;
+	int stat;
+	int vnic;
+};
+
 struct bnxt_hw_resc {
 	u16	min_rsscos_ctxs;
 	u16	max_rsscos_ctxs;
@@ -1389,6 +1426,13 @@ struct bnxt_hw_resc {
 	u32	max_tx_wm_flows;
 	u32	max_rx_em_flows;
 	u32	max_rx_wm_flows;
+
+	u16	min_tx_key_ctxs;
+	u16	max_tx_key_ctxs;
+	u16	resv_tx_key_ctxs;
+	u16	min_rx_key_ctxs;
+	u16	max_rx_key_ctxs;
+	u16	resv_rx_key_ctxs;
 };
 
 #if defined(CONFIG_BNXT_SRIOV)
@@ -1437,6 +1481,7 @@ struct bnxt_pf_info {
 	u16	active_vfs;
 	u16	registered_vfs;
 	u16	max_vfs;
+	u16	max_msix_vfs;
 	u16	vf_hwrm_cmd_req_page_shift;
 	unsigned long	*vf_event_bmap;
 	u16	hwrm_cmd_req_pages;
@@ -1870,6 +1915,7 @@ struct bnxt_ctx_mem_type {
 	u16	type;
 	u16	entry_size;
 	u32	flags;
+#define BNXT_CTX_MEM_TYPE_VALID FUNC_BACKING_STORE_QCAPS_V2_RESP_FLAGS_TYPE_VALID
 	u32	instance_bmap;
 	u8	init_value;
 	u8	entry_multiple;
@@ -1908,7 +1954,13 @@ struct bnxt_ctx_mem_type {
 #define BNXT_CTX_TKC	FUNC_BACKING_STORE_QCAPS_V2_REQ_TYPE_TKC
 #define BNXT_CTX_RKC	FUNC_BACKING_STORE_QCAPS_V2_REQ_TYPE_RKC
 #define BNXT_CTX_MTQM	FUNC_BACKING_STORE_QCAPS_V2_REQ_TYPE_MP_TQM_RING
-#define BNXT_CTX_MAX	(BNXT_CTX_MTQM + 1)
+#define BNXT_CTX_SQDBS	FUNC_BACKING_STORE_QCAPS_V2_REQ_TYPE_SQ_DB_SHADOW
+#define BNXT_CTX_RQDBS	FUNC_BACKING_STORE_QCAPS_V2_REQ_TYPE_RQ_DB_SHADOW
+#define BNXT_CTX_SRQDBS	FUNC_BACKING_STORE_QCAPS_V2_REQ_TYPE_SRQ_DB_SHADOW
+#define BNXT_CTX_CQDBS	FUNC_BACKING_STORE_QCAPS_V2_REQ_TYPE_CQ_DB_SHADOW
+#define BNXT_CTX_QTKC	FUNC_BACKING_STORE_QCAPS_V2_REQ_TYPE_QUIC_TKC
+#define BNXT_CTX_QRKC	FUNC_BACKING_STORE_QCAPS_V2_REQ_TYPE_QUIC_RKC
+#define BNXT_CTX_MAX	(BNXT_CTX_QRKC + 1)
 
 struct bnxt_ctx_mem_info {
 	u8	tqm_fp_rings_count;
@@ -2453,6 +2505,9 @@ struct bnxt {
 	u8			rx_max_q;
 	u8			is_asym_q;
 
+	struct bnxt_mpc_info	*mpc_info;
+	struct bnxt_ktls_info	*ktls_info;
+
 	unsigned int		current_interval;
 #define BNXT_TIMER_INTERVAL	HZ
 
@@ -2737,9 +2792,8 @@ struct bnxt {
 #define BNXT_DUMP_LIVE		0
 #define BNXT_DUMP_CRASH		1
 
-#ifdef HAVE_NDO_XDP
 	struct bpf_prog		*xdp_prog;
-#endif
+	u8			xdp_has_frags;
 
 	struct bnxt_ptp_cfg	*ptp_cfg;
 	u8			ptp_all_rx_tstamp;
@@ -2817,7 +2871,6 @@ do {									\
 				FUNC_QCAPS_RESP_TUNNEL_DISABLE_FLAG_DISABLE_GRE)
 
 	u16			tunnel_disable_flag;
-	u8			xdp_has_frags;
 };
 
 #define BNXT_NUM_RX_RING_STATS			8
@@ -2971,20 +3024,6 @@ static inline void bnxt_disable_poll(struct bnxt_napi *bnapi)
 #define SFF_MODULE_ID_QSFP			0xc
 #define SFF_MODULE_ID_QSFP_PLUS			0xd
 #define SFF_MODULE_ID_QSFP28			0x11
-#define SFF_MODULE_ID_QSFP_DD			0x18
-#define SFF_MODULE_ID_DSFP			0x1b
-#define SFF_MODULE_ID_QSFP_PLUS_CMIS		0x1e
-
-#define BNXT_SFF_MODULE_BANK_SUPPORTED(module_id)	\
-	((module_id) == SFF_MODULE_ID_QSFP_DD ||	\
-	(module_id) == SFF_MODULE_ID_QSFP28 ||		\
-	(module_id) == SFF_MODULE_ID_QSFP_PLUS_CMIS)
-
-#define SFF8636_FLATMEM_OFFSET			0x2
-#define SFF8636_FLATMEM_MASK			0x4
-#define SFF8636_OPT_PAGES_OFFSET		0xc3
-#define SFF8636_PAGE1_MASK			0x40
-#define SFF8636_PAGE2_MASK			0x80
 #define BNXT_MAX_PHY_I2C_RESP_SIZE		64
 
 #define BDETBD_REG_BD_PRODUCER_IDX			0x90000UL
@@ -3096,13 +3135,6 @@ static inline void bnxt_db_write(struct bnxt *bp, struct bnxt_db_info *db,
 	}
 }
 
-#ifdef HAVE_NDO_XDP
-static inline bool bnxt_enabled_xdp(struct bnxt *bp)
-{
-	return !!READ_ONCE(bp->xdp_prog);
-}
-#endif
-
 extern const u16 bnxt_lhint_arr[];
 extern const struct pci_device_id bnxt_pci_tbl[];
 
@@ -3113,6 +3145,8 @@ void bnxt_free_ctx_pg_tbls(struct bnxt *bp, struct bnxt_ctx_pg_info *ctx_pg);
 int bnxt_alloc_rx_data(struct bnxt *bp, struct bnxt_rx_ring_info *rxr,
 		       u16 prod, gfp_t gfp);
 void bnxt_reuse_rx_data(struct bnxt_rx_ring_info *rxr, u16 cons, void *data);
+void bnxt_free_ring(struct bnxt *bp, struct bnxt_ring_mem_info *rmem);
+int bnxt_alloc_ring(struct bnxt *bp, struct bnxt_ring_mem_info *rmem);
 void bnxt_set_tpa_flags(struct bnxt *bp);
 void bnxt_set_ring_params(struct bnxt *);
 int bnxt_set_rx_skb_mode(struct bnxt *bp, bool page_mode);
@@ -3132,6 +3166,12 @@ int bnxt_hwrm_cfa_ntuple_filter_alloc(struct bnxt *bp,
 void bnxt_fill_ipv6_mask(__be32 mask[4]);
 int bnxt_get_nr_rss_ctxs(struct bnxt *bp, int rx_rings);
 int bnxt_hwrm_vnic_cfg(struct bnxt *bp, u16 vnic_id);
+int bnxt_hwrm_cp_ring_alloc_p5(struct bnxt *bp, struct bnxt_cp_ring_info *cpr);
+int bnxt_hwrm_tx_ring_alloc(struct bnxt *bp, struct bnxt_tx_ring_info *txr,
+			    u32 tx_idx);
+void bnxt_hwrm_tx_ring_free(struct bnxt *bp, struct bnxt_tx_ring_info *txr,
+			    bool close_path);
+int bnxt_total_tx_rings(struct bnxt *bp);
 int __bnxt_hwrm_get_tx_rings(struct bnxt *bp, u16 fid, int *tx_rings);
 int bnxt_nq_rings_in_use(struct bnxt *bp);
 int bnxt_hwrm_set_coal(struct bnxt *);
@@ -3213,5 +3253,6 @@ void bnxt_dbr_exit(struct bnxt *bp);
 void bnxt_dbr_recovery_done(struct bnxt *bp, u32 epoch, int ulp_id);
 void bnxt_deliver_skb(struct bnxt *bp, struct bnxt_napi *bnapi,
 		      u32 vlan, struct sk_buff *skb);
-
+void bnxt_txr_db_kick(struct bnxt *bp, struct bnxt_tx_ring_info *txr,
+		      u16 prod);
 #endif
