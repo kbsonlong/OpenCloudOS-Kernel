@@ -399,6 +399,12 @@ static struct workqueue_struct *cgwb_release_wq;
  */
 unsigned int sysctl_io_cgv1_buff_wb_enabled = 1;
 
+/*
+ * Do punishment pause of blkcg if buffered
+ * throttle per tasks is too low
+ */
+unsigned int sysctl_io_buffer_qos_punishment;
+
 /**
  * buff_wb_enabled - test whether buffer writeback is enabled
  *

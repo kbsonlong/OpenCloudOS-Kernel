@@ -1729,6 +1729,7 @@ void blkcg_destroy_blkgs(struct blkcg *blkcg)
 
 	spin_unlock_irq(&blkcg->lock);
 }
+EXPORT_SYMBOL_GPL(blkcg_destroy_blkgs);
 
 static void blkcg_css_free(struct cgroup_subsys_state *css)
 {

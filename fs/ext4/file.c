@@ -36,6 +36,11 @@
 #include "acl.h"
 #include "truncate.h"
 
+#ifdef CONFIG_BLK_DEV_THROTTLING
+#include <linux/rue.h>
+#include <trace/events/ext4.h>
+#endif
+
 static bool ext4_dio_supported(struct inode *inode)
 {
 	if (IS_ENABLED(CONFIG_FS_ENCRYPTION) && IS_ENCRYPTED(inode))
@@ -254,9 +259,41 @@ static ssize_t ext4_buffered_write_iter(struct kiocb *iocb,
 {
 	ssize_t ret;
 	struct inode *inode = file_inode(iocb->ki_filp);
+#ifdef CONFIG_BLK_DEV_THROTTLING
+	struct blkcg *blkcg;
 
-	if (iocb->ki_flags & IOCB_NOWAIT)
+	rcu_read_lock();
+	blkcg = task_blkcg(current);
+	if (blkcg)
+		blkcg_cgwb_get(blkcg);
+	rcu_read_unlock();
+#endif
+
+	if (iocb->ki_flags & IOCB_NOWAIT) {
+#ifdef CONFIG_BLK_DEV_THROTTLING
+		if (blkcg)
+			blkcg_cgwb_put(blkcg);
+#endif
 		return -EOPNOTSUPP;
+	}
+
+#ifdef CONFIG_BLK_DEV_THROTTLING
+	if (unlikely(rue_io_enabled() && blkcg &&
+	    blkcg_buffered_write_bps(blkcg) && blkcg->punishment_stamp)) {
+		long pause = blkcg->punishment_stamp - jiffies;
+
+		if (pause > 0) {
+			trace_ext4_punishment(inode, pause);
+			__set_current_state(TASK_KILLABLE);
+			io_schedule_timeout(pause);
+		} else {
+			xchg(&blkcg->punishment_stamp, 0);
+		}
+	}
+
+	if (blkcg)
+		blkcg_cgwb_put(blkcg);
+#endif
 
 	inode_lock(inode);
 	ret = ext4_write_checks(iocb, from);

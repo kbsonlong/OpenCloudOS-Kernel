@@ -89,6 +89,7 @@ struct blkcg {
 	unsigned long			bw_time_stamp;
 	unsigned long			dirtied_stamp;
 	unsigned long			dirty_ratelimit;
+	unsigned long			punishment_stamp;
 	unsigned long long		buffered_write_bps;
 #endif
 

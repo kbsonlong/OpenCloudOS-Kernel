@@ -580,15 +580,17 @@ TRACE_EVENT(blkcg_dirty_ratelimit,
 	TP_PROTO(unsigned long bps,
 		 unsigned long dirty_rate,
 		 unsigned long dirty_ratelimit,
-		 unsigned long balanced_dirty_ratelimit),
+		 unsigned long balanced_dirty_ratelimit,
+		 unsigned long punishment_time),
 
-	TP_ARGS(bps, dirty_rate, dirty_ratelimit, balanced_dirty_ratelimit),
+	TP_ARGS(bps, dirty_rate, dirty_ratelimit, balanced_dirty_ratelimit, punishment_time),
 
 	TP_STRUCT__entry(
 		__field(unsigned long,	kbps)
 		__field(unsigned long,	dirty_rate)
 		__field(unsigned long,	dirty_ratelimit)
 		__field(unsigned long,	balanced_dirty_ratelimit)
+		__field(unsigned long,	punishment_time)
 	),
 
 	TP_fast_assign(
@@ -597,15 +599,17 @@ TRACE_EVENT(blkcg_dirty_ratelimit,
 		__entry->dirty_ratelimit = KBps(dirty_ratelimit);
 		__entry->balanced_dirty_ratelimit =
 					  KBps(balanced_dirty_ratelimit);
+		__entry->punishment_time = punishment_time;
 	),
 
 	TP_printk("kbps=%lu dirty_rate=%lu "
-		  "dirty_ratelimit=%lu "
-		  "balanced_dirty_ratelimit=%lu",
+		  "dirty_ratelimit=%lu balanced_dirty_ratelimit=%lu "
+		  "punishment_time=%lu",
 		  __entry->kbps,
 		  __entry->dirty_rate,
 		  __entry->dirty_ratelimit,
-		  __entry->balanced_dirty_ratelimit
+		  __entry->balanced_dirty_ratelimit,
+		  __entry->punishment_time
 	)
 );
 
