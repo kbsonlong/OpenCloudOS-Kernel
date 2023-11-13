@@ -361,9 +361,16 @@ struct vm_area_struct *vm_area_dup(struct vm_area_struct *orig)
 {
 	struct vm_area_struct *new = kmem_cache_alloc(vm_area_cachep, GFP_KERNEL);
 
+	async_fork_fixup_vma(orig);
+
 	if (new) {
 		*new = *orig;
 		INIT_VMA(new);
+#ifdef CONFIG_ASYNC_FORK
+		WARN_ON(orig->async_fork_vma);
+		new->async_fork_vma = NULL;
+		mutex_init(&new->async_fork_lock);
+#endif
 	}
 	return new;
 }
@@ -473,6 +480,7 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
 {
 	struct vm_area_struct *mpnt, *tmp, *prev, **pprev, *last = NULL;
 	struct rb_node **rb_link, *rb_parent;
+	unsigned long async_fork;
 	int retval;
 	unsigned long charge;
 	LIST_HEAD(uf);
@@ -481,6 +489,15 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
 	if (down_write_killable(&oldmm->mmap_sem)) {
 		retval = -EINTR;
 		goto fail_uprobe_end;
+	}
+
+	async_fork = async_fork_task(current);
+	if (async_fork) {
+		retval = async_fork_prepare(oldmm, mm);
+		if (retval) {
+			up_write(&oldmm->mmap_sem);
+			goto fail_uprobe_end;
+		}
 	}
 	flush_cache_dup_mm(oldmm);
 	uprobe_dup_mmap(oldmm, mm);
@@ -600,7 +617,9 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
 				last = mpnt;
 				vm_raw_write_begin(mpnt);
 			}
-			retval = copy_page_range(mm, oldmm, mpnt);
+			retval = async_fork ?
+				async_fork_fast(mm, oldmm, tmp, mpnt) :
+				copy_page_range(mm, oldmm, mpnt);
 		}
 
 		if (tmp->vm_ops && tmp->vm_ops->open)
@@ -612,6 +631,8 @@ static __latent_entropy int dup_mmap(struct mm_struct *mm,
 	/* a new mm has just been created */
 	retval = arch_dup_mmap(oldmm, mm);
 out:
+	if (async_fork)
+		async_fork_mm_bind(oldmm, mm, retval);
 	up_write(&mm->mmap_sem);
 	flush_tlb_mm(oldmm);
 
@@ -706,6 +727,9 @@ void __mmdrop(struct mm_struct *mm)
 	BUG_ON(mm == &init_mm);
 	WARN_ON_ONCE(mm == current->mm);
 	WARN_ON_ONCE(mm == current->active_mm);
+#ifdef CONFIG_ASYNC_FORK
+	WARN_ON(mm->async_fork_mm);
+#endif
 	mm_free_pgd(mm);
 	destroy_context(mm);
 	mmu_notifier_mm_destroy(mm);
@@ -1059,6 +1083,11 @@ static struct mm_struct *mm_init(struct mm_struct *mm, struct task_struct *p,
 #endif
 	mm_init_uprobes_state(mm);
 	hugetlb_count_init(mm);
+
+#ifdef CONFIG_ASYNC_FORK
+	mm->async_fork_mm = NULL;
+	mm->async_fork_flags = 0;
+#endif
 
 	if (current->mm) {
 		mm->flags = current->mm->flags & MMF_INIT_MASK;
@@ -2288,6 +2317,7 @@ static __latent_entropy struct task_struct *copy_process(
 	uprobe_copy_process(p, clone_flags);
 
 	copy_oom_score_adj(clone_flags, p);
+	async_fork_fast_done(p->mm, 0);
 
 	return p;
 
@@ -2314,6 +2344,12 @@ bad_fork_cleanup_namespaces:
 	exit_task_namespaces(p);
 bad_fork_cleanup_mm:
 	if (p->mm) {
+#ifdef CONFIG_ASYNC_FORK
+		if (p->mm->async_fork_mm) {
+			WARN_ON_ONCE(clone_flags & CLONE_VM);
+			async_fork_fast_done(p->mm, retval);
+		}
+#endif
 		mm_clear_owner(p->mm, p);
 		mmput(p->mm);
 	}

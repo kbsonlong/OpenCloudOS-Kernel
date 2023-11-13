@@ -2160,6 +2160,12 @@ static unsigned int khugepaged_scan_mm_slot(unsigned int pages,
 	if (likely(!khugepaged_test_exit(mm)))
 		vma = find_vma(mm, khugepaged_scan.address);
 
+#ifdef CONFIG_ASYNC_FORK
+	/* Don't scan processes in the state of async fork. */
+	if (mm->async_fork_mm)
+		vma = NULL;
+#endif
+
 	progress++;
 	for (; vma; vma = vma->vm_next) {
 		unsigned long hstart, hend;

@@ -563,6 +563,10 @@ static inline void vma_init(struct vm_area_struct *vma, struct mm_struct *mm)
 #ifdef CONFIG_SPECULATIVE_PAGE_FAULT
 	atomic_set(&vma->vm_ref_count, 1);
 #endif
+#ifdef CONFIG_ASYNC_FORK
+	vma->async_fork_vma = NULL;
+	mutex_init(&vma->async_fork_lock);
+#endif
 }
 
 static inline void vma_set_anonymous(struct vm_area_struct *vma)
@@ -1516,6 +1520,8 @@ void truncate_pagecache_range(struct inode *inode, loff_t offset, loff_t end);
 int truncate_inode_page(struct address_space *mapping, struct page *page);
 int generic_error_remove_page(struct address_space *mapping, struct page *page);
 int invalidate_inode_page(struct page *page);
+
+#include <linux/async_fork.h>
 
 #ifdef CONFIG_MMU
 extern vm_fault_t handle_mm_fault(struct vm_area_struct *vma,

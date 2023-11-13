@@ -1512,6 +1512,8 @@ int do_munmap(struct mm_struct *mm, unsigned long start, size_t len, struct list
 		return -EINVAL;
 	}
 
+	async_fork_fixup_vma(vma);
+
 	/* we're allowed to split an anonymous VMA but not a file-backed one */
 	if (vma->vm_file) {
 		do {
@@ -1578,6 +1580,7 @@ void exit_mmap(struct mm_struct *mm)
 
 	while ((vma = mm->mmap)) {
 		mm->mmap = vma->vm_next;
+		async_fork_fixup_vma(vma);
 		delete_vma_from_mm(vma);
 		delete_vma(mm, vma);
 		cond_resched();

@@ -211,6 +211,9 @@ static struct vm_area_struct *__remove_vma(struct vm_area_struct *vma)
 	struct vm_area_struct *next = vma->vm_next;
 
 	might_sleep();
+#ifdef CONFIG_ASYNC_FORK
+	WARN_ON_ONCE(vma->async_fork_vma);
+#endif
 	if (IS_ENABLED(CONFIG_SPECULATIVE_PAGE_FAULT) &&
 	    !RB_EMPTY_NODE(&vma->vm_rb)) {
 		/*
@@ -581,6 +584,10 @@ static inline void
 anon_vma_interval_tree_pre_update_vma(struct vm_area_struct *vma)
 {
 	struct anon_vma_chain *avc;
+
+#ifdef CONFIG_ASYNC_FORK
+	WARN_ON_ONCE(vma->async_fork_vma);
+#endif
 
 	list_for_each_entry(avc, &vma->anon_vma_chain, same_vma)
 		anon_vma_interval_tree_remove(avc, &avc->anon_vma->rb_root);
@@ -1261,12 +1268,16 @@ struct vm_area_struct *__vma_merge(struct mm_struct *mm,
 		return NULL;
 
 	if (prev)
+		async_fork_fixup_vma(prev);
+	if (prev)
 		next = prev->vm_next;
 	else
 		next = mm->mmap;
 	area = next;
 	if (area && area->vm_end == end)		/* cases 6, 7, 8 */
 		next = next->vm_next;
+	if (next)
+		async_fork_fixup_vma(next);
 
 	/* verify some invariant that must be enforced by the caller */
 	VM_WARN_ON(prev && addr <= prev->vm_start);
@@ -2534,6 +2545,8 @@ int expand_upwards(struct vm_area_struct *vma, unsigned long address)
 	if (unlikely(anon_vma_prepare(vma)))
 		return -ENOMEM;
 
+	async_fork_fixup_vma(vma);
+
 	/*
 	 * vma->vm_start/vm_end cannot change under us because the caller
 	 * is required to hold the mmap_sem in read mode.  We need the
@@ -2615,6 +2628,8 @@ int expand_downwards(struct vm_area_struct *vma,
 	/* We must make sure the anon_vma is allocated. */
 	if (unlikely(anon_vma_prepare(vma)))
 		return -ENOMEM;
+
+	async_fork_fixup_vma(vma);
 
 	/*
 	 * vma->vm_start/vm_end cannot change under us because the caller
@@ -2816,6 +2831,7 @@ detach_vmas_to_be_unmapped(struct mm_struct *mm, struct vm_area_struct *vma,
 	insertion_point = (prev ? &prev->vm_next : &mm->mmap);
 	vma->vm_prev = NULL;
 	do {
+		async_fork_fixup_vma(vma);
 		vma_rb_erase(vma, mm);
 		mm->map_count--;
 		tail_vma = vma;
@@ -2853,6 +2869,8 @@ int __split_vma(struct mm_struct *mm, struct vm_area_struct *vma,
 {
 	struct vm_area_struct *new;
 	int err;
+
+	async_fork_fixup_vma(vma);
 
 	if (vma->vm_ops && vma->vm_ops->split) {
 		err = vma->vm_ops->split(vma, addr);
@@ -3351,6 +3369,8 @@ void exit_mmap(struct mm_struct *mm)
 	vma = mm->mmap;
 	if (!vma)	/* Can happen if dup_mmap() received an OOM */
 		return;
+
+	async_fork_fixup_vmas(mm);
 
 	lru_add_drain();
 	flush_cache_mm(mm);

@@ -194,6 +194,7 @@ retry:
 	if (unlikely(pmd_bad(*pmd)))
 		return no_page_table(vma, flags);
 
+	async_fork_fixup_pmd(vma, pmd, address);
 	ptep = pte_offset_map_lock(mm, pmd, address, &ptl);
 	pte = *ptep;
 	if (!pte_present(pte)) {
@@ -1825,6 +1826,9 @@ static int gup_pte_range(pmd_t pmd, unsigned long addr, unsigned long end,
 	struct dev_pagemap *pgmap = NULL;
 	int nr_start = *nr, ret = 0;
 	pte_t *ptep, *ptem;
+
+	if (is_pmd_async_fork(pmd))
+		return 0;
 
 	ptem = ptep = pte_offset_map(&pmd, addr);
 	do {

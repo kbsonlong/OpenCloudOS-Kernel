@@ -471,6 +471,9 @@ struct mem_cgroup {
 	/* per-memcg mm_struct list */
 	struct lru_gen_mm_list mm_list;
 #endif
+#ifdef CONFIG_ASYNC_FORK
+	unsigned long async_fork;
+#endif
 
 #ifdef CONFIG_EMM_MEMCG
 	/* EMM: for tracking cgroup level info on the fly and with high performance */
