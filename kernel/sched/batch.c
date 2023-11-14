@@ -2585,12 +2585,12 @@ static ssize_t offline_proc_write(struct file *file, const char __user *ubuf,
 	return cnt;
 }
 
-static const struct proc_ops info_fops = {
-	.proc_open           = offline_proc_open,
-	.proc_read           = seq_read,
-	.proc_write          = offline_proc_write,
-	.proc_lseek          = seq_lseek,
-	.proc_release        = single_release,
+static const struct file_operations info_fops = {
+	.open           = offline_proc_open,
+	.read           = seq_read,
+	.write          = offline_proc_write,
+	.llseek         = seq_lseek,
+	.release        = single_release,
 };
 
 void init_offline_cpu_control(void)

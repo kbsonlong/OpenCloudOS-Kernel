@@ -521,7 +521,7 @@ out:
 }
 
 
-static ssize_t proc_write_add_pid(struct file *file,
+static ssize_t write_add_pid(struct file *file,
 		const char __user *buffer, size_t count, loff_t *ppos)
 {
 	char buf[NAME_BUF];
@@ -553,7 +553,7 @@ out:
 	return ret;
 }
 
-static ssize_t proc_write_del_pid(struct file *file,
+static ssize_t write_del_pid(struct file *file,
 		const char __user *buffer, size_t count, loff_t *ppos)
 {
 	char buf[NAME_BUF];
@@ -584,16 +584,16 @@ out:
 	return ret;
 }
 
-const static struct proc_ops add_proc_fops = {
-	.proc_open  = proc_open_add_pid,
-	.proc_read  = seq_read,
-	.proc_write = proc_write_add_pid,
-	.proc_lseek = seq_lseek,
-	.proc_release = seq_release,
+const static struct file_operations add_fops = {
+	.open		= proc_open_add_pid,
+	.read		= seq_read,
+	.write		= write_add_pid,
+	.llseek		= seq_lseek,
+	.release	= seq_release,
 };
 
-const static struct proc_ops del_proc_fops = {
-	.proc_write = proc_write_del_pid,
+const static struct file_operations del_fops = {
+	.write		= write_del_pid,
 };
 
 #ifdef CONFIG_TEXT_UNEVICTABLE
@@ -836,12 +836,12 @@ static int __init unevictable_init(void)
 		goto out;
 
 	add_pid_file = proc_create("add_pid", 0600,
-			monitor_dir, &add_proc_fops);
+			monitor_dir, &add_fops);
 	if (!add_pid_file)
 		goto out_dir;
 
 	del_pid_file = proc_create("del_pid", 0200,
-			monitor_dir, &del_proc_fops);
+			monitor_dir, &del_fops);
 	if (!del_pid_file)
 		goto out_add_pid;
 

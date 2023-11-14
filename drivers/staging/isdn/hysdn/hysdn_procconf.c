@@ -336,13 +336,14 @@ hysdn_conf_close(struct inode *ino, struct file *filep)
 /******************************************************/
 /* table for conf filesystem functions defined above. */
 /******************************************************/
-static const struct proc_ops conf_proc_fops =
+static const struct file_operations conf_fops =
 {
-	.proc_lseek     = no_llseek,
-	.proc_read      = hysdn_conf_read,
-	.proc_write     = hysdn_conf_write,
-	.proc_open      = hysdn_conf_open,
-	.proc_release   = hysdn_conf_close,
+	.owner		= THIS_MODULE,
+	.llseek         = no_llseek,
+	.read           = hysdn_conf_read,
+	.write          = hysdn_conf_write,
+	.open           = hysdn_conf_open,
+	.release        = hysdn_conf_close,
 };
 
 /*****************************/
@@ -373,7 +374,7 @@ hysdn_procconf_init(void)
 		if ((card->procconf = (void *) proc_create_data(conf_name,
 							   S_IFREG | S_IRUGO | S_IWUSR,
 							   hysdn_proc_entry,
-							   &conf_proc_fops,
+							   &conf_fops,
 							   card)) != NULL) {
 			hysdn_proclog_init(card);	/* init the log file entry */
 		}

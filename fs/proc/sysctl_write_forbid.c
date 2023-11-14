@@ -124,12 +124,12 @@ out:
 	return ret;
 }
 
-static const struct proc_ops sysctl_restrict_file_ops = {
-	.proc_open	= sysctl_restrict_open,
-	.proc_read	= seq_read,
-	.proc_write	= sysctl_restrict_write,
-	.proc_lseek	= seq_lseek,
-	.proc_release	= seq_release
+static const struct file_operations sysctl_restrict_file_ops = {
+	.open		= sysctl_restrict_open,
+	.read		= seq_read,
+	.write		= sysctl_restrict_write,
+	.llseek		= seq_lseek,
+	.release	= seq_release
 };
 
 static int __init sysctl_restrict_init(void)
