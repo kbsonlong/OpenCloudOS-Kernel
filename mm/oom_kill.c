@@ -51,6 +51,7 @@
 #include <trace/events/oom.h>
 
 int sysctl_panic_on_oom;
+int sysctl_oom_kill_largest_task;
 int sysctl_oom_kill_allocating_task;
 int sysctl_oom_dump_tasks = 1;
 
@@ -229,11 +230,14 @@ long oom_badness(struct task_struct *p, unsigned long totalpages)
 	points = get_mm_rss(p->mm) + get_mm_counter(p->mm, MM_SWAPENTS) +
 		mm_pgtables_bytes(p->mm) / PAGE_SIZE;
 	task_unlock(p);
+	if (sysctl_oom_kill_largest_task)
+		goto ret;
 
 	/* Normalize to oom_score_adj units */
 	adj *= totalpages / 1000;
 	points += adj;
 
+ret:
 	return points;
 }
 
