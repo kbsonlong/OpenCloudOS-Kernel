@@ -2572,10 +2572,10 @@ static u64 get_iowait_time(int cpu)
 }
 
 
-static int cpuset_cgroup_stat_show(struct seq_file *sf, void *v)
+extern int cpu_get_max_cpus(struct task_struct *p);
+static int cpuset_cgroup_stat_show_comm(struct seq_file *sf, void *v, struct cpuset *cs, int max_cpu)
 {
-	struct cpuset *cs = css_cs(seq_css(sf));
-	int i, j;
+	int i, j, k = 0;
 	u64 user, nice, system, idle, iowait, irq, softirq, steal;
 	u64 guest, guest_nice, n_ctx_switch, n_process, n_running, n_blocked;
 	u64 sum = 0;
@@ -2590,9 +2590,11 @@ static int cpuset_cgroup_stat_show(struct seq_file *sf, void *v)
 	guest = guest_nice = 0;
 	getboottime(&boottime);
 
-	is_top_cgrp = seq_css(sf)->parent == NULL ? true : false;
+	is_top_cgrp = !cs->css.parent ? true : false;
 
 	for_each_cpu(i, cs->cpus_allowed) {
+		if (++k > max_cpu)
+			break;
 		user += kcpustat_cpu(i).cpustat[CPUTIME_USER];
 		nice += kcpustat_cpu(i).cpustat[CPUTIME_NICE];
 		system += kcpustat_cpu(i).cpustat[CPUTIME_SYSTEM];
@@ -2628,8 +2630,11 @@ static int cpuset_cgroup_stat_show(struct seq_file *sf, void *v)
 	seq_putc(sf, '\n');
 
 	j = 0;
+	k = 0;
 	for_each_cpu(i, cs->cpus_allowed) {
 		/* Copy values here to work around gcc-2.95.3, gcc-2.96 */
+		if (++k > max_cpu)
+			break;
 		user = kcpustat_cpu(i).cpustat[CPUTIME_USER];
 		nice = kcpustat_cpu(i).cpustat[CPUTIME_NICE];
 		system = kcpustat_cpu(i).cpustat[CPUTIME_SYSTEM];
@@ -2659,10 +2664,14 @@ static int cpuset_cgroup_stat_show(struct seq_file *sf, void *v)
 	seq_put_decimal_ull(sf, "intr ", (unsigned long long)sum);
 
 	/* sum again ? it could be updated? */
+	k = 0;
 	for_each_irq_nr(j) {
 		sum = 0;
-		for_each_cpu(i, cs->cpus_allowed)
+		for_each_cpu(i, cs->cpus_allowed) {
+			if (++k > max_cpu)
+				break;
 			sum += kstat_irqs_cpu(j, i);
+		}
 
 		seq_put_decimal_ull(sf, " ", sum);
 	}
@@ -2671,7 +2680,10 @@ static int cpuset_cgroup_stat_show(struct seq_file *sf, void *v)
 	n_process = 0;
 	n_running = 0;
 	n_blocked = 0;
+	k = 0;
 	for_each_cpu(i, cs->cpus_allowed) {
+		if (++k > max_cpu)
+			break;
 		n_ctx_switch += nr_context_switches_cpu(i);
 		n_process += per_cpu(total_forks, i);
 		n_running += nr_running_cpu(i);
@@ -2696,6 +2708,155 @@ static int cpuset_cgroup_stat_show(struct seq_file *sf, void *v)
 	seq_putc(sf, '\n');
 
 	return 0;
+}
+
+int cgroupfs_stat_show_cpuacct_info;
+extern int cpuacct_cgroupfs_cpu_usage(struct cgroup_subsys_state *css, int cpu, u64 *sys, u64 *user);
+int cpuset_cgroupfs_stat_cpuacct(struct cpuset *cs, struct seq_file *m, void *v, int max_cpu)
+{
+	typedef struct usage_info {
+		u64 sys, usr, idle;
+	} u_info;
+
+	u_info *res;
+	struct timespec boottime;
+	struct cgroup_subsys_state *css;
+	u64 sys, usr, cpu_total, cpu_idle, acct_total, total_sys, total_usr, total_idle;
+	u64 n_ctx_switch, n_process, n_running, n_blocked;
+	int i, k = 0, num_cpu = nr_cpu_ids + 1;;
+	total_sys = 0, total_usr = 0, total_idle = 0;
+
+	res = kmalloc(sizeof(u_info) * num_cpu, GFP_KERNEL);
+	if (!res)
+		return -ENOMEM;
+	getboottime(&boottime);
+	/*
+	 * Tasks can run on any cpu of cpuset, consider with quota,
+	 * cpu number listed in stat may be less than cpuset, leading sum of usages
+	 * of each cpus less than total. To make sum of usage of each cpu equal to total,
+	 * set quota_aware=0 or configure quota equal to cpuset num.
+	 */
+	css = task_get_css(current, cpuacct_cgrp_id);
+	for_each_cpu(i, cs->cpus_allowed) {
+		++k;
+		cpu_total = 0;
+		cpu_idle = get_idle_time(i);
+		cpu_total += kcpustat_cpu(i).cpustat[CPUTIME_USER];
+		cpu_total += kcpustat_cpu(i).cpustat[CPUTIME_NICE];
+		cpu_total += kcpustat_cpu(i).cpustat[CPUTIME_SYSTEM];
+		cpu_total += get_iowait_time(i);
+		cpu_total += kcpustat_cpu(i).cpustat[CPUTIME_IRQ];
+		cpu_total += kcpustat_cpu(i).cpustat[CPUTIME_SOFTIRQ];
+		cpu_total += kcpustat_cpu(i).cpustat[CPUTIME_STEAL];
+		cpu_total += kcpustat_cpu(i).cpustat[CPUTIME_GUEST];
+		cpu_total += kcpustat_cpu(i).cpustat[CPUTIME_GUEST_NICE];
+		cpuacct_cgroupfs_cpu_usage(css, i, &sys, &usr);
+		acct_total = sys + usr;
+		if (cpu_total > acct_total)
+			cpu_idle = cpu_idle + (cpu_total - acct_total);
+		total_sys += sys;
+		total_usr += usr;
+		total_idle += cpu_idle;
+		if (k < num_cpu) {
+			res[k].sys = sys;
+			res[k].usr = usr;
+			res[k].idle = cpu_idle;
+		}
+	}
+
+	if (cgroupfs_stat_show_cpuacct_info == 2 && max_cpu < k) {
+		cpu_idle = max_cpu * (total_sys + total_usr + total_idle) / k
+				- total_sys - total_usr;
+		total_idle = cpu_idle;
+		for (i = 1; i <= max_cpu && i < num_cpu; i++) {
+			res[i].sys = total_sys / max_cpu;
+			res[i].usr = total_usr / max_cpu;
+			res[i].idle = total_idle / max_cpu;
+		}
+	}
+	css_put(css);
+	res[0].sys = total_sys;
+	res[0].usr = total_usr;
+	res[0].idle = total_idle;
+	for (i = 0; i <= k && i <= max_cpu; i++) {
+		if (!i)
+			seq_printf(m, "cpu ");
+		else
+			seq_printf(m, "cpu%d", i - 1);
+		seq_put_decimal_ull(m, " ", nsec_to_clock_t(res[i].usr));
+		seq_put_decimal_ull(m, " ", 0);
+		seq_put_decimal_ull(m, " ", nsec_to_clock_t(res[i].sys));
+		seq_put_decimal_ull(m, " ", nsec_to_clock_t(res[i].idle));
+		seq_put_decimal_ull(m, " ", 0);
+		seq_put_decimal_ull(m, " ", 0);
+		seq_put_decimal_ull(m, " ", 0);
+		seq_put_decimal_ull(m, " ", 0);
+		seq_put_decimal_ull(m, " ", 0);
+		seq_put_decimal_ull(m, " ", 0);
+		seq_putc(m, '\n');
+	}
+	kfree(res);
+	seq_put_decimal_ull(m, "intr ", 0);
+	for_each_irq_nr(i)
+		seq_put_decimal_ull(m, " ", 0);
+
+	n_ctx_switch = 0;
+	n_process = 0;
+	n_running = 0;
+	n_blocked = 0;
+	k = 0;
+	for_each_cpu(i, cs->cpus_allowed) {
+		if (++k > max_cpu)
+			break;
+		n_ctx_switch += nr_context_switches_cpu(i);
+		n_process += per_cpu(total_forks, i);
+		n_running += nr_running_cpu(i);
+		n_blocked += nr_iowait_cpu(i);
+	}
+	seq_printf(m,
+		"\nctxt %llu\n"
+		"btime %llu\n"
+		"processes %llu\n"
+		"procs_running %llu\n"
+		"procs_blocked %llu\n",
+		n_ctx_switch,
+		(unsigned long long)boottime.tv_sec,
+		n_process,
+		n_running,
+		n_blocked);
+
+	seq_put_decimal_ull(m, "softirq ", 0);
+
+	for (i = 0; i < NR_SOFTIRQS; i++)
+		seq_put_decimal_ull(m, " ", 0);
+	seq_putc(m, '\n');
+
+	return 0;
+}
+
+int cpuset_cgroupfs_stat_show(struct seq_file *m, void *v)
+{
+	int ret, max_cpu;
+	struct cgroup_subsys_state *css;
+	struct cpuset *cs;
+
+	css = task_get_css(current, cpuset_cgrp_id);
+	cs = css_cs(css);
+	max_cpu = cpu_get_max_cpus(current);
+	if (cgroupfs_stat_show_cpuacct_info)
+		ret = cpuset_cgroupfs_stat_cpuacct(cs, m, v, max_cpu);
+	else
+		ret = cpuset_cgroup_stat_show_comm(m, v, cs, max_cpu);
+	css_put(css);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(cpuset_cgroupfs_stat_show);
+
+static int cpuset_cgroup_stat_show(struct seq_file *sf, void *v)
+{
+	struct cpuset *cs = css_cs(seq_css(sf));
+	return cpuset_cgroup_stat_show_comm(sf, v, cs, INT_MAX);
 }
 
 #ifdef CONFIG_X86
@@ -2746,15 +2907,14 @@ static void show_cpuinfo_misc(struct seq_file *m, struct cpuinfo_x86 *c)
 }
 #endif
 
-static int cpuset_cgroup_cpuinfo_show(struct seq_file *sf, void *v)
+static int cpuset_cgroup_cpuinfo_show_comm(struct seq_file *sf, void *v, struct cpuset *cs, int max_cpu)
 {
 	int i, j, k = 0;
-	struct cpuset *cs = css_cs(seq_css(sf));
 	struct cpuinfo_x86 *c;
 	unsigned int cpu;
 	bool is_top_cgrp;
 
-	if (!seq_css(sf)->parent)
+	if (!cs->css.parent)
 		is_top_cgrp = true;
 	else
 		is_top_cgrp = false;
@@ -2767,6 +2927,8 @@ static int cpuset_cgroup_cpuinfo_show(struct seq_file *sf, void *v)
 		else
 			cpu = k;
 		k++;
+		if (k > max_cpu)
+			break;
 		seq_printf(sf, "processor\t: %u\n"
 				"vendor_id\t: %s\n"
 				"cpu family\t: %d\n"
@@ -2844,6 +3006,76 @@ static int cpuset_cgroup_cpuinfo_show(struct seq_file *sf, void *v)
 	}
 	return 0;
 }
+
+/* return 1 if allowed, otherwise 0 is returned */
+int cpuset_cgroups_cpu_allowed(struct task_struct *task, int cpu, int once)
+{
+	int max_cpu, i, ret, k = 0;
+	struct cgroup_subsys_state *css = task_get_css(task, cpuset_cgrp_id);
+	struct cpuset *cs = css_cs(css);
+
+	if (!once) {
+		ret = cpumask_test_cpu(cpu, cs->cpus_allowed);
+		goto out;
+	}
+	max_cpu = cpu_get_max_cpus(task);
+	for_each_cpu(i, cs->cpus_allowed) {
+		if (++k > max_cpu) {
+			ret = 0;
+			break;
+		}
+		if (i == cpu) {
+			ret = 1;
+			break;
+		}
+		if (i > cpu) {
+			ret = 0;
+			break;
+		}
+	}
+out:
+	css_put(css);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(cpuset_cgroups_cpu_allowed);
+
+int cpuset_cgroupfs_cpuinfo_show(struct seq_file *m, void *v)
+{
+	int ret, max_cpu;
+	struct cgroup_subsys_state *css;
+	struct cpuset *cs;
+
+	css = task_get_css(current, cpuset_cgrp_id);
+	cs = css_cs(css);
+	max_cpu = cpu_get_max_cpus(current);
+	ret = cpuset_cgroup_cpuinfo_show_comm(m, v, cs, max_cpu);
+	css_put(css);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(cpuset_cgroupfs_cpuinfo_show);
+
+int cpuset_cgroupfs_get_cpu_count(void)
+{
+	int ret;
+	struct cgroup_subsys_state *css;
+	struct cpuset *cs;
+
+	css = task_get_css(current, cpuset_cgrp_id);
+	cs = css_cs(css);
+	ret = cpumask_weight(cs->cpus_allowed);
+	css_put(css);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(cpuset_cgroupfs_get_cpu_count);
+
+static int cpuset_cgroup_cpuinfo_show(struct seq_file *sf, void *v)
+{
+	struct cpuset *cs = css_cs(seq_css(sf));
+	return cpuset_cgroup_cpuinfo_show_comm(sf, v, cs, INT_MAX);
+}
+
 #endif
 
 static int cpuset_cgroup_loadavg_show(struct seq_file *sf, void *v);
@@ -4076,9 +4308,8 @@ static unsigned long cpuset_nr_running(struct cpuset *cs)
 	return nr_running;
 }
 
-static int cpuset_cgroup_loadavg_show(struct seq_file *sf, void *v)
+static int cpuset_cgroup_loadavg_show_comm(struct seq_file *sf, void *v, struct cpuset *cs)
 {
-	struct cpuset *cs = css_cs(seq_css(sf));
 	unsigned long loads[3] = {0};
 	unsigned long offset = FIXED_1/200;
 	int shift = 0;
@@ -4097,4 +4328,25 @@ static int cpuset_cgroup_loadavg_show(struct seq_file *sf, void *v)
 			n_running, nr_threads,
 			idr_get_cursor(&task_active_pid_ns(current)->idr) - 1);
 	return 0;
+}
+
+int cpuset_cgroupfs_loadavg_show(struct seq_file *m, void *v)
+{
+	int ret;
+	struct cgroup_subsys_state *css;
+	struct cpuset *cs;
+
+	css = task_get_css(current, cpuset_cgrp_id);
+	cs = css_cs(css);
+	ret = cpuset_cgroup_loadavg_show_comm(m, v, cs);
+	css_put(css);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(cpuset_cgroupfs_loadavg_show);
+
+static int cpuset_cgroup_loadavg_show(struct seq_file *sf, void *v)
+{
+	struct cpuset *cs = css_cs(seq_css(sf));
+	return cpuset_cgroup_loadavg_show_comm(sf, v, cs);
 }

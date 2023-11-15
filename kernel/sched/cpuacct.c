@@ -305,9 +305,8 @@ static int cpuacct_stats_show(struct seq_file *sf, void *v)
 	return 0;
 }
 
-static int cpuacct_uptime_show(struct seq_file *sf, void *v)
+static int cpuacct_uptime_show_comm(struct seq_file *sf, void *v, struct cpuacct *ca)
 {
-	struct cpuacct *ca = css_ca(seq_css(sf));
 	struct timespec64 uptime, idle, curr;
 	u64 idletime = 0;
 	u32 cpu, rem;
@@ -326,6 +325,35 @@ static int cpuacct_uptime_show(struct seq_file *sf, void *v)
 			(unsigned long) idle.tv_sec,
 			(idle.tv_nsec / (NSEC_PER_SEC / 100)));
 	return 0;
+}
+
+int cpuacct_cgroupfs_uptime_show(struct seq_file *m, void *v)
+{
+	int ret;
+	struct cgroup_subsys_state *css;
+	struct cpuacct *ca;
+
+	css = task_get_css(current, cpuacct_cgrp_id);
+	ca = css_ca(css);
+	ret = cpuacct_uptime_show_comm(m, v, ca);
+	css_put(css);
+
+	return ret;
+}
+
+int cpuacct_cgroupfs_cpu_usage(struct cgroup_subsys_state *css, int cpu, u64 *sys, u64 *user)
+{
+	struct cpuacct *ca = css_ca(css);
+	*user = cpuacct_cpuusage_read(ca, cpu, CPUACCT_STAT_USER);
+	*sys = cpuacct_cpuusage_read(ca, cpu, CPUACCT_STAT_SYSTEM);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(cpuacct_cgroupfs_uptime_show);
+
+static int cpuacct_uptime_show(struct seq_file *sf, void *v)
+{
+	struct cpuacct *ca = css_ca(seq_css(sf));
+	return cpuacct_uptime_show_comm(sf, v, ca);
 }
 
 static struct cftype files[] = {

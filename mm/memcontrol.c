@@ -6454,9 +6454,8 @@ static unsigned long memcg_nr_lru_pages(struct mem_cgroup *memcg,
 	return nr;
 }
 
-static int mem_cgroup_meminfo_read(struct seq_file *m, void *v)
+static int mem_cgroup_meminfo_read_comm(struct seq_file *m, void *v, struct mem_cgroup *memcg)
 {
-	struct mem_cgroup *memcg = mem_cgroup_from_css(seq_css(m));
 	u64 mem_limit, mem_usage;
 	u64 mem_swap, mem_swap_usage;
 	unsigned long mem_cache, mem_swap_cache;
@@ -6640,15 +6639,35 @@ static int mem_cgroup_meminfo_read(struct seq_file *m, void *v)
 	return 0;
 }
 
+int mem_cgroupfs_meminfo_show(struct seq_file *m, void *v)
+{
+	int ret;
+	struct cgroup_subsys_state *css;
+	struct mem_cgroup *memcg;
+
+	css = task_get_css(current, memory_cgrp_id);
+	memcg = mem_cgroup_from_css(css);
+	ret = mem_cgroup_meminfo_read_comm(m, v, memcg);
+	css_put(css);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mem_cgroupfs_meminfo_show);
+
+static int mem_cgroup_meminfo_read(struct seq_file *m, void *v)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(seq_css(m));
+	return mem_cgroup_meminfo_read_comm(m, v, memcg);
+}
+
 #define NR_VM_WRITEBACK_STAT_ITEMS	2
 extern const char * const vmstat_text[];
 extern unsigned int vmstat_text_size;
 
-static int mem_cgroup_vmstat_read(struct seq_file *m, void *vv)
+static int mem_cgroup_vmstat_read_comm(struct seq_file *m, void *vv, struct mem_cgroup *memcg)
 {
 	unsigned long *v1, *v;
 	int i, stat_items_size;
-	struct mem_cgroup *memcg = mem_cgroup_from_css(seq_css(m));
 	u64 mem_limit, mem_usage;
 
 	mem_limit = memcg->memory.max;
@@ -7023,6 +7042,27 @@ static int mem_cgroup_page_cache_hit_show(struct seq_file *m, void *v)
 	seq_printf(m, "total: %llu, hits: %llu, misses: %llu.\n", total, hits, misses);
 
 	return 0;
+}
+
+int mem_cgroupfs_vmstat_show(struct seq_file *m, void *v)
+{
+	int ret;
+	struct cgroup_subsys_state *css;
+	struct mem_cgroup *memcg;
+
+	css = task_get_css(current, memory_cgrp_id);
+	memcg = mem_cgroup_from_css(css);
+	ret = mem_cgroup_vmstat_read_comm(m, v, memcg);
+	css_put(css);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mem_cgroupfs_vmstat_show);
+
+static int mem_cgroup_vmstat_read(struct seq_file *m, void *vv)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(seq_css(m));
+	return mem_cgroup_vmstat_read_comm(m, vv, memcg);
 }
 
 static int memory_oom_group_show(struct seq_file *m, void *v);
