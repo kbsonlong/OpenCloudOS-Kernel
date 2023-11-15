@@ -6,7 +6,7 @@
 #include <asm/spinlock.h>
 
 /* MCS spin-locking. */
-#define arch_mcs_spin_wait(lock)				\
+#define arch_mcs_spin_wait(lock)					\
 do {									\
 	/* Ensure prior stores are observed before we enter wfe. */	\
 	smp_mb();							\
@@ -16,7 +16,7 @@ do {									\
 
 #define arch_mcs_lock_handoff(lock, val)				\
 do {									\
-	smp_store_release((lock), (val));					\
+	smp_store_release((lock), (val));				\
 	dsb_sev();							\
 } while (0)
 

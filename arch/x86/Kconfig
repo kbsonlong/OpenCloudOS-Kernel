@@ -1586,7 +1586,7 @@ config NUMA_AWARE_SPINLOCKS
 	# This is awkward, but hopefully would be resolved once static_call()
 	# is available.
 	depends on PARAVIRT_SPINLOCKS
-	default y
+	default n
 	help
 	  Introduce NUMA (Non Uniform Memory Access) awareness into
 	  the slow path of spinlocks.
@@ -1596,7 +1596,6 @@ config NUMA_AWARE_SPINLOCKS
 	  while trading some of the short term fairness for better performance.
 
 	  Say N if you want absolute first come first serve fairness.
-
 
 config AMD_NUMA
 	def_bool y

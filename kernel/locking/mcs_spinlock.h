@@ -30,8 +30,8 @@ struct mcs_spinlock {
  * spinning, and smp_cond_load_acquire() provides that behavior.
  */
 #define arch_mcs_spin_wait(l)					\
-do {									\
-	smp_cond_load_acquire(l, VAL);					\
+do {								\
+	smp_cond_load_acquire(l, VAL);				\
 } while (0)
 #endif
 
