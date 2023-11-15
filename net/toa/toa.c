@@ -735,11 +735,12 @@ static int toa_stats_seq_open(struct inode *inode, struct file *file)
 	return single_open(file, toa_stats_show, NULL);
 }
 
-static const struct proc_ops toa_stats_proc_fops = {
-	.proc_open = toa_stats_seq_open,
-	.proc_read = seq_read,
-	.proc_lseek = seq_lseek,
-	.proc_release = single_release,
+static const struct file_operations toa_stats_fops = {
+	.owner = THIS_MODULE,
+	.open = toa_stats_seq_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
 };
 
 static int vpc_inet_dump_one_sk(struct net *net, struct vtoa_req *req, struct vtoa_info *info)
@@ -928,7 +929,7 @@ toa_init(void)
 	/* alloc statistics array for toa */
 	if (NULL == (ext_stats = alloc_percpu(struct toa_stat_mib)))
 		return 1;
-	proc_create("toa_stats", 0, init_net.proc_net, &toa_stats_proc_fops);
+	proc_create("toa_stats", 0, init_net.proc_net, &toa_stats_fops);
 
 	/* get the address of function sock_def_readable
 	 * so later we can know whether the sock is for rpc, tux or others

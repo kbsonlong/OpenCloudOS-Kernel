@@ -295,12 +295,12 @@ static ssize_t enable_write(struct file *file, const char __user *buf,
 	return count;
 }
 
-static const struct proc_ops enable_proc_ops = {
-	.proc_open	= enable_open,
-	.proc_read	= seq_read,
-	.proc_write	= enable_write,
-	.proc_lseek	= seq_lseek,
-	.proc_release	= single_release,
+static const struct file_operations enable_fops = {
+	.open		= enable_open,
+	.read		= seq_read,
+	.write		= enable_write,
+	.llseek		= seq_lseek,
+	.release	= single_release,
 };
 
 static int freq_show(struct seq_file *m, void *ptr)
@@ -342,12 +342,12 @@ static ssize_t freq_write(struct file *file, const char __user *buf,
 	return count;
 }
 
-static const struct proc_ops freq_proc_ops = {
-	.proc_open	= freq_open,
-	.proc_read	= seq_read,
-	.proc_write	= freq_write,
-	.proc_lseek	= seq_lseek,
-	.proc_release	= single_release,
+static const struct file_operations freq_fops = {
+	.open		= freq_open,
+	.read		= seq_read,
+	.write		= freq_write,
+	.llseek		= seq_lseek,
+	.release	= single_release,
 };
 
 static int lat_show(struct seq_file *m, void *ptr)
@@ -389,12 +389,12 @@ static ssize_t lat_write(struct file *file, const char __user *buf,
 	return count;
 }
 
-static const struct proc_ops lat_proc_ops = {
-	.proc_open	= lat_open,
-	.proc_read	= seq_read,
-	.proc_write	= lat_write,
-	.proc_lseek	= seq_lseek,
-	.proc_release	= single_release,
+static const struct file_operations lat_fops = {
+	.open		= lat_open,
+	.read		= seq_read,
+	.write		= lat_write,
+	.llseek		= seq_lseek,
+	.release	= single_release,
 };
 
 static ssize_t trace_stack_write(struct file *file, const char __user *buf,
@@ -485,12 +485,13 @@ static int trace_stack_open(struct inode *inode, struct file *file)
 	return single_open(file, trace_stack_show, inode->i_private);
 }
 
-static const struct proc_ops trace_stack_proc_ops = {
-	.proc_open	= trace_stack_open,
-	.proc_read	= seq_read,
-	.proc_write	= trace_stack_write,
-	.proc_lseek	= seq_lseek,
-	.proc_release	= single_release,
+static const struct file_operations trace_stack_fops = {
+	.owner		= THIS_MODULE,
+	.open		= trace_stack_open,
+	.read		= seq_read,
+	.write		= trace_stack_write,
+	.llseek		= seq_lseek,
+	.release	= single_release,
 };
 
 #define NUMBER_CHARACTER	40
@@ -577,11 +578,12 @@ static int trace_dist_open(struct inode *inode, struct file *file)
 	return single_open(file, trace_dist_show, inode->i_private);
 }
 
-static const struct proc_ops trace_dist_proc_ops = {
-	.proc_open	= trace_dist_open,
-	.proc_read	= seq_read,
-	.proc_lseek	= seq_lseek,
-	.proc_release	= single_release,
+static const struct file_operations trace_dist_fops = {
+	.owner		= THIS_MODULE,
+	.open		= trace_dist_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
 };
 
 static int __init trace_latency_init(void)
@@ -596,19 +598,19 @@ static int __init trace_latency_init(void)
 	if (!latency_dir)
 		goto free_data;
 
-	if (!proc_create("enable", 0600, latency_dir, &enable_proc_ops))
+	if (!proc_create("enable", 0600, latency_dir, &enable_fops))
 		goto remove_proc;
 
-	if (!proc_create("freq_ms", 0600, latency_dir, &freq_proc_ops))
+	if (!proc_create("freq_ms", 0600, latency_dir, &freq_fops))
 		goto remove_proc;
 
-	if (!proc_create("latency_thresh_ms", 0600, latency_dir, &lat_proc_ops))
+	if (!proc_create("latency_thresh_ms", 0600, latency_dir, &lat_fops))
 		goto remove_proc;
 
-	if (!proc_create("trace_stack", 0600, latency_dir, &trace_stack_proc_ops))
+	if (!proc_create("trace_stack", 0600, latency_dir, &trace_stack_fops))
 		goto remove_proc;
 
-	if (!proc_create("trace_dist", 0400, latency_dir, &trace_dist_proc_ops))
+	if (!proc_create("trace_dist", 0400, latency_dir, &trace_dist_fops))
 		goto remove_proc;
 
 	pr_info("Load irq latency check module!\n");

@@ -302,15 +302,17 @@ hysdn_log_poll(struct file *file, poll_table *wait)
 /**************************************************/
 /* table for log filesystem functions defined above. */
 /**************************************************/
-static const struct proc_ops log_proc_fops =
+static const struct file_operations log_fops =
 {
-	.proc_lseek     = no_llseek,
-	.proc_read      = hysdn_log_read,
-	.proc_write     = hysdn_log_write,
-	.proc_poll      = hysdn_log_poll,
-	.proc_open      = hysdn_log_open,
-	.proc_release   = hysdn_log_close,
+	.owner		= THIS_MODULE,
+	.llseek         = no_llseek,
+	.read           = hysdn_log_read,
+	.write          = hysdn_log_write,
+	.poll           = hysdn_log_poll,
+	.open           = hysdn_log_open,
+	.release        = hysdn_log_close,
 };
+
 
 /***********************************************************************************/
 /* hysdn_proclog_init is called when the module is loaded after creating the cards */
@@ -327,7 +329,7 @@ hysdn_proclog_init(hysdn_card *card)
 		sprintf(pd->log_name, "%s%d", PROC_LOG_BASENAME, card->myid);
 		pd->log = proc_create_data(pd->log_name,
 				      S_IFREG | S_IRUGO | S_IWUSR, hysdn_proc_entry,
-				      &log_proc_fops, card);
+				      &log_fops, card);
 
 		init_waitqueue_head(&(pd->rd_queue));
 
