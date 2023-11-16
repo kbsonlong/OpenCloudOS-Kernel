@@ -24,6 +24,9 @@
 #include <linux/perf_event.h>
 #include <linux/preempt.h>
 #include <linux/hugetlb.h>
+#ifdef CONFIG_SPECULATIVE_PAGE_FAULT
+#include <linux/memcontrol.h>
+#endif
 
 #include <asm/acpi.h>
 #include <asm/bug.h>
@@ -457,6 +460,9 @@ static int __kprobes do_page_fault(unsigned long addr, unsigned int esr,
 	vm_fault_t fault, major = 0;
 	unsigned long vm_flags = VM_READ | VM_WRITE | VM_EXEC;
 	unsigned int mm_flags = FAULT_FLAG_ALLOW_RETRY | FAULT_FLAG_KILLABLE;
+#ifdef CONFIG_SPECULATIVE_PAGE_FAULT
+	struct mem_cgroup *memcg;
+#endif
 
 	if (kprobe_page_fault(regs, esr))
 		return 0;
@@ -496,15 +502,24 @@ static int __kprobes do_page_fault(unsigned long addr, unsigned int esr,
 
 	perf_sw_event(PERF_COUNT_SW_PAGE_FAULTS, 1, regs, addr);
 
+#ifdef CONFIG_SPECULATIVE_PAGE_FAULT
 	/*
 	 * let's try a speculative page fault without grabbing the
 	 * mmap_sem.
 	 */
-	fault = handle_speculative_fault(mm, addr, mm_flags);
-	if (fault != VM_FAULT_RETRY) {
-		perf_sw_event(PERF_COUNT_SW_SPF, 1, regs, addr);
-		goto done;
+	if (unlikely(sysctl_speculative_page_fault)) {
+		memcg = get_mem_cgroup_from_mm(mm);
+		if (unlikely(memcg->allow_spf)) {
+			fault = handle_speculative_fault(mm, addr, mm_flags);
+			if (fault != VM_FAULT_RETRY) {
+				css_put(&memcg->css);
+				perf_sw_event(PERF_COUNT_SW_SPF, 1, regs, addr);
+				goto done;
+			}
+		}
+		css_put(&memcg->css);
 	}
+#endif
 
 	/*
 	 * As per x86, we may deadlock here. However, since the kernel only
@@ -558,7 +573,9 @@ retry:
 	}
 	up_read(&mm->mmap_sem);
 
+#ifdef CONFIG_SPECULATIVE_PAGE_FAULT
 done:
+#endif
 
 	/*
 	 * Handle the "normal" (no error) case first.

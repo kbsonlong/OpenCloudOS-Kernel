@@ -882,6 +882,7 @@ config SPECULATIVE_PAGE_FAULT
 	default n
 	depends on ARCH_SUPPORTS_SPECULATIVE_PAGE_FAULT
 	depends on ARCH_HAS_PTE_SPECIAL && MMU && SMP
+	depends on MEMCG
 	help
 	  Try to handle user space page faults without holding the mmap_sem.
 

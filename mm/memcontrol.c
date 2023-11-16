@@ -6890,6 +6890,30 @@ static int mem_cgroup_unevictable_percent_write(struct cgroup_subsys_state *css,
 }
 #endif
 
+#ifdef CONFIG_SPECULATIVE_PAGE_FAULT
+static u64 mem_cgroup_allow_spf_read(struct cgroup_subsys_state *css, struct cftype *cft)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+
+	return memcg->allow_spf;
+}
+
+static int mem_cgroup_allow_spf_write(struct cgroup_subsys_state *css, struct cftype *cft, u64 val)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+
+	if ((val > 1) || !sysctl_speculative_page_fault)
+		return -EINVAL;
+
+	if (memcg->allow_spf == val)
+		return 0;
+
+	memcg->allow_spf = val;
+
+	return 0;
+}
+#endif
+
 static int memory_async_reclaim_wmark_show(struct seq_file *m, void *v)
 {
 	struct mem_cgroup *memcg = mem_cgroup_from_seq(m);
@@ -7303,6 +7327,13 @@ static struct cftype mem_cgroup_legacy_files[] = {
 		.seq_show = memcg_unevict_size_show,
 	},
 #endif
+#ifdef CONFIG_SPECULATIVE_PAGE_FAULT
+	{
+		.name = "allow_speculative_page_fault",
+		.read_u64 = mem_cgroup_allow_spf_read,
+		.write_u64 = mem_cgroup_allow_spf_write,
+	},
+#endif
 #ifdef CONFIG_PSI
 	{
 		.name = "pressure",
@@ -7610,6 +7641,9 @@ mem_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 #endif
 #ifdef CONFIG_TEXT_UNEVICTABLE
 		memcg->allow_unevictable = parent->allow_unevictable;
+#endif
+#ifdef CONFIG_SPECULATIVE_PAGE_FAULT
+		memcg->allow_spf = parent->allow_spf;
 #endif
 #ifdef CONFIG_MEMCG_ZRAM
 		memcg->zram_prio = parent->zram_prio;
