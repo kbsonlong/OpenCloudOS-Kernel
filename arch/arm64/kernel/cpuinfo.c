@@ -146,6 +146,12 @@ static int c_show(struct seq_file *m, void *v)
 			seq_puts(m, "model name\t: Phytium 2000 Series\n");
 		else if (is_phytium1500())
 			seq_puts(m, "model name\t: Phytium 1500 Series\n");
+		else if (is_phytium_s2500())
+			seq_puts(m, "model name\t: Phytium s2500 Series\n");
+		else if (is_phytium_2000plus())
+			seq_puts(m, "model name\t: Phytium 2000plus Series\n");
+		else if (is_phytium_s5000c())
+			seq_puts(m, "model name\t: Phytium s5000c Series\n");
 		else if (is_virtual())
 			seq_puts(m, "model name\t: Virtual\n");
 		else if (is_huawei())

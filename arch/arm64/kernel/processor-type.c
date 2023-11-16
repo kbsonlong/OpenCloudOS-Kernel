@@ -7,38 +7,56 @@
 #include <linux/string.h>
 #include <linux/processor-type.h>
 #include <linux/dmi.h>
+#include <asm/cputype.h>
+#include <asm/smp.h>
 
 #define MAGIC_NUM 0x5a5aa5a5
 
-/* check phytium via dtb */
+static unsigned int get_hw_cpu_count(void)
+{
+	unsigned int idx;
+	static unsigned int hw_cpu_count;
+
+	if (!!hw_cpu_count)
+		return hw_cpu_count;
+	for (idx = 0; idx < NR_CPUS; idx++) {
+		if (cpu_logical_map(idx) != INVALID_HWID)
+			hw_cpu_count++;
+	}
+	return hw_cpu_count;
+}
+
 unsigned int  is_phytium2000(void)
 {
-	static int phytium2000_cpu = MAGIC_NUM;
-
-	if (unlikely(phytium2000_cpu == MAGIC_NUM))
-		phytium2000_cpu = of_machine_is_compatible("phytium,ft-2000a")
-				|| of_machine_is_compatible("phytium,ft-2000ahk")
-				|| of_machine_is_compatible("phytium,ft-2000plus")
-				|| (dmi_name_in_processor_vendor("Phytium")
-				&& dmi_name_in_socket_designation("FT2000"));
-
-	return phytium2000_cpu;
+	return (((read_cpuid_id() & MIDR_CPU_MODEL_MASK) == MIDR_PHYTIUM_S2500)
+		&& get_hw_cpu_count() <= 8);
 }
 EXPORT_SYMBOL(is_phytium2000);
 
-/* check phytium via dtb */
 unsigned int  is_phytium1500(void)
 {
-	static int phytium1500_cpu = MAGIC_NUM;
-
-	if (unlikely(phytium1500_cpu == MAGIC_NUM))
-		phytium1500_cpu = of_machine_is_compatible("phytium,ft-1500a")
-				|| (dmi_name_in_processor_vendor("Phytium")
-				&& dmi_name_in_socket_designation("FT1500"));
-
-	return phytium1500_cpu;
+	return ((read_cpuid_id() & MIDR_CPU_MODEL_MASK) == MIDR_PHYTIUM_1500);
 }
 EXPORT_SYMBOL(is_phytium1500);
+
+unsigned int  is_phytium_s2500(void)
+{
+	return (((read_cpuid_id() & MIDR_CPU_MODEL_MASK) == MIDR_PHYTIUM_S2500)
+			&& get_hw_cpu_count() >= 64);
+}
+EXPORT_SYMBOL(is_phytium_s2500);
+
+unsigned int is_phytium_2000plus(void)
+{
+	return ((read_cpuid_id() & MIDR_CPU_MODEL_MASK) == MIDR_PHYTIUM_2000PLUS);
+}
+EXPORT_SYMBOL(is_phytium_2000plus);
+
+unsigned int is_phytium_s5000c(void)
+{
+	return ((read_cpuid_id() & MIDR_CPU_MODEL_MASK) == MIDR_PHYTIUM_S5000C);
+}
+EXPORT_SYMBOL(is_phytium_s5000c);
 
 /* check huawei via dmi info
  * notice: only available after subsys initcall !
