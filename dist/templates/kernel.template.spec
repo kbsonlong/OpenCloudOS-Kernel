@@ -115,6 +115,12 @@
 %global _find_debuginfo_opts -r
 %global debuginfo_dir /usr/lib/debug
 
+# _modulesloaddir defined in systemd package.
+# Koji environment dist-ts2 (systemd-219-78) doesn't have this defination.
+%if "%{?dist}" == ".tl2"
+%global _modulesloaddir /usr/lib/modules-load.d
+%endif
+
 ###### Build time config #######################################################
 # Disable kernel building for non-supported arch, allow building userspace package
 %ifarch %nobuildarches noarch
