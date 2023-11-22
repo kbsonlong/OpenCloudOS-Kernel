@@ -2532,6 +2532,31 @@ TRACE_EVENT(ext4_error,
 		  __entry->function, __entry->line)
 );
 
+TRACE_EVENT(ext4_punishment,
+	TP_PROTO(struct inode *inode, long pause),
+
+	TP_ARGS(inode, pause),
+
+	TP_STRUCT__entry(
+		__field(dev_t, dev)
+		__field(ino_t, ino)
+		__field(long, pause)
+		__array(char, comm, TASK_COMM_LEN)
+	),
+
+	TP_fast_assign(
+		__entry->dev		= inode->i_sb->s_dev;
+		__entry->ino		= inode->i_ino;
+		__entry->pause		= pause;
+		memcpy(__entry->comm, current->comm, TASK_COMM_LEN);
+	),
+
+	TP_printk("dev %d,%d ino %lu, pause %ld, [%s]",
+		  MAJOR(__entry->dev), MINOR(__entry->dev),
+		  (unsigned long) __entry->ino,
+		  __entry->pause, __entry->comm)
+);
+
 #endif /* _TRACE_EXT4_H */
 
 /* This part must be outside protection */

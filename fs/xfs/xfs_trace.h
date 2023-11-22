@@ -3550,6 +3550,27 @@ TRACE_EVENT(xfs_check_new_dalign,
 		  __entry->calc_rootino)
 )
 
+TRACE_EVENT(xfs_punishment,
+	TP_PROTO(struct xfs_inode *ip, long pause),
+	TP_ARGS(ip, pause),
+	TP_STRUCT__entry(
+		__field(dev_t, dev)
+		__field(xfs_ino_t, ino)
+		__field(long, pause)
+		__array(char, comm, TASK_COMM_LEN)
+	),
+	TP_fast_assign(
+		__entry->dev = VFS_I(ip)->i_sb->s_dev;
+		__entry->ino = ip->i_ino;
+		__entry->pause = pause;
+		memcpy(__entry->comm, current->comm, TASK_COMM_LEN);
+	),
+	TP_printk("dev %d,%d ino 0x%llx, pause %ld, [%s]",
+		  MAJOR(__entry->dev), MINOR(__entry->dev),
+		  __entry->ino, __entry->pause,
+		  __entry->comm)
+)
+
 #endif /* _TRACE_XFS_H */
 
 #undef TRACE_INCLUDE_PATH

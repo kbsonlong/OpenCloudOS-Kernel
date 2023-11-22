@@ -113,6 +113,29 @@ TRACE_EVENT(jbd2_end_commit,
 		  __entry->transaction, __entry->sync_commit, __entry->head)
 );
 
+#ifdef CONFIG_BLK_DEV_THROTTLING
+TRACE_EVENT(jbd2_update_boost_ratio,
+	TP_PROTO(journal_t *journal, unsigned int val, unsigned int max),
+
+	TP_ARGS(journal, val, max),
+
+	TP_STRUCT__entry(
+		__field(char *,	devname)
+		__field(unsigned int, val)
+		__field(unsigned int, max)
+	),
+
+	TP_fast_assign(
+		__entry->devname		= journal->j_devname;
+		__entry->val			= val;
+		__entry->max			= max;
+	),
+
+	TP_printk("dev %s update: boost ratio is %u, the queue ratio is %u",
+		  __entry->devname, __entry->val, __entry->max)
+);
+#endif
+
 TRACE_EVENT(jbd2_submit_inode_data,
 	TP_PROTO(struct inode *inode),
 

@@ -241,6 +241,7 @@ void wb_blkcg_offline(struct blkcg *blkcg);
 int inode_congested(struct inode *inode, int cong_bits);
 
 extern unsigned int sysctl_io_cgv1_buff_wb_enabled __read_mostly;
+extern unsigned int sysctl_io_buffer_qos_punishment __read_mostly;
 bool buff_wb_enabled(void);
 
 /**
