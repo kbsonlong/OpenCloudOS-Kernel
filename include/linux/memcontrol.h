@@ -463,6 +463,10 @@ struct mem_cgroup {
 	atomic_long_t unevictable_size;
 #endif
 
+#ifdef CONFIG_SPECULATIVE_PAGE_FAULT
+	bool allow_spf;
+#endif
+
 #ifdef CONFIG_LRU_GEN
 	/* per-memcg mm_struct list */
 	struct lru_gen_mm_list mm_list;

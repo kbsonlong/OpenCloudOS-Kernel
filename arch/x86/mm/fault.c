@@ -1331,6 +1331,9 @@ void do_user_addr_fault(struct pt_regs *regs,
 	struct mm_struct *mm;
 	vm_fault_t fault, major = 0;
 	unsigned int flags = FAULT_FLAG_ALLOW_RETRY | FAULT_FLAG_KILLABLE;
+#ifdef CONFIG_SPECULATIVE_PAGE_FAULT
+	struct mem_cgroup *memcg;
+#endif
 
 	tsk = current;
 	mm = tsk->mm;
@@ -1407,6 +1410,25 @@ void do_user_addr_fault(struct pt_regs *regs,
 	if (is_vsyscall_vaddr(address)) {
 		if (emulate_vsyscall(hw_error_code, regs, address))
 			return;
+	}
+#endif
+
+#ifdef CONFIG_SPECULATIVE_PAGE_FAULT
+	/*
+	 * Do not try to do a speculative page fault if the fault was due to
+	 * protection keys since it can't be resolved.
+	 */
+	if (!(hw_error_code & X86_PF_PK) || unlikely(sysctl_speculative_page_fault)) {
+		memcg = get_mem_cgroup_from_mm(mm);
+		if (unlikely(memcg->allow_spf)) {
+			fault = handle_speculative_fault(mm, address, flags);
+			if (fault != VM_FAULT_RETRY) {
+				css_put(&memcg->css);
+				perf_sw_event(PERF_COUNT_SW_SPF, 1, regs, address);
+				goto done;
+			}
+		}
+		css_put(&memcg->css);
 	}
 #endif
 
@@ -1508,6 +1530,10 @@ good_area:
 	}
 
 	up_read(&mm->mmap_sem);
+
+#ifdef CONFIG_SPECULATIVE_PAGE_FAULT
+done:
+#endif
 	if (unlikely(fault & VM_FAULT_ERROR)) {
 		mm_fault_error(regs, hw_error_code, address, fault);
 		return;
