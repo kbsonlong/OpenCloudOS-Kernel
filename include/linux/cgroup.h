@@ -713,6 +713,16 @@ static inline union kernfs_node_id *cgroup_get_kernfs_id(struct cgroup *cgrp)
 
 void cgroup_path_from_kernfs_id(const union kernfs_node_id *id,
 					char *buf, size_t buflen);
+
+
+#ifdef CONFIG_CGROUP_SLI
+bool cgroup_need_sli(struct cgroup *cgrp);
+ssize_t cgroup_sli_control_write(struct kernfs_open_file *of, char *buf,
+			 size_t nbytes, loff_t off);
+int cgroup_sli_control_show(struct seq_file *sf, void *v);
+#endif
+
+
 #else /* !CONFIG_CGROUPS */
 
 struct cgroup_subsys_state;
@@ -986,5 +996,19 @@ static inline void cgroup_bpf_put(struct cgroup *cgrp) {}
 
 #endif /* CONFIG_CGROUP_BPF */
 ssize_t cgroup_priority(struct cgroup_subsys_state *css);
+
+struct cgroup *get_cgroup_from_task(struct task_struct *task);
+
+void *cgroup_mbuf_start(struct seq_file *s, loff_t *pos);
+void *cgroup_mbuf_next(struct seq_file *s, void *v, loff_t *pos);
+void cgroup_mbuf_stop(struct seq_file *s, void *v);
+int cgroup_mbuf_show(struct seq_file *s, void *v);
+
+int cgroup_sli_monitor_open(struct kernfs_open_file *of);
+void *cgroup_sli_monitor_start(struct seq_file *s, loff_t *pos);
+int cgroup_sli_monitor_show(struct seq_file *seq, void *v);
+void *cgroup_sli_monitor_next(struct seq_file *s, void *v, loff_t *pos);
+void cgroup_sli_monitor_stop(struct seq_file *seq, void *v);
+__poll_t cgroup_sli_monitor_poll(struct kernfs_open_file *of, poll_table *pt);
 
 #endif /* _LINUX_CGROUP_H */

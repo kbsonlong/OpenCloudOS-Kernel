@@ -3,6 +3,7 @@
  * Simple CPU accounting cgroup controller
  */
 #include "sched.h"
+#include <linux/rue.h>
 
 #ifdef CONFIG_IRQ_TIME_ACCOUNTING
 
@@ -114,6 +115,12 @@ static inline void task_group_account_field(struct task_struct *p, int index,
 	}
 #endif
 	cgroup_account_cputime_field(p, index, tmp);
+
+#ifdef CONFIG_CGROUP_SLI
+	/* Collect the irq cputime for cgroup(used for sli) */
+	if (index == CPUTIME_SOFTIRQ || index == CPUTIME_IRQ)
+		RUE_CALL_VOID(SLI, sli_schedlat_stat, p, SCHEDLAT_IRQTIME, tmp);
+#endif
 }
 
 /*

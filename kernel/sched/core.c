@@ -19,6 +19,7 @@
 #include "../smpboot.h"
 
 #include "pelt.h"
+#include <linux/rue.h>
 
 #ifdef CONFIG_HT_ISOLATE
 #include "ht_isolate.h"
@@ -3826,6 +3827,9 @@ void scheduler_tick(void)
 	curr->sched_class->task_tick(rq, curr, 0);
 	calc_global_load_tick(rq);
 
+#ifdef CONFIG_CGROUP_SLI
+	RUE_CALL_VOID(SLI, sli_check_longsys, curr);
+#endif
 	rq_unlock(rq, &rf);
 
 	perf_event_task_tick();
@@ -3837,6 +3841,10 @@ void scheduler_tick(void)
 	if (sysctl_cpu_qos)
 		trigger_load_balance_bt(rq);
 #endif
+#endif
+
+#ifdef CONFIG_CGROUP_SLI
+	RUE_CALL_VOID(SLI, sli_update_tick, curr);
 #endif
 }
 
@@ -3916,6 +3924,9 @@ static void sched_tick_remote(struct work_struct *work)
 	curr->sched_class->task_tick(rq, curr, 0);
 
 	calc_load_nohz_remote(rq);
+#ifdef CONFIG_CGROUP_SLI
+	RUE_CALL_VOID(SLI, sli_check_longsys, curr);
+#endif
 out_unlock:
 	rq_unlock_irq(rq, &rf);
 out_requeue:
@@ -3930,6 +3941,10 @@ out_requeue:
 	WARN_ON_ONCE(os == TICK_SCHED_REMOTE_OFFLINE);
 	if (os == TICK_SCHED_REMOTE_RUNNING)
 		queue_delayed_work(system_unbound_wq, dwork, HZ);
+
+#ifdef CONFIG_CGROUP_SLI
+	RUE_CALL_VOID(SLI, sli_update_tick, curr);
+#endif
 }
 
 static void sched_tick_start(int cpu)

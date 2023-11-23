@@ -3224,10 +3224,16 @@ void mem_cgroup_handle_over_high(void)
 	unsigned long pflags;
 	unsigned int nr_pages = current->memcg_nr_pages_over_high;
 	struct mem_cgroup *memcg;
+#ifdef CONFIG_CGROUP_SLI
+	u64 start;
+#endif
 
 	if (likely(!nr_pages))
 		return;
 
+#ifdef CONFIG_CGROUP_SLI
+	RUE_CALL_VOID(SLI, sli_memlat_stat_start, &start);
+#endif
 	memcg = get_mem_cgroup_from_mm(current->mm);
 	reclaim_high(memcg, nr_pages, GFP_KERNEL);
 	current->memcg_nr_pages_over_high = 0;
@@ -3257,6 +3263,10 @@ void mem_cgroup_handle_over_high(void)
 	psi_memstall_leave(&pflags);
 
 out:
+#ifdef CONFIG_CGROUP_SLI
+	RUE_CALL_VOID(SLI, sli_memlat_stat_end, MEM_LAT_MEMCG_DIRECT_RECLAIM,
+		      start);
+#endif
 	css_put(&memcg->css);
 }
 
@@ -3454,6 +3464,9 @@ static int try_charge_memcg(struct mem_cgroup *memcg, gfp_t gfp_mask,
 	bool drained = false;
 	enum oom_status oom_status;
 	bool need_reclaim = sysctl_vm_memory_qos && memcg_reclaim_prio_exist();
+#ifdef CONFIG_CGROUP_SLI
+	u64 start;
+#endif
 
 retry:
 	if (consume_stock(memcg, nr_pages))
@@ -3512,6 +3525,9 @@ retry_failed_reclaim:
 
 	memcg_memory_event(mem_over_limit, MEMCG_MAX);
 
+#ifdef CONFIG_CGROUP_SLI
+	RUE_CALL_VOID(SLI, sli_memlat_stat_start, &start);
+#endif
 	nr_reclaimed = try_to_free_mem_cgroup_pages(mem_over_limit, nr_pages,
 						    gfp_mask, may_swap);
 
@@ -3519,6 +3535,10 @@ retry_failed_reclaim:
 				mem_cgroup_notify_reclaim, bool,
 				mem_over_limit, nr_reclaimed);
 
+#ifdef CONFIG_CGROUP_SLI
+	RUE_CALL_VOID(SLI, sli_memlat_stat_end, MEM_LAT_MEMCG_DIRECT_RECLAIM,
+		      start);
+#endif
 	if (mem_cgroup_margin(mem_over_limit) >= nr_pages)
 		goto retry;
 
@@ -7069,6 +7089,26 @@ static int memory_oom_group_show(struct seq_file *m, void *v);
 static ssize_t memory_oom_group_write(struct kernfs_open_file *of,
 				      char *buf, size_t nbytes, loff_t off);
 
+#ifdef CONFIG_CGROUP_SLI
+static int mem_cgroup_sli_show(struct seq_file *m, void *v)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_seq(m);
+	struct cgroup *cgrp;
+	cgrp = memcg->css.cgroup;
+
+	return RUE_CALL_INT(SLI, sli_memlat_stat_show, m, cgrp);
+}
+
+static int mem_cgroup_sli_max_show(struct seq_file *m, void *v)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_seq(m);
+	struct cgroup *cgrp;
+	cgrp = memcg->css.cgroup;
+
+	return RUE_CALL_INT(SLI, sli_memlat_max_show, m, cgrp);
+}
+#endif
+
 static struct cftype mem_cgroup_legacy_files[] = {
 	{
 		.name = "latency_histogram",
@@ -7312,6 +7352,18 @@ static struct cftype mem_cgroup_legacy_files[] = {
 		.release = cgroup_pressure_release,
 	},
 #endif /* CONFIG_PSI */
+#ifdef CONFIG_CGROUP_SLI
+	{
+		.name = "sli",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = mem_cgroup_sli_show,
+	},
+	{
+		.name = "sli_max",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = mem_cgroup_sli_max_show,
+	},
+#endif
 	{ },	/* terminate */
 };
 

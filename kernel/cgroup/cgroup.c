@@ -184,6 +184,9 @@ static u16 cgrp_dfl_threaded_ss_mask;
 LIST_HEAD(cgroup_roots);
 static int cgroup_root_count;
 
+int sysctl_qos_mbuf_enable;
+EXPORT_SYMBOL_GPL(sysctl_qos_mbuf_enable);
+
 /* hierarchy ID allocation and mapping, protected by cgroup_mutex */
 static DEFINE_IDR(cgroup_hierarchy_idr);
 
@@ -3919,6 +3922,119 @@ bool cgroup_psi_enabled(void)
 
 #endif /* CONFIG_PSI */
 
+#ifdef CONFIG_CGROUP_SLI
+static int cgroup_sli_memory_show(struct seq_file *seq, void *v)
+{
+	struct cgroup *cgroup = seq_css(seq)->cgroup;
+
+	return RUE_CALL_INT(SLI, sli_memlat_stat_show, seq, cgroup);
+}
+
+static int cgroup_sli_cpu_show(struct seq_file *seq, void *v)
+{
+	struct cgroup *cgroup = seq_css(seq)->cgroup;
+
+	return RUE_CALL_INT(SLI, sli_schedlat_stat_show, seq, cgroup);
+}
+
+static int cgroup_sli_max_show(struct seq_file *seq, void *v)
+{
+
+	struct cgroup *cgroup = seq_css(seq)->cgroup;
+
+	RUE_CALL_INT(SLI, sli_schedlat_max_show, seq, cgroup);
+	return RUE_CALL_INT(SLI, sli_memlat_max_show, seq, cgroup);
+}
+
+ssize_t cgroup_sli_control_write(struct kernfs_open_file *of, char *buf,
+				 size_t nbytes, loff_t off)
+{
+	return RUE_CALL_TYPE(SLI, sli_control_write, ssize_t, of, buf,
+			     nbytes, off);
+}
+
+int cgroup_sli_control_show(struct seq_file *sf, void *v)
+{
+	return RUE_CALL_INT(SLI, sli_control_show, sf, v);
+}
+
+int cgroup_sli_monitor_open(struct kernfs_open_file *of)
+{
+	return RUE_CALL_INT(SLI, sli_monitor_open, of);
+}
+
+void *cgroup_sli_monitor_start(struct seq_file *s, loff_t *pos)
+{
+	return RUE_CALL_PTR(SLI, sli_monitor_start, s, pos);
+}
+
+int cgroup_sli_monitor_show(struct seq_file *seq, void *v)
+{
+	return RUE_CALL_INT(SLI, sli_monitor_show, seq, v);
+}
+
+void *cgroup_sli_monitor_next(struct seq_file *s, void *v, loff_t *pos)
+{
+	return RUE_CALL_PTR(SLI, sli_monitor_next, s, v, pos);
+}
+
+void cgroup_sli_monitor_stop(struct seq_file *seq, void *v)
+{
+	RUE_CALL_VOID(SLI, sli_monitor_stop, seq, v);
+}
+
+__poll_t cgroup_sli_monitor_poll(struct kernfs_open_file *of, poll_table *pt)
+{
+	return RUE_CALL_TYPE(SLI, sli_monitor_poll, __poll_t, of, pt);
+}
+#endif
+
+void *cgroup_mbuf_start(struct seq_file *s, loff_t *pos)
+{
+	return RUE_CALL_PTR(MBUF, cgroup_mbuf_start, s, pos);
+}
+
+void *cgroup_mbuf_next(struct seq_file *s, void *v, loff_t *pos)
+{
+	return RUE_CALL_PTR(MBUF, cgroup_mbuf_next, s, v, pos);
+}
+
+void cgroup_mbuf_stop(struct seq_file *s, void *v)
+{
+	RUE_CALL_VOID(MBUF, cgroup_mbuf_stop, s, v);
+}
+
+int cgroup_mbuf_show(struct seq_file *s, void *v)
+{
+	return RUE_CALL_INT(MBUF, cgroup_mbuf_show, s, v);
+}
+
+/*
+ * Get cgroup struct from task_struct for mbuf and sli.
+ *
+ * In cgroup V1, return cpuacct cgroup, and if cpuacct cgroup is root, df1_cgrp
+ * is returned, but is harmless.
+ *
+ * In cgroup V2, just return task_struct.cgroups.dfl_cgrp.
+ */
+struct cgroup *get_cgroup_from_task(struct task_struct *task)
+{
+	struct cgroup *cgrp;
+
+	/* First, try to get cpuacct cgroup for V1*/
+	cgrp = task_cgroup(task, cpuacct_cgrp_id);
+	if (cgrp && cgrp->level)
+		return cgrp;
+
+	/*
+	 * If can not find cpuacct cgroup or cpuacct cgroup is root, just return
+	 * dfl_cgrp.
+	 */
+	cgrp = task_dfl_cgroup(task);
+
+	return cgrp;
+}
+
 static int cgroup_freeze_show(struct seq_file *seq, void *v)
 {
 	struct cgroup *cgrp = seq_css(seq)->cgroup;
@@ -5328,6 +5444,46 @@ static struct cftype cgroup_base_files[] = {
 	},
 #endif
 #endif /* CONFIG_PSI */
+	{
+		.name = "mbuf",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = cgroup_mbuf_show,
+		.seq_start = cgroup_mbuf_start,
+		.seq_next = cgroup_mbuf_next,
+		.seq_stop = cgroup_mbuf_stop,
+	},
+#ifdef CONFIG_CGROUP_SLI
+	{
+		.name = "sli.memory",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = cgroup_sli_memory_show,
+	},
+	{
+		.name = "sli.cpu",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = cgroup_sli_cpu_show,
+	},
+	{
+		.name = "sli.max",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = cgroup_sli_max_show,
+	},
+	{
+		.name = "sli.control",
+		.write = cgroup_sli_control_write,
+		.seq_show = cgroup_sli_control_show,
+	},
+	{
+		.name = "sli.monitor",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.open = cgroup_sli_monitor_open,
+		.seq_show = cgroup_sli_monitor_show,
+		.seq_start = cgroup_sli_monitor_start,
+		.seq_next = cgroup_sli_monitor_next,
+		.seq_stop = cgroup_sli_monitor_stop,
+		.poll = cgroup_sli_monitor_poll,
+	},
+#endif
 	{ }	/* terminate */
 };
 
@@ -5389,6 +5545,9 @@ static void css_free_rwork_fn(struct work_struct *work)
 			cgroup_put(cgroup_parent(cgrp));
 			kernfs_put(cgrp->kn);
 			psi_cgroup_free(cgrp);
+#ifdef CONFIG_CGROUP_SLI
+			RUE_CALL_VOID(SLI, sli_cgroup_free, cgrp);
+#endif
 			if (cgroup_on_dfl(cgrp))
 				cgroup_rstat_exit(cgrp);
 			kfree(cgrp);
@@ -5646,6 +5805,7 @@ static struct cgroup *cgroup_create(struct cgroup *parent)
 	cgrp->root = root;
 	cgrp->level = level;
 	cgrp->priority = parent->priority;
+	cgrp->mbuf = NULL;
 
 	ret = psi_cgroup_alloc(cgrp);
 	if (ret)
@@ -5756,6 +5916,35 @@ fail:
 	return ret;
 }
 
+/*
+ * mbuf only support cpu/memory/io/net cgroup in V2, and only support
+ * cpuacct cgroup in V1.
+ */
+static inline bool cgroup_need_mbuf(struct cgroup *cgrp)
+{
+	if (cgroup_on_dfl(cgrp))
+		return true;
+
+#if IS_ENABLED(CONFIG_CGROUP_CPUACCT)
+	if (cgroup_css(cgrp, cgroup_subsys[cpuacct_cgrp_id]))
+		return true;
+#endif
+
+#if IS_ENABLED(CONFIG_MEMCG)
+	if (cgroup_css(cgrp, cgroup_subsys[memory_cgrp_id]))
+		return true;
+#endif
+
+	return false;
+}
+
+/* Wrap the mbuf and export to the include file */
+bool cgroup_need_sli(struct cgroup *cgrp)
+{
+	return cgroup_need_mbuf(cgrp);
+}
+EXPORT_SYMBOL_GPL(cgroup_need_sli);
+
 int cgroup_mkdir(struct kernfs_node *parent_kn, const char *name, umode_t mode)
 {
 	struct cgroup *parent, *cgrp;
@@ -5794,7 +5983,6 @@ int cgroup_mkdir(struct kernfs_node *parent_kn, const char *name, umode_t mode)
 	 * that @cgrp->kn is always accessible.
 	 */
 	kernfs_get(kn);
-
 	ret = cgroup_kn_set_ugid(kn);
 	if (ret)
 		goto out_destroy;
@@ -5806,6 +5994,20 @@ int cgroup_mkdir(struct kernfs_node *parent_kn, const char *name, umode_t mode)
 	ret = cgroup_apply_control_enable(cgrp);
 	if (ret)
 		goto out_destroy;
+
+#ifdef CONFIG_CGROUP_SLI
+	ret = RUE_CALL_INT(SLI, sli_cgroup_alloc, cgrp);
+	if (ret)
+		goto out_destroy;
+#endif
+
+	if (sysctl_qos_mbuf_enable && cgroup_need_mbuf(cgrp))
+		cgrp->mbuf = RUE_CALL_PTR(MBUF, mbuf_slot_alloc, cgrp);
+
+#ifdef CONFIG_CGROUP_SLI
+	if (cgroup_need_mbuf(cgrp))
+		cgrp->sctx = RUE_CALL_PTR(SLI, sctx_alloc);
+#endif
 
 	TRACE_CGROUP_PATH(mkdir, cgrp);
 
@@ -5989,6 +6191,13 @@ static int cgroup_destroy_locked(struct cgroup *cgrp)
 
 	cgroup_bpf_offline(cgrp);
 
+	if (cgrp->mbuf)
+		RUE_CALL_VOID(MBUF, mbuf_free, cgrp);
+
+#ifdef CONFIG_CGROUP_SLI
+	if (cgrp->sctx)
+		RUE_CALL_VOID(SLI, sctx_free, cgrp);
+#endif
 	/* put the base reference */
 	percpu_ref_kill(&cgrp->self.refcnt);
 

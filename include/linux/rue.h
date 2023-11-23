@@ -6,6 +6,7 @@
 #include <linux/percpu.h>
 #include <linux/mutex.h>
 #include <linux/blkdev.h>
+#include <linux/cgroup-defs.h>
 
 struct sched_class;
 
@@ -24,6 +25,12 @@ struct rue_ops {
 
 #ifdef CONFIG_BLK_CGROUP
 	struct rue_io_module_ops *io;
+#endif
+
+	struct rue_mbuf_ops *mbuf;
+
+#ifdef CONFIG_CGROUP_SLI
+	struct rue_sli_ops *sli;
 #endif
 };
 
@@ -58,6 +65,12 @@ int try_unregister_rue_ops(void);
 
 #ifdef CONFIG_BLK_CGROUP
 #define RUE_IO_FUNC(ops, func) ops->io->func  /* RUE IO OPs */
+#endif
+
+#define RUE_MBUF_FUNC(ops, func) ops->mbuf->func  /* RUE Mbuf OPs */
+
+#ifdef CONFIG_CGROUP_SLI
+#define RUE_SLI_FUNC(ops, func) ops->sli->func  /* RUE SLI OPs */
 #endif
 
 #define RUE_FUNC(subsys, ops, func) RUE_##subsys##_FUNC(ops, func)

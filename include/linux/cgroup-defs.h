@@ -21,6 +21,7 @@
 #include <linux/workqueue.h>
 #include <linux/bpf-cgroup.h>
 #include <linux/psi_types.h>
+#include <linux/poll.h>
 
 #ifdef CONFIG_CGROUPS
 
@@ -294,6 +295,70 @@ struct cgroup_base_stat {
 	struct task_cputime cputime;
 };
 
+struct mbuf_slot;
+
+struct rue_mbuf_ops {
+	struct mbuf_slot *(*mbuf_slot_alloc)(struct cgroup *cg);
+	void (*mbuf_free)(struct cgroup *cg);
+	int (*cgroup_mbuf_show)(struct seq_file *sf, void *v);
+	void *(*cgroup_mbuf_start)(struct seq_file *sf, loff_t *ppos);
+	void *(*cgroup_mbuf_next)(struct seq_file *sf, void *v, loff_t *ppos);
+	void (*cgroup_mbuf_stop)(struct seq_file *sf, void *v);
+};
+
+#ifdef CONFIG_CGROUP_SLI
+enum sli_memlat_stat_item {
+	MEM_LAT_GLOBAL_DIRECT_RECLAIM,	/* global direct reclaim latency */
+	MEM_LAT_MEMCG_DIRECT_RECLAIM,	/* memcg direct reclaim latency */
+	MEM_LAT_DIRECT_COMPACT,		/* direct compact latency */
+	MEM_LAT_GLOBAL_DIRECT_SWAPOUT,	/* global direct swapout latency */
+	MEM_LAT_MEMCG_DIRECT_SWAPOUT,	/* memcg direct swapout latency */
+	MEM_LAT_DIRECT_SWAPIN,		/* direct swapin latency */
+	MEM_LAT_STAT_NR,
+};
+
+enum sli_schedlat_stat_item {
+	SCHEDLAT_WAIT,
+	SCHEDLAT_BLOCK,
+	SCHEDLAT_IOBLOCK,
+	SCHEDLAT_SLEEP,
+	SCHEDLAT_LONGSYS,
+	SCHEDLAT_RUNDELAY,
+	SCHEDLAT_IRQTIME,
+	SCHEDLAT_STAT_NR
+};
+
+struct sli_notify_event;
+
+struct rue_sli_ops {
+	int  (*sli_cgroup_alloc)(struct cgroup *cgroup);
+	void (*sli_cgroup_free)(struct cgroup *cgroup);
+	void (*sli_memlat_stat_start)(u64 *start);
+	void (*sli_memlat_stat_end)(enum sli_memlat_stat_item sidx, u64 start);
+	int  (*sli_memlat_stat_show)(struct seq_file *m, struct cgroup *cgrp);
+	int  (*sli_memlat_max_show)(struct seq_file *m, struct cgroup *cgrp);
+	void (*sli_schedlat_stat)(struct task_struct *task, enum sli_schedlat_stat_item sidx, u64 delta);
+	void (*sli_schedlat_rundelay)(struct task_struct *task, struct task_struct *prev, u64 delta);
+	int  (*sli_schedlat_stat_show)(struct seq_file *m, struct cgroup *cgrp);
+	int  (*sli_schedlat_max_show)(struct seq_file *m, struct cgroup *cgrp);
+	ssize_t (*sli_control_write)(struct kernfs_open_file *of, char *buf, size_t nbytes, loff_t off);
+	int  (*sli_control_show)(struct seq_file *sf, void *v);
+	void (*sli_check_longsys)(struct task_struct *tsk);
+
+	void (*sli_update_tick)(struct task_struct *tsk);
+	struct sli_notify_ctx *(*sctx_alloc)(void);
+	void (*sctx_free)(struct cgroup *cgrp);
+	int (*sli_monitor_open)(struct kernfs_open_file *of);
+	int (*sli_monitor_show)(struct seq_file *seq, void *v);
+	void *(*sli_monitor_start)(struct seq_file *s, loff_t *pos);
+	void *(*sli_monitor_next)(struct seq_file *s, void *v, loff_t *pos);
+	void (*sli_monitor_stop)(struct seq_file *seq, void *v);
+	__poll_t (*sli_monitor_poll)(struct kernfs_open_file *of, poll_table *pt);
+	int (*sli_event_add)(struct sli_notify_event *notify_event, u32 event_type, u32 levent, u32 count);
+	u32 (*sli_monitor_signal)(struct cgroup *cgrp, struct sli_notify_event *notify_event);
+};
+#endif
+
 /*
  * rstat - cgroup scalable recursive statistics.  Accounting is done
  * per-cpu in cgroup_rstat_cpu which is then lazily propagated up the
@@ -501,6 +566,23 @@ struct cgroup {
 
 	/* Used to store internal freezer state */
 	struct cgroup_freezer_state freezer;
+
+	/* cgroup log subsys*/
+	struct mbuf_slot *mbuf;
+
+#ifdef CONFIG_CGROUP_SLI
+	/* memory latency stat */
+	struct sli_memlat_stat __percpu *sli_memlat_stat_percpu;
+
+	/* sched latency stat */
+	struct sli_schedlat_stat __percpu *sli_schedlat_stat_percpu;
+
+	/* proactive event monitoring structure for cgroup */
+	struct sli_event_monitor *cgrp_event_monitor;
+
+	/* sli notify info */
+	struct sli_notify_ctx *sctx;
+#endif
 
 	KABI_RESERVE(1);
 	KABI_RESERVE(2);
