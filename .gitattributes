@@ -1,3 +1,0 @@
-*.c   diff=cpp
-*.h   diff=cpp
-dist/ export-ignore
