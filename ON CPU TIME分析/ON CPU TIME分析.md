@@ -110,8 +110,6 @@ perf report -n --stdio
 perf script | FlameGraph/stackcollapse-perf.pl > out.perf-folded
 ```
 
-![image-20231127153540745](image-20231127153540745.png)
-
 再执行下面的命令，将堆栈生成火焰图`svg`文件
 
 ```shell
@@ -121,7 +119,7 @@ ls
 
 即可发现，目录下已经生成的火焰图的`svg`文件
 
-![image-20231127155425558](image-20231127155425558.png)
+![image-20231127173426661](image-20231127173426661.png)
 
 可以使用以下命令，在文件管理器中打开`root`用户所在路径，即可发现并打开查看火焰图文件
 
