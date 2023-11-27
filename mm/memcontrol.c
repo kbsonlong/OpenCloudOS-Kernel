@@ -6499,11 +6499,13 @@ static unsigned long memcg_nr_lru_pages(struct mem_cgroup *memcg,
 			unsigned int lru_mask)
 {
 	unsigned long nr = 0;
-	struct mem_cgroup *iter;
+	enum lru_list lru;
 
-	for_each_mem_cgroup_tree(iter, memcg)
-		nr += mem_cgroup_nr_lru_pages(iter, lru_mask);
-
+	for_each_lru(lru) {
+		if (!(BIT(lru) & lru_mask))
+			continue;
+		nr += memcg_page_state(memcg, NR_LRU_BASE + lru);
+	}
 	return nr;
 }
 
@@ -6535,38 +6537,45 @@ static int mem_cgroup_meminfo_read_comm(struct seq_file *m, void *v, struct mem_
 	mem_swap_usage = (u64)mem_cgroup_usage(memcg, true) * PAGE_SIZE - mem_usage;
 
 	if (!memcg->meminfo_recursive) {
-		mem_cache = memcg_page_state(memcg, NR_FILE_PAGES);
-		mem_swap_cache = memcg_page_state(memcg, MEMCG_SWAP);
-		mem_active = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_ACTIVE_ANON)) +
-				mem_cgroup_nr_lru_pages(memcg, BIT(LRU_ACTIVE_FILE));
-		mem_inactive = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_INACTIVE_ANON)) +
-				mem_cgroup_nr_lru_pages(memcg, BIT(LRU_INACTIVE_FILE));
+		mem_cache = memcg_page_state_local(memcg, NR_FILE_PAGES);
+		mem_active = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_ACTIVE_ANON) | BIT(LRU_ACTIVE_FILE));
+		mem_inactive = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_INACTIVE_ANON) | BIT(LRU_INACTIVE_FILE));
 		mem_active_anon = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_ACTIVE_ANON));
 		mem_inactive_anon = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_INACTIVE_ANON));
 		mem_active_file = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_ACTIVE_FILE));
 		mem_inactive_file = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_INACTIVE_FILE));
 		mem_unevictable = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_UNEVICTABLE));
-		mem_rss = memcg_page_state(memcg, NR_ANON_MAPPED);
-		mem_rss_huge = memcg_page_state(memcg, NR_ANON_THPS);
-		mem_file_map = memcg_page_state(memcg, NR_FILE_MAPPED);
-		mem_shmem = 0;
+		mem_rss = memcg_page_state_local(memcg, NR_ANON_MAPPED);
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+		mem_rss_huge = memcg_page_state_local(memcg, NR_ANON_THPS) * HPAGE_PMD_NR;
+#else
+		mem_rss_huge = 0;
+#endif
+		mem_file_map = memcg_page_state_local(memcg, NR_FILE_MAPPED);
+		mem_shmem = memcg_page_state_local(memcg, NR_SHMEM);
 	} else {
-		mem_cache = memcg_read_stat(memcg, NR_FILE_PAGES);
-		mem_swap_cache = memcg_read_stat(memcg, MEMCG_SWAP);
-		mem_active = memcg_nr_lru_pages(memcg, BIT(LRU_ACTIVE_ANON)) +
-				memcg_nr_lru_pages(memcg, BIT(LRU_ACTIVE_FILE));
-		mem_inactive = memcg_nr_lru_pages(memcg, BIT(LRU_INACTIVE_ANON)) +
-				memcg_nr_lru_pages(memcg, BIT(LRU_INACTIVE_FILE));
+		mem_cache = memcg_page_state(memcg, NR_FILE_PAGES);
+		mem_active = memcg_nr_lru_pages(memcg, BIT(LRU_ACTIVE_ANON) | BIT(LRU_ACTIVE_FILE));
+		mem_inactive = memcg_nr_lru_pages(memcg, BIT(LRU_INACTIVE_ANON) | BIT(LRU_INACTIVE_FILE));
 		mem_active_anon = memcg_nr_lru_pages(memcg, BIT(LRU_ACTIVE_ANON));
 		mem_inactive_anon = memcg_nr_lru_pages(memcg, BIT(LRU_INACTIVE_ANON));
 		mem_active_file = memcg_nr_lru_pages(memcg, BIT(LRU_ACTIVE_FILE));
 		mem_inactive_file = memcg_nr_lru_pages(memcg, BIT(LRU_INACTIVE_FILE));
 		mem_unevictable = memcg_nr_lru_pages(memcg, BIT(LRU_UNEVICTABLE));
-		mem_rss = memcg_read_stat(memcg, NR_ANON_MAPPED);
-		mem_rss_huge = memcg_read_stat(memcg, NR_ANON_THPS);
-		mem_file_map = memcg_read_stat(memcg, NR_FILE_MAPPED);
-		mem_shmem = memcg_read_stat(memcg, NR_SHMEM);
+		mem_rss = memcg_page_state(memcg, NR_ANON_MAPPED);
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+		mem_rss_huge = memcg_page_state(memcg, NR_ANON_THPS) * HPAGE_PMD_NR;
+#else
+		mem_rss_huge = 0;
+#endif
+		mem_file_map = memcg_page_state(memcg, NR_FILE_MAPPED);
+		mem_shmem = memcg_page_state(memcg, NR_SHMEM);
 	}
+
+	if (memcg == root_mem_cgroup)
+		mem_swap_cache = total_swapcache_pages();
+	else
+		mem_swap_cache = 0;
 
 	/*
 	 * Tagged format, for easy grepping and expansion.
