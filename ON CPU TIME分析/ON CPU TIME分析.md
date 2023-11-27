@@ -80,7 +80,7 @@ perf record -e cpu-clock -a -- sleep 60
 ls
 ```
 
-![image-20231127171759671](F:\OpenCloudOS\2023比赛\ON CPU TIME分析\image-20231127171759671.png)
+![image-20231127171759671](image-20231127171759671.png)
 
 这个时候，我们也直接执行下面的命令，直接查看生成的`data`采样数据
 
@@ -88,7 +88,7 @@ ls
 perf report -n --stdio
 ```
 
-![image-20231127172033308](F:\OpenCloudOS\2023比赛\ON CPU TIME分析\image-20231127172033308.png)
+![image-20231127172033308](image-20231127172033308.png)
 
 但是这样看也太抽象了，所以，我们需要进一步，将其转换为可视化的火焰图文件
 
