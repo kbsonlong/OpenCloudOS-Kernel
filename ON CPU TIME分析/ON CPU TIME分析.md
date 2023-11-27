@@ -74,7 +74,7 @@ perf record -a -g -e <event_name(从list中选择)> -a -- sleep <time>
 perf record -e cpu-clock -a -- sleep 60
 ```
 
-如果和下图返回的一样，即表示执行成功。执行`ls`查看目录下的文件，可看到，当前目录下已经生成了`perf.data`文件
+如果返回内容和下图类似，即表示执行成功。执行`ls`查看目录下的文件，可看到，当前目录下已经生成了`perf.data`文件
 
 ```shell
 ls
@@ -82,7 +82,7 @@ ls
 
 ![image-20231127171759671](image-20231127171759671.png)
 
-这个时候，我们也直接执行下面的命令，直接查看生成的`data`采样数据
+这个时候，我们也可以执行下面的命令，直接查看生成的`data`采样数据
 
 ```shell
 perf report -n --stdio
