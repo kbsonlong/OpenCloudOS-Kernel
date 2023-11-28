@@ -285,6 +285,19 @@ struct vm_userfaultfd_ctx {
 struct vm_userfaultfd_ctx {};
 #endif /* CONFIG_USERFAULTFD */
 
+enum simulate_result {
+	SIMULATE_SUCESS,
+	SIMULATE_CONTINUE,
+	SIMULATE_RETRY,
+	SIMULATE_FAILD,
+};
+
+struct vma_simulate_notifier {
+	struct hlist_node link;
+	enum simulate_result (*vma_simulate)(struct vm_area_struct *vma, unsigned long addr,
+			      unsigned long reg);
+};
+
 /*
  * This struct defines a memory VMM memory area. There is one of these
  * per VM-area/task.  A VM area is any part of the process virtual memory
@@ -348,6 +361,9 @@ struct vm_area_struct {
 					   units */
 	struct file * vm_file;		/* File we map to (can be NULL). */
 	void * vm_private_data;		/* was vm_pte (shared mem) */
+
+	/* notifiers for vma write simulate */
+	struct hlist_head vma_simulate_notifiers;
 
 #ifdef CONFIG_SWAP
 	atomic_long_t swap_readahead_info;

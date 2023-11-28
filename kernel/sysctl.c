@@ -155,6 +155,9 @@ static int vm_lowest_prio = CGROUP_PRIORITY_MAX;
 static int twenty = 20;
 #endif
 
+int sysctl_gpu_qos;
+EXPORT_SYMBOL(sysctl_gpu_qos);
+
 extern int sysctl_min_epoll_wait_time;
 #ifdef CONFIG_CGROUPS
 extern int sysctl_qos_mbuf_enable;
@@ -1721,6 +1724,15 @@ static struct ctl_table kern_table[] = {
 		.extra2		= &one_thousand,
 	},
 #endif
+	{
+		.procname	= "gpu_qos",
+		.data		= &sysctl_gpu_qos,
+		.maxlen		= sizeof(int),
+		.mode		= 0600,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
 	{ }
 };
 

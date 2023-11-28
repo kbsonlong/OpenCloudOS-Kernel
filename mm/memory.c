@@ -4862,7 +4862,7 @@ int follow_pte(struct mm_struct *mm, unsigned long address,
 {
 	return follow_invalidate_pte(mm, address, NULL, ptepp, NULL, ptlp);
 }
-EXPORT_SYMBOL_GPL(follow_pte);
+EXPORT_SYMBOL(follow_pte);
 
 /**
  * follow_pfn - look up PFN at a user virtual address

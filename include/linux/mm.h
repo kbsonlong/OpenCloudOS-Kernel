@@ -54,6 +54,13 @@ static inline void set_max_mapnr(unsigned long limit)
 static inline void set_max_mapnr(unsigned long limit) { }
 #endif
 
+extern void vma_simulate_notifier_init(struct vma_simulate_notifier *notifier,
+				       enum simulate_result (*vma_simulate)(struct vm_area_struct *vma, unsigned long addr,
+									    unsigned long reg));
+
+extern void vma_simulate_notifier_register(struct vm_area_struct *vma, struct vma_simulate_notifier *notifier);
+extern void vma_simulate_notifier_unregister(struct vma_simulate_notifier *notifier);
+
 extern atomic_long_t _totalram_pages;
 static inline unsigned long totalram_pages(void)
 {
@@ -296,6 +303,7 @@ extern unsigned int kobjsize(const void *objp);
 #define VM_HUGEPAGE	0x20000000	/* MADV_HUGEPAGE marked this vma */
 #define VM_NOHUGEPAGE	0x40000000	/* MADV_NOHUGEPAGE marked this vma */
 #define VM_MERGEABLE	0x80000000	/* KSM may merge identical pages */
+#define VM_WRITE_SIMULATE	0x100000000	/* Write simulate for special MMIO */
 
 #ifdef CONFIG_ARCH_USES_HIGH_VMA_FLAGS
 #define VM_HIGH_ARCH_BIT_0	32	/* bit only usable on 64-bit architectures */
@@ -368,7 +376,7 @@ extern unsigned int kobjsize(const void *objp);
  * Special vmas that are non-mergable, non-mlock()able.
  * Note: mm/huge_memory.c VM_NO_THP depends on this definition.
  */
-#define VM_SPECIAL (VM_IO | VM_DONTEXPAND | VM_PFNMAP | VM_MIXEDMAP)
+#define VM_SPECIAL (VM_IO | VM_DONTEXPAND | VM_PFNMAP | VM_MIXEDMAP | VM_WRITE_SIMULATE)
 
 /* This mask defines which mm->def_flags a process can inherit its parent */
 #define VM_INIT_DEF_MASK	VM_NOHUGEPAGE
@@ -567,6 +575,7 @@ static inline void vma_init(struct vm_area_struct *vma, struct mm_struct *mm)
 	vma->async_fork_vma = NULL;
 	mutex_init(&vma->async_fork_lock);
 #endif
+	INIT_HLIST_HEAD(&vma->vma_simulate_notifiers);
 }
 
 static inline void vma_set_anonymous(struct vm_area_struct *vma)
@@ -2953,6 +2962,7 @@ enum mf_flags {
 };
 extern int memory_failure(unsigned long pfn, int flags);
 extern void memory_failure_queue(unsigned long pfn, int flags);
+extern void memory_failure_queue_kick(int cpu);
 extern int unpoison_memory(unsigned long pfn);
 extern int get_hwpoison_page(struct page *page);
 #define put_hwpoison_page(page)	put_page(page)
