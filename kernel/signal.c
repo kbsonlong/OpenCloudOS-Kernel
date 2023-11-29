@@ -55,6 +55,7 @@
 #include <asm/unistd.h>
 #include <asm/siginfo.h>
 #include <asm/cacheflush.h>
+#include <linux/kill_block.h>
 
 /*
  * SLAB caches for signal bits.
@@ -1286,6 +1287,11 @@ int do_send_sig_info(int sig, struct kernel_siginfo *info, struct task_struct *p
 {
 	unsigned long flags;
 	int ret = -ESRCH;
+
+#ifdef CONFIG_KILL_BLOCK
+	if (sysctl_sig_kill_block && sig == SIGKILL && kill_block_match(p))
+		return -EPERM;
+#endif
 
 	if (lock_task_sighand(p, &flags)) {
 		ret = send_signal(sig, info, p, type);

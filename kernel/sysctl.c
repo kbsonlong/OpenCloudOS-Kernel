@@ -163,6 +163,10 @@ extern int sysctl_min_epoll_wait_time;
 extern int sysctl_qos_mbuf_enable;
 #endif
 
+#ifdef CONFIG_KILL_BLOCK
+extern int sysctl_sig_kill_block;
+#endif
+
 /* Constants used for minimum and  maximum */
 #ifdef CONFIG_LOCKUP_DETECTOR
 static int sixty = 60;
@@ -2656,6 +2660,17 @@ static struct ctl_table debug_table[] = {
 		.maxlen		= sizeof(int),
 		.mode		= 0644,
 		.proc_handler	= proc_kprobes_optimization_handler,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
+#endif
+#ifdef CONFIG_KILL_BLOCK
+	{
+		.procname	= "sig_kill_block",
+		.data		= &sysctl_sig_kill_block,
+		.maxlen		= sizeof(int),
+		.mode		= 0600,
+		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= SYSCTL_ONE,
 	},

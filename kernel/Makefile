@@ -16,6 +16,8 @@ obj-y += tkernel/
 
 obj-$(CONFIG_MODULES) += kmod.o
 obj-$(CONFIG_MULTIUSER) += groups.o
+obj-$(CONFIG_KILL_BLOCK) += kill_block.o
+
 
 ifdef CONFIG_FUNCTION_TRACER
 # Do not trace internal ftrace files
