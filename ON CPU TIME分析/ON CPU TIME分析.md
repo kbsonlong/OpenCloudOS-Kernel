@@ -66,9 +66,15 @@ chmod u+s $(which perf)
 perf record -a -g -e <event_name(从list中选择)> -a -- sleep <time>
 ```
 
-其中，`<event_name>`是采样事件类型，请从第3步的 perf list 中选择，并填入你要采样的事件类型，`<time>`是采样时间，填入你想采样的时长，`-g`参数表示让`perf`记录当前堆栈信息，以便后续操作 
+其中，
 
-假如我们想要在60秒内采集system_time的数据并进行分析，可执行以下命令，随后等待60秒让`perf`采样完毕
+`<event_name>`是采样事件类型，请从第3步的 perf list 中选择，并填入你要采样的事件类型，
+
+`<time>`是采样时间，填入你想采样的时长，
+
+`-g`参数表示让`perf`记录当前堆栈信息，以便后续操作 ，
+
+假如我们想要在60秒内采集`cpu-clock`的数据并进行分析，可执行以下命令，随后等待60秒让`perf`采样完毕
 
 ```shell
 perf record -e cpu-clock -a -- sleep 60
