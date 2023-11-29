@@ -1272,7 +1272,6 @@ ENTRY(paranoid_entry)
 .Lparanoid_entry_checkgs:
 	/* EBX = 1 -> kernel GSBASE active, no restore required */
 	movl	$1, %ebx
-
 	/*
 	 * The kernel-enforced convention is a negative GSBASE indicates
 	 * a kernel value. No SWAPGS needed on entry and exit.
@@ -1280,13 +1279,17 @@ ENTRY(paranoid_entry)
 	movl	$MSR_GS_BASE, %ecx
 	rdmsr
 	testl	%edx, %edx
-	js	.Lparanoid_kernel_gsbase
+	jns	.Lparanoid_entry_swapgs
+	ret
 
-	/* EBX = 0 -> SWAPGS required on exit */
-	xorl	%ebx, %ebx
+.Lparanoid_entry_swapgs:
 	SWAPGS
-.Lparanoid_kernel_gsbase:
 
+	/*
+	 * The above SAVE_AND_SWITCH_TO_KERNEL_CR3 macro doesn't do an
+	 * unconditional CR3 write, even in the PTI case.  So do an lfence
+	 * to prevent GS speculation, regardless of whether PTI is enabled.
+	 */
 	FENCE_SWAPGS_KERNEL_ENTRY
 
 	/*
