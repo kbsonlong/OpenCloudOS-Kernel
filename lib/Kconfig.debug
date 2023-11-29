@@ -964,6 +964,15 @@ config WQ_WATCHDOG
 
 endmenu # "Debug lockups and hangs"
 
+config KILL_BLOCK
+	bool "block kill signal"
+	default n
+	help
+	  This option enables the kill block feature.
+	  If the kill signal match the block rule, it will be blocked.
+	  This feature is useful to some k8s user who don't allow k8s
+	  kill user process.
+
 config PANIC_ON_OOPS
 	bool "Panic on Oops"
 	help
