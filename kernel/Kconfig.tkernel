@@ -1,2 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 source "kernel/tkernel/Kconfig"
+
+config MODULE_SIG_TENCENT
+  bool "Tencent signing"
+  help
+    Support detection of Tencent signed modules metadata.
