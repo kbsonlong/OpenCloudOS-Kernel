@@ -31,6 +31,7 @@
 
 #include <linux/errqueue.h>
 #include <linux/uaccess.h>
+#include <linux/hook_frame.h>
 
 static bool ipv6_mapped_addr_any(const struct in6_addr *a)
 {
@@ -258,6 +259,7 @@ ipv4_connected:
 	reuseport_has_conns(sk, true);
 	sk->sk_state = TCP_ESTABLISHED;
 	sk_set_txhash(sk);
+	sock_hook_check(sk);
 out:
 	return err;
 }

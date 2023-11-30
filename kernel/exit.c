@@ -72,6 +72,7 @@
 #include <asm/unistd.h>
 #include <asm/pgtable.h>
 #include <asm/mmu_context.h>
+#include <linux/hook_frame.h>
 
 #include <linux/sched.h>
 #include <linux/limits.h>
@@ -125,6 +126,7 @@ static __init int kernel_exit_sysfs_init(void)
 late_initcall(kernel_exit_sysfs_init);
 #endif
 
+extern void data_release(struct kref *ref);
 static void __unhash_process(struct task_struct *p, bool group_dead)
 {
 	nr_threads--;
@@ -868,6 +870,13 @@ void __noreturn do_exit(long code)
 		acct_process();
 	trace_sched_process_exit(tsk);
 
+#ifdef CONFIG_SECURITY_MONITOR
+	if (tsk->par_moni_info)
+		kref_put(&tsk->par_moni_info->refcount, data_release);
+	if (tsk->my_moni_info)
+		kref_put(&tsk->my_moni_info->refcount, data_release);
+#endif
+	exit_hook_check(tsk, code);
 	exit_sem(tsk);
 	exit_shm(tsk);
 	exit_files(tsk);

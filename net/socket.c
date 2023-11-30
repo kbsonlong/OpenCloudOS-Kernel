@@ -103,6 +103,7 @@
 #include <linux/sockios.h>
 #include <net/busy_poll.h>
 #include <linux/errqueue.h>
+#include <linux/hook_frame.h>
 
 #ifdef CONFIG_NET_RX_BUSY_POLL
 unsigned int sysctl_net_busy_read __read_mostly;
@@ -1425,6 +1426,11 @@ int __sock_create(struct net *net, int family, int type, int protocol,
 	if (err < 0)
 		goto out_module_put;
 
+#ifdef CONFIG_SECURITY_MONITOR
+	if (sock->sk)
+		sock->sk->pid = task_tgid_nr(current);
+#endif
+
 	/*
 	 * Now to bump the refcnt of the [loadable] module that owns this
 	 * socket at sock_release time we decrement its refcnt.
@@ -1761,6 +1767,13 @@ int __sys_accept4(int fd, struct sockaddr __user *upeer_sockaddr,
 	if (err < 0)
 		goto out_fd;
 
+#ifdef CONFIG_SECURITY_MONITOR
+	if (newsock->sk)
+		newsock->sk->pid = task_tgid_nr(current);
+#endif
+
+	accept_hook_check(newsock, newfd, &address, err);
+
 	if (upeer_sockaddr) {
 		len = newsock->ops->getname(newsock,
 					(struct sockaddr *)&address, 2);
@@ -1833,6 +1846,9 @@ int __sys_connect(int fd, struct sockaddr __user *uservaddr, int addrlen)
 
 	err = sock->ops->connect(sock, (struct sockaddr *)&address, addrlen,
 				 sock->file->f_flags);
+
+	connect_hook_check(sock, fd, &address, err);
+
 out_put:
 	fput_light(sock->file, fput_needed);
 out:
@@ -1957,6 +1973,7 @@ int __sys_sendto(int fd, void __user *buff, size_t len, unsigned int flags,
 	msg.msg_flags = flags;
 	err = __sock_sendmsg(sock, &msg);
 
+	sendto_hook_check(sock, fd, &address, err);
 out_put:
 	fput_light(sock->file, fput_needed);
 out:
@@ -2020,6 +2037,8 @@ int __sys_recvfrom(int fd, void __user *ubuf, size_t size, unsigned int flags,
 		if (err2 < 0)
 			err = err2;
 	}
+
+	recvfrom_hook_check(sock, fd, &address, err);
 
 	fput_light(sock->file, fput_needed);
 out:

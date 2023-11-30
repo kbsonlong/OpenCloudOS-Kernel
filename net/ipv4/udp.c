@@ -112,6 +112,7 @@
 #include <net/sock_reuseport.h>
 #include <net/addrconf.h>
 #include <net/udp_tunnel.h>
+#include <linux/hook_frame.h>
 
 struct udp_table udp_table __read_mostly;
 EXPORT_SYMBOL(udp_table);
@@ -333,6 +334,8 @@ found:
 	}
 	sock_set_flag(sk, SOCK_RCU_FREE);
 	error = 0;
+
+	sock_hook_check(sk);
 fail_unlock:
 	spin_unlock_bh(&hslot->lock);
 fail:
