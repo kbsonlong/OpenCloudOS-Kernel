@@ -719,7 +719,7 @@ BuildKernel() {
 	%if %{with_modsign}
 	# Call keygen here, if it generate the module keys, it should come before kbuild,
 	# so kbuild may avoid regenerate cert keys.
-	%{_module_keygen} "$KernUnameR" "$_KernBuild" "%{buildroot}" x509
+	%{_module_keygen} "$KernUnameR" "$_KernBuild" "%{buildroot}"
 	%endif
 
 # TK4: Use use_builtin_module_keygen as indicator that tencent-signer is not be used.
