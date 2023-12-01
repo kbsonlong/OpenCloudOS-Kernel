@@ -45,7 +45,7 @@ extern struct rue_mem_ops mem_ops;
 
 extern bool rue_installed;
 extern struct rue_ops *rue_mod_ops;
-DECLARE_PER_CPU(long, nr_rue_calls);
+DECLARE_PER_CPU(unsigned int, nr_rue_calls);
 extern struct mutex rue_mutex;
 
 extern struct rue_io_module_ops io_ops;

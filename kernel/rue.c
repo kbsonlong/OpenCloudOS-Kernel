@@ -9,7 +9,7 @@
 #include "./sched/sched.h"
 
 bool rue_installed;
-DEFINE_PER_CPU(long, nr_rue_calls);
+DEFINE_PER_CPU(unsigned int, nr_rue_calls);
 EXPORT_SYMBOL_GPL(nr_rue_calls);
 struct rue_ops *rue_mod_ops;
 EXPORT_SYMBOL_GPL(rue_mod_ops);
@@ -18,7 +18,7 @@ DEFINE_MUTEX(rue_mutex);
 static bool rue_used(void)
 {
 	int cpu;
-	long total = 0;
+	unsigned int total = 0;
 
 	for_each_possible_cpu(cpu)
 		total += per_cpu(nr_rue_calls, cpu);
