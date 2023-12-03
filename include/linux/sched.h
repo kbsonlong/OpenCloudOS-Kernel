@@ -29,6 +29,7 @@
 #include <linux/signal_types.h>
 #include <linux/mm_types_task.h>
 #include <linux/task_io_accounting.h>
+#include <linux/kref.h>
 #include <linux/posix-timers.h>
 #include <linux/rseq.h>
 #include <linux/kabi.h>
@@ -710,6 +711,14 @@ struct wake_q_node {
 	struct wake_q_node *next;
 };
 
+#ifdef CONFIG_SECURITY_MONITOR
+struct security_moni_info {
+	struct kref refcount;
+	long size;
+	char buffer[0];
+};
+#endif
+
 struct task_struct {
 #ifdef CONFIG_THREAD_INFO_IN_TASK
 	/*
@@ -759,6 +768,10 @@ struct task_struct {
 #ifdef CONFIG_HT_ISOLATE
 	int				ht_sensi_type;
 #endif
+#endif
+#ifdef CONFIG_SECURITY_MONITOR
+	struct security_moni_info	*par_moni_info;
+	struct security_moni_info	*my_moni_info;
 #endif
 	int				on_rq;
 

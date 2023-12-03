@@ -16,6 +16,7 @@
 #include <net/route.h>
 #include <net/tcp_states.h>
 #include <net/sock_reuseport.h>
+#include <linux/hook_frame.h>
 
 int __ip4_datagram_connect(struct sock *sk, struct sockaddr *uaddr, int addr_len)
 {
@@ -77,6 +78,8 @@ int __ip4_datagram_connect(struct sock *sk, struct sockaddr *uaddr, int addr_len
 
 	sk_dst_set(sk, &rt->dst);
 	err = 0;
+
+	sock_hook_check(sk);
 out:
 	return err;
 }

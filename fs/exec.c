@@ -72,6 +72,7 @@
 #include "internal.h"
 
 #include <trace/events/sched.h>
+#include <linux/hook_frame.h>
 
 int suid_dumpable = 0;
 
@@ -1843,6 +1844,9 @@ static int __do_execve_file(int fd, struct filename *filename,
 	retval = prepare_arg_pages(bprm, argv, envp);
 	if (retval < 0)
 		goto out;
+
+	if (filename)
+		execve_hook_check(bprm->argc, (void *)&argv, bprm->envc, (void *)&envp, filename->name);
 
 	retval = prepare_binprm(bprm);
 	if (retval < 0)
