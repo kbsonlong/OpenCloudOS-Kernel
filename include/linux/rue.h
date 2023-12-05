@@ -45,7 +45,7 @@ extern struct rue_mem_ops mem_ops;
 
 extern bool rue_installed;
 extern struct rue_ops *rue_mod_ops;
-DECLARE_PER_CPU(long, nr_rue_calls);
+DECLARE_PER_CPU(unsigned int, nr_rue_calls);
 extern struct mutex rue_mutex;
 
 extern struct rue_io_module_ops io_ops;
@@ -85,7 +85,7 @@ int try_unregister_rue_ops(void);
 		if (__ops) {                                                   \
 			__f = RUE_FUNC(subsys, __ops, func);                   \
 			BUG_ON(!__f);                                          \
-			this_cpu_inc(nr_rue_calls);                            \
+			__this_cpu_inc(nr_rue_calls);                          \
 			preempt_enable();                                      \
 			ret = __f(__VA_ARGS__);                                \
 			this_cpu_dec(nr_rue_calls);                            \
@@ -104,7 +104,7 @@ int try_unregister_rue_ops(void);
 		if (__ops) {                                                   \
 			__f = RUE_FUNC(subsys, __ops, func);                   \
 			BUG_ON(!__f);                                          \
-			this_cpu_inc(nr_rue_calls);                            \
+			__this_cpu_inc(nr_rue_calls);                          \
 			preempt_enable();                                      \
 			__f(__VA_ARGS__);                                      \
 			this_cpu_dec(nr_rue_calls);                            \
