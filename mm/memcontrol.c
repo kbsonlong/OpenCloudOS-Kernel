@@ -6974,6 +6974,25 @@ static int mem_cgroup_allow_spf_write(struct cgroup_subsys_state *css, struct cf
 
 	return 0;
 }
+bool memcg_allow_spf(struct mm_struct *mm)
+{
+	struct mem_cgroup *memcg;
+	bool allow;
+
+	rcu_read_lock();
+	memcg = mem_cgroup_from_task(rcu_dereference(mm->owner));
+	if (unlikely(!memcg))
+		memcg = root_mem_cgroup;
+
+	/* Root memcg not initilized, no SPF */
+	if (unlikely(!memcg))
+		allow = false;
+	else
+		allow = memcg->allow_spf;
+	rcu_read_unlock();
+
+	return allow;
+}
 #endif
 
 static int memory_async_reclaim_wmark_show(struct seq_file *m, void *v)

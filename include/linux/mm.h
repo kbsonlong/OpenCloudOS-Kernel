@@ -1541,6 +1541,7 @@ extern int sysctl_speculative_page_fault;
 extern vm_fault_t __handle_speculative_fault(struct mm_struct *mm,
 					     unsigned long address,
 					     unsigned int flags);
+extern bool memcg_allow_spf(struct mm_struct *mm);
 static inline vm_fault_t handle_speculative_fault(struct mm_struct *mm,
 						  unsigned long address,
 						  unsigned int flags)
@@ -1552,6 +1553,10 @@ static inline vm_fault_t handle_speculative_fault(struct mm_struct *mm,
 	 */
 	if (!(flags & FAULT_FLAG_USER) || atomic_read(&mm->mm_users) == 1)
 		return VM_FAULT_RETRY;
+
+	if (likely(!memcg_allow_spf(mm)))
+		return VM_FAULT_RETRY;
+
 	return __handle_speculative_fault(mm, address, flags);
 }
 #else
