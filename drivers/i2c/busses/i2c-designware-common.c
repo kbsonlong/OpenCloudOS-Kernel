@@ -218,6 +218,16 @@ void __i2c_dw_disable(struct dw_i2c_dev *dev)
 {
 	int timeout = 100;
 
+	/*
+	 * Workaround: When a slave goes offline and the master tries to send
+	 * it data, the bus gets stuck. Issuing abort seems to work.
+	 */
+	if (dw_readl(dev, DW_IC_STATUS) & DW_IC_STATUS_MASTER_ACTIVITY) {
+		/* Issue abort. */
+		dw_writel(dev, DW_IC_ENABLE_ENABLE | DW_IC_ENABLE_ABORT, DW_IC_ENABLE);
+		usleep_range(50000, 100000);
+	}
+
 	do {
 		__i2c_dw_disable_nowait(dev);
 		/*
@@ -301,16 +311,6 @@ void i2c_dw_release_lock(struct dw_i2c_dev *dev)
 int i2c_dw_wait_bus_not_busy(struct dw_i2c_dev *dev)
 {
 	int timeout = TIMEOUT;
-
-	/*
-	 * Workaround: When a slave goes offline and the master tries to send
-	 * it data, the bus gets stuck. Issuing abort seems to work.
-	 */
-	if (dw_readl(dev, DW_IC_STATUS) & DW_IC_STATUS_MASTER_ACTIVITY) {
-		/* printk(KERN_ERR "DEBUG: Issue abort\n"); */
-		dw_writel(dev, 3, DW_IC_ENABLE);
-		usleep_range(50000, 100000);
-	}
 
 	while (dw_readl(dev, DW_IC_STATUS) & DW_IC_STATUS_ACTIVITY) {
 		if (timeout <= 0) {
