@@ -958,6 +958,11 @@ InstKernelBasic() {
 	gzip -c9 < $_KernBuild/Module.symvers > symvers.gz
 	cp symvers.gz %{buildroot}/boot/symvers-$KernUnameR.gz
 
+%ifarch x86_64
+	mkdir -p %{buildroot}%{_sysconfdir}/sysconfig/modules
+	install -m755 %{SOURCE2002} %{buildroot}%{_sysconfdir}/sysconfig/modules
+%endif
+
 	###### End of installing kernel modules and core
 	popd
 }
@@ -1147,11 +1152,6 @@ InstTools() {
 	install -m755 slabinfo %{buildroot}%{_bindir}/slabinfo
 	install -m755 page_owner_sort %{buildroot}%{_bindir}/page_owner_sort
 	popd
-
-%ifarch x86_64
-	mkdir -p %{buildroot}%{_sysconfdir}/sysconfig/modules
-	install -m755 %{SOURCE2002} %{buildroot}%{_sysconfdir}/sysconfig/modules
-%endif
 	# with_tools
 }
 
