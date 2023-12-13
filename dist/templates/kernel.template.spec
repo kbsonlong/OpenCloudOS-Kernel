@@ -61,6 +61,10 @@
 # When disabled, dist build system will build and pack it.
 # When enabled, dist build system will build using dynamic libtraceevent lib.
 # with_traceevent_dyn: build and install libtraceevent
+#
+# TODO: XXX: HACK: with_ofed
+# If doable, we really should make it a standlone package instead
+# of glueing it here.
 {{PKGPARAMSPEC}}
 
 # Only use with cross build, don't touch it unless you know what you are doing
@@ -532,12 +536,14 @@ This package provides debug information for the bpftool package.
 # with_bpftool
 %endif
 
+%if %{with_ofed}
 %ifarch x86_64
 %package -n mlnx-ofed-dist
 Summary: Mellonax ofed rpms installation
 License: GPLv2
 %description -n mlnx-ofed-dist
 This package contains all the signed ko files.
+%endif
 %endif
 
 ###### common macros for build and install #####################################
@@ -1355,8 +1361,10 @@ InstKernelHeaders
 %endif
 
 # MLNXOFED driver's Makefile doesn't support cross build.
+%if %{with_ofed}
 %if !%{with_crossbuild}
 BuildInstMLNXOFED
+%endif
 %endif
 
 %if %{with_perf}
@@ -1724,9 +1732,11 @@ fi
 # with_bpftool
 %endif
 
+%if %{with_ofed}
 %ifarch x86_64
 %files -n mlnx-ofed-dist
 /mlnx/MLNX_OFED_LINUX-5.8-3.0.7.0-rhel7.9-x86_64-ext.%{kernel_unamer}.tgz
+%endif
 %endif
 
 ###### Changelog ###############################################################

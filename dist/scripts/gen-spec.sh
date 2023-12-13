@@ -182,6 +182,7 @@ _gen_pkgopt_spec() {
 		modsign \
 		kabichk \
 		traceevent_dyn \
+		ofed \
 		keypkg
 	do
 		case $DEFAULT_DISALBED in
