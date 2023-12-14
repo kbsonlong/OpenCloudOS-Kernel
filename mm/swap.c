@@ -799,6 +799,7 @@ void lru_add_drain_all(void)
 	lru_add_drain();
 }
 #endif
+EXPORT_SYMBOL_GPL(lru_add_drain_all);
 
 /**
  * release_pages - batched put_page()
