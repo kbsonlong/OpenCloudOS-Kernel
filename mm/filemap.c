@@ -3142,6 +3142,7 @@ vm_fault_t filemap_map_pages(struct vm_fault *vmf,
 		/* no need to invalidate: a not-present page won't be cached */
 		update_mmu_cache(vma, addr, vmf->pte);
 		unlock_page(head);
+		d_page = NULL;
 		continue;
 unlock:
 		unlock_page(head);
