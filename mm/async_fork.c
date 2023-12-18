@@ -16,7 +16,17 @@ DEFINE_STATIC_KEY_FALSE(async_fork_enabled_key);
 atomic_t async_fork_staging;
 EXPORT_SYMBOL_GPL(async_fork_staging);
 
-struct async_fork_ops dummy_async_fork_ops = {0};
+struct async_fork_ops dummy_async_fork_ops = {
+	.async_fork_prepare = 0,
+	.async_fork_mm_bind = 0,
+	.async_fork_fast = 0,
+	.async_fork_fast_done = 0,
+	.async_fork_fixup_pmd = 0,
+	.async_fork_fixup_vma = 0,
+	.async_fork_madvise_vma = 0,
+	.async_fork_fixup_vmas = 0,
+	.async_fork_rest = 0,
+};
 EXPORT_SYMBOL_GPL(dummy_async_fork_ops);
 
 struct async_fork_ops *async_fork_ops = &dummy_async_fork_ops;
