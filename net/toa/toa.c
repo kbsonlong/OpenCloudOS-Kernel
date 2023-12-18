@@ -748,6 +748,7 @@ static int vpc_inet_dump_one_sk(struct net *net, struct vtoa_req *req, struct vt
 	struct sock *sk;
 	int err = -EINVAL;
 
+	rcu_read_lock();
 	sk = inet_lookup(net, &tcp_hashinfo, NULL, 0, req->sip,
 			 req->sport, req->dip,
 			 req->dport, req->if_idx);
@@ -782,6 +783,7 @@ out_listen:
 			sock_put(sk);
 	}
 out_nosk:
+	rcu_read_unlock();
 	return err;
 }
 
