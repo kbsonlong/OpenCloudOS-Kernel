@@ -31,7 +31,7 @@ config PTRACE_PROTECT
 config NET_ATOP
 	tristate "network traffic statistics per task"
 	depends on NETFILTER
-	default y
+	default m
 	help
 	  Using the netfilter interface to maintain statistics
 	  about the network traffic per task, on level of thread
