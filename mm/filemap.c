@@ -2571,6 +2571,15 @@ ssize_t generic_file_buffered_read(struct kiocb *iocb,
 		 * another truncate extends the file - this is desired though).
 		 */
 		isize = i_size_read(inode);
+		/*
+		 * Pairs with a barrier in
+		 * block_write_end()->mark_buffer_dirty() or other page
+		 * dirtying routines like iomap_write_end() to ensure
+		 * changes to page contents are visible before we see
+		 * increased inode size.
+		 */
+		smp_rmb();
+
 		if (unlikely(iocb->ki_pos >= isize))
 			goto put_pages;
 
