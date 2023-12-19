@@ -29,5 +29,6 @@ config PTRACE_PROTECT
 	  which pids forbidden to be ptraced.
 
 source "kernel/tkernel/irqlatency/Kconfig"
+source "kernel/tkernel/kpatch/Kconfig"
 
 endif
