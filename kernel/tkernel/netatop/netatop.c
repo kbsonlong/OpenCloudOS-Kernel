@@ -110,6 +110,8 @@ MODULE_AUTHOR("Gerlof Langeveld <gerlof.langeveld@atoptool.nl>");
 MODULE_DESCRIPTION("Per-task network statistics");
 MODULE_VERSION(NETATOPVERSION);
 
+#ifdef CONFIG_NET_ATOP
+
 #define	GCINTERVAL	(HZ*15)		// interval garbage collector (jiffies)
 #define	GCMAXUDP	(HZ*16)		// max inactivity for UDP     (jiffies)
 #define	GCMAXTCP	(HZ*1800)	// max inactivity for TCP     (jiffies)
@@ -1792,3 +1794,5 @@ cleanup_module()
 	kmem_cache_destroy(ticache);
 	kmem_cache_destroy(sicache);
 }
+
+#endif
