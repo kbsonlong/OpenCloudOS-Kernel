@@ -45,6 +45,8 @@ enum memcg_stat_item {
 #ifdef CONFIG_MEMCG_ZRAM
 	MEMCG_ZRAM_B,
 	MEMCG_ZRAMED,
+	MEMCG_ZRAM_COMP,
+	MEMCG_ZRAM_COMP_REJ,
 #endif
 	MEMCG_NR_STAT,
 };

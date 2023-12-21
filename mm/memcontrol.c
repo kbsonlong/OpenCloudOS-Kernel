@@ -1865,6 +1865,8 @@ static struct memory_stat memory_stats[] = {
 #ifdef CONFIG_MEMCG_ZRAM
 	{ "zram", 1, MEMCG_ZRAM_B },
 	{ "zrammed", PAGE_SIZE, MEMCG_ZRAMED },
+	{ "zramm_comp", 1, MEMCG_ZRAM_COMP },
+	{ "zramm_comp_rej", 1, MEMCG_ZRAM_COMP_REJ },
 #endif
 	{ "file_mapped", PAGE_SIZE, NR_FILE_MAPPED },
 	{ "file_dirty", PAGE_SIZE, NR_FILE_DIRTY },
