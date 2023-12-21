@@ -7745,6 +7745,7 @@ mem_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 #endif
 #ifdef CONFIG_MEMCG_ZRAM
 	memcg->zram_max = PAGE_COUNTER_MAX;
+	memcg->zram_comp_threshold = ZRAM_COMPRESS_THRESHOLD;
 #endif
 	if (parent) {
 		memcg->swappiness = mem_cgroup_swappiness(parent);
@@ -7767,6 +7768,7 @@ mem_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 #endif
 #ifdef CONFIG_MEMCG_ZRAM
 		memcg->zram_prio = parent->zram_prio;
+		memcg->zram_comp_threshold = parent->zram_comp_threshold;
 #endif
 #ifdef CONFIG_ASYNC_FORK
 		memcg->async_fork = parent->async_fork;
