@@ -654,6 +654,12 @@ int vgic_v3_probe(const struct gic_kvm_info *info)
 			 gicv4_enable ? "en" : "dis");
 	}
 
+#ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
+	kvm_vgic_global_state.has_direct_vtimer = info->has_vtimer && gicv4_enable;
+	if (kvm_vgic_global_state.has_direct_vtimer)
+		kvm_info("vtimer-irqbypass support enabled at GIC level\n");
+#endif
+
 	if (!info->vcpu.start) {
 		kvm_info("GICv3: no GICV resource entry\n");
 		kvm_vgic_global_state.vcpu_base = 0;
