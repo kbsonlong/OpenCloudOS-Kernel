@@ -595,6 +595,10 @@ int vgic_v3_map_resources(struct kvm *kvm)
 		vgic_v4_configure_vsgis(kvm);
 	dist->ready = true;
 
+#ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
+	if (kvm_vgic_vtimer_irqbypass_support())
+		vgic_v4_configure_vtimer(kvm);
+#endif
 out:
 	return ret;
 }

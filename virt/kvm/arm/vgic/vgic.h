@@ -134,7 +134,7 @@ static inline bool vgic_direct_sgi_or_ppi(struct vgic_irq *irq)
 
 	return direct_sgi || direct_ppi;
 #else
-	return direct_sgi
+	return direct_sgi;
 #endif
 }
 
@@ -339,5 +339,9 @@ static inline bool kvm_has_gicv3(struct kvm *kvm)
 		irqchip_in_kernel(kvm) &&
 		kvm->arch.vgic.vgic_model == KVM_DEV_TYPE_ARM_VGIC_V3);
 }
+
+#ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
+void vgic_v4_configure_vtimer(struct kvm *kvm);
+#endif
 
 #endif
