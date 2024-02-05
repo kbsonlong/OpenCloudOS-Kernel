@@ -191,11 +191,25 @@ static u64 l3_thread_slice_mask(int cpu)
 	if (topology_smt_supported() && !topology_is_primary_thread(cpu))
 		thread = 1;
 
-	if (boot_cpu_data.x86 <= 0x18) {
+	if (boot_cpu_data.x86_vendor == X86_VENDOR_AMD &&
+	    boot_cpu_data.x86 <= 0x18) {
 		shift = AMD64_L3_THREAD_SHIFT + 2 * (core % 4) + thread;
 		thread_mask = BIT_ULL(shift);
 
 		return AMD64_L3_SLICE_MASK | thread_mask;
+	} else if (boot_cpu_data.x86_vendor == X86_VENDOR_HYGON &&
+		   boot_cpu_data.x86 == 0x18) {
+		if (boot_cpu_data.x86_model == 0x6) {
+			shift = HYGON_L3_THREAD_SHIFT + 2 * (core % 4) + thread;
+			thread_mask = BIT_ULL(shift);
+
+			return HYGON_L3_SLICE_MASK | thread_mask;
+		} else {
+			shift = AMD64_L3_THREAD_SHIFT + 2 * (core % 4) + thread;
+			thread_mask = BIT_ULL(shift);
+
+			return AMD64_L3_SLICE_MASK | thread_mask;
+		}
 	}
 
 	core = (core << AMD64_L3_COREID_SHIFT) & AMD64_L3_COREID_MASK;
