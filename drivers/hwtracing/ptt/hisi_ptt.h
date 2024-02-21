@@ -11,10 +11,7 @@
 
 #include <linux/bits.h>
 #include <linux/cpumask.h>
-<<<<<<< HEAD
 #include <linux/device.h>
-=======
->>>>>>> 556ef09392dbc (hwtracing: hisi_ptt: Add support for dynamically updating the filter list)
 #include <linux/kfifo.h>
 #include <linux/list.h>
 #include <linux/mutex.h>

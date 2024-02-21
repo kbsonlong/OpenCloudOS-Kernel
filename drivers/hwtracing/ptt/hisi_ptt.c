@@ -369,7 +369,6 @@ static void hisi_ptt_del_free_filter(struct hisi_ptt *hisi_ptt,
 static struct hisi_ptt_filter_desc *
 hisi_ptt_alloc_add_filter(struct hisi_ptt *hisi_ptt, u16 devid, bool is_port)
 {
-	struct pci_dev *root_port = pcie_find_root_port(pdev);
 	struct hisi_ptt_filter_desc *filter;
 	u8 devfn = devid & 0xff;
 	char *filter_name;
@@ -382,16 +381,6 @@ hisi_ptt_alloc_add_filter(struct hisi_ptt *hisi_ptt, u16 devid, bool is_port)
 			PCI_SLOT(devfn), PCI_FUNC(devfn));
 		return NULL;
 	}
-	struct hisi_ptt *hisi_ptt = data;
-	u32 port_devid;
-
-	if (!root_port)
-		return 0;
-
-	port_devid = PCI_DEVID(root_port->bus->number, root_port->devfn);
-	if (port_devid < hisi_ptt->lower_bdf ||
-	    port_devid > hisi_ptt->upper_bdf)
-		return 0;
 
 	/*
 	 * We won't fail the probe if filter allocation failed here. The filters
