@@ -378,10 +378,16 @@ static enum hrtimer_restart watchdog_timer_fn(struct hrtimer *hrtimer)
 
 	/* kick the softlockup detector */
 	if (completion_done(this_cpu_ptr(&softlockup_completion))) {
+		bool success;
+
 		reinit_completion(this_cpu_ptr(&softlockup_completion));
-		stop_one_cpu_nowait(smp_processor_id(),
-				softlockup_fn, NULL,
-				this_cpu_ptr(&softlockup_stop_work));
+		success = stop_one_cpu_nowait(smp_processor_id(), softlockup_fn, NULL,
+					      this_cpu_ptr(&softlockup_stop_work));
+
+		if (!success) {
+			__touch_watchdog();
+			complete(this_cpu_ptr(&softlockup_completion));
+		}
 	}
 
 	/* .. and repeat */
