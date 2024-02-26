@@ -1,26 +1,3 @@
-What:		/sys/devices/platform/HISI04Bx:00/chipX/all_linked
-What:		/sys/devices/platform/HISI04Bx:00/chipX/linked_full_lane
-What:		/sys/devices/platform/HISI04Bx:00/chipX/crc_err_cnt
-Date:		November 2023
-KernelVersion:	6.6
-Contact:	Huisong Li <lihuisong@huawei.org>
-Description:
-		The /sys/devices/platform/HISI04Bx:00/chipX/ directory
-		contains read-only attributes exposing some summarization
-		information of all HCCS ports under a specified chip.
-		The X in 'chipX' indicates the Xth chip on platform.
-
-		There are following attributes in this directory:
-
-		================= ==== =========================================
-		all_linked:       (RO) if all enabled ports on this chip are
-				       linked (bool).
-		linked_full_lane: (RO) if all linked ports on this chip are full
-				       lane (bool).
-		crc_err_cnt:      (RO) total CRC err count for all ports on this
-				       chip.
-		================= ==== =========================================
-
 What:		/sys/devices/platform/HISI04Bx:00/chipX/dieY/all_linked
 What:		/sys/devices/platform/HISI04Bx:00/chipX/dieY/linked_full_lane
 What:		/sys/devices/platform/HISI04Bx:00/chipX/dieY/crc_err_cnt
@@ -42,7 +19,7 @@ Description:
 		linked_full_lane: (RO) if all linked ports on this die are full
 				       lane (bool).
 		crc_err_cnt:      (RO) total CRC err count for all ports on this
-				       die.
+				       chip.
 		================= ==== =========================================
 
 What:		/sys/devices/platform/HISI04Bx:00/chipX/dieY/hccsN/type
