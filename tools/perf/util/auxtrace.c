@@ -929,11 +929,9 @@ int perf_event__process_auxtrace_info(struct perf_session *session,
 	case PERF_AUXTRACE_CS_ETM:
 		return cs_etm__process_auxtrace_info(event, session);
 	case PERF_AUXTRACE_S390_CPUMSF:
-		err = s390_cpumsf_process_auxtrace_info(event, session);
-		break;
+		return s390_cpumsf_process_auxtrace_info(event, session);
 	case PERF_AUXTRACE_HISI_PTT:
-		err = hisi_ptt_process_auxtrace_info(event, session);
-		break;
+		return hisi_ptt_process_auxtrace_info(event, session);
 	case PERF_AUXTRACE_UNKNOWN:
 	default:
 		return -EINVAL;
