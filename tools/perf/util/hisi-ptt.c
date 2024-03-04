@@ -124,6 +124,11 @@ static int hisi_ptt_process_auxtrace_event(struct perf_session *session,
 	return 0;
 }
 
+static int hisi_ptt_flush(struct perf_session *session __maybe_unused,
+			  struct perf_tool *tool __maybe_unused)
+{
+	return 0;
+}
 
 static void hisi_ptt_free_events(struct perf_session *session __maybe_unused)
 {
