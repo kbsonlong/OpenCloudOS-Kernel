@@ -45,7 +45,7 @@ prepare_source_info() {
 	LOCALVERSION=$localversion
 }
 
-DEFAULT_DISALBED=" traceevent_dyn "
+DEFAULT_DISALBED=""
 while [[ $# -gt 0 ]]; do
 	case $1 in
 		--kernel-config )
