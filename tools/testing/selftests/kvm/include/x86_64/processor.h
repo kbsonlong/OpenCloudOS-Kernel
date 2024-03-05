@@ -9,6 +9,7 @@
 #define SELFTEST_KVM_PROCESSOR_H
 
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #define X86_EFLAGS_FIXED	 (1u << 1)
