@@ -35,6 +35,8 @@
 #define X86_CR4_SMAP		(1ul << 21)
 #define X86_CR4_PKE		(1ul << 22)
 
+struct kvm_vm;
+
 /* The enum values match the intruction encoding of each register */
 enum x86_register {
 	RAX = 0,
