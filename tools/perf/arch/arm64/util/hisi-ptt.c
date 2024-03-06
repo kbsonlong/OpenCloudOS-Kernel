@@ -126,7 +126,7 @@ static int hisi_ptt_recording_options(struct auxtrace_record *itr,
 	 * must come first.
 	 */
 	perf_evlist__to_front(evlist, hisi_ptt_evsel);
-	evsel__set_sample_bit(hisi_ptt_evsel, TIME);
+	perf_evsel__set_sample_bit(hisi_ptt_evsel, TIME);
 
 	/* Add dummy event to keep tracking */
 	err = parse_events(evlist, "dummy:u", NULL);
@@ -138,7 +138,7 @@ static int hisi_ptt_recording_options(struct auxtrace_record *itr,
 
 	tracking_evsel->core.attr.freq = 0;
 	tracking_evsel->core.attr.sample_period = 1;
-	evsel__set_sample_bit(tracking_evsel, TIME);
+	perf_evsel__set_sample_bit(tracking_evsel, TIME);
 
 	return 0;
 }
