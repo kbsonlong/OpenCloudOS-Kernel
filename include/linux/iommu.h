@@ -307,6 +307,7 @@ struct iommu_ops {
 			     struct iommu_fault_event *evt,
 			     struct iommu_page_response *msg);
 
+	int (*def_domain_type)(struct device *dev);
 	unsigned long pgsize_bitmap;
 
 #ifdef CONFIG_SMMU_BYPASS_DEV
