@@ -1128,6 +1128,7 @@ int perf_event__process_auxtrace_info(struct perf_session *session,
 				      union perf_event *event)
 {
 	enum auxtrace_type type = event->auxtrace_info.type;
+	int err;
 
 	if (dump_trace)
 		fprintf(stdout, " type: %u\n", type);
@@ -1149,6 +1150,11 @@ int perf_event__process_auxtrace_info(struct perf_session *session,
 	default:
 		return -EINVAL;
 	}
+
+	if (err)
+		return err;
+
+	return 0;
 }
 
 s64 perf_event__process_auxtrace(struct perf_session *session,
