@@ -166,6 +166,11 @@ BuildRequires: glibc-static
 BuildRequires: autoconf, automake, libtool
 %endif
 
+%if "%{?dist}" == ".tl2"
+%undefine with_traceevent_dyn
+%define with_traceevent_dyn 0
+%endif
+
 %if %{with_perf}
 BuildRequires: zlib-devel binutils-devel newt-devel perl(ExtUtils::Embed) bison flex xz-devel
 BuildRequires: audit-libs-devel
