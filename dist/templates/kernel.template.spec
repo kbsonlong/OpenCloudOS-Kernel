@@ -260,6 +260,7 @@ This is the meta package of %{?rpm_vendor:%{rpm_vendor} }Linux kernel, the core 
 %package core
 Summary: %{rpm_vendor} Linux Kernel
 Provides: installonlypkg(kernel)
+Provides: kernel = %{version}-%{release}
 Provides: kernel-core = %{version}-%{release}
 # TK4-UNAME-R: Due to historical reason we don't want to touch TK4's uname style yet,
 # so the uname-r providing below looks different from TKS.
