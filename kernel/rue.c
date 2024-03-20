@@ -23,7 +23,7 @@ static bool rue_used(void)
 	for_each_possible_cpu(cpu)
 		total += per_cpu(nr_rue_calls, cpu);
 
-	pr_info("RUE: cpu %d sees the sum of nr_rue_calls %ld\n",
+	pr_info("RUE: cpu %d sees the sum of nr_rue_calls %u\n",
 		smp_processor_id(), total);
 
 	return !!total;

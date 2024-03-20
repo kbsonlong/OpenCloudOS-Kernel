@@ -92,34 +92,38 @@ $(shell mkdir -p $(WORKDIRS); \
 KFULLVER := $(shell $(DISTDIR)/scripts/get-version.sh $(GITREF) vr)
 CONFIGFILE := $(shell $(DISTDIR)/scripts/ls-config-files.sh $(CONFIG))
 SPECFILE = $(RPM_SOURCEDIR)/kernel.spec
-TARFILE = $(RPM_SOURCEDIR)/kernel-$(KFULLVER).tar
+TARFILE = $(RPM_SOURCEDIR)/kernel-$(KFULLVER).tar.gz
 TESTPATCH = $(RPM_SOURCEDIR)/linux-kernel-test.patch
 ifeq ($(CONFIGFILE),)
 $(error Invalid CONFIG value '$(CONFIG)', no matching config target found)
 endif
 
 ### RPM build options
-# All params enabled by default (except kABI check, see below), DEFAULT_ENABLED overrides DEFAULT_DISABLE.
-DEFAULT_DISABLED=
-DEFAULT_ENABLED=
+# All params enabled by default (except kABI check, see below), ENABLED overrides DEFAULT_DISABLE.
+DISABLED=$(DEFAULT_DISABLED)
+ENABLED=$(DEFAULT_ENABLED)
+# Automatically disable non core package for non standard build
+ifneq ($(CONFIG),generic-release)
+DISABLED=ofed bpftool perf tools
+endif
 
 ## A few shortcut for commonly used params:
 # Disable KABI check by default
 KABI=0
 ifeq ($(KABI), 0)
-override DEFAULT_DISABLED := kabichk $(DEFAULT_DISABLED)
+override DISABLED := kabichk $(DISABLED)
 endif
 
 # Enabled module sign by default
 MODSIGN=1
 ifeq ($(MODSIGN), 0)
-override DEFAULT_DISABLED := modsign $(DEFAULT_DISABLED)
+override DISABLED := modsign $(DISABLED)
 endif
 
 # Disable private key pkg by default
 KEYPKG=0
 ifeq ($(KEYPKG), 0)
-override DEFAULT_DISABLED := keypkg $(DEFAULT_DISABLED)
+override DISABLED := keypkg $(DISABLED)
 endif
 
 # Allow to skip RPM dependency check
@@ -146,7 +150,7 @@ default: dist-help
 
 $(TARFILE):
 	@echo "Generating kernel source tar: $(TARFILE)"
-	@cd $(TOPDIR); git archive $(GITREF) $(TOPDIR) --format=tar --prefix=kernel-$(KFULLVER)/ --output $(TARFILE)
+	@cd $(TOPDIR); git archive $(GITREF) $(TOPDIR) --format=tar.gz --prefix=kernel-$(KFULLVER)/ --output $(TARFILE)
 
 dist-tarball: $(TARFILE)
 	@echo "$(TARFILE)"
@@ -175,8 +179,8 @@ $(SPECFILE): always-rebuild dist-configs
 		--gitref "$(GITREF)" \
 		--build-arch "$(SRPM_ARCH)" \
 		--kernel-config "$(CONFIG)" \
-		--set-default-disabled "$(DEFAULT_DISABLED)" \
-		--set-default-enabled "$(DEFAULT_ENABLED)" \
+		--set-default-disabled "$(DISABLED)" \
+		--set-default-enabled "$(ENABLED)" \
 		> $(SPECFILE)
 	@grep -A2 "# == Package options ==" $(SPECFILE) | cut -c3-
 
@@ -310,7 +314,7 @@ dist-check-kabi: dist-sources
 	@echo "Checking kABI for $(BUILD_ARCH)..."
 	$(call DO_RPMBUILD,-bi $(RPMCROSSFLAGS) \
 		--without doc --without headers --without perf --without tools --without bpftool \
-		--without debuginfo --without selftest --without modsign \
+		--without debuginfo --without selftest \
 		--with kabichk \
 	)
 
@@ -320,7 +324,7 @@ dist-update-kabi: dist-sources dist-check-buildrequires
 	@echo "Updating kABI for $(BUILD_ARCH)..."
 	$(call DO_RPMBUILD,-bc $(RPMCROSSFLAGS) \
 		--without doc --without headers --without perf --without tools --without bpftool \
-		--without debuginfo --without selftest --without modsign --without kabichk \
+		--without debuginfo --without selftest --without kabichk \
 	)
 	MODSYM=$$(find $(KABI_WORKDIR) -maxdepth 3 -type f -name 'Module.symvers'); \
 	if [ -f "$$MODSYM" ]; then \

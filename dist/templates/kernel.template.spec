@@ -54,6 +54,17 @@
 # with_kabichk: if kabi check is needed at the end of build
 # with_keypkg: package the signing key for user, CAUTION: this package allows
 #              users to be able to sign their modules using kernel trusted key.
+#
+# TODO: Remove with_traceevent_dyn
+# This is added since some distro pack libtraceevent with kernel, and have to
+# stay that way.
+# When disabled, dist build system will build and pack it.
+# When enabled, dist build system will build using dynamic libtraceevent lib.
+# with_traceevent_dyn: build and install libtraceevent
+#
+# TODO: XXX: HACK: with_ofed
+# If doable, we really should make it a standlone package instead
+# of glueing it here.
 {{PKGPARAMSPEC}}
 
 # Only use with cross build, don't touch it unless you know what you are doing
@@ -155,11 +166,19 @@ BuildRequires: glibc-static
 BuildRequires: autoconf, automake, libtool
 %endif
 
+%if "%{?dist}" == ".tl2"
+%undefine with_traceevent_dyn
+%define with_traceevent_dyn 0
+%endif
+
 %if %{with_perf}
 BuildRequires: zlib-devel binutils-devel newt-devel perl(ExtUtils::Embed) bison flex xz-devel
 BuildRequires: audit-libs-devel
 BuildRequires: java-devel
 BuildRequires: libbabeltrace-devel
+%if %{with_traceevent_dyn}
+BuildRequires: libtraceevent-devel
+%endif
 %ifnarch aarch64
 BuildRequires: numactl-devel
 %endif
@@ -187,7 +206,7 @@ BuildRequires: rsync
 
 ###### Kernel packages sources #################################################
 ### Kernel tarball
-Source0: %{kernel_tarname}.tar
+Source0: %{kernel_tarname}.tar.gz
 
 ### Build time scripts
 # Script used to assist kernel building
@@ -231,7 +250,6 @@ Version: %{kernel_majver}
 Release: %{kernel_relver}%{?dist}
 License: GPLv2
 URL: %{rpm_url}
-Vendor: ${rpm_vendor}
 
 # We can't let RPM do the dependencies automatic because it'll then pick up
 # a correct but undesirable perl dependency from the module headers which
@@ -256,6 +274,7 @@ This is the meta package of %{?rpm_vendor:%{rpm_vendor} }Linux kernel, the core 
 %package core
 Summary: %{rpm_vendor} Linux Kernel
 Provides: installonlypkg(kernel)
+Provides: kernel = %{version}-%{release}
 Provides: kernel-core = %{version}-%{release}
 # TK4-UNAME-R: Due to historical reason we don't want to touch TK4's uname style yet,
 # so the uname-r providing below looks different from TKS.
@@ -371,7 +390,7 @@ This is required to use SystemTap with %{rpm_name}.
 %endif
 # Debuginfo file list for main kernel package
 # The (\+.*)? is used to match all variant kernel
-%global _find_debuginfo_opts %{_find_debuginfo_opts} -p '.*\/usr\/src\/kernels/.*|XXX' -o ignored-debuginfo.list -p $(echo '%{debuginfo_dir}.*%{kernel_unamer}/.*|%{debuginfo_dir}.*%{kernel_unamer}(\.debug)?' | sed 's/+/[+]/g') -o debuginfo.list
+%global _find_debuginfo_opts %{_find_debuginfo_opts} -p '.*\/usr\/src\/kernels/.*|XXX' -o ignored-debuginfo.list -p $(echo '.*/%{kernel_unamer}/.*|.*/%{kernel_unamer}(\.debug)?' | sed 's/+/[+]/g') -o debuginfo.list
 # with_debuginfo
 %endif
 # with_core
@@ -523,12 +542,14 @@ This package provides debug information for the bpftool package.
 # with_bpftool
 %endif
 
+%if %{with_ofed}
 %ifarch x86_64
 %package -n mlnx-ofed-dist
 Summary: Mellonax ofed rpms installation
 License: GPLv2
 %description -n mlnx-ofed-dist
 This package contains all the signed ko files.
+%endif
 %endif
 
 ###### common macros for build and install #####################################
@@ -657,13 +678,16 @@ case $KernUnameR in
 %global kernel_make_opts %{kernel_make_opts} HOSTCFLAGS="%{?build_cflags}" HOSTLDFLAGS="%{?build_ldflags}"
 %endif
 
+%if %{with_traceevent_dyn}
+%define _libtraceevent_dynamic 1
+%endif
+
 ## make for kernel
 %global kernel_make %{make} %{kernel_make_opts}
-
 ## make for tools
 %global tools_make CFLAGS="${RPM_OPT_FLAGS}" LDFLAGS="%{__global_ldflags}" %{make} %{tools_make_opts}
-%global perf_make EXTRA_CFLAGS="${RPM_OPT_FLAGS}" LDFLAGS="%{__global_ldflags}" WERROR=0 NO_LIBUNWIND=1 HAVE_CPLUS_DEMANGLE=1 NO_GTK2=1 NO_STRLCPY=1 NO_BIONIC=1 %{make} %{tools_make_opts}
-%global bpftool_make EXTRA_CFLAGS="${RPM_OPT_FLAGS}" EXTRA_LDFLAGS="%{__global_ldflags}" VMLINUX_H="$_KernVmlinuxH" %{make} %{tools_make_opts}
+%global perf_make EXTRA_CFLAGS="${RPM_OPT_FLAGS}" LDFLAGS="%{__global_ldflags}" WERROR=0 NO_LIBUNWIND=1 HAVE_CPLUS_DEMANGLE=1 NO_GTK2=1 NO_STRLCPY=1 NO_BIONIC=1 LIBTRACEEVENT_DYNAMIC=%{?_libtraceevent_dynamic} %{make} %{tools_make_opts}
+%global bpftool_make EXTRA_CFLAGS="${RPM_OPT_FLAGS}" EXTRA_LDFLAGS="%{__global_ldflags}" %{make} %{tools_make_opts} $([ -e "$_KernVmlinuxH" ] && echo VMLINUX_H="$_KernVmlinuxH")
 
 ### Real make
 %{prepare_buildvar}
@@ -744,26 +768,6 @@ BuildKernel() {
 	# testing so just delete
 	find . -name *.h.s -delete
 
-	%if %{with_bpftool}
-	echo "*** Building bootstrap bpftool and extrace vmlinux.h"
-	if ! [ -s $_KernVmlinuxH ]; then
-		# Precompile a minimized bpftool without vmlinux.h, use it to extract vmlinux.h
-		# for bootstraping the full feature bpftool
-		%{host_make} -C $_KernSrc/tools/bpf/bpftool/ VMLINUX_BTF= VMLINUX_H=
-		# Prefer to extract the vmlinux.h from the vmlinux that were just compiled
-		# fallback to use host's vmlinux
-		# Skip this if bpftools is too old and doesn't support BTF dump
-		if $_KernSrc/tools/bpf/bpftool/bpftool btf help 2>&1 | grep -q "\bdump\b"; then
-			if grep -q "CONFIG_DEBUG_INFO_BTF=y" ".config"; then
-				$_KernSrc/tools/bpf/bpftool/bpftool btf dump file vmlinux format c > $_KernVmlinuxH
-			else
-				$_KernSrc/tools/bpf/bpftool/bpftool btf dump file /sys/kernel/btf/vmlinux format c > $_KernVmlinuxH
-			fi
-		fi
-		%{host_make} -C $_KernSrc/tools/bpf/bpftool/ clean
-	fi
-	%endif
-
 	popd
 }
 
@@ -789,6 +793,25 @@ BuildTools() {
 }
 
 BuildBpfTool() {
+	echo "*** Building bootstrap bpftool and extrace vmlinux.h"
+	if ! [ -s $_KernVmlinuxH ]; then
+		# Precompile a minimized bpftool without vmlinux.h, use it to extract vmlinux.h
+		# for bootstraping the full feature bpftool
+		%{host_make} -C tools/bpf/bpftool/ VMLINUX_BTF= VMLINUX_H=
+		# Prefer to extract the vmlinux.h from the vmlinux that were just compiled
+		# fallback to use host's vmlinux
+		# Skip this if bpftools is too old and doesn't support BTF dump
+		if tools/bpf/bpftool/bpftool btf help 2>&1 | grep -q "\bdump\b"; then
+			if grep -q "CONFIG_DEBUG_INFO_BTF=y" "$_KernBuild/.config" && [ -s "$_KernBuild/vmlinux" ]; then
+				tools/bpf/bpftool/bpftool btf dump file "$_KernBuild/vmlinux" format c > $_KernVmlinuxH
+			else
+				tools/bpf/bpftool/bpftool btf dump file /sys/kernel/btf/vmlinux format c > $_KernVmlinuxH
+			fi
+		fi
+		%{host_make} -C tools/bpf/bpftool/ clean
+	fi
+
+	echo "*** Building bpftool"
 	%{bpftool_make} -C tools/bpf/bpftool
 }
 
@@ -941,6 +964,11 @@ InstKernelBasic() {
 	gzip -c9 < $_KernBuild/Module.symvers > symvers.gz
 	cp symvers.gz %{buildroot}/boot/symvers-$KernUnameR.gz
 
+%ifarch x86_64
+	mkdir -p %{buildroot}%{_sysconfdir}/sysconfig/modules
+	install -m755 %{SOURCE2002} %{buildroot}%{_sysconfdir}/sysconfig/modules
+%endif
+
 	###### End of installing kernel modules and core
 	popd
 }
@@ -978,7 +1006,7 @@ InstKernelDevel() {
 	pushd $KernDevel
 
 	# First copy everything
-	(cd $_KernSrc; cp --parents $(find . -type f -name "Makefile*" -o -name "Kconfig*") $KernDevel/)
+	(cd $_KernSrc; cp --parents $(find . -type f -name "Makefile*" -o -name "Kconfig*" -o -name "Kbuild*") $KernDevel/)
 	# Copy built config and sym files
 	cp $_KernBuild/Module.symvers .
 	cp $_KernBuild/System.map .
@@ -1012,6 +1040,13 @@ InstKernelDevel() {
 	mkdir -p arch/$Arch
 	cp -a $_KernSrc/arch/$Arch/include arch/$Arch/
 	cp -a $_KernBuild/arch/$Arch/include arch/$Arch/
+
+%ifarch loongarch64
+	if [ -f $_KernSrc/arch/$Arch/la64/Platform ]; then
+		mkdir -p arch/$Arch/la64
+		cp -a $_KernSrc/arch/$Arch/la64/Platform arch/$Arch/la64
+	fi
+%endif
 
 	if [ -d $_KernBuild/arch/$Arch/scripts ]; then
 		cp -a $_KernBuild/arch/$Arch/scripts arch/$Arch/ || :
@@ -1071,10 +1106,23 @@ InstKernelHeaders () {
 }
 
 InstPerf () {
+%if %{with_traceevent_dyn}
+	%{perf_make} -C tools/perf install-bin install-python_ext install-man
+%else
 	%{perf_make} -C tools/perf install-bin install-traceevent-plugins install-python_ext install-man
+%endif
 
 	# remove the 'trace' symlink.
 	rm -f %{buildroot}%{_bindir}/trace
+
+%if %{with_traceevent_dyn}
+	# Be just like CentOS:
+	# remove any tracevent files, eg. its plugins still gets built and installed,
+	# even if we build against system's libtracevent during perf build (by setting
+	# LIBTRACEEVENT_DYNAMIC=1 above in perf_make macro). Those files should already
+	# ship with libtraceevent package.
+	rm -rf %{buildroot}%{_libdir}/traceevent
+%endif
 }
 
 InstTools() {
@@ -1110,11 +1158,6 @@ InstTools() {
 	install -m755 slabinfo %{buildroot}%{_bindir}/slabinfo
 	install -m755 page_owner_sort %{buildroot}%{_bindir}/page_owner_sort
 	popd
-
-%ifarch x86_64
-	mkdir -p %{buildroot}%{_sysconfdir}/sysconfig/modules
-	install -m755 %{SOURCE2002} %{buildroot}%{_sysconfdir}/sysconfig/modules
-%endif
 	# with_tools
 }
 
@@ -1324,8 +1367,10 @@ InstKernelHeaders
 %endif
 
 # MLNXOFED driver's Makefile doesn't support cross build.
+%if %{with_ofed}
 %if !%{with_crossbuild}
 BuildInstMLNXOFED
+%endif
 %endif
 
 %if %{with_perf}
@@ -1340,7 +1385,9 @@ InstTools
 InstBpfTool
 %endif
 
+%if %{with_core}
 CollectKernelFile
+%endif
 
 ###### Debuginfo ###############################################################
 %if %{with_debuginfo}
@@ -1351,6 +1398,7 @@ mkdir -p %{buildroot}%{debuginfo_dir}/lib/modules/$KernUnameR
 cp -rpf $_KernBuild/vmlinux %{buildroot}%{debuginfo_dir}/lib/modules/$KernUnameR/vmlinux
 ln -sf %{debuginfo_dir}/lib/modules/$KernUnameR/vmlinux %{buildroot}/boot/vmlinux-$KernUnameR
 %endif
+#with_core
 
 # All binary installation are done here, so run __debug_install_post, then undefine it.
 # This triggers find-debuginfo.sh, undefine prevents it from being triggered again
@@ -1361,11 +1409,10 @@ ln -sf %{debuginfo_dir}/lib/modules/$KernUnameR/vmlinux %{buildroot}/boot/vmlinu
 # Delete the debuginfo for kernel-devel files
 rm -rf %{buildroot}%{debuginfo_dir}/usr/src
 
-%endif
 %undefine __debug_install_post
 
 ###### Finally, module sign and compress ######
-%if %{with_modsign}
+%if %{with_modsign} && %{with_core}
 ### Sign after debuginfo extration, extraction breaks signature
 %{_module_signer} "$KernUnameR" "$_KernBuild" "%{buildroot}" x509 || exit $?
 %endif
@@ -1381,6 +1428,9 @@ find "$KernModule" -type f -name '*.ko' -print0 | xargs -0r -P${NPROC} -n4 xz -T
 for list in ../*.list; do
 	sed -i -e 's/\.ko$/\.ko.xz/' $list
 done
+
+%endif
+#with_debuginfo
 
 ###### RPM scriptslets #########################################################
 ### Core package
@@ -1439,6 +1489,17 @@ fi
 depmod -A %{kernel_unamer}
 # Core install done
 rm -f %{_localstatedir}/lib/rpm-state/%{name}-%{version}-%{version}%{?dist}.installing_core
+
+# Some system still expect us to setup vmlinuz manually, vmlinuz is listed
+# as ghost file to detect such systems
+if [ ! -e /boot/vmlinuz-%{kernel_unamer} ]; then
+	cp /lib/modules/%{kernel_unamer}/vmlinuz /boot/vmlinuz-%{kernel_unamer}
+	cp /lib/modules/%{kernel_unamer}/config /boot/config-%{kernel_unamer}
+	cp /lib/modules/%{kernel_unamer}/System.map /boot/System.map-%{kernel_unamer}
+	ln -srf /boot/vmlinuz-%{kernel_unamer} /boot/vmlinuz
+	ln -srf /boot/config-%{kernel_unamer} /boot/config
+	ln -srf /boot/System.map-%{kernel_unamer} /boot/System.map
+fi
 
 %preun core
 # Boot entry and depmod files
@@ -1526,6 +1587,7 @@ fi
 %ghost /boot/initramfs-%{kernel_unamer}.img
 %ghost /boot/initramfs-%{kernel_unamer}kdump.img
 # Make depmod files ghost files of the core package
+%dir /lib/modules/%{kernel_unamer}
 %ghost /lib/modules/%{kernel_unamer}/modules.alias
 %ghost /lib/modules/%{kernel_unamer}/modules.alias.bin
 %ghost /lib/modules/%{kernel_unamer}/modules.builtin.bin
@@ -1585,8 +1647,10 @@ fi
 %files -n perf
 %defattr(-,root,root)
 %{_bindir}/perf*
+%if !%{with_traceevent_dyn}
 %dir %{_libdir}/traceevent/
 %{_libdir}/traceevent/*
+%endif
 %{_libdir}/libperf-jvmti.so
 %dir %{_prefix}/lib/perf
 %{_prefix}/lib/perf/*
@@ -1674,9 +1738,11 @@ fi
 # with_bpftool
 %endif
 
+%if %{with_ofed}
 %ifarch x86_64
 %files -n mlnx-ofed-dist
 /mlnx/MLNX_OFED_LINUX-5.8-3.0.7.0-rhel7.9-x86_64-ext.%{kernel_unamer}.tgz
+%endif
 %endif
 
 ###### Changelog ###############################################################

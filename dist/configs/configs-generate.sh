@@ -22,6 +22,11 @@ make tencentconfig debug.config
 cp .config $config_dir/config-debug.$arch_name
 make tencentconfig performance.config
 cp .config $config_dir/config-performance.$arch_name
+make tencentconfig tkci.config
+cp .config $config_dir/config-tkci.$arch_name
+
+## Using release config as default
+cp -a $config_dir/config-release.$arch_name .config
 
 if [[ $arch_name == aarch64 ]]; then
 	## Stop the script.
@@ -46,6 +51,8 @@ make ARCH=arm64 CROSS_COMPILE=$A64_CROSS tencentconfig debug.config
 cp .config $config_dir/config-debug.aarch64
 make ARCH=arm64 CROSS_COMPILE=$A64_CROSS tencentconfig performance.config
 cp .config $config_dir/config-performance.aarch64
+make ARCH=arm64 CROSS_COMPILE=$A64_CROSS tencentconfig tkci.config
+cp .config $config_dir/config-tkci.$arch_name
 
 ## Restore .config to config-release.x86_64
 cp -a $config_dir/config-release.$arch_name .config

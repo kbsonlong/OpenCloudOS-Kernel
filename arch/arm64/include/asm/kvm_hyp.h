@@ -90,8 +90,12 @@ void __noreturn __hyp_do_panic(unsigned long, ...);
  */
 static __always_inline void __hyp_text __load_guest_stage2(struct kvm *kvm)
 {
+	u64 vttbr;
 	write_sysreg(kvm->arch.vtcr, vtcr_el2);
-	write_sysreg(kvm_get_vttbr(kvm), vttbr_el2);
+	vttbr = kvm_get_vttbr(kvm);
+	if (likely(!cpus_have_const_cap(ARM64_WORKAROUND_AMPERE_AC03_XXXXXX)) ||
+	    read_sysreg(vttbr_el2) != vttbr)
+		write_sysreg(vttbr, vttbr_el2);
 
 	/*
 	 * ARM erratum 1165522 requires the actual execution of the above

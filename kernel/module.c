@@ -3124,12 +3124,12 @@ err_malform:
 	pr_warn("Tencent signature detected, but payload is malformed!\n");
 	return -EINVAL;
 }
-#else /* !CONFIG_MODULE_SIG */
+#else /* !CONFIG_MODULE_SIG_TENCENT */
 static int module_tencent_sig_check(struct load_info *info, int flags)
 {
 	return 0;
 }
-#endif /* !CONFIG_MODULE_SIG */
+#endif /* !CONFIG_MODULE_SIG_TENCENT */
 
 
 static int validate_section_offset(struct load_info *info, Elf_Shdr *shdr)

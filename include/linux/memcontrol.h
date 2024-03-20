@@ -45,6 +45,8 @@ enum memcg_stat_item {
 #ifdef CONFIG_MEMCG_ZRAM
 	MEMCG_ZRAM_B,
 	MEMCG_ZRAMED,
+	MEMCG_ZRAM_COMP,
+	MEMCG_ZRAM_COMP_REJ,
 #endif
 	MEMCG_NR_STAT,
 };
@@ -75,6 +77,10 @@ struct mem_cgroup_reclaim_cookie {
 };
 
 #ifdef CONFIG_MEMCG
+
+#ifdef CONFIG_MEMCG_ZRAM
+#define ZRAM_COMPRESS_THRESHOLD	100
+#endif
 
 #define MEM_CGROUP_ID_SHIFT	16
 #define MEM_CGROUP_ID_MAX	USHRT_MAX
@@ -314,6 +320,7 @@ struct mem_cgroup {
 #ifdef CONFIG_MEMCG_ZRAM
 	unsigned long zram_max;
 	unsigned short zram_prio;
+	unsigned short zram_comp_threshold;
 #endif
 
 	unsigned long soft_limit;
