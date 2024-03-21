@@ -1865,6 +1865,8 @@ static struct memory_stat memory_stats[] = {
 #ifdef CONFIG_MEMCG_ZRAM
 	{ "zram", 1, MEMCG_ZRAM_B },
 	{ "zrammed", PAGE_SIZE, MEMCG_ZRAMED },
+	{ "zramm_comp", 1, MEMCG_ZRAM_COMP },
+	{ "zramm_comp_rej", 1, MEMCG_ZRAM_COMP_REJ },
 #endif
 	{ "file_mapped", PAGE_SIZE, NR_FILE_MAPPED },
 	{ "file_dirty", PAGE_SIZE, NR_FILE_DIRTY },
@@ -7745,6 +7747,7 @@ mem_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 #endif
 #ifdef CONFIG_MEMCG_ZRAM
 	memcg->zram_max = PAGE_COUNTER_MAX;
+	memcg->zram_comp_threshold = ZRAM_COMPRESS_THRESHOLD;
 #endif
 	if (parent) {
 		memcg->swappiness = mem_cgroup_swappiness(parent);
@@ -7767,6 +7770,7 @@ mem_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 #endif
 #ifdef CONFIG_MEMCG_ZRAM
 		memcg->zram_prio = parent->zram_prio;
+		memcg->zram_comp_threshold = parent->zram_comp_threshold;
 #endif
 #ifdef CONFIG_ASYNC_FORK
 		memcg->async_fork = parent->async_fork;

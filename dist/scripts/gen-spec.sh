@@ -106,9 +106,9 @@ _gen_kerver_spec() {
 	cat << EOF
 %define kernel_majver $KERNEL_MAJVER
 %define kernel_relver $KERNEL_RELVER
-%define kernel_variant ${LOCALVERSION:-%{nil\}}
+%define kernel_variant ${LOCALVERSION:-"%{nil}"}
 %define kernel_unamer_base $KERNEL_UNAMER_BASE
-%define kernel_unamer_force ${KERNEL_UNAMER_FORCE:-%{nil\}}
+%define kernel_unamer_force ${KERNEL_UNAMER_FORCE:-"%{nil}"}
 %define rpm_name $KERNEL_NAME
 %define rpm_vendor $VENDOR_CAPITALIZED
 %define rpm_url $URL
@@ -181,18 +181,20 @@ _gen_pkgopt_spec() {
 		debuginfo \
 		modsign \
 		kabichk \
+		traceevent_dyn \
+		ofed \
 		keypkg
 	do
 		case $DEFAULT_DISALBED in
 			*" $opt "* )
 				disabled_opts="$disabled_opts $opt"
 				opts_output="$opts_output
-%define with_$opt	%{?_with_$opt: 1}	%{?!_with_$opt: 0}"
+%define with_$opt	%{?_with_$opt:1}%{?!_with_$opt:0}"
 				;;
 			* )
 				enabled_opts="$enabled_opts $opt"
 				opts_output="$opts_output
-%define with_$opt	%{?_without_$opt: 0}	%{?!_without_$opt: 1}"
+%define with_$opt	%{?_without_$opt:0}%{?!_without_$opt:1}"
 		esac
 	done
 

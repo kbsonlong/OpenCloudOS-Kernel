@@ -9,6 +9,7 @@
 #define SELFTEST_KVM_PROCESSOR_H
 
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #define X86_EFLAGS_FIXED	 (1u << 1)
@@ -33,6 +34,8 @@
 #define X86_CR4_SMEP		(1ul << 20)
 #define X86_CR4_SMAP		(1ul << 21)
 #define X86_CR4_PKE		(1ul << 22)
+
+struct kvm_vm;
 
 /* The enum values match the intruction encoding of each register */
 enum x86_register {

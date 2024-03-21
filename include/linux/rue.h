@@ -55,22 +55,38 @@ int rue_io_enabled(void);
 int register_rue_ops(struct rue_ops *ops);
 int try_unregister_rue_ops(void);
 
+#ifdef CONFIG_KASAN
+#define RUE_SUBSYS_FUNC(ops, subsys, func)                                     \
+	({                                                                     \
+		BUG_ON(!ops->subsys);                                          \
+		BUG_ON(!ops->subsys->func);                                    \
+		ops->subsys->func;                                             \
+	})
+#else /* !CONFIG_KASAN */
+#define RUE_SUBSYS_FUNC(ops, subsys, func)  ops->subsys->func
+#endif /* CONFIG_KASAN */
+
 #ifdef CONFIG_CGROUP_NET_CLASSID
-#define RUE_NET_FUNC(ops, func) ops->net->func  /* RUE NET OPs */
+#define RUE_NET_FUNC(ops, func)                                                \
+	RUE_SUBSYS_FUNC(ops, net, func) /* RUE NET OPs */
 #endif
 
 #ifdef CONFIG_MEMCG
-#define RUE_MEM_FUNC(ops, func) ops->mem->func  /* RUE MEM OPs */
+#define RUE_MEM_FUNC(ops, func)                                                \
+	RUE_SUBSYS_FUNC(ops, mem, func) /* RUE MEM OPs */
 #endif
 
 #ifdef CONFIG_BLK_CGROUP
-#define RUE_IO_FUNC(ops, func) ops->io->func  /* RUE IO OPs */
+#define RUE_IO_FUNC(ops, func)                                                 \
+	RUE_SUBSYS_FUNC(ops, io, func) /* RUE IO OPs */
 #endif
 
-#define RUE_MBUF_FUNC(ops, func) ops->mbuf->func  /* RUE Mbuf OPs */
+#define RUE_MBUF_FUNC(ops, func)                                               \
+	RUE_SUBSYS_FUNC(ops, mbuf, func) /* RUE Mbuf OPs */
 
 #ifdef CONFIG_CGROUP_SLI
-#define RUE_SLI_FUNC(ops, func) ops->sli->func  /* RUE SLI OPs */
+#define RUE_SLI_FUNC(ops, func)                                                \
+	RUE_SUBSYS_FUNC(ops, sli, func) /* RUE SLI OPs */
 #endif
 
 #define RUE_FUNC(subsys, ops, func) RUE_##subsys##_FUNC(ops, func)
@@ -84,7 +100,6 @@ int try_unregister_rue_ops(void);
 		__ops = READ_ONCE(rue_mod_ops);                                \
 		if (__ops) {                                                   \
 			__f = RUE_FUNC(subsys, __ops, func);                   \
-			BUG_ON(!__f);                                          \
 			__this_cpu_inc(nr_rue_calls);                          \
 			preempt_enable();                                      \
 			ret = __f(__VA_ARGS__);                                \
@@ -103,7 +118,6 @@ int try_unregister_rue_ops(void);
 		__ops = READ_ONCE(rue_mod_ops);                                \
 		if (__ops) {                                                   \
 			__f = RUE_FUNC(subsys, __ops, func);                   \
-			BUG_ON(!__f);                                          \
 			__this_cpu_inc(nr_rue_calls);                          \
 			preempt_enable();                                      \
 			__f(__VA_ARGS__);                                      \
