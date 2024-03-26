@@ -268,7 +268,7 @@ clean-targets := %clean mrproper cleandocs
 no-dot-config-targets := $(clean-targets) \
 			 cscope gtags TAGS tags help% %docs check% coccicheck \
 			 $(version_h) headers headers_% archheaders archscripts \
-			 %asm-generic kernelversion %src-pkg
+			 %asm-generic kernelversion %src-pkg check-kabi update-kabi create-kabi
 no-sync-config-targets := $(no-dot-config-targets) install %install \
 			   kernelrelease
 single-targets := %.a %.i %.ko %.lds %.ll %.lst %.mod %.o %.s %.symtypes %/
@@ -1562,6 +1562,9 @@ help:
 	@echo  ''
 	@echo  'Tools:'
 	@echo  '  nsdeps          - Generate missing symbol namespace dependencies'
+	@echo  '  check-kabi      - Check whether TencentOS Kennel KABI is compatible'
+	@echo  '  update-kabi     - Update TencentOS Kennel KABI file'
+	@echo  '  create-kabi     - Create TencentOS Kennel KABI file'
 	@echo  ''
 	@echo  'Kernel selftest:'
 	@echo  '  kselftest       - Build and run kernel selftest (run as root)'
@@ -1816,6 +1819,30 @@ PHONY += nsdeps
 nsdeps: modules
 	$(Q)$(MAKE) -f $(srctree)/scripts/Makefile.modpost nsdeps
 	$(Q)$(CONFIG_SHELL) $(srctree)/scripts/$@
+
+# Check whether TencentOS Kennel KABI is compatible
+# ---------------------------------------------------------------------------
+
+PHONY += check-kabi
+
+check-kabi:
+	$(Q)$(CONFIG_SHELL) $(srctree)/scripts/tos-kabi.sh check $(ARCH)
+
+# Update TencentOS Kennel KABI file
+# ---------------------------------------------------------------------------
+
+PHONY += update-kabi
+
+update-kabi:
+	$(Q)$(CONFIG_SHELL) $(srctree)/scripts/tos-kabi.sh update $(ARCH)
+
+# Create TencentOS Kennel KABI file
+# ---------------------------------------------------------------------------
+
+PHONY += create-kabi
+
+create-kabi:
+	$(Q)$(CONFIG_SHELL) $(srctree)/scripts/tos-kabi.sh create $(ARCH)
 
 # Scripts to check various things for consistency
 # ---------------------------------------------------------------------------
