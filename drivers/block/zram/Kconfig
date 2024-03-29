@@ -88,11 +88,12 @@ config ZRAM_MULTI_COMP
 	  requires ZRAM_MEMORY_TRACKING.
 
 config ZRAM_MEMCG
-	bool "Enable memory cgroup level zram control"
+	bool
 	depends on ZRAM
 	depends on MEMCG
 	depends on ZRAM_MULTI_COMP
 	select NEED_MEMCG_ZRAM
+	default n
 	help
 	  This will enable memcg level ZRAM accounting, compression stream
 	  selection and more.
