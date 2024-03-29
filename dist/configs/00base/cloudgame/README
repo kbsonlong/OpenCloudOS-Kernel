@@ -1,0 +1,7 @@
+The phones with android OS are running on arm64 CPU.
+
+Cloud game need run android container.
+If we running android container on x86, the vm need transfer from
+arm64 instruction to x86 instruction, which is not efficient.
+
+So, cloudgame.config need support aarch64 only.

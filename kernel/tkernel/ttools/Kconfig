@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config PTRACE_PROTECT
+	tristate "ptrace protect"
+	default y
+	help
+	  This option adds support for ptrace protect. Users could set
+	  which pids forbidden to be ptraced.

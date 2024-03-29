@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config TRACK_GPU
+	tristate "Track open and close gpu dev"
+	depends on NET
+	default y
+	help
+	  This option support track the event/ops about open and
+	  close gpu dev.
+
+source "kernel/tkernel/irqlatency/Kconfig"
+source "kernel/tkernel/kpatch/Kconfig"
+source "kernel/tkernel/netatop/Kconfig"
+source "kernel/tkernel/ttools/Kconfig"

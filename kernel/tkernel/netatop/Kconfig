@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config NET_ATOP
+	tristate "network traffic statistics per task"
+	depends on NETFILTER
+	default y
+	help
+	  Using the netfilter interface to maintain statistics
+	  about the network traffic per task, on level of thread
+	  group and individual thread.

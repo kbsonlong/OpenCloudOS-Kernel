@@ -1,0 +1,12 @@
+obj-$(CONFIG_THIRDPARTY_IXGBE) += ixgbe/
+obj-$(CONFIG_THIRDPARTY_IXGBEVF) += ixgbevf/
+obj-$(CONFIG_THIRDPARTY_I40E) += i40e/
+obj-$(CONFIG_THIRDPARTY_IAVF) += iavf/
+obj-$(CONFIG_THIRDPARTY_ICE) += ice/
+obj-$(CONFIG_THIRDPARTY_BNXT) += bnxt/
+obj-$(CONFIG_THIRDPARTY_HINIC) += hinic/
+obj-$(CONFIG_THIRDPARTY_MPT3SAS)	+= mpt3sas/
+obj-$(CONFIG_THIRDPARTY_SMARTPQI)	+= smartpqi/
+obj-$(CONFIG_THIRDPARTY_LPFC)		+= lpfc/
+obj-$(CONFIG_THIRDPARTY_MEGARAID_SAS)	+= megaraid_sas/
+obj-$(CONFIG_THIRDPARTY_DRM_AST) += ast/
