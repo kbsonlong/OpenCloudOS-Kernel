@@ -648,6 +648,7 @@ struct kvm_vcpu_arch {
 
 	int cpuid_nent;
 	struct kvm_cpuid_entry2 cpuid_entries[KVM_MAX_CPUID_ENTRIES];
+	bool is_amd_compatible;
 
 	int maxphyaddr;
 
