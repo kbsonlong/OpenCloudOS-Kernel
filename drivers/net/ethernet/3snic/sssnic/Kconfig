@@ -7,7 +7,7 @@ config SSSNIC
 	tristate "3SNIC Ethernet Controller SSSNIC Support"
 	depends on PCI
 	depends on ARM64 || X86_64
-	depends on CONFIG_VLAN_8021Q || CONFIG_VLAN_8021Q_MODULE
+	depends on VLAN_8021Q || VLAN_8021Q_MODULE
 	select SSSNIC_HW
 	default m
 	help
