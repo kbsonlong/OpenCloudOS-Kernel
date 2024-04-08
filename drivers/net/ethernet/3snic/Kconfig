@@ -8,6 +8,7 @@ config NET_VENDOR_3SNIC
 	default y
 	depends on PCI
 	depends on VLAN_8021Q || VLAN_8021Q_MODULE
+	depends on PCI_ATS
 	help
 	  If you have a network (Ethernet) card belonging to this class, say Y.
 

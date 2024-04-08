@@ -8,6 +8,7 @@ config SSSNIC
 	depends on PCI
 	depends on ARM64 || X86_64
 	depends on VLAN_8021Q || VLAN_8021Q_MODULE
+	depends on PCI_ATS
 	select SSSNIC_HW
 	default m
 	help
@@ -23,5 +24,6 @@ config SSSNIC
 config SSSNIC_HW
 	tristate
 	depends on PCI
-	depends on CONFIG_VLAN_8021Q || CONFIG_VLAN_8021Q_MODULE
+	depends on VLAN_8021Q || VLAN_8021Q_MODULE
+	depends on PCI_ATS
 	default n
