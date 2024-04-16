@@ -61,6 +61,6 @@
 #define ARM64_HAS_TLB_RANGE			51
 #define ARM64_WORKAROUND_AMPERE_AC03_XXXXXX	52
 
-#define ARM64_NCAPS				53
+#define ARM64_NCAPS				80
 
 #endif /* __ASM_CPUCAPS_H */
