@@ -3223,6 +3223,7 @@ static int ice_ptp_gpio_enable_e823(struct ptp_clock_info *info,
 }
 
 #ifdef HAVE_PTP_CROSSTIMESTAMP
+#ifdef CONFIG_X86
 /**
  * ice_ptp_get_syncdevicetime - Get the cross time stamp info
  * @device: Current device time
@@ -3323,6 +3324,7 @@ ice_ptp_getcrosststamp_generic(struct ptp_clock_info *info,
 	return get_device_system_crosststamp(ice_ptp_get_syncdevicetime,
 					     pf, NULL, cts);
 }
+#endif /* CONFIG_X86 */
 #endif /* HAVE_PTP_CROSSTIMESTAMP */
 
 /**
@@ -3593,9 +3595,11 @@ static void
 ice_ptp_set_funcs_generic(struct ice_pf *pf, struct ptp_clock_info *info)
 {
 #ifdef HAVE_PTP_CROSSTIMESTAMP
+#ifdef CONFIG_X86
 	if (boot_cpu_has(X86_FEATURE_ART) &&
 	    boot_cpu_has(X86_FEATURE_TSC_KNOWN_FREQ))
 		info->getcrosststamp = ice_ptp_getcrosststamp_generic;
+#endif /* CONFIG_X86 */
 #endif /* HAVE_PTP_CROSSTIMESTAMP */
 	info->enable = ice_ptp_gpio_enable_generic;
 

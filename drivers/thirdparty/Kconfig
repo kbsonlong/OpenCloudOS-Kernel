@@ -60,7 +60,6 @@ config THIRDPARTY_I40E
 config THIRDPARTY_ICE
 	tristate "Intel(R) Ethernet Connection E800 Series Support"
 	depends on m
-	depends on X86
 	default n
 	depends on PCI_MSI
 	select AUXILIARY_BUS
