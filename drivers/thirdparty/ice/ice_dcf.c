@@ -54,6 +54,9 @@ static const enum ice_adminq_opc aqc_permitted_tbl[] = {
 	ice_aqc_opc_query_acl_entry,
 	ice_aqc_opc_query_acl_actpair,
 	ice_aqc_opc_query_acl_counter,
+
+	/* QoS */
+	ice_aqc_opc_query_port_ets,
 };
 
 /**
@@ -118,6 +121,58 @@ bool ice_dcf_is_udp_tunnel_aq_cmd(struct ice_aq_desc *desc, u8 *aq_buf)
 }
 
 /**
+ * ice_is_vf_adq_enabled - Check if any VF has ADQ enabled
+ * @pf: pointer to the PF structure
+ * @vf_id: on true return, the first VF ID that we found had ADQ enabled
+ *
+ * Return true if any VF has ADQ enabled. Return false otherwise.
+ */
+static bool ice_is_vf_adq_enabled(struct ice_pf *pf, u16 *vf_id)
+{
+	bool adq_enabled = false;
+	struct ice_vf *vf;
+	unsigned int bkt;
+
+	rcu_read_lock();
+	ice_for_each_vf_rcu(pf, bkt, vf) {
+		if (vf->adq_enabled) {
+			*vf_id = vf->vf_id;
+			adq_enabled = true;
+			break;
+		}
+	}
+	rcu_read_unlock();
+
+	return adq_enabled;
+}
+
+/**
+ * ice_vf_chnl_fltrs_enabled - Check if a VF has TC filters enabled
+ * @pf: pointer to the PF structure
+ * @vf_id: on true return, the first VF ID that we found had TC filters
+ *
+ * Return true if any VF has TC filters. Return false otherwise.
+ */
+static bool ice_vf_chnl_fltrs_enabled(struct ice_pf *pf, u16 *vf_id)
+{
+	bool chnl_fltrs_enabled = false;
+	struct ice_vf *vf;
+	unsigned int bkt;
+
+	rcu_read_lock();
+	ice_for_each_vf_rcu(pf, bkt, vf) {
+		if (vf->num_dmac_chnl_fltrs) {
+			*vf_id = vf->vf_id;
+			chnl_fltrs_enabled = true;
+			break;
+		}
+	}
+	rcu_read_unlock();
+
+	return chnl_fltrs_enabled;
+}
+
+/**
  * ice_check_dcf_allowed - check if DCF is allowed based on various checks
  * @vf: pointer to the VF to check
  */
@@ -130,25 +185,15 @@ bool ice_check_dcf_allowed(struct ice_vf *vf)
 
 	dev = ice_pf_to_dev(pf);
 
-	if (vf->vf_id != ICE_DCF_VFID0 && vf->vf_id != ICE_DCF_VFID1) {
-		dev_err(dev, "VF %d requested DCF capability, but only VF %d and %d are allowed to request DCF capability\n",
-			vf->vf_id, ICE_DCF_VFID0, ICE_DCF_VFID1);
+	if (vf->vf_id != ICE_DCF_VFID) {
+		dev_err(dev, "VF %d requested DCF capability, but only VF %d is allowed to request DCF capability\n",
+			vf->vf_id, ICE_DCF_VFID);
 		return false;
 	}
 
 	if (!vf->trusted) {
-#ifdef HAVE_NDO_SET_VF_TRUST
 		dev_err(dev, "VF needs to be trusted to configure DCF capability\n");
 		return false;
-#else
-
-		int ret;
-		ret = ice_set_vf_trust(ice_get_main_vsi(pf)->netdev, vf->vf_id, true);
-		if (ret) {
-			dev_err(dev, "Failed to set trusted VF to configure DCF capability.\n");
-			return false;
-		}
-#endif /* HAVE_NDO_SET_VF_TRUST */
 	}
 
 	/* DCF and ADQ are mutually exclusive. */
@@ -158,12 +203,11 @@ bool ice_check_dcf_allowed(struct ice_vf *vf)
 		return false;
 	}
 #endif /* NETIF_F_HW_TC */
-	ice_for_each_vf(pf, i) {
-		if (pf->vf[i].adq_enabled) {
-			dev_err(dev, "ADQ on VF %d is currently enabled. Device Control Functionality cannot be enabled.\n",
-				pf->vf[i].vf_id);
-			return false;
-		}
+
+	if (ice_is_vf_adq_enabled(pf, &i)) {
+		dev_err(dev, "ADQ on VF %d is currently enabled. Device Control Functionality cannot be enabled.\n",
+			i);
+		return false;
 	}
 
 #ifdef HAVE_TC_SETUP_CLSFLOWER
@@ -172,20 +216,19 @@ bool ice_check_dcf_allowed(struct ice_vf *vf)
 		return false;
 	}
 #endif /* HAVE_TC_SETUP_CLSFLOWER */
-	ice_for_each_vf(pf, i) {
-		if (pf->vf[i].num_dmac_chnl_fltrs) {
-			dev_err(dev, "TC filters on VF %d are currently in use. Device Control Functionality cannot be enabled.\n",
-				pf->vf[i].vf_id);
-			return false;
-		}
+
+	if (ice_vf_chnl_fltrs_enabled(pf, &i)) {
+		dev_err(dev, "TC filters on VF %d are currently in use. Device Control Functionality cannot be enabled.\n",
+			i);
+		return false;
 	}
 
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 	if (ice_is_offloaded_macvlan_ena(pf)) {
 		dev_err(dev, "L2 Forwarding Offload is currently enabled. Device Control Functionality cannot be enabled.\n");
 		return false;
 	}
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 
 	sw = pf->hw.switch_info;
 	for (i = 0; i < ICE_MAX_NUM_RECIPES; i++) {
@@ -268,7 +311,7 @@ ice_dcf_rm_sw_rule_to_vsi(struct ice_pf *pf,
 			  struct ice_dcf_sw_rule_entry *s_entry)
 {
 	struct ice_aqc_sw_rules_elem *s_rule;
-	enum ice_status status;
+	int status;
 
 	s_rule = kzalloc(ICE_SW_RULE_RX_TX_NO_HDR_SIZE, GFP_KERNEL);
 	if (!s_rule)
@@ -301,9 +344,9 @@ ice_dcf_rm_sw_rule_to_vsi_list(struct ice_pf *pf,
 	struct ice_dcf_vsi_list_info *vsi_list_info = s_entry->vsi_list_info;
 	struct ice_aqc_alloc_free_res_elem *res_buf;
 	struct ice_aqc_sw_rules_elem *s_rule;
-	enum ice_status status;
 	u16 rule_sz;
 	u16 vsi_id;
+	int status;
 	int i = 0;
 
 	if (!vsi_list_info)
@@ -367,7 +410,7 @@ ice_dcf_rm_vsi_from_list(struct ice_pf *pf,
 			 u16 hw_vsi_id)
 {
 	struct ice_aqc_sw_rules_elem *s_rule;
-	enum ice_status status;
+	int status;
 
 	if (!vsi_list_info || !vsi_list_info->vsi_count ||
 	    !test_bit(hw_vsi_id, vsi_list_info->hw_vsi_map))
@@ -415,15 +458,15 @@ void ice_rm_dcf_sw_vsi_rule(struct ice_pf *pf, u16 hw_vsi_id)
 						       s_entry->vsi_list_info,
 						       hw_vsi_id);
 			if (ret && ret != -ENOENT)
-				dev_err(ice_pf_to_dev(pf),
-					"Failed to remove VSI %u from VSI list : %d\n",
-					hw_vsi_id, ret);
+				ice_dev_err_errno(ice_pf_to_dev(pf), ret,
+						  "Failed to remove VSI %u from VSI list",
+						  hw_vsi_id);
 		} else if (s_entry->fwd_id.hw_vsi_id == hw_vsi_id) {
 			ret = ice_dcf_rm_sw_rule_to_vsi(pf, s_entry);
 			if (ret)
-				dev_err(ice_pf_to_dev(pf),
-					"Failed to remove VSI %u switch rule : %d\n",
-					hw_vsi_id, ret);
+				ice_dev_err_errno(ice_pf_to_dev(pf), ret,
+						  "Failed to remove VSI %u switch rule",
+						  hw_vsi_id);
 		}
 }
 
@@ -455,16 +498,16 @@ void ice_rm_all_dcf_sw_rules(struct ice_pf *pf)
 			rule_id = sw_rule->rule_id;
 			ret = ice_dcf_rm_sw_rule_to_vsi_list(pf, sw_rule);
 			if (ret)
-				dev_err(ice_pf_to_dev(pf),
-					"Failed to remove switch rule 0x%04x with list id %u : %d\n",
-					rule_id, list_id, ret);
+				ice_dev_err_errno(ice_pf_to_dev(pf), ret,
+						  "Failed to remove switch rule 0x%04x with list id %u",
+						  rule_id, list_id);
 		} else {
 			rule_id = sw_rule->rule_id;
 			ret = ice_dcf_rm_sw_rule_to_vsi(pf, sw_rule);
 			if (ret)
-				dev_err(ice_pf_to_dev(pf),
-					"Failed to remove switch rule 0x%04x : %d\n",
-					rule_id, ret);
+				ice_dev_err_errno(ice_pf_to_dev(pf), ret,
+						  "Failed to remove switch rule 0x%04x",
+						  rule_id);
 		}
 
 	/* clears rule filter management data if AdminQ command has error */

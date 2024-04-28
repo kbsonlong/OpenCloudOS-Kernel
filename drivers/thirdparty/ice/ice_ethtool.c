@@ -31,7 +31,7 @@ static int ice_q_stats_len(struct net_device *netdev)
 	stats_size = sizeof(struct ice_q_vector_ch_stats);
 	total_slen += np->vsi->alloc_rxq * (stats_size / sizeof(u64));
 #ifdef ICE_ADD_PROBES
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 
 	stats_size = sizeof(struct ice_q_stats);
 	total_slen += (ICE_MAX_MACVLANS * 2) * (stats_size / sizeof(u64));
@@ -39,7 +39,7 @@ static int ice_q_stats_len(struct net_device *netdev)
 	 * the count by that many so the stats get printed correctly
 	 */
 	total_slen -= ICE_MAX_MACVLANS * 2;
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 #endif /* ICE_ADD_PROBES */
 #else
 	stats_size = sizeof(struct ice_q_stats);
@@ -47,13 +47,13 @@ static int ice_q_stats_len(struct net_device *netdev)
 	total_slen += np->vsi->alloc_txq * (stats_size / sizeof(u64));
 	total_slen += np->vsi->alloc_rxq * (stats_size / sizeof(u64));
 #ifdef ICE_ADD_PROBES
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 	total_slen += (ICE_MAX_MACVLANS * 2) * (stats_size / sizeof(u64));
 	/* the napi_poll_cnt isn't included in the MACVLAN stats so reduce
 	 * the count by that many so the stats get printed correctly
 	 */
 	total_slen -= ICE_MAX_MACVLANS * 2;
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 #endif /* ICE_ADD_PROBES */
 #endif /* ADQ_PERF_COUNTERS */
 #ifdef HAVE_XDP_SUPPORT
@@ -207,6 +207,11 @@ static const struct ice_stats ice_gstrings_pf_stats[] = {
 	ICE_PF_STAT(ICE_PORT_ARFS_UDP4_MATCH, stats.arfs_udpv4_match),
 	ICE_PF_STAT(ICE_PORT_ARFS_UDP6_MATCH, stats.arfs_udpv6_match),
 #endif /* ICE_ADD_PROBES */
+	ICE_PF_STAT(ICE_TX_HWTSTAMP_SKIPPED, ptp.tx_hwtstamp_skipped),
+	ICE_PF_STAT(ICE_TX_HWTSTAMP_TIMEOUTS, ptp.tx_hwtstamp_timeouts),
+	ICE_PF_STAT(ICE_TX_HWTSTAMP_FLUSHED, ptp.tx_hwtstamp_flushed),
+	ICE_PF_STAT(ICE_TX_HWTSTAMP_DISCARDED, ptp.tx_hwtstamp_discarded),
+	ICE_PF_STAT(ICE_LATE_CACHED_PHC_UPDATES, ptp.late_cached_phc_updates),
 };
 
 static const u32 ice_regs_dump_list[] = {
@@ -237,8 +242,6 @@ static const struct ice_priv_flag ice_gstrings_priv_flags[] = {
 #endif /* !ETHTOOL_GFECPARAM */
 	ICE_PRIV_FLAG("fw-lldp-agent", ICE_FLAG_FW_LLDP_AGENT),
 #ifdef NETIF_F_HW_TC
-	ICE_PRIV_FLAG("channel-inline-flow-director",
-		      ICE_FLAG_CHNL_INLINE_FD_ENA),
 	ICE_PRIV_FLAG("channel-inline-fd-mark",
 		      ICE_FLAG_CHNL_INLINE_FD_MARK_ENA),
 	ICE_PRIV_FLAG("channel-pkt-inspect-optimize",
@@ -251,8 +254,14 @@ static const struct ice_priv_flag ice_gstrings_priv_flags[] = {
 	ICE_PRIV_FLAG("vf-true-promisc-support",
 		      ICE_FLAG_VF_TRUE_PROMISC_ENA),
 	ICE_PRIV_FLAG("mdd-auto-reset-vf", ICE_FLAG_MDD_AUTO_RESET_VF),
-	ICE_PRIV_FLAG("vf-vlan-prune-disable", ICE_FLAG_VF_VLAN_PRUNE_DIS),
+	ICE_PRIV_FLAG("vf-vlan-pruning", ICE_FLAG_VF_VLAN_PRUNING),
 	ICE_PRIV_FLAG("legacy-rx", ICE_FLAG_LEGACY_RX),
+	/* Flag enable/disable monitoring DPLL Admin Queue error events */
+	ICE_PRIV_FLAG("cgu_fast_lock", ICE_FLAG_DPLL_FAST_LOCK),
+	ICE_PRIV_FLAG("dpll_monitor", ICE_FLAG_DPLL_MONITOR),
+	ICE_PRIV_FLAG("extts_filter", ICE_FLAG_EXTTS_FILTER),
+	ICE_PRIV_FLAG("allow-no-fec-modules-in-auto",
+		      ICE_FLAG_ALLOW_FEC_DIS_AUTO),
 };
 
 #define ICE_PRIV_FLAG_ARRAY_SIZE	ARRAY_SIZE(ice_gstrings_priv_flags)
@@ -279,48 +288,21 @@ __ice_get_drvinfo(struct net_device *netdev, struct ethtool_drvinfo *drvinfo,
 		 "%x.%02x 0x%x %d.%d.%d", nvm->major, nvm->minor,
 		 nvm->eetrack, orom->major, orom->build, orom->patch);
 
-	/* When called via 'ethtool -i|--driver <iface>', log the above with
-	 * additional Netlist version information as a kernel message since it
-	 * will not all fit in the 32-byte fixed-length buffer.
-	 */
-	if (!strncmp(current->comm, "ethtool", 7)) {
-		struct ice_netlist_info *netlist = &hw->flash.netlist;
-
-		/* The netlist versions are stored in packed BCD format */
-		netdev_info(netdev, "NVM version details - %x.%02x, 0x%x, %x.%x.%x-%x.%x.%x.%08x, %d.%d.%d\n",
-			    nvm->major, nvm->minor, nvm->eetrack,
-			    netlist->major, netlist->minor,
-			    netlist->type >> 16, netlist->type & 0xffff,
-			    netlist->rev, netlist->cust_ver, netlist->hash,
-			    orom->major, orom->build, orom->patch);
-	}
-
 	strscpy(drvinfo->bus_info, pci_name(pf->pdev),
 		sizeof(drvinfo->bus_info));
-
-	if (test_bit(ICE_RECOVERY_MODE, pf->state))
-		return;
-
-	drvinfo->n_priv_flags = ICE_PRIV_FLAG_ARRAY_SIZE;
 }
 
 static void
 ice_get_drvinfo(struct net_device *netdev, struct ethtool_drvinfo *drvinfo)
 {
 	struct ice_netdev_priv *np = netdev_priv(netdev);
+	struct ice_pf *pf = np->vsi->back;
 
 	__ice_get_drvinfo(netdev, drvinfo, np->vsi);
-}
-
-static void
-ice_repr_get_drvinfo(struct net_device *netdev, struct ethtool_drvinfo *drvinfo)
-{
-	struct ice_repr *repr = ice_netdev_to_repr(netdev);
-
-	if (ice_check_vf_ready_for_cfg(repr->vf))
+	if (test_bit(ICE_RECOVERY_MODE, pf->state))
 		return;
 
-	__ice_get_drvinfo(netdev, drvinfo, repr->src_vsi);
+	drvinfo->n_priv_flags = ICE_PRIV_FLAG_ARRAY_SIZE;
 }
 
 static int ice_get_regs_len(struct net_device __always_unused *netdev)
@@ -389,18 +371,17 @@ ice_get_eeprom(struct net_device *netdev, struct ethtool_eeprom *eeprom,
 	struct ice_vsi *vsi = np->vsi;
 	struct ice_pf *pf = vsi->back;
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
 	struct device *dev;
-	int ret = 0;
 	u32 magic;
+	int ret;
 	u8 *buf;
 
 	dev = ice_pf_to_dev(pf);
 
 	magic = hw->vendor_id | (hw->device_id << 16);
 	if (eeprom->magic && eeprom->magic != magic) {
-		struct ice_nvm_access_cmd *nvm;
 		union ice_nvm_access_data *data;
+		struct ice_nvm_access_cmd *nvm;
 
 		nvm = (struct ice_nvm_access_cmd *)eeprom;
 		data = (union ice_nvm_access_data *)bytes;
@@ -408,18 +389,16 @@ ice_get_eeprom(struct net_device *netdev, struct ethtool_eeprom *eeprom,
 		netdev_dbg(netdev, "GEEPROM config 0x%08x, offset 0x%08x, data_size 0x%08x\n",
 			   nvm->config, nvm->offset, nvm->data_size);
 
-		status = ice_handle_nvm_access(hw, nvm, data);
+		ret = ice_handle_nvm_access(hw, nvm, data);
 
 		ice_debug_array(hw, ICE_DBG_NVM, 16, 1, (u8 *)data,
 				nvm->data_size);
 
-		if (status) {
-			int err = ice_status_to_errno(status);
+		if (ret) {
+			netdev_err(netdev, "NVM read offset 0x%x failed with error %d\n",
+				   nvm->offset, ret);
 
-			netdev_err(netdev, "NVM read offset 0x%x failed with status %s, error %d\n",
-				   nvm->offset, ice_stat_str(status), err);
-
-			return err;
+			return ret;
 		}
 
 		return 0;
@@ -433,22 +412,18 @@ ice_get_eeprom(struct net_device *netdev, struct ethtool_eeprom *eeprom,
 	if (!buf)
 		return -ENOMEM;
 
-	status = ice_acquire_nvm(hw, ICE_RES_READ);
-	if (status) {
-		dev_err(dev, "ice_acquire_nvm failed: %s %s\n",
-			ice_stat_str(status),
+	ret = ice_acquire_nvm(hw, ICE_RES_READ);
+	if (ret) {
+		dev_err(dev, "ice_acquire_nvm failed: %d %s\n", ret,
 			ice_aq_str(hw->adminq.sq_last_status));
-		ret = -EIO;
 		goto out;
 	}
 
-	status = ice_read_flat_nvm(hw, eeprom->offset, &eeprom->len, buf,
-				   false);
-	if (status) {
-		dev_err(dev, "ice_read_flat_nvm failed: %s %s\n",
-			ice_stat_str(status),
+	ret = ice_read_flat_nvm(hw, eeprom->offset, &eeprom->len, buf,
+				false);
+	if (ret) {
+		dev_err(dev, "ice_read_flat_nvm failed: %d %s\n", ret,
 			ice_aq_str(hw->adminq.sq_last_status));
-		ret = -EIO;
 		goto release;
 	}
 
@@ -469,9 +444,8 @@ ice_set_eeprom(struct net_device *netdev, struct ethtool_eeprom *eeprom,
 	struct ice_pf *pf = np->vsi->back;
 	union ice_nvm_access_data *data;
 	struct ice_nvm_access_cmd *nvm;
-	enum ice_status status = 0;
-	int err = 0;
 	u32 magic;
+	int err;
 
 	/* normal ethtool set_eeprom is not supported */
 	nvm = (struct ice_nvm_access_cmd *)eeprom;
@@ -490,13 +464,11 @@ ice_set_eeprom(struct net_device *netdev, struct ethtool_eeprom *eeprom,
 	else if (ice_is_reset_in_progress(pf->state))
 		err = -EBUSY;
 	else
-		status = ice_handle_nvm_access(hw, nvm, data);
+		err = ice_handle_nvm_access(hw, nvm, data);
 
-	if (status) {
-		err = ice_status_to_errno(status);
-		netdev_err(netdev, "NVM write offset 0x%x failed with status %s, error %d\n",
-			   nvm->offset, ice_stat_str(status), err);
-	}
+	if (err)
+		netdev_err(netdev, "NVM write offset 0x%x failed with error %d\n",
+			   nvm->offset, err);
 
 	return err;
 }
@@ -509,16 +481,20 @@ ice_set_eeprom(struct net_device *netdev, struct ethtool_eeprom *eeprom,
  */
 static bool ice_active_vfs(struct ice_pf *pf)
 {
-	unsigned int i;
+	bool active = false;
+	struct ice_vf *vf;
+	unsigned int bkt;
 
-	ice_for_each_vf(pf, i) {
-		struct ice_vf *vf = &pf->vf[i];
-
-		if (test_bit(ICE_VF_STATE_ACTIVE, vf->vf_states))
-			return true;
+	rcu_read_lock();
+	ice_for_each_vf_rcu(pf, bkt, vf) {
+		if (test_bit(ICE_VF_STATE_ACTIVE, vf->vf_states)) {
+			active = true;
+			break;
+		}
 	}
+	rcu_read_unlock();
 
-	return false;
+	return active;
 }
 
 /**
@@ -531,14 +507,14 @@ static bool ice_active_vfs(struct ice_pf *pf)
 static u64 ice_link_test(struct net_device *netdev)
 {
 	struct ice_netdev_priv *np = netdev_priv(netdev);
-	enum ice_status status;
 	bool link_up = false;
+	int status;
 
 	netdev_info(netdev, "link test\n");
 	status = ice_get_link_status(np->vsi->port_info, &link_up);
 	if (status) {
-		netdev_err(netdev, "link query error, status = %s\n",
-			   ice_stat_str(status));
+		netdev_err(netdev, "link query error, status = %d\n",
+			   status);
 		return 1;
 	}
 
@@ -682,7 +658,7 @@ static int ice_lbtest_prepare_rings(struct ice_vsi *vsi)
 	if (status)
 		goto err_start_rx_ring;
 
-	return status;
+	return 0;
 
 err_start_rx_ring:
 	ice_vsi_free_rx_rings(vsi);
@@ -850,7 +826,8 @@ static int ice_lbtest_receive_frames(struct ice_ring *rx_ring)
 		rx_desc = ICE_RX_DESC(rx_ring, i);
 
 		if (!(rx_desc->wb.status_error0 &
-		    cpu_to_le16(ICE_TX_DESC_CMD_EOP | ICE_TX_DESC_CMD_RS)))
+		    (cpu_to_le16(BIT(ICE_RX_FLEX_DESC_STATUS0_DD_S)) |
+		     cpu_to_le16(BIT(ICE_RX_FLEX_DESC_STATUS0_EOF_S)))))
 			continue;
 
 		rx_buf = &rx_ring->rx_buf[i];
@@ -1042,8 +1019,9 @@ ice_self_test(struct net_device *netdev, struct ethtool_test *eth_test,
 			int status = ice_open(netdev);
 
 			if (status) {
-				dev_err(dev, "Could not open device %s, err %d\n",
-					pf->int_name, status);
+				ice_dev_err_errno(dev, status,
+						  "Could not open device %s",
+						  pf->int_name);
 			}
 		}
 	} else {
@@ -1541,7 +1519,7 @@ ice_get_chnl_rx_strings(struct ice_vsi *vsi, unsigned int q, char **loc_in_buf)
 #endif /* ADQ_PERF_COUNTERS */
 
 #ifdef ICE_ADD_PROBES
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 /**
  * ice_get_macvlan
  * @id: macvlan ID
@@ -1707,13 +1685,13 @@ ice_get_macvlan_rx_stats(struct ice_pf *pf, u64 *data, int *idx)
 	/* copy back updated index */
 	*idx = j;
 }
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 #endif /* ICE_ADD_PROBES */
 
-static void ice_get_strings(struct net_device *netdev, u32 stringset, u8 *data)
+static void
+__ice_get_strings(struct net_device *netdev, u32 stringset, u8 *data,
+		  struct ice_vsi *vsi)
 {
-	struct ice_netdev_priv *np = netdev_priv(netdev);
-	struct ice_vsi *vsi = ice_get_netdev_priv_vsi(np);
 	char *p = (char *)data;
 	unsigned int i;
 
@@ -1746,9 +1724,9 @@ static void ice_get_strings(struct net_device *netdev, u32 stringset, u8 *data)
 #endif /* ICE_ADD_PROBES */
 #endif /* HAVE_XDP_SUPPORT */
 #ifdef ICE_ADD_PROBES
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 		ice_get_macvlan_tx_strings(vsi->back, &p);
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 #endif /* ICE_ADD_PROBES */
 
 		ice_for_each_alloc_rxq(vsi, i) {
@@ -1770,9 +1748,9 @@ static void ice_get_strings(struct net_device *netdev, u32 stringset, u8 *data)
 #endif /* HAVE_XDP_SUPPORT */
 		}
 #ifdef ICE_ADD_PROBES
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 		ice_get_macvlan_rx_strings(vsi->back, &p);
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 #endif /* ICE_ADD_PROBES */
 
 		if (vsi->type != ICE_VSI_PF)
@@ -1810,6 +1788,13 @@ static void ice_get_strings(struct net_device *netdev, u32 stringset, u8 *data)
 	default:
 		break;
 	}
+}
+
+static void ice_get_strings(struct net_device *netdev, u32 stringset, u8 *data)
+{
+	struct ice_netdev_priv *np = netdev_priv(netdev);
+
+	__ice_get_strings(netdev, stringset, data, np->vsi);
 }
 
 static int
@@ -1890,11 +1875,16 @@ ice_set_fecparam(struct net_device *netdev, struct ethtool_fecparam *fecparam)
 {
 	struct ice_netdev_priv *np = netdev_priv(netdev);
 	struct ice_vsi *vsi = np->vsi;
+	struct ice_pf *pf = vsi->back;
 	enum ice_fec_mode fec;
 
 	switch (fecparam->fec) {
 	case ETHTOOL_FEC_AUTO:
-		fec = ICE_FEC_AUTO;
+		if (ice_fw_supports_fec_dis_auto(&pf->hw) &&
+		    test_bit(ICE_FLAG_ALLOW_FEC_DIS_AUTO, pf->flags))
+			fec = ICE_FEC_DIS_AUTO;
+		else
+			fec = ICE_FEC_AUTO;
 		break;
 	case ETHTOOL_FEC_RS:
 		fec = ICE_FEC_RS;
@@ -1907,7 +1897,7 @@ ice_set_fecparam(struct net_device *netdev, struct ethtool_fecparam *fecparam)
 		fec = ICE_FEC_NONE;
 		break;
 	default:
-		dev_warn(ice_pf_to_dev(vsi->back), "Unsupported FEC mode: %d\n",
+		dev_warn(ice_pf_to_dev(pf), "Unsupported FEC mode: %d\n",
 			 fecparam->fec);
 		return -EINVAL;
 	}
@@ -1928,8 +1918,7 @@ ice_get_fecparam(struct net_device *netdev, struct ethtool_fecparam *fecparam)
 	struct ice_link_status *link_info;
 	struct ice_vsi *vsi = np->vsi;
 	struct ice_port_info *pi;
-	enum ice_status status;
-	int err = 0;
+	int err;
 
 	pi = vsi->port_info;
 
@@ -1955,12 +1944,10 @@ ice_get_fecparam(struct net_device *netdev, struct ethtool_fecparam *fecparam)
 	if (!caps)
 		return -ENOMEM;
 
-	status = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_TOPO_CAP_MEDIA,
-				     caps, NULL);
-	if (status) {
-		err = -EAGAIN;
+	err = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_TOPO_CAP_MEDIA,
+				  caps, NULL);
+	if (err)
 		goto done;
-	}
 
 	/* Set supported/configured FEC modes based on PHY capability */
 	if (caps->caps & ICE_AQC_PHY_EN_AUTO_FEC)
@@ -2080,12 +2067,6 @@ static void ice_recfg_chnl_vsis(struct ice_pf *pf, struct ice_vsi *vsi)
 		/* set/clear inline flow-director bits for ADQ (aka channel)
 		 * VSIs based on PF level private flags
 		 */
-		if (test_bit(ICE_FLAG_CHNL_INLINE_FD_ENA, pf->flags))
-			set_bit(ICE_CHNL_FEATURE_INLINE_FD_ENA,
-				ch_vsi->features);
-		else
-			clear_bit(ICE_CHNL_FEATURE_INLINE_FD_ENA,
-				  ch_vsi->features);
 		if (test_bit(ICE_FLAG_CHNL_INLINE_FD_MARK_ENA, pf->flags))
 			set_bit(ICE_CHNL_FEATURE_INLINE_FD_MARK_ENA,
 				ch_vsi->features);
@@ -2126,7 +2107,7 @@ static void ice_recfg_vsi(struct ice_pf *pf, struct ice_vsi *vsi)
 					ICE_MAX_LIMIT_PROCESS_RX_PKTS_DFLT;
 	}
 }
-#endif /* ADQ_SUPPORT */
+#endif /* NETIF_F_HW_TC */
 
 /**
  * ice_set_priv_flags - set private flags
@@ -2142,6 +2123,7 @@ static int ice_set_priv_flags(struct net_device *netdev, u32 flags)
 	struct ice_pf *pf = vsi->back;
 	struct device *dev;
 	int ret = 0;
+	int status;
 	u32 i;
 
 	if (flags > BIT(ICE_PRIV_FLAG_ARRAY_SIZE))
@@ -2165,7 +2147,7 @@ static int ice_set_priv_flags(struct net_device *netdev, u32 flags)
 #ifdef NETIF_F_HW_TC
 	ice_recfg_chnl_vsis(pf, vsi);
 	ice_recfg_vsi(pf, vsi);
-#endif /* ADQ_SUPPORT */
+#endif /* NETIF_F_HW_TC */
 
 	bitmap_xor(change_flags, pf->flags, orig_flags, ICE_PF_FLAGS_NBITS);
 
@@ -2173,7 +2155,6 @@ static int ice_set_priv_flags(struct net_device *netdev, u32 flags)
 	if (test_bit(ICE_FLAG_RS_FEC, change_flags) ||
 	    test_bit(ICE_FLAG_BASE_R_FEC, change_flags)) {
 		enum ice_fec_mode fec = ICE_FEC_NONE;
-		int err;
 
 		/* Check if FEC is supported */
 		if (pf->hw.device_id != ICE_DEV_ID_E810C_BACKPLANE &&
@@ -2186,17 +2167,21 @@ static int ice_set_priv_flags(struct net_device *netdev, u32 flags)
 
 		/* Set FEC configuration */
 		if (test_bit(ICE_FLAG_RS_FEC, pf->flags) &&
-		    test_bit(ICE_FLAG_BASE_R_FEC, pf->flags))
-			fec = ICE_FEC_AUTO;
-		else if (test_bit(ICE_FLAG_RS_FEC, pf->flags))
+		    test_bit(ICE_FLAG_BASE_R_FEC, pf->flags)) {
+			if (ice_fw_supports_fec_dis_auto(&pf->hw) &&
+			    test_bit(ICE_FLAG_ALLOW_FEC_DIS_AUTO, pf->flags))
+				fec = ICE_FEC_DIS_AUTO;
+			else
+				fec = ICE_FEC_AUTO;
+		} else if (test_bit(ICE_FLAG_RS_FEC, pf->flags))
 			fec = ICE_FEC_RS;
 		else if (test_bit(ICE_FLAG_BASE_R_FEC, pf->flags))
 			fec = ICE_FEC_BASER;
 
-		err = ice_set_fec_cfg(netdev, fec);
+		ret = ice_set_fec_cfg(netdev, fec);
 
 		/* If FEC configuration fails, restore original FEC flags */
-		if (err) {
+		if (ret) {
 			if (test_bit(ICE_FLAG_BASE_R_FEC, orig_flags))
 				set_bit(ICE_FLAG_BASE_R_FEC, pf->flags);
 			else
@@ -2207,7 +2192,6 @@ static int ice_set_priv_flags(struct net_device *netdev, u32 flags)
 			else
 				clear_bit(ICE_FLAG_RS_FEC, pf->flags);
 
-			ret = err;
 			goto ethtool_exit;
 		}
 	}
@@ -2226,8 +2210,6 @@ static int ice_set_priv_flags(struct net_device *netdev, u32 flags)
 
 	if (test_bit(ICE_FLAG_FW_LLDP_AGENT, change_flags)) {
 		if (!test_bit(ICE_FLAG_FW_LLDP_AGENT, pf->flags)) {
-			enum ice_status status;
-
 			/* Disable FW LLDP engine */
 			status = ice_cfg_lldp_mib_change(&pf->hw, false);
 
@@ -2255,7 +2237,6 @@ static int ice_set_priv_flags(struct net_device *netdev, u32 flags)
 			pf->dcbx_cap &= ~DCB_CAP_DCBX_LLD_MANAGED;
 			pf->dcbx_cap |= DCB_CAP_DCBX_HOST;
 		} else {
-			enum ice_status status;
 			bool dcbx_agent_status;
 
 #ifdef NETIF_F_HW_TC
@@ -2323,26 +2304,114 @@ static int ice_set_priv_flags(struct net_device *netdev, u32 flags)
 	}
 	if (test_bit(ICE_FLAG_LEGACY_RX, change_flags)) {
 		/* down and up VSI so that changes of Rx cfg are reflected. */
-		ice_down(vsi);
-		ice_up(vsi);
+		ice_down_up(vsi);
 	}
 	/* don't allow modification of this flag when a single VF is in
 	 * promiscuous mode because it's not supported
 	 */
 	if (test_bit(ICE_FLAG_VF_TRUE_PROMISC_ENA, change_flags) &&
-	    ice_is_any_vf_in_promisc(pf)) {
+	    ice_is_any_vf_in_unicast_promisc(pf)) {
 		dev_err(dev, "Changing vf-true-promisc-support flag while VF(s) are in promiscuous mode not supported\n");
 		/* toggle bit back to previous state */
 		change_bit(ICE_FLAG_VF_TRUE_PROMISC_ENA, pf->flags);
 		ret = -EAGAIN;
 	}
 
-	if (test_bit(ICE_FLAG_VF_VLAN_PRUNE_DIS, change_flags) &&
-	    pf->num_alloc_vfs) {
-		dev_err(dev, "Changing vf-vlan-prune-disable flag while VF(s) are active is not supported\n");
+	if (test_bit(ICE_FLAG_VF_VLAN_PRUNING, change_flags) &&
+	    ice_has_vfs(pf)) {
+		dev_err(dev, "vf-vlan-pruning: VLAN pruning cannot be changed while VFs are active.\n");
 		/* toggle bit back to previous state */
-		change_bit(ICE_FLAG_VF_VLAN_PRUNE_DIS, change_flags);
+		change_bit(ICE_FLAG_VF_VLAN_PRUNING, pf->flags);
 		ret = -EOPNOTSUPP;
+	}
+	if (!test_bit(ICE_FLAG_DPLL_MONITOR, pf->flags) &&
+	    pf->synce_dpll_state != ICE_CGU_STATE_UNKNOWN) {
+		pf->synce_dpll_state = ICE_CGU_STATE_UNKNOWN;
+		pf->ptp_dpll_state = ICE_CGU_STATE_UNKNOWN;
+	}
+	if (test_bit(ICE_FLAG_DPLL_MONITOR, change_flags)) {
+		if (!ice_is_feature_supported(pf, ICE_F_CGU)) {
+			dev_err(dev, "dpll_monitor: not supported\n");
+			/* toggle bit back to previous state */
+			change_bit(ICE_FLAG_DPLL_MONITOR, pf->flags);
+			ret = -EOPNOTSUPP;
+			goto ethtool_exit;
+		}
+	}
+	if (test_bit(ICE_FLAG_DPLL_FAST_LOCK, change_flags)) {
+		u8 ref_state, eec_mode, config;
+		bool fast_lock_enabled;
+		u64 phase_offset;
+		u16 dpll_state;
+
+		if (!ice_is_feature_supported(pf, ICE_F_CGU)) {
+			dev_err(dev, "cgu-fast-lock: not supported\n");
+			/* toggle bit back to previous state */
+			change_bit(ICE_FLAG_DPLL_FAST_LOCK, pf->flags);
+			ret = -EOPNOTSUPP;
+			goto ethtool_exit;
+		}
+
+		status = ice_aq_get_cgu_dpll_status(&pf->hw, ICE_CGU_DPLL_PTP,
+						    &ref_state, &dpll_state,
+						    &phase_offset, &eec_mode);
+		if (status) {
+			dev_err(dev, "cgu-fast-lock: fail to read current DPLL state.\n");
+			/* toggle bit back to previous state */
+			change_bit(ICE_FLAG_DPLL_FAST_LOCK, pf->flags);
+			goto ethtool_exit;
+		}
+
+		config = dpll_state &
+			 (ICE_AQC_GET_CGU_DPLL_STATUS_STATE_MODE |
+			  ICE_AQC_GET_CGU_DPLL_STATUS_STATE_CLK_REF_SEL)
+			 >> ICE_AQC_GET_CGU_DPLL_STATUS_STATE_CLK_REF_SHIFT;
+		fast_lock_enabled = test_bit(ICE_FLAG_DPLL_FAST_LOCK, pf->flags);
+		if (fast_lock_enabled)
+			ref_state |= ICE_AQC_SET_CGU_DPLL_CONFIG_REF_FLOCK_EN;
+		else
+			ref_state &= !ICE_AQC_SET_CGU_DPLL_CONFIG_REF_FLOCK_EN;
+		status = ice_aq_set_cgu_dpll_config(&pf->hw, ICE_CGU_DPLL_PTP,
+						    ref_state, config,
+						    eec_mode);
+		if (status) {
+			dev_err(dev, "cgu-fast-lock: fail to set DPLL clock controller.\n");
+			/* toggle bit back to previous state */
+			change_bit(ICE_FLAG_DPLL_FAST_LOCK, pf->flags);
+			goto ethtool_exit;
+		}
+
+		dev_info(dev, "cgu-fast-lock: %s FAST LOCK for PPS DPLL",
+			 fast_lock_enabled ? "enabled" : "disabled");
+	}
+
+	if (test_bit(ICE_FLAG_ALLOW_FEC_DIS_AUTO, change_flags)) {
+		enum ice_fec_mode fec = ICE_FEC_AUTO;
+
+		if (!ice_fw_supports_fec_dis_auto(&pf->hw)) {
+			netdev_info(vsi->netdev, "Unsupported Firmware to Enable/Disable auto configuration of No FEC modules\n");
+			change_bit(ICE_FLAG_ALLOW_FEC_DIS_AUTO, pf->flags);
+			ret = -EOPNOTSUPP;
+			goto ethtool_exit;
+		}
+
+		/* Set FEC configuration */
+		if (test_bit(ICE_FLAG_ALLOW_FEC_DIS_AUTO, pf->flags))
+			fec = ICE_FEC_DIS_AUTO;
+
+		ret = ice_set_fec_cfg(netdev, fec);
+
+		/* If FEC configuration fails, restore original FEC flags */
+		if (ret) {
+			netdev_warn(vsi->netdev, "Failed to Enable/Disable auto configuration of No FEC modules\n");
+			change_bit(ICE_FLAG_ALLOW_FEC_DIS_AUTO, pf->flags);
+			goto ethtool_exit;
+		}
+
+		if (test_bit(ICE_FLAG_ALLOW_FEC_DIS_AUTO, pf->flags))
+			netdev_info(vsi->netdev, "Enabled auto configuration of No FEC modules\n");
+		else
+			netdev_info(vsi->netdev, "Auto configuration of No FEC modules reset to NVM defaults\n");
 	}
 ethtool_exit:
 	clear_bit(ICE_FLAG_ETHTOOL_CTXT, pf->flags);
@@ -2371,10 +2440,7 @@ static int ice_get_sset_count(struct net_device *netdev, int sset)
 		 * order of strings will suffer from race conditions and are
 		 * not safe.
 		 */
-		if (ice_is_port_repr_netdev(netdev))
-			return ICE_VSI_STATS_LEN;
-		else
-			return ICE_ALL_STATS_LEN(netdev);
+		return ICE_ALL_STATS_LEN(netdev);
 	case ETH_SS_TEST:
 		return ICE_TEST_LEN;
 	case ETH_SS_PRIV_FLAGS:
@@ -2385,11 +2451,10 @@ static int ice_get_sset_count(struct net_device *netdev, int sset)
 }
 
 static void
-ice_get_ethtool_stats(struct net_device *netdev,
-		      struct ethtool_stats __always_unused *stats, u64 *data)
+__ice_get_ethtool_stats(struct net_device *netdev,
+			struct ethtool_stats __always_unused *stats, u64 *data,
+			struct ice_vsi *vsi)
 {
-	struct ice_netdev_priv *np = netdev_priv(netdev);
-	struct ice_vsi *vsi = ice_get_netdev_priv_vsi(np);
 	struct ice_pf *pf = vsi->back;
 	struct ice_ring *ring;
 	unsigned int j;
@@ -2434,9 +2499,9 @@ ice_get_ethtool_stats(struct net_device *netdev,
 #endif /* ICE_ADD_PROBES */
 #endif /* HAVE_XDP_SUPPORT */
 #ifdef ICE_ADD_PROBES
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 	ice_get_macvlan_tx_stats(vsi->back, data, &i);
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 #endif /* ICE_ADD_PROBES */
 
 	ice_for_each_alloc_rxq(vsi, j) {
@@ -2469,9 +2534,9 @@ ice_get_ethtool_stats(struct net_device *netdev,
 		}
 	}
 #ifdef ICE_ADD_PROBES
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 	ice_get_macvlan_rx_stats(vsi->back, data, &i);
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 #endif /* ICE_ADD_PROBES */
 
 	rcu_read_unlock();
@@ -2494,6 +2559,15 @@ ice_get_ethtool_stats(struct net_device *netdev,
 		data[i++] = pf->stats.priority_xon_rx[j];
 		data[i++] = pf->stats.priority_xoff_rx[j];
 	}
+}
+
+static void
+ice_get_ethtool_stats(struct net_device *netdev,
+		      struct ethtool_stats __always_unused *stats, u64 *data)
+{
+	struct ice_netdev_priv *np = netdev_priv(netdev);
+
+	__ice_get_ethtool_stats(netdev, stats, data, np->vsi);
 }
 
 #define ICE_PHY_TYPE_LOW_MASK_MIN_1G	(ICE_PHY_TYPE_LOW_100BASE_TX | \
@@ -2538,52 +2612,58 @@ ice_get_ethtool_stats(struct net_device *netdev,
 					 ICE_PHY_TYPE_HIGH_100G_AUI2_AOC_ACC | \
 					 ICE_PHY_TYPE_HIGH_100G_AUI2)
 
-#ifdef HAVE_ETHTOOL_100G_BITS
 /**
  * ice_mask_min_supported_speeds
+ * @hw: pointer to the HW structure
  * @phy_types_high: PHY type high
  * @phy_types_low: PHY type low to apply minimum supported speeds mask
  *
  * Apply minimum supported speeds mask to PHY type low. These are the speeds
  * for ethtool supported link mode.
  */
-static
-void ice_mask_min_supported_speeds(u64 phy_types_high, u64 *phy_types_low)
+#ifdef HAVE_ETHTOOL_100G_BITS
+static void
+ice_mask_min_supported_speeds(struct ice_hw *hw, u64 phy_types_high,
+			      u64 *phy_types_low)
 #else
-static void ice_mask_min_supported_speeds(u64 *phy_types_low)
+static void ice_mask_min_supported_speeds(struct ice_hw *hw, u64 *phy_types_low)
 #endif  /* !HAVE_ETHTOOL_100G_BITS */
 {
 	/* if QSFP connection with 100G speed, minimum supported speed is 25G */
 #ifdef HAVE_ETHTOOL_100G_BITS
 	if (*phy_types_low & ICE_PHY_TYPE_LOW_MASK_100G ||
 	    phy_types_high & ICE_PHY_TYPE_HIGH_MASK_100G)
-#else /* HAVE_ETHTOOL_100G_BITS */
+#else /* !HAVE_ETHTOOL_100G_BITS */
 	if (*phy_types_low & ICE_PHY_TYPE_LOW_MASK_100G)
-#endif /* !HAVE_ETHTOOL_100G_BITS */
+#endif /* HAVE_ETHTOOL_100G_BITS */
 		*phy_types_low &= ~ICE_PHY_TYPE_LOW_MASK_MIN_25G;
-	else
+	else if (!ice_is_100m_speed_supported(hw))
 		*phy_types_low &= ~ICE_PHY_TYPE_LOW_MASK_MIN_1G;
 }
 
-#ifdef HAVE_ETHTOOL_100G_BITS
-#define ice_ethtool_advertise_link_mode(aq_link_speed, ethtool_link_mode)    \
-	do {								     \
-		if (req_speeds & (aq_link_speed) ||			     \
-		    (!req_speeds &&					     \
-		     (advert_phy_type_lo & phy_type_mask_lo ||		     \
-		      advert_phy_type_hi & phy_type_mask_hi)))		     \
-			ethtool_link_ksettings_add_link_mode(ks, advertising,\
-							ethtool_link_mode);  \
-	} while (0)
-#else /* HAVE_ETHTOOL_100G_BITS */
-#define ice_ethtool_advertise_link_mode(aq_link_speed, ethtool_link_mode)    \
-	do {								     \
-		if (req_speeds & (aq_link_speed) ||			     \
-		    (req_speeds && advert_phy_type_lo & phy_type_mask_lo))   \
-			ethtool_link_ksettings_add_link_mode(ks, advertising,\
-							ethtool_link_mode);  \
-	} while (0)
-#endif /* ! HAVE_ETHTOOL_100G_BITS */
+/**
+ * ice_linkmode_set_bit - if supported, set link mode bit
+ * @phy_to_ethtool: PHY type to ethtool link mode struct to set
+ * @ks: ethtool link ksettings struct to fill out
+ * @req_speeds: speed requested by user
+ * @advert_phy_type: advertised PHY type
+ * @phy_type: PHY type
+ */
+static void
+ice_linkmode_set_bit(struct ice_phy_type_to_ethtool *phy_to_ethtool,
+		     struct ethtool_link_ksettings *ks, u16 req_speeds,
+		     u64 advert_phy_type, u8 phy_type)
+{
+	if (!phy_to_ethtool->ethtool_link_mode_supported)
+		return;
+
+	linkmode_set_bit(phy_to_ethtool->link_mode, ks->link_modes.supported);
+
+	if (req_speeds & phy_to_ethtool->aq_link_speed ||
+	    (!req_speeds && advert_phy_type & BIT(phy_type)))
+		linkmode_set_bit(phy_to_ethtool->link_mode,
+				 ks->link_modes.advertising);
+}
 
 /**
  * ice_phy_type_to_ethtool - convert the phy_types to ethtool link modes
@@ -2597,10 +2677,6 @@ ice_phy_type_to_ethtool(struct net_device *netdev,
 	struct ice_netdev_priv *np = netdev_priv(netdev);
 	struct ice_vsi *vsi = np->vsi;
 	struct ice_pf *pf = vsi->back;
-	u64 phy_type_mask_lo = 0;
-#ifdef HAVE_ETHTOOL_100G_BITS
-	u64 phy_type_mask_hi = 0;
-#endif /* HAVE_ETHTOOL_100G_BITS */
 	u64 advert_phy_type_lo = 0;
 #ifdef HAVE_ETHTOOL_100G_BITS
 	u64 advert_phy_type_hi = 0;
@@ -2608,6 +2684,7 @@ ice_phy_type_to_ethtool(struct net_device *netdev,
 #endif /* HAVE_ETHTOOL_100G_BITS */
 	u64 phy_types_low = 0;
 	u16 req_speeds;
+	u8 phy_type;
 
 	req_speeds = vsi->port_info->phy.link_info.req_speeds;
 
@@ -2626,9 +2703,10 @@ ice_phy_type_to_ethtool(struct net_device *netdev,
 #ifdef HAVE_ETHTOOL_100G_BITS
 		phy_types_high = le64_to_cpu(pf->nvm_phy_type_hi);
 
-		ice_mask_min_supported_speeds(phy_types_high, &phy_types_low);
+		ice_mask_min_supported_speeds(&pf->hw, phy_types_high,
+					      &phy_types_low);
 #else /* HAVE_ETHTOOL_100G_BITS */
-		ice_mask_min_supported_speeds(&phy_types_low);
+		ice_mask_min_supported_speeds(&pf->hw, &phy_types_low);
 #endif /* !HAVE_ETHTOOL_100G_BITS */
 		/* determine advertised modes based on link override only
 		 * if it's supported and if the FW doesn't abstract the
@@ -2676,299 +2754,19 @@ ice_phy_type_to_ethtool(struct net_device *netdev,
 		advert_phy_type_lo = vsi->port_info->phy.phy_type_low;
 #endif /* !HAVE_ETHTOOL_100G_BITS */
 
-	ethtool_link_ksettings_zero_link_mode(ks, supported);
-	ethtool_link_ksettings_zero_link_mode(ks, advertising);
+	linkmode_zero(ks->link_modes.supported);
+	linkmode_zero(ks->link_modes.advertising);
 
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_100BASE_TX |
-			   ICE_PHY_TYPE_LOW_100M_SGMII;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     100baseT_Full);
+	for_each_set_bit(phy_type, (const unsigned long *)&phy_types_low,
+			 ICE_PHY_TYPE_LOW_SIZE)
+		ice_linkmode_set_bit(&phy_type_low_lkup[phy_type], ks,
+				     req_speeds, advert_phy_type_lo, phy_type);
 
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_100MB,
-						100baseT_Full);
-	}
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_1000BASE_T |
-			   ICE_PHY_TYPE_LOW_1G_SGMII;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     1000baseT_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_1000MB,
-						1000baseT_Full);
-	}
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_1000BASE_KX;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     1000baseKX_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_1000MB,
-						1000baseKX_Full);
-	}
-#ifdef HAVE_ETHTOOL_NEW_1G_BITS
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_1000BASE_SX |
-			   ICE_PHY_TYPE_LOW_1000BASE_LX;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     1000baseX_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_1000MB,
-						1000baseX_Full);
-	}
-#else
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_1000BASE_SX |
-			   ICE_PHY_TYPE_LOW_1000BASE_LX;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     1000baseT_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_1000MB,
-						1000baseT_Full);
-	}
-#endif /* HAVE_ETHTOOL_NEW_1G_BITS */
-#ifdef HAVE_ETHTOOL_NEW_2500MB_BITS
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_2500BASE_T;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     2500baseT_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_2500MB,
-						2500baseT_Full);
-	}
-#else
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_2500BASE_T;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     2500baseX_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_2500MB,
-						2500baseX_Full);
-	}
-#endif /* HAVE_ETHTOOL_NEW_2500MB_BITS */
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_2500BASE_X |
-			   ICE_PHY_TYPE_LOW_2500BASE_KX;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     2500baseX_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_2500MB,
-						2500baseX_Full);
-	}
-#ifdef HAVE_ETHTOOL_5G_BITS
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_5GBASE_T |
-			   ICE_PHY_TYPE_LOW_5GBASE_KR;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     5000baseT_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_5GB,
-						5000baseT_Full);
-	}
-#endif /* HAVE_ETHTOOL_5G_BITS */
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_10GBASE_T |
-			   ICE_PHY_TYPE_LOW_10G_SFI_DA |
-			   ICE_PHY_TYPE_LOW_10G_SFI_AOC_ACC;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     10000baseT_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_10GB,
-						10000baseT_Full);
-	}
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_10GBASE_KR_CR1 |
-			   ICE_PHY_TYPE_LOW_10G_SFI_C2C;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     10000baseKR_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_10GB,
-						10000baseKR_Full);
-	}
-#ifdef HAVE_ETHTOOL_NEW_10G_BITS
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_10GBASE_SR;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     10000baseSR_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_10GB,
-						10000baseSR_Full);
-	}
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_10GBASE_LR;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     10000baseLR_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_10GB,
-						10000baseLR_Full);
-	}
-#else
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_10GBASE_SR |
-			   ICE_PHY_TYPE_LOW_10GBASE_LR;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     10000baseT_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_10GB,
-						10000baseT_Full);
-	}
-#endif /* HAVE_ETHTOOL_NEW_10G_BITS */
-#ifdef HAVE_ETHTOOL_25G_BITS
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_25GBASE_T |
-			   ICE_PHY_TYPE_LOW_25GBASE_CR |
-			   ICE_PHY_TYPE_LOW_25GBASE_CR_S |
-			   ICE_PHY_TYPE_LOW_25GBASE_CR1 |
-			   ICE_PHY_TYPE_LOW_25G_AUI_AOC_ACC;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     25000baseCR_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_25GB,
-						25000baseCR_Full);
-	}
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_25GBASE_SR |
-			   ICE_PHY_TYPE_LOW_25GBASE_LR;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     25000baseSR_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_25GB,
-						25000baseSR_Full);
-	}
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_25GBASE_KR |
-			   ICE_PHY_TYPE_LOW_25GBASE_KR_S |
-			   ICE_PHY_TYPE_LOW_25GBASE_KR1 |
-			   ICE_PHY_TYPE_LOW_25G_AUI_C2C;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     25000baseKR_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_25GB,
-						25000baseKR_Full);
-	}
-#endif /* HAVE_ETHTOOL_25G_BITS */
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_40GBASE_KR4;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     40000baseKR4_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_40GB,
-						40000baseKR4_Full);
-	}
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_40GBASE_CR4 |
-			   ICE_PHY_TYPE_LOW_40G_XLAUI_AOC_ACC |
-			   ICE_PHY_TYPE_LOW_40G_XLAUI;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     40000baseCR4_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_40GB,
-						40000baseCR4_Full);
-	}
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_40GBASE_SR4;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     40000baseSR4_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_40GB,
-						40000baseSR4_Full);
-	}
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_40GBASE_LR4;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     40000baseLR4_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_40GB,
-						40000baseLR4_Full);
-	}
-#ifdef HAVE_ETHTOOL_50G_BITS
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_50GBASE_CR2 |
-			   ICE_PHY_TYPE_LOW_50G_LAUI2_AOC_ACC |
-			   ICE_PHY_TYPE_LOW_50G_LAUI2 |
-			   ICE_PHY_TYPE_LOW_50G_AUI2_AOC_ACC |
-			   ICE_PHY_TYPE_LOW_50G_AUI2 |
-			   ICE_PHY_TYPE_LOW_50GBASE_CP |
-			   ICE_PHY_TYPE_LOW_50GBASE_SR |
-			   ICE_PHY_TYPE_LOW_50G_AUI1_AOC_ACC |
-			   ICE_PHY_TYPE_LOW_50G_AUI1;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     50000baseCR2_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_50GB,
-						50000baseCR2_Full);
-	}
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_50GBASE_KR2 |
-			   ICE_PHY_TYPE_LOW_50GBASE_KR_PAM4;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     50000baseKR2_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_50GB,
-						50000baseKR2_Full);
-	}
-#endif /* HAVE_ETHTOOL_50G_BITS */
-#ifdef HAVE_ETHTOOL_NEW_50G_BITS
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_50GBASE_SR2 |
-			   ICE_PHY_TYPE_LOW_50GBASE_LR2 |
-			   ICE_PHY_TYPE_LOW_50GBASE_FR |
-			   ICE_PHY_TYPE_LOW_50GBASE_LR;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     50000baseSR2_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_50GB,
-						50000baseSR2_Full);
-	}
-#endif /* HAVE_ETHTOOL_NEW_50G_BITS */
 #ifdef HAVE_ETHTOOL_100G_BITS
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_100GBASE_CR4 |
-			   ICE_PHY_TYPE_LOW_100G_CAUI4_AOC_ACC |
-			   ICE_PHY_TYPE_LOW_100G_CAUI4 |
-			   ICE_PHY_TYPE_LOW_100G_AUI4_AOC_ACC |
-			   ICE_PHY_TYPE_LOW_100G_AUI4 |
-			   ICE_PHY_TYPE_LOW_100GBASE_CR_PAM4 |
-			   ICE_PHY_TYPE_LOW_100GBASE_CP2;
-	phy_type_mask_hi = ICE_PHY_TYPE_HIGH_100G_CAUI2_AOC_ACC |
-			   ICE_PHY_TYPE_HIGH_100G_CAUI2 |
-			   ICE_PHY_TYPE_HIGH_100G_AUI2_AOC_ACC |
-			   ICE_PHY_TYPE_HIGH_100G_AUI2;
-	if (phy_types_low & phy_type_mask_lo ||
-	    phy_types_high & phy_type_mask_hi) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     100000baseCR4_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_100GB,
-						100000baseCR4_Full);
-	}
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_100GBASE_SR4 |
-			   ICE_PHY_TYPE_LOW_100GBASE_SR2;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     100000baseSR4_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_100GB,
-						100000baseSR4_Full);
-	}
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_100GBASE_LR4 |
-			   ICE_PHY_TYPE_LOW_100GBASE_DR;
-	if (phy_types_low & phy_type_mask_lo) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     100000baseLR4_ER4_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_100GB,
-						100000baseLR4_ER4_Full);
-	}
-
-	phy_type_mask_lo = ICE_PHY_TYPE_LOW_100GBASE_KR4 |
-			   ICE_PHY_TYPE_LOW_100GBASE_KR_PAM4;
-	phy_type_mask_hi = ICE_PHY_TYPE_HIGH_100GBASE_KR2_PAM4;
-	if (phy_types_low & phy_type_mask_lo ||
-	    phy_types_high & phy_type_mask_hi) {
-		ethtool_link_ksettings_add_link_mode(ks, supported,
-						     100000baseKR4_Full);
-		ice_ethtool_advertise_link_mode(ICE_AQ_LINK_SPEED_100GB,
-						100000baseKR4_Full);
-	}
+	for_each_set_bit(phy_type, (const unsigned long *)&phy_types_high,
+			 ICE_PHY_TYPE_HIGH_SIZE)
+		ice_linkmode_set_bit(&phy_type_high_lkup[phy_type], ks,
+				     req_speeds, advert_phy_type_hi, phy_type);
 #endif /* HAVE_ETHTOOL_100G_BITS */
 }
 
@@ -3067,6 +2865,7 @@ ice_get_settings_link_up(struct ethtool_link_ksettings *ks,
 						     Asym_Pause);
 		break;
 	}
+
 }
 
 /**
@@ -3105,14 +2904,12 @@ ice_get_link_ksettings(struct net_device *netdev,
 	struct ice_aqc_get_phy_caps_data *caps;
 	struct ice_link_status *hw_link_info;
 	struct ice_vsi *vsi = np->vsi;
-	enum ice_status status;
-	int err = 0;
+	int err;
 
 	ethtool_link_ksettings_zero_link_mode(ks, supported);
 	ethtool_link_ksettings_zero_link_mode(ks, advertising);
 	ethtool_link_ksettings_zero_link_mode(ks, lp_advertising);
 	hw_link_info = &vsi->port_info->phy.link_info;
-
 
 	/* set speed and duplex */
 	if (hw_link_info->link_info & ICE_AQ_LINK_UP)
@@ -3125,6 +2922,7 @@ ice_get_link_ksettings(struct net_device *netdev,
 		AUTONEG_ENABLE : AUTONEG_DISABLE;
 
 	/* set media type settings */
+
 	switch (vsi->port_info->phy.media_type) {
 	case ICE_MEDIA_FIBER:
 		ethtool_link_ksettings_add_link_mode(ks, supported, FIBRE);
@@ -3158,12 +2956,10 @@ ice_get_link_ksettings(struct net_device *netdev,
 	if (!caps)
 		return -ENOMEM;
 
-	status = ice_aq_get_phy_caps(vsi->port_info, false,
-				     ICE_AQC_REPORT_ACTIVE_CFG, caps, NULL);
-	if (status) {
-		err = -EIO;
+	err = ice_aq_get_phy_caps(vsi->port_info, false,
+				  ICE_AQC_REPORT_ACTIVE_CFG, caps, NULL);
+	if (err)
 		goto done;
-	}
 
 	/* Set the advertised flow control based on the PHY capability */
 	if ((caps->caps & ICE_AQC_PHY_EN_TX_LINK_PAUSE) &&
@@ -3197,12 +2993,10 @@ ice_get_link_ksettings(struct net_device *netdev,
 		ethtool_link_ksettings_add_link_mode(ks, advertising, FEC_RS);
 #endif /* ETHTOOL_GFECPARAM */
 
-	status = ice_aq_get_phy_caps(vsi->port_info, false,
-				     ICE_AQC_REPORT_TOPO_CAP_MEDIA, caps, NULL);
-	if (status) {
-		err = -EIO;
+	err = ice_aq_get_phy_caps(vsi->port_info, false,
+				  ICE_AQC_REPORT_TOPO_CAP_MEDIA, caps, NULL);
+	if (err)
 		goto done;
-	}
 
 #ifdef ETHTOOL_GFECPARAM
 	/* Set supported FEC modes based on PHY capability */
@@ -3314,6 +3108,15 @@ ice_ksettings_find_adv_link_speed(const struct ethtool_link_ksettings *ks)
 						  100000baseKR4_Full))
 		adv_link_speed |= ICE_AQ_LINK_SPEED_100GB;
 #endif /* HAVE_ETHTOOL_100G_BITS */
+#ifdef HAVE_ETHTOOL_NEW_100G_BITS
+	if (ethtool_link_ksettings_test_link_mode(ks, advertising,
+						  100000baseCR2_Full) ||
+	    ethtool_link_ksettings_test_link_mode(ks, advertising,
+						  100000baseSR2_Full) ||
+	    ethtool_link_ksettings_test_link_mode(ks, advertising,
+						  100000baseKR2_Full))
+		adv_link_speed |= ICE_AQ_LINK_SPEED_100GB;
+#endif /* HAVE_ETHTOOL_NEW_100G_BITS */
 
 	return adv_link_speed;
 }
@@ -3378,6 +3181,44 @@ ice_setup_autoneg(struct ice_port_info *p, struct ethtool_link_ksettings *ks,
 }
 
 /**
+ * ice_set_phy_type_from_speed - set phy_types based on speeds
+ * and advertised modes
+ * @ks: ethtool link ksettings struct
+ * @phy_type_low: pointer to the lower part of phy_type
+ * @phy_type_high: pointer to the higher part of phy_type
+ * @adv_link_speed: targeted link speeds bitmap
+ */
+static void
+ice_set_phy_type_from_speed(const struct ethtool_link_ksettings *ks,
+			    u64 *phy_type_low, u64 *phy_type_high,
+			    u16 adv_link_speed)
+{
+	/* Handle 1000M speed in a special way because ice_update_phy_type
+	 * enables all link modes, but having mixed copper and optic standards
+	 * is not supported
+	 */
+	adv_link_speed &= ~ICE_AQ_LINK_SPEED_1000MB;
+
+	if (ethtool_link_ksettings_test_link_mode(ks, advertising,
+						  1000baseT_Full))
+		*phy_type_low |= ICE_PHY_TYPE_LOW_1000BASE_T |
+				 ICE_PHY_TYPE_LOW_1G_SGMII;
+
+	if (ethtool_link_ksettings_test_link_mode(ks, advertising,
+						  1000baseKX_Full))
+		*phy_type_low |= ICE_PHY_TYPE_LOW_1000BASE_KX;
+#ifdef HAVE_ETHTOOL_NEW_1G_BITS
+
+	if (ethtool_link_ksettings_test_link_mode(ks, advertising,
+						  1000baseX_Full))
+		*phy_type_low |= ICE_PHY_TYPE_LOW_1000BASE_SX |
+				 ICE_PHY_TYPE_LOW_1000BASE_LX;
+#endif
+
+	ice_update_phy_type(phy_type_low, phy_type_high, adv_link_speed);
+}
+
+/**
  * ice_set_link_ksettings - Set Speed and Duplex
  * @netdev: network interface device structure
  * @ks: ethtool ksettings
@@ -3398,11 +3239,10 @@ ice_set_link_ksettings(struct net_device *netdev,
 	struct ice_pf *pf = np->vsi->back;
 	struct ice_port_info *pi;
 	u8 autoneg_changed = 0;
-	enum ice_status status;
 	u64 phy_type_high = 0;
 	u64 phy_type_low = 0;
-	int err = 0;
 	bool linkup;
+	int err;
 
 	pi = np->vsi->port_info;
 
@@ -3422,15 +3262,13 @@ ice_set_link_ksettings(struct net_device *netdev,
 
 	/* Get the PHY capabilities based on media */
 	if (ice_fw_supports_report_dflt_cfg(pi->hw))
-		status = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_DFLT_CFG,
-					     phy_caps, NULL);
+		err = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_DFLT_CFG,
+					  phy_caps, NULL);
 	else
-		status = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_TOPO_CAP_MEDIA,
-					     phy_caps, NULL);
-	if (status) {
-		err = -EIO;
+		err = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_TOPO_CAP_MEDIA,
+					  phy_caps, NULL);
+	if (err)
 		goto done;
-	}
 
 	/* save autoneg out of ksettings */
 	autoneg = copy_ks.base.autoneg;
@@ -3496,13 +3334,11 @@ ice_set_link_ksettings(struct net_device *netdev,
 
 	/* Call to get the current link speed */
 	pi->phy.get_link_info = true;
-	status = ice_get_link_status(pi, &linkup);
-	if (status) {
-		err = -EIO;
+	err = ice_get_link_status(pi, &linkup);
+	if (err)
 		goto done;
-	}
 
-	curr_link_speed = pi->phy.link_info.link_speed;
+	curr_link_speed = pi->phy.curr_user_speed_req;
 	adv_link_speed = ice_ksettings_find_adv_link_speed(ks);
 
 	/* If speed didn't get set, set it to what it currently is.
@@ -3513,7 +3349,8 @@ ice_set_link_ksettings(struct net_device *netdev,
 		adv_link_speed = curr_link_speed;
 
 	/* Convert the advertise link speeds to their corresponded PHY_TYPE */
-	ice_update_phy_type(&phy_type_low, &phy_type_high, adv_link_speed);
+	ice_set_phy_type_from_speed(ks, &phy_type_low, &phy_type_high,
+				    adv_link_speed);
 
 	if (!autoneg_changed && adv_link_speed == curr_link_speed) {
 		netdev_info(netdev, "Nothing changed, exiting without setting anything.\n");
@@ -3569,10 +3406,9 @@ ice_set_link_ksettings(struct net_device *netdev,
 	}
 
 	/* make the aq call */
-	status = ice_aq_set_phy_cfg(&pf->hw, pi, &config, NULL);
-	if (status) {
+	err = ice_aq_set_phy_cfg(&pf->hw, pi, &config, NULL);
+	if (err) {
 		netdev_info(netdev, "Set phy config failed,\n");
-		err = -EIO;
 		goto done;
 	}
 
@@ -3667,10 +3503,36 @@ ice_get_legacy_settings_link_up(struct ethtool_cmd *ecmd,
 		ecmd->supported = SUPPORTED_40000baseKR4_Full;
 		ecmd->advertising = ADVERTISED_40000baseKR4_Full;
 		break;
+	case ICE_PHY_TYPE_LOW_25GBASE_T:
+	case ICE_PHY_TYPE_LOW_25GBASE_CR:
+	case ICE_PHY_TYPE_LOW_25GBASE_CR_S:
+	case ICE_PHY_TYPE_LOW_25GBASE_CR1:
+	case ICE_PHY_TYPE_LOW_25GBASE_SR:
+	case ICE_PHY_TYPE_LOW_25GBASE_LR:
+	case ICE_PHY_TYPE_LOW_25GBASE_KR:
+	case ICE_PHY_TYPE_LOW_25GBASE_KR_S:
+	case ICE_PHY_TYPE_LOW_25GBASE_KR1:
+	case ICE_PHY_TYPE_LOW_25G_AUI_AOC_ACC:
+		netdev_warn(netdev, "25G PHY type detected but this can't be reported to ethtool as your kernel is too old\n");
+		break;
+	case ICE_PHY_TYPE_LOW_100GBASE_CR4:
+	case ICE_PHY_TYPE_LOW_100GBASE_SR4:
+	case ICE_PHY_TYPE_LOW_100GBASE_LR4:
+	case ICE_PHY_TYPE_LOW_100GBASE_KR4:
+	case ICE_PHY_TYPE_LOW_100G_CAUI4_AOC_ACC:
+	case ICE_PHY_TYPE_LOW_100G_CAUI4:
+	case ICE_PHY_TYPE_LOW_100G_AUI4_AOC_ACC:
+	case ICE_PHY_TYPE_LOW_100G_AUI4:
+	case ICE_PHY_TYPE_LOW_100GBASE_CR_PAM4:
+	case ICE_PHY_TYPE_LOW_100GBASE_KR_PAM4:
+	case ICE_PHY_TYPE_LOW_100GBASE_CP2:
+	case ICE_PHY_TYPE_LOW_100GBASE_SR2:
+	case ICE_PHY_TYPE_LOW_100GBASE_DR:
+		netdev_warn(netdev, "100G PHY type detected but this can't be reported to ethtool as your kernel is too old\n");
+		break;
 	default:
 		/* if we got here and link is up something bad is afoot */
-		netdev_info(netdev, "WARNING: Link up but PhyType isn't recognized.\n");
-		netdev_info(netdev, "WARNING: Unrecognized PHY_Low (0x%llx).\n",
+		netdev_info(netdev, "WARNING: Link is up but detected unrecognized phy_type_low 0x%llx\n",
 			    (u64)phy_types_low);
 	}
 
@@ -3691,8 +3553,14 @@ ice_get_legacy_settings_link_up(struct ethtool_cmd *ecmd,
 
 	/* Set speed and duplex */
 	switch (hw_link_info->link_speed) {
+	case ICE_AQ_LINK_SPEED_100GB:
+		ethtool_cmd_speed_set(ecmd, SPEED_100000);
+		break;
 	case ICE_AQ_LINK_SPEED_40GB:
 		ethtool_cmd_speed_set(ecmd, SPEED_40000);
+		break;
+	case ICE_AQ_LINK_SPEED_25GB:
+		ethtool_cmd_speed_set(ecmd, SPEED_25000);
 		break;
 	case ICE_AQ_LINK_SPEED_10GB:
 		ethtool_cmd_speed_set(ecmd, SPEED_10000);
@@ -3751,12 +3619,11 @@ static int ice_get_settings(struct net_device *netdev, struct ethtool_cmd *ecmd)
 	struct ice_aqc_get_phy_caps_data *caps;
 	struct ice_link_status *hw_link_info;
 	struct ice_vsi *vsi = np->vsi;
-	enum ice_status status;
 	bool link_up;
+	int status;
 
 	hw_link_info = &vsi->port_info->phy.link_info;
 	link_up = hw_link_info->link_info & ICE_AQ_LINK_UP;
-
 
 	/* set speed and duplex */
 	if (link_up)
@@ -3801,8 +3668,8 @@ static int ice_get_settings(struct net_device *netdev, struct ethtool_cmd *ecmd)
 	status = ice_aq_get_phy_caps(vsi->port_info, false,
 				     ICE_AQC_REPORT_TOPO_CAP_MEDIA, caps, NULL);
 	if (status) {
-		dev_dbg(ice_pf_to_dev(vsi->back), "get PHY caps failed, status %s\n",
-			ice_stat_str(status));
+		dev_dbg(ice_pf_to_dev(vsi->back), "get PHY caps failed, status %d\n",
+			status);
 		kfree(caps);
 		return -EIO;
 	}
@@ -3941,12 +3808,11 @@ static int ice_set_settings(struct net_device *netdev, struct ethtool_cmd *ecmd)
 	struct ethtool_cmd safe_ecmd;
 	struct ice_port_info *p;
 	u8 autoneg_changed = 0;
-	enum ice_status status;
 	u64 phy_type_high = 0;
 	u64 phy_type_low = 0;
 	u32 advertise;
-	int err = 0;
 	bool linkup;
+	int err;
 
 	p = np->vsi->port_info;
 
@@ -4000,12 +3866,10 @@ static int ice_set_settings(struct net_device *netdev, struct ethtool_cmd *ecmd)
 		return -ENOMEM;
 
 	/* Get the current PHY config */
-	status = ice_aq_get_phy_caps(p, false, ICE_AQC_REPORT_TOPO_CAP_MEDIA,
-				     abilities, NULL);
-	if (status) {
-		err = -EAGAIN;
+	err = ice_aq_get_phy_caps(p, false, ICE_AQC_REPORT_TOPO_CAP_MEDIA,
+				  abilities, NULL);
+	if (err)
 		goto done;
-	}
 
 	/* Copy the current user PHY configuration. The current user PHY
 	 * configuration is initialized during probe from PHY capabilities
@@ -4028,11 +3892,9 @@ static int ice_set_settings(struct net_device *netdev, struct ethtool_cmd *ecmd)
 
 	/* Call to get the current link speed */
 	p->phy.get_link_info = true;
-	status = ice_get_link_status(p, &linkup);
-	if (status) {
-		err = -EAGAIN;
+	err = ice_get_link_status(p, &linkup);
+	if (err)
 		goto done;
-	}
 
 	curr_link_speed = p->phy.link_info.link_speed;
 	adv_link_speed = ice_legacy_find_adv_link_speed(advertise);
@@ -4079,10 +3941,9 @@ static int ice_set_settings(struct net_device *netdev, struct ethtool_cmd *ecmd)
 	}
 
 	/* make the AQ call */
-	status = ice_aq_set_phy_cfg(&pf->hw, p, &config, NULL);
-	if (status) {
+	err = ice_aq_set_phy_cfg(&pf->hw, p, &config, NULL);
+	if (err) {
 		netdev_info(netdev, "Set phy config failed,\n");
-		err = -EAGAIN;
 		goto done;
 	}
 
@@ -4222,9 +4083,9 @@ ice_set_rss_hash_opt(struct ice_vsi *vsi, struct ethtool_rxnfc *nfc)
 {
 	struct ice_pf *pf = vsi->back;
 	struct ice_rss_hash_cfg cfg;
-	enum ice_status status;
 	struct device *dev;
 	u64 hashed_flds;
+	int status;
 	u32 hdrs;
 
 	dev = ice_pf_to_dev(pf);
@@ -4254,8 +4115,8 @@ ice_set_rss_hash_opt(struct ice_vsi *vsi, struct ethtool_rxnfc *nfc)
 	cfg.symm = false;
 	status = ice_add_rss_cfg(&pf->hw, vsi->idx, &cfg);
 	if (status) {
-		dev_dbg(dev, "ice_add_rss_cfg failed, vsi num = %d, error = %s\n",
-			vsi->vsi_num, ice_stat_str(status));
+		dev_dbg(dev, "ice_add_rss_cfg failed, vsi num = %d, error = %d\n",
+			vsi->vsi_num, status);
 		return -EINVAL;
 	}
 
@@ -4389,11 +4250,16 @@ ice_get_rxnfc(struct net_device *netdev, struct ethtool_rxnfc *cmd,
 	return ret;
 }
 
+#ifdef HAVE_ETHTOOL_EXTENDED_RINGPARAMS
 static void
 ice_get_ringparam(struct net_device *netdev,
 		  struct ethtool_ringparam *ring,
-		  struct kernel_ethtool_ringparam *kernel_ring,
-		  struct netlink_ext_ack *extack)
+		  struct kernel_ethtool_ringparam __always_unused *kernel_rp,
+		  struct netlink_ext_ack __always_unused *extack)
+#else /* HAVE_ETHTOOL_EXTENDED_RINGPARAMS */
+static void
+ice_get_ringparam(struct net_device *netdev, struct ethtool_ringparam *ring)
+#endif /* HAVE_ETHTOOL_EXTENDED_RINGPARAMS */
 {
 	struct ice_netdev_priv *np = netdev_priv(netdev);
 	struct ice_vsi *vsi = np->vsi;
@@ -4410,11 +4276,16 @@ ice_get_ringparam(struct net_device *netdev,
 	ring->rx_jumbo_pending = 0;
 }
 
+#ifdef HAVE_ETHTOOL_EXTENDED_RINGPARAMS
 static int
 ice_set_ringparam(struct net_device *netdev,
 		  struct ethtool_ringparam *ring,
-		  struct kernel_ethtool_ringparam *kernel_ring,
-		  struct netlink_ext_ack *extack)
+		  struct kernel_ethtool_ringparam __always_unused *kernel_rp,
+		  struct netlink_ext_ack __always_unused *extack)
+#else /* HAVE_ETHTOOL_EXTENDED_RINGPARAMS */
+static int
+ice_set_ringparam(struct net_device *netdev, struct ethtool_ringparam *ring)
+#endif /* HAVE_ETHTOOL_EXTENDED_RINGPARAMS */
 {
 	struct ice_ring *tx_rings = NULL, *rx_rings = NULL;
 	struct ice_netdev_priv *np = netdev_priv(netdev);
@@ -4505,6 +4376,7 @@ ice_set_ringparam(struct net_device *netdev,
 		tx_rings[i].count = new_tx_cnt;
 		tx_rings[i].desc = NULL;
 		tx_rings[i].tx_buf = NULL;
+		tx_rings[i].tx_tstamps = &pf->ptp.port.tx;
 		err = ice_setup_tx_ring(&tx_rings[i]);
 		if (err) {
 			while (i--)
@@ -4563,6 +4435,7 @@ process_rx:
 		/* clone ring and setup updated count */
 		rx_rings[i] = *vsi->rx_rings[i];
 		rx_rings[i].count = new_rx_cnt;
+		rx_rings[i].cached_phctime = pf->ptp.cached_phc_time;
 		rx_rings[i].desc = NULL;
 		rx_rings[i].rx_buf = NULL;
 		/* this is to allow wr32 to have something to write to
@@ -4669,7 +4542,7 @@ ice_get_pauseparam(struct net_device *netdev, struct ethtool_pauseparam *pause)
 	struct ice_port_info *pi = np->vsi->port_info;
 	struct ice_aqc_get_phy_caps_data *pcaps;
 	struct ice_dcbx_cfg *dcbx_cfg;
-	enum ice_status status;
+	int status;
 
 	/* Initialize pause params */
 	pause->rx_pause = 0;
@@ -4770,11 +4643,10 @@ ice_set_pauseparam(struct net_device *netdev, struct ethtool_pauseparam *pause)
 	struct ice_vsi *vsi = np->vsi;
 	struct ice_hw *hw = &pf->hw;
 	struct ice_port_info *pi;
-	enum ice_status status;
 	u8 aq_failures;
 	bool link_up;
-	int err = 0;
 	u32 is_an;
+	int err;
 
 	pi = vsi->port_info;
 	hw_link_info = &pi->phy.link_info;
@@ -4801,11 +4673,11 @@ ice_set_pauseparam(struct net_device *netdev, struct ethtool_pauseparam *pause)
 		return -ENOMEM;
 
 	/* Get current PHY config */
-	status = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_ACTIVE_CFG, pcaps,
-				     NULL);
-	if (status) {
+	err = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_ACTIVE_CFG, pcaps,
+				  NULL);
+	if (err) {
 		kfree(pcaps);
-		return -EIO;
+		return err;
 	}
 
 	is_an = ice_is_phy_caps_an_enabled(pcaps) ? AUTONEG_ENABLE :
@@ -4847,22 +4719,19 @@ ice_set_pauseparam(struct net_device *netdev, struct ethtool_pauseparam *pause)
 		return -EINVAL;
 
 	/* Set the FC mode and only restart AN if link is up */
-	status = ice_set_fc(pi, &aq_failures, link_up);
+	err = ice_set_fc(pi, &aq_failures, link_up);
 
 	if (aq_failures & ICE_SET_FC_AQ_FAIL_GET) {
-		netdev_info(netdev, "Set fc failed on the get_phy_capabilities call with err %s aq_err %s\n",
-			    ice_stat_str(status),
-			    ice_aq_str(hw->adminq.sq_last_status));
+		netdev_info(netdev, "Set fc failed on the get_phy_capabilities call with err %d aq_err %s\n",
+			    err, ice_aq_str(hw->adminq.sq_last_status));
 		err = -EAGAIN;
 	} else if (aq_failures & ICE_SET_FC_AQ_FAIL_SET) {
-		netdev_info(netdev, "Set fc failed on the set_phy_config call with err %s aq_err %s\n",
-			    ice_stat_str(status),
-			    ice_aq_str(hw->adminq.sq_last_status));
+		netdev_info(netdev, "Set fc failed on the set_phy_config call with err %d aq_err %s\n",
+			    err, ice_aq_str(hw->adminq.sq_last_status));
 		err = -EAGAIN;
 	} else if (aq_failures & ICE_SET_FC_AQ_FAIL_UPDATE) {
-		netdev_info(netdev, "Set fc failed on the get_link_info call with err %s aq_err %s\n",
-			    ice_stat_str(status),
-			    ice_aq_str(hw->adminq.sq_last_status));
+		netdev_info(netdev, "Set fc failed on the get_link_info call with err %d aq_err %s\n",
+			    err, ice_aq_str(hw->adminq.sq_last_status));
 		err = -EAGAIN;
 	}
 
@@ -5000,8 +4869,7 @@ ice_set_rxfh(struct net_device *netdev, const u32 *indir, const u8 *key)
 
 #ifdef NETIF_F_HW_TC
 	if (ice_is_adq_active(pf)) {
-		netdev_err(netdev,
-			   "Cannot change RSS params with ADQ configured.\n");
+		netdev_err(netdev, "Cannot change RSS params with ADQ configured.\n");
 		return -EOPNOTSUPP;
 	}
 
@@ -5078,7 +4946,7 @@ ice_get_ts_info(struct net_device *dev, struct ethtool_ts_info *info)
  */
 static int ice_get_max_txq(struct ice_pf *pf)
 {
-	return min3(pf->num_lan_msix, (u16)num_online_cpus(),
+	return min3(pf->num_lan_msix, pf->max_qps,
 		    (u16)pf->hw.func_caps.common_cap.num_txq);
 }
 
@@ -5088,7 +4956,7 @@ static int ice_get_max_txq(struct ice_pf *pf)
  */
 static int ice_get_max_rxq(struct ice_pf *pf)
 {
-	return min3(pf->num_lan_msix, (u16)num_online_cpus(),
+	return min3(pf->num_lan_msix, pf->max_qps,
 		    (u16)pf->hw.func_caps.common_cap.num_rxq);
 }
 
@@ -5108,7 +4976,7 @@ static u32 ice_get_combined_cnt(struct ice_vsi *vsi)
 		struct ice_q_vector *q_vector = vsi->q_vectors[q_idx];
 
 		if (q_vector->rx.ring && q_vector->tx.ring)
-			combined++;
+			combined += q_vector->num_ring_rx;
 	}
 
 	return combined;
@@ -5135,7 +5003,7 @@ ice_get_channels(struct net_device *dev, struct ethtool_channels *ch)
 	ch->combined_count = ice_get_combined_cnt(vsi);
 	ch->rx_count = vsi->num_rxq - ch->combined_count;
 	ch->tx_count = vsi->num_txq - ch->combined_count;
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 
 	if (test_bit(ICE_FLAG_MACVLAN_ENA, pf->flags)) {
 		/* L2 forwarding devices are single queue so we infer one
@@ -5144,65 +5012,11 @@ ice_get_channels(struct net_device *dev, struct ethtool_channels *ch)
 		ch->max_combined += pf->max_num_macvlan;
 		ch->combined_count += pf->num_macvlan;
 	}
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 
 	/* report other queues */
 	ch->other_count = test_bit(ICE_FLAG_FD_ENA, pf->flags) ? 1 : 0;
 	ch->max_other = ch->other_count;
-}
-
-/**
- * ice_get_valid_rss_size - return valid number of RSS queues
- * @hw: pointer to the HW structure
- * @new_size: requested RSS queues
- */
-static int ice_get_valid_rss_size(struct ice_hw *hw, int new_size)
-{
-	struct ice_hw_common_caps *caps = &hw->func_caps.common_cap;
-
-	return min_t(int, new_size, BIT(caps->rss_table_entry_width));
-}
-
-/**
- * ice_vsi_set_dflt_rss_lut - set default RSS LUT with requested RSS size
- * @vsi: VSI to reconfigure RSS LUT on
- * @req_rss_size: requested range of queue numbers for hashing
- *
- * Set the VSI's RSS parameters, configure the RSS LUT based on these.
- */
-static int ice_vsi_set_dflt_rss_lut(struct ice_vsi *vsi, int req_rss_size)
-{
-	struct ice_pf *pf = vsi->back;
-	struct device *dev;
-	struct ice_hw *hw;
-	int err;
-	u8 *lut;
-
-	dev = ice_pf_to_dev(pf);
-	hw = &pf->hw;
-
-	if (!req_rss_size)
-		return -EINVAL;
-
-	lut = kzalloc(vsi->rss_table_size, GFP_KERNEL);
-	if (!lut)
-		return -ENOMEM;
-
-	/* set RSS LUT parameters */
-	if (!test_bit(ICE_FLAG_RSS_ENA, pf->flags))
-		vsi->rss_size = 1;
-	else
-		vsi->rss_size = ice_get_valid_rss_size(hw, req_rss_size);
-
-	/* create/set RSS LUT */
-	ice_fill_rss_lut(lut, vsi->rss_table_size, vsi->rss_size);
-	err = ice_set_rss_lut(vsi, lut, vsi->rss_table_size);
-	if (err)
-		dev_err(dev, "Cannot set RSS lut, err %d aq_err %s\n", err,
-			ice_aq_str(hw->adminq.sq_last_status));
-
-	kfree(lut);
-	return err;
 }
 
 /**
@@ -5217,6 +5031,7 @@ static int ice_set_channels(struct net_device *dev, struct ethtool_channels *ch)
 	struct ice_pf *pf = vsi->back;
 	int new_rx = 0, new_tx = 0;
 	u32 curr_combined;
+	int err;
 
 	/* do not support changing channels in Safe Mode */
 	if (ice_is_safe_mode(pf)) {
@@ -5233,12 +5048,12 @@ static int ice_set_channels(struct net_device *dev, struct ethtool_channels *ch)
 		return -EOPNOTSUPP;
 	}
 #endif /* NETIF_F_HW_TC */
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 	if (test_bit(ICE_FLAG_MACVLAN_ENA, pf->flags)) {
 		netdev_err(dev, "Cannot set channels when L2 forwarding enabled\n");
 		return -EOPNOTSUPP;
 	}
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 
 	if (test_bit(ICE_FLAG_FD_ENA, pf->flags) && pf->hw.fdir_active_fltr) {
 		netdev_err(dev, "Cannot set channels when Flow Director filters are active\n");
@@ -5267,6 +5082,16 @@ static int ice_set_channels(struct net_device *dev, struct ethtool_channels *ch)
 	new_rx = ch->combined_count + ch->rx_count;
 	new_tx = ch->combined_count + ch->tx_count;
 
+	if (new_rx < vsi->tc_cfg.numtc) {
+		netdev_err(dev, "Cannot set less Rx channels, than Traffic Classes you have (%u)\n",
+			   vsi->tc_cfg.numtc);
+		return -EINVAL;
+	}
+	if (new_tx < vsi->tc_cfg.numtc) {
+		netdev_err(dev, "Cannot set less Tx channels, than Traffic Classes you have (%u)\n",
+			   vsi->tc_cfg.numtc);
+		return -EINVAL;
+	}
 	if (new_rx > ice_get_max_rxq(pf)) {
 		netdev_err(dev, "Maximum allowed Rx channels is %d\n",
 			   ice_get_max_rxq(pf));
@@ -5278,16 +5103,19 @@ static int ice_set_channels(struct net_device *dev, struct ethtool_channels *ch)
 		return -EINVAL;
 	}
 
-	ice_vsi_recfg_qs(vsi, new_rx, new_tx);
+	err = ice_vsi_recfg_qs(vsi, new_rx, new_tx);
+	if (err)
+		goto channels_out;
 
 #ifdef IFF_RXFH_CONFIGURED
-	if (!netif_is_rxfh_configured(dev))
-		return ice_vsi_set_dflt_rss_lut(vsi, new_rx);
+	err = netif_is_rxfh_configured(dev);
+	if (!err) {
+		err = ice_vsi_set_dflt_rss_lut(vsi, new_rx);
+		goto channels_out;
+	}
 
 	/* Update rss_size due to change in Rx queues */
 	vsi->rss_size = ice_get_valid_rss_size(&pf->hw, new_rx);
-
-	return 0;
 #else
 	/* Clear the previous vsi->rss_lut_user because it is assumed to
 	 * be invalid at this point.
@@ -5298,8 +5126,12 @@ static int ice_set_channels(struct net_device *dev, struct ethtool_channels *ch)
 		vsi->rss_lut_user = NULL;
 	}
 
-	return ice_vsi_set_dflt_rss_lut(vsi, new_rx);
+	err = ice_vsi_set_dflt_rss_lut(vsi, new_rx);
 #endif /* IFF_RXFH_CONFIGURED */
+channels_out:
+	set_bit(ICE_FLAG_UNPLUG_AUX_DEV, pf->flags);
+	set_bit(ICE_FLAG_PLUG_AUX_DEV, pf->flags);
+	return err;
 }
 
 /**
@@ -5456,10 +5288,15 @@ __ice_get_coalesce(struct net_device *netdev, struct ethtool_coalesce *ec,
 	return 0;
 }
 
+#ifdef HAVE_ETHTOOL_COALESCE_EXTACK
 static int
 ice_get_coalesce(struct net_device *netdev, struct ethtool_coalesce *ec,
-		struct kernel_ethtool_coalesce *kernel_coal,
-		struct netlink_ext_ack *extack)
+		 struct kernel_ethtool_coalesce __maybe_unused *kec,
+		 struct netlink_ext_ack __maybe_unused *extack)
+#else
+static int
+ice_get_coalesce(struct net_device *netdev, struct ethtool_coalesce *ec)
+#endif /* HAVE_ETHTOOL_COALESCE_EXTACK */
 {
 	return __ice_get_coalesce(netdev, ec, -1);
 }
@@ -5514,11 +5351,8 @@ ice_set_rc_coalesce(enum ice_container_type c_type, struct ethtool_coalesce *ec,
 				    c_type_str);
 			return -EINVAL;
 		}
-		if (ec->rx_coalesce_usecs_high != rc->ring->q_vector->intrl) {
+		if (ec->rx_coalesce_usecs_high != rc->ring->q_vector->intrl)
 			rc->ring->q_vector->intrl = ec->rx_coalesce_usecs_high;
-			ice_write_intrl(rc->ring->q_vector,
-					ec->rx_coalesce_usecs_high);
-		}
 
 		use_adaptive_coalesce = ec->use_adaptive_rx_coalesce;
 		coalesce_usecs = ec->rx_coalesce_usecs;
@@ -5700,6 +5534,8 @@ __ice_set_coalesce(struct net_device *netdev, struct ethtool_coalesce *ec,
 
 			if (ice_set_q_coalesce(vsi, ec, v_idx))
 				return -EINVAL;
+
+			ice_set_q_vector_intrl(vsi->q_vectors[v_idx]);
 		}
 		goto set_complete;
 	}
@@ -5707,14 +5543,21 @@ __ice_set_coalesce(struct net_device *netdev, struct ethtool_coalesce *ec,
 	if (ice_set_q_coalesce(vsi, ec, q_num))
 		return -EINVAL;
 
+	ice_set_q_vector_intrl(vsi->q_vectors[q_num]);
+
 set_complete:
 	return 0;
 }
 
+#ifdef HAVE_ETHTOOL_COALESCE_EXTACK
 static int
 ice_set_coalesce(struct net_device *netdev, struct ethtool_coalesce *ec,
-		struct kernel_ethtool_coalesce *kernel_coal,
-		struct netlink_ext_ack *extack)
+		 struct kernel_ethtool_coalesce __maybe_unused *kec,
+		 struct netlink_ext_ack __maybe_unused *extack)
+#else
+static int
+ice_set_coalesce(struct net_device *netdev, struct ethtool_coalesce *ec)
+#endif /* HAVE_ETHTOOL_COALESCE_EXTACK */
 {
 	return __ice_set_coalesce(netdev, ec, -1);
 }
@@ -5757,18 +5600,24 @@ ice_repr_is_coalesce_param_invalid(struct ethtool_coalesce *ec)
 }
 #endif /* !ETHTOOL_COALESCE_USECS */
 
+#ifdef HAVE_ETHTOOL_COALESCE_EXTACK
 /**
  * ice_repr_set_coalesce - set coalesce settings for all queues
  * @netdev: pointer to the netdev associated with this query
  * @ec: ethtool structure to read the requested coalesce settings
+ * @kec: kernel coalesce parameter
+ * @extack: kernel extack parameter
  *
  * Return 0 on success, negative otherwise.
  */
 static int
-ice_repr_set_coalesce(struct net_device *netdev,
-		      struct ethtool_coalesce *ec,
-		      struct kernel_ethtool_coalesce *kernel_coal,
-		      struct netlink_ext_ack *extack)
+ice_repr_set_coalesce(struct net_device *netdev, struct ethtool_coalesce *ec,
+		      struct kernel_ethtool_coalesce __maybe_unused *kec,
+		      struct netlink_ext_ack __maybe_unused *extack)
+#else
+static int
+ice_repr_set_coalesce(struct net_device *netdev, struct ethtool_coalesce *ec)
+#endif /* HAVE_ETHTOOL_COALESCE_EXTACK */
 {
 	struct ice_netdev_priv *np = netdev_priv(netdev);
 	struct ice_vsi *vsi = np->vsi;
@@ -5798,10 +5647,13 @@ ice_repr_set_coalesce(struct net_device *netdev,
 	return 0;
 }
 
+#ifdef HAVE_ETHTOOL_COALESCE_EXTACK
 /**
  * ice_repr_get_coalesce - get coalesce settings
  * @netdev: pointer to the netdev associated with this query
  * @ec: ethtool structure to read the requested coalesce settings
+ * @kec: kernel coalesce parameter
+ * @extack: kernel extack parameter
  *
  * Since all queues have the same Rx coalesce high settings,
  * read the value from te first queue.
@@ -5809,10 +5661,13 @@ ice_repr_set_coalesce(struct net_device *netdev,
  * Return 0 on success, negative otherwise.
  */
 static int
-ice_repr_get_coalesce(struct net_device *netdev,
-		      struct ethtool_coalesce *ec,
-		      struct kernel_ethtool_coalesce *kernel_coal,
-		      struct netlink_ext_ack *extack)
+ice_repr_get_coalesce(struct net_device *netdev, struct ethtool_coalesce *ec,
+		      struct kernel_ethtool_coalesce __maybe_unused *kec,
+		      struct netlink_ext_ack __maybe_unused *extack)
+#else
+static int
+ice_repr_get_coalesce(struct net_device *netdev, struct ethtool_coalesce *ec)
+#endif /* HAVE_ETHTOOL_COALESCE_EXTACK */
 {
 	struct ice_netdev_priv *np = netdev_priv(netdev);
 	struct ice_vsi *vsi = np->vsi;
@@ -5823,6 +5678,54 @@ ice_repr_get_coalesce(struct net_device *netdev,
 	ec->rx_coalesce_usecs_high = vsi->rx_rings[0]->q_vector->intrl;
 
 	return 0;
+}
+
+static void
+ice_repr_get_drvinfo(struct net_device *netdev,
+		     struct ethtool_drvinfo *drvinfo)
+{
+	struct ice_repr *repr = ice_netdev_to_repr(netdev);
+
+	if (ice_check_vf_ready_for_cfg(repr->vf))
+		return;
+
+	__ice_get_drvinfo(netdev, drvinfo, repr->src_vsi);
+}
+
+static void
+ice_repr_get_strings(struct net_device *netdev, u32 stringset, u8 *data)
+{
+	struct ice_repr *repr = ice_netdev_to_repr(netdev);
+
+	/* for port representors only ETH_SS_STATS is supported */
+	if (ice_check_vf_ready_for_cfg(repr->vf) ||
+	    stringset != ETH_SS_STATS)
+		return;
+
+	__ice_get_strings(netdev, stringset, data, repr->src_vsi);
+}
+
+static void
+ice_repr_get_ethtool_stats(struct net_device *netdev,
+			   struct ethtool_stats __always_unused *stats,
+			   u64 *data)
+{
+	struct ice_repr *repr = ice_netdev_to_repr(netdev);
+
+	if (ice_check_vf_ready_for_cfg(repr->vf))
+		return;
+
+	__ice_get_ethtool_stats(netdev, stats, data, repr->src_vsi);
+}
+
+static int ice_repr_get_sset_count(struct net_device *netdev, int sset)
+{
+	switch (sset) {
+	case ETH_SS_STATS:
+		return ICE_VSI_STATS_LEN;
+	default:
+		return -EOPNOTSUPP;
+	}
 }
 
 #ifdef ETHTOOL_GMODULEINFO
@@ -5851,16 +5754,16 @@ ice_get_module_info(struct net_device *netdev,
 	struct ice_vsi *vsi = np->vsi;
 	struct ice_pf *pf = vsi->back;
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
 	u8 sff8472_comp = 0;
 	u8 sff8472_swap = 0;
 	u8 sff8636_rev = 0;
 	u8 value = 0;
+	int status;
 
 	status = ice_aq_sff_eeprom(hw, 0, ICE_I2C_EEPROM_DEV_ADDR, 0x00, 0x00,
 				   0, &value, 1, 0, NULL);
 	if (status)
-		return -EIO;
+		return status;
 
 	switch (value) {
 	case ICE_MODULE_TYPE_SFP:
@@ -5868,12 +5771,12 @@ ice_get_module_info(struct net_device *netdev,
 					   ICE_MODULE_SFF_8472_COMP, 0x00, 0,
 					   &sff8472_comp, 1, 0, NULL);
 		if (status)
-			return -EIO;
+			return status;
 		status = ice_aq_sff_eeprom(hw, 0, ICE_I2C_EEPROM_DEV_ADDR,
 					   ICE_MODULE_SFF_8472_SWAP, 0x00, 0,
 					   &sff8472_swap, 1, 0, NULL);
 		if (status)
-			return -EIO;
+			return status;
 
 		if (sff8472_swap & ICE_MODULE_SFF_ADDR_MODE) {
 			modinfo->type = ETH_MODULE_SFF_8079;
@@ -5893,7 +5796,7 @@ ice_get_module_info(struct net_device *netdev,
 					   ICE_MODULE_REVISION_ADDR, 0x00, 0,
 					   &sff8636_rev, 1, 0, NULL);
 		if (status)
-			return -EIO;
+			return status;
 		/* Check revision compliance */
 		if (sff8636_rev > 0x02) {
 			/* Module is SFF-8636 compliant */
@@ -5928,11 +5831,11 @@ ice_get_module_eeprom(struct net_device *netdev,
 	struct ice_vsi *vsi = np->vsi;
 	struct ice_pf *pf = vsi->back;
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
 	bool is_sfp = false;
 	unsigned int i, j;
 	u16 offset = 0;
 	u8 page = 0;
+	int status;
 
 	if (!ee || !ee->len || !data)
 		return -EINVAL;
@@ -5940,7 +5843,7 @@ ice_get_module_eeprom(struct net_device *netdev,
 	status = ice_aq_sff_eeprom(hw, 0, addr, offset, page, 0, value, 1, 0,
 				   NULL);
 	if (status)
-		return -EIO;
+		return status;
 
 	if (value[0] == ICE_MODULE_TYPE_SFP)
 		is_sfp = true;
@@ -5964,7 +5867,7 @@ ice_get_module_eeprom(struct net_device *netdev,
 			}
 		}
 
-		/* Bit 2 of eeprom address 0x02 declares upper
+		/* Bit 2 of EEPROM address 0x02 declares upper
 		 * pages are disabled on QSFP modules.
 		 * SFP modules only ever use page 0.
 		 */
@@ -6107,7 +6010,6 @@ void ice_set_ethtool_safe_mode_ops(struct net_device *netdev)
 	netdev->ethtool_ops = &ice_ethtool_safe_mode_ops;
 }
 
-
 static const struct ethtool_ops ice_ethtool_repr_ops = {
 #ifdef ETHTOOL_COALESCE_USECS
 	.supported_coalesce_params = ETHTOOL_COALESCE_RX_USECS_HIGH,
@@ -6116,9 +6018,9 @@ static const struct ethtool_ops ice_ethtool_repr_ops = {
 	.set_coalesce		= ice_repr_set_coalesce,
 	.get_drvinfo		= ice_repr_get_drvinfo,
 	.get_link		= ethtool_op_get_link,
-	.get_strings		= ice_get_strings,
-	.get_ethtool_stats      = ice_get_ethtool_stats,
-	.get_sset_count		= ice_get_sset_count,
+	.get_strings		= ice_repr_get_strings,
+	.get_ethtool_stats      = ice_repr_get_ethtool_stats,
+	.get_sset_count		= ice_repr_get_sset_count,
 };
 
 /**

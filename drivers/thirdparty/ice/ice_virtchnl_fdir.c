@@ -4,6 +4,7 @@
 #include "ice.h"
 #include "ice_base.h"
 #include "ice_lib.h"
+#include "ice_vf_lib_private.h"
 
 #define to_fltr_conf_from_desc(p) \
 	container_of(p, struct virtchnl_fdir_fltr_conf, input)
@@ -38,11 +39,39 @@
 #define FDIR_INSET_FLAG_ECPRI_UDP BIT_ULL(FDIR_INSET_FLAG_ECPRI_S)
 #define FDIR_INSET_FLAG_ECPRI_MAC (0ULL << FDIR_INSET_FLAG_ECPRI_S)
 
+/* These macros are used to set/check flow/tunnel type.
+ * @param input: a struct of ice_fdir_fltr
+ * @param conf: a struct of virtchnl_fdir_fltr_conf
+ * @param f_type: NONF_IPV4_GTPU/NONF_IPV4_GTPU_IPV4, etc
+ * @param tun_type: GTPU/ECPRI, etc
+ */
+#define FDIR_SET_FTYPE(f_type) \
+	((input)->flow_type = ICE_FLTR_PTYPE_NONF_ ## f_type)
+#define FDIR_CHK_FTYPE(f_type) \
+	((input)->flow_type == ICE_FLTR_PTYPE_NONF_ ## f_type)
+#define FDIR_SET_TTYPE(tun_type) \
+	((conf)->ttype = ICE_FDIR_TUNNEL_TYPE_ ## tun_type)
+#define FDIR_CHK_TTYPE(tun_type) \
+	((conf)->ttype == ICE_FDIR_TUNNEL_TYPE_ ## tun_type)
+#define FDIR_REPLACE_FTYPE(old_ftype, new_ftype) \
+do { \
+	if (FDIR_CHK_FTYPE(old_ftype)) \
+		FDIR_SET_FTYPE(new_ftype); \
+} while (0)
+
 enum ice_fdir_tunnel_type {
 	ICE_FDIR_TUNNEL_TYPE_NONE = 0,
 	ICE_FDIR_TUNNEL_TYPE_GTPU,
 	ICE_FDIR_TUNNEL_TYPE_GTPU_EH,
 	ICE_FDIR_TUNNEL_TYPE_ECPRI,
+	ICE_FDIR_TUNNEL_TYPE_GTPU_INNER,
+	ICE_FDIR_TUNNEL_TYPE_GTPU_EH_INNER,
+	ICE_FDIR_TUNNEL_TYPE_GRE,
+	ICE_FDIR_TUNNEL_TYPE_GTPOGRE,
+	ICE_FDIR_TUNNEL_TYPE_GTPOGRE_INNER,
+	ICE_FDIR_TUNNEL_TYPE_GRE_INNER,
+	ICE_FDIR_TUNNEL_TYPE_L2TPV2,
+	ICE_FDIR_TUNNEL_TYPE_L2TPV2_INNER,
 };
 
 struct virtchnl_fdir_fltr_conf {
@@ -50,6 +79,11 @@ struct virtchnl_fdir_fltr_conf {
 	enum ice_fdir_tunnel_type ttype;
 	u64 inset_flag;
 	u32 flow_id;
+
+	struct ice_parser_profile *prof;
+	bool parser_ena;
+	u8 *pkt_buf;
+	u8 pkt_len;
 };
 
 struct virtchnl_fdir_inset_map {
@@ -60,6 +94,10 @@ struct virtchnl_fdir_inset_map {
 };
 
 static const struct virtchnl_fdir_inset_map fdir_inset_map[] = {
+	{VIRTCHNL_PROTO_HDR_ETH_SRC, ICE_FLOW_FIELD_IDX_ETH_SA,
+		0, 0},
+	{VIRTCHNL_PROTO_HDR_ETH_DST, ICE_FLOW_FIELD_IDX_ETH_DA,
+		0, 0},
 	{VIRTCHNL_PROTO_HDR_ETH_ETHERTYPE, ICE_FLOW_FIELD_IDX_ETH_TYPE,
 		0, 0},
 	{VIRTCHNL_PROTO_HDR_IPV4_SRC, ICE_FLOW_FIELD_IDX_IPV4_SA,
@@ -98,6 +136,10 @@ static const struct virtchnl_fdir_inset_map fdir_inset_map[] = {
 		0, 0},
 	{VIRTCHNL_PROTO_HDR_GTPU_EH_QFI, ICE_FLOW_FIELD_IDX_GTPU_EH_QFI,
 		0, 0},
+	{VIRTCHNL_PROTO_HDR_GTPU_UP_QFI, ICE_FLOW_FIELD_IDX_GTPU_UP_QFI,
+		0, 0},
+	{VIRTCHNL_PROTO_HDR_GTPU_DWN_QFI, ICE_FLOW_FIELD_IDX_GTPU_DWN_QFI,
+		0, 0},
 	{VIRTCHNL_PROTO_HDR_ESP_SPI, ICE_FLOW_FIELD_IDX_ESP_SPI,
 		FDIR_INSET_FLAG_ESP_IPSEC, FDIR_INSET_FLAG_ESP_M},
 	{VIRTCHNL_PROTO_HDR_ESP_SPI, ICE_FLOW_FIELD_IDX_NAT_T_ESP_SPI,
@@ -120,6 +162,15 @@ static const struct virtchnl_fdir_inset_map fdir_inset_map[] = {
 		FDIR_INSET_FLAG_ECPRI_UDP,
 		FDIR_INSET_FLAG_ECPRI_M
 	},
+	{VIRTCHNL_PROTO_HDR_IPV4_FRAG_PKID, ICE_FLOW_FIELD_IDX_IPV4_ID,
+		0, 0},
+	{VIRTCHNL_PROTO_HDR_IPV6_EH_FRAG_PKID, ICE_FLOW_FIELD_IDX_IPV6_ID,
+		0, 0},
+	{VIRTCHNL_PROTO_HDR_L2TPV2_SESS_ID, ICE_FLOW_FIELD_IDX_L2TPV2_SESS_ID,
+		0, 0},
+	{VIRTCHNL_PROTO_HDR_L2TPV2_LEN_SESS_ID,
+		ICE_FLOW_FIELD_IDX_L2TPV2_LEN_SESS_ID,
+		0, 0},
 };
 
 /**
@@ -319,7 +370,8 @@ ice_vc_fdir_parse_flow_fld(struct ice_vf *vf,
  * @vf: pointer to the VF structure
  * @fltr: virtual channel add cmd buffer
  * @conf: FDIR configuration for each filter
- * @seg: array of one or more packet segments that describe the flow
+ * @segs: array of one or more packet segments that describe the flow
+ * @tun: 0 implies non-tunnel type filter, 1 implies tunnel type filter
  *
  * Parse the virtual channel add msg buffer's field vector and store them into
  * flow's packet segment field
@@ -330,12 +382,14 @@ static int
 ice_vc_fdir_set_flow_fld(struct ice_vf *vf,
 			 struct virtchnl_fdir_add *fltr,
 			 struct virtchnl_fdir_fltr_conf *conf,
-			 struct ice_flow_seg_info *seg)
+			 struct ice_flow_seg_info *segs,
+			 int tun)
 {
 	struct virtchnl_fdir_rule *rule = &fltr->rule_cfg;
 	enum ice_flow_field fld[ICE_FLOW_FIELD_IDX_MAX];
 	struct device *dev = ice_pf_to_dev(vf->pf);
 	struct virtchnl_proto_hdrs *proto;
+	struct ice_flow_seg_info *seg;
 	int fld_cnt = 0;
 	int i;
 
@@ -354,6 +408,8 @@ ice_vc_fdir_set_flow_fld(struct ice_vf *vf,
 		return -EINVAL;
 	}
 
+	seg = (tun) ? &segs[tun] : segs;
+
 	for (i = 0; i < fld_cnt; i++) {
 		ice_flow_set_fld(seg, fld[i],
 				 ICE_FLOW_FLD_OFF_INVAL,
@@ -368,18 +424,123 @@ ice_vc_fdir_set_flow_fld(struct ice_vf *vf,
  * ice_vc_fdir_set_flow_hdr - config the flow's packet segment header
  * @vf: pointer to the VF structure
  * @conf: FDIR configuration for each filter
- * @seg: array of one or more packet segments that describe the flow
+ * @segs: array of one or more packet segments that describe the flow
+ * @tun: 0 implies non-tunnel type filter, 1 implies tunnel type filter
  *
  * Return: 0 on success, and other on error.
  */
 static int
 ice_vc_fdir_set_flow_hdr(struct ice_vf *vf,
 			 struct virtchnl_fdir_fltr_conf *conf,
-			 struct ice_flow_seg_info *seg)
+			 struct ice_flow_seg_info *segs,
+			 int tun)
 {
 	enum ice_fltr_ptype flow = conf->input.flow_type;
 	enum ice_fdir_tunnel_type ttype = conf->ttype;
 	struct device *dev = ice_pf_to_dev(vf->pf);
+	struct ice_flow_seg_info *seg = NULL;
+
+	if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_INNER ||
+	    ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH_INNER ||
+	    ttype == ICE_FDIR_TUNNEL_TYPE_GTPOGRE_INNER ||
+	    ttype == ICE_FDIR_TUNNEL_TYPE_GRE_INNER ||
+	    ttype == ICE_FDIR_TUNNEL_TYPE_L2TPV2_INNER) {
+		seg = &segs[0];
+		switch (flow) {
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_IPV4:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_IPV4_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_IPV4_TCP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_IPV6:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_IPV6_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_IPV6_TCP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_IPV4:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_IPV4_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_IPV4_TCP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_IPV6:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_IPV6_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_IPV6_TCP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_DW_IPV4:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_DW_IPV4_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_DW_IPV4_TCP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_DW_IPV6:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_DW_IPV6_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_DW_IPV6_TCP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_UP_IPV4:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_UP_IPV4_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_UP_IPV4_TCP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_UP_IPV6:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_UP_IPV6_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_UP_IPV6_TCP:
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER |
+					  ICE_FLOW_SEG_HDR_GRE);
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_IPV4:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_IPV4_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_IPV4_TCP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_IPV6:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_IPV6_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_IPV6_TCP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_IPV4:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_IPV4_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_IPV4_TCP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_IPV6:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_IPV6_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_IPV6_TCP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_DW_IPV4:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_DW_IPV4_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_DW_IPV4_TCP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_DW_IPV6:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_DW_IPV6_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_DW_IPV6_TCP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_UP_IPV4:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_UP_IPV4_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_UP_IPV4_TCP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_UP_IPV6:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_UP_IPV6_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_UP_IPV6_TCP:
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_IPV6 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER |
+					  ICE_FLOW_SEG_HDR_GRE);
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_TCP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV6:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV6_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV6_TCP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV4:
+		case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV4_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV4_TCP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV6:
+		case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV6_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV6_TCP:
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_TCP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV6:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV6_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV6_TCP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV4:
+		case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV4_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV4_TCP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV6:
+		case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV6_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV6_TCP:
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_IPV6 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+			break;
+		default:
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+			break;
+		}
+	}
+
+	seg = (tun) ? &segs[tun] : segs;
 
 	switch (flow) {
 	case ICE_FLTR_PTYPE_NON_IP_L2:
@@ -427,6 +588,10 @@ ice_vc_fdir_set_flow_hdr(struct ice_vf *vf,
 		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_IPV4 |
 				  ICE_FLOW_SEG_HDR_IPV_OTHER);
 		break;
+	case ICE_FLTR_PTYPE_FRAG_IPV4:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_IPV4 |
+				  ICE_FLOW_SEG_HDR_IPV_FRAG);
+		break;
 	case ICE_FLTR_PTYPE_NONF_IPV4_TCP:
 		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_TCP |
 				  ICE_FLOW_SEG_HDR_IPV4 |
@@ -438,10 +603,6 @@ ice_vc_fdir_set_flow_hdr(struct ice_vf *vf,
 				  ICE_FLOW_SEG_HDR_IPV_OTHER);
 		break;
 	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU:
-	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV4_UDP:
-	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV4_TCP:
-	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV4_ICMP:
-	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV4_OTHER:
 		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU) {
 			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_IP |
 					  ICE_FLOW_SEG_HDR_IPV4 |
@@ -452,12 +613,157 @@ ice_vc_fdir_set_flow_hdr(struct ice_vf *vf,
 			return -EINVAL;
 		}
 		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV4:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV4_UDP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_UDP |
+					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV4_TCP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_TCP |
+					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV6:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_IPV6 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV6_UDP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_UDP |
+					  ICE_FLOW_SEG_HDR_IPV6 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV6_TCP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_TCP |
+					  ICE_FLOW_SEG_HDR_IPV6 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
 	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH:
-	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4_OTHER:
 		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH) {
 			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_EH |
 					  ICE_FLOW_SEG_HDR_GTPU_IP |
 					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_EH |
+					  ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4_UDP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_EH |
+					  ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_UDP |
+					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4_TCP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_EH |
+					  ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_TCP |
+					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_EH |
+					  ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_IPV6 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6_UDP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_EH |
+					  ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_UDP |
+					  ICE_FLOW_SEG_HDR_IPV6 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6_TCP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_EH |
+					  ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_TCP |
+					  ICE_FLOW_SEG_HDR_IPV6 |
 					  ICE_FLOW_SEG_HDR_IPV_OTHER);
 		} else {
 			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
@@ -477,11 +783,163 @@ ice_vc_fdir_set_flow_hdr(struct ice_vf *vf,
 			return -EINVAL;
 		}
 		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV4:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_DWN |
+					  ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV4_UDP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_DWN |
+					  ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_UDP |
+					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV4_TCP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_DWN |
+					  ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_TCP |
+					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV6:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_DWN |
+					  ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_IPV6 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV6_UDP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_DWN |
+					  ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_UDP |
+					  ICE_FLOW_SEG_HDR_IPV6 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV6_TCP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_DWN |
+					  ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_TCP |
+					  ICE_FLOW_SEG_HDR_IPV6 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
 	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP:
 		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH) {
 			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_UP |
 					  ICE_FLOW_SEG_HDR_GTPU_IP |
 					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV4:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_UP |
+					  ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV4_UDP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_UP |
+					  ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_UDP |
+					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV4_TCP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_UP |
+					  ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_TCP |
+					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV6:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_UP |
+					  ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_IPV6 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV6_UDP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_UP |
+					  ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_UDP |
+					  ICE_FLOW_SEG_HDR_IPV6 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV6_TCP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_UP |
+					  ICE_FLOW_SEG_HDR_GTPU_IP |
+					  ICE_FLOW_SEG_HDR_TCP |
+					  ICE_FLOW_SEG_HDR_IPV6 |
 					  ICE_FLOW_SEG_HDR_IPV_OTHER);
 		} else {
 			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
@@ -538,6 +996,230 @@ ice_vc_fdir_set_flow_hdr(struct ice_vf *vf,
 			return -EINVAL;
 		}
 		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_IPV4 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_EH |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_IPV4 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_DW:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_DWN |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_IPV4 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_UP:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_UP |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_IPV4 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_IPV6 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_EH |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_IPV6 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_DW:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_DWN |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_IPV6 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_UP:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_UP |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_IPV6 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_IPV4:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_IPV4:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_IPV4 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_IPV4_UDP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_IPV4_UDP:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_UDP |
+				  ICE_FLOW_SEG_HDR_IPV4 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_IPV4_TCP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_IPV4_TCP:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_TCP |
+				  ICE_FLOW_SEG_HDR_IPV4 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_IPV4:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_IPV4:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_EH |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_IPV4 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_IPV4_UDP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_IPV4_UDP:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_EH |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_UDP |
+				  ICE_FLOW_SEG_HDR_IPV4 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_IPV4_TCP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_IPV4_TCP:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_EH |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_TCP |
+				  ICE_FLOW_SEG_HDR_IPV4 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_DW_IPV4:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_DW_IPV4:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_DWN |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_IPV4 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_DW_IPV4_UDP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_DW_IPV4_UDP:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_DWN |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_UDP |
+				  ICE_FLOW_SEG_HDR_IPV4 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_DW_IPV4_TCP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_DW_IPV4_TCP:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_DWN |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_TCP |
+				  ICE_FLOW_SEG_HDR_IPV4 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_UP_IPV4:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_UP_IPV4:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_UP |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_IPV4 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_UP_IPV4_UDP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_UP_IPV4_UDP:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_UP |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_UDP |
+				  ICE_FLOW_SEG_HDR_IPV4 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_UP_IPV4_TCP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_UP_IPV4_TCP:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_UP |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_TCP |
+				  ICE_FLOW_SEG_HDR_IPV4 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_IPV6:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_IPV6:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_IPV6 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_IPV6_UDP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_IPV6_UDP:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_UDP |
+				  ICE_FLOW_SEG_HDR_IPV6 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_IPV6_TCP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_IPV6_TCP:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_TCP |
+				  ICE_FLOW_SEG_HDR_IPV6 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_IPV6:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_IPV6:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_EH |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_IPV6 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_IPV6_UDP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_IPV6_UDP:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_EH |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_UDP |
+				  ICE_FLOW_SEG_HDR_IPV6 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_IPV6_TCP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_IPV6_TCP:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_EH |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_TCP |
+				  ICE_FLOW_SEG_HDR_IPV6 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_DW_IPV6:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_DW_IPV6:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_DWN |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_IPV6 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_DW_IPV6_UDP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_DW_IPV6_UDP:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_DWN |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_UDP |
+				  ICE_FLOW_SEG_HDR_IPV6 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_DW_IPV6_TCP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_DW_IPV6_TCP:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_DWN |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_TCP |
+				  ICE_FLOW_SEG_HDR_IPV6 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_UP_IPV6:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_UP_IPV6:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_UP |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_IPV6 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_UP_IPV6_UDP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_UP_IPV6_UDP:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_UP |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_UDP |
+				  ICE_FLOW_SEG_HDR_IPV6 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_GTPU_EH_UP_IPV6_TCP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_GTPU_EH_UP_IPV6_TCP:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GTPU_UP |
+				  ICE_FLOW_SEG_HDR_GTPU_IP |
+				  ICE_FLOW_SEG_HDR_TCP |
+				  ICE_FLOW_SEG_HDR_IPV6 |
+				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
 	case ICE_FLTR_PTYPE_NONF_IPV4_SCTP:
 		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_SCTP |
 				  ICE_FLOW_SEG_HDR_IPV4 |
@@ -577,6 +1259,10 @@ ice_vc_fdir_set_flow_hdr(struct ice_vf *vf,
 		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_IPV6 |
 				  ICE_FLOW_SEG_HDR_IPV_OTHER);
 		break;
+	case ICE_FLTR_PTYPE_FRAG_IPV6:
+		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_IPV6 |
+				  ICE_FLOW_SEG_HDR_IPV_FRAG);
+		break;
 	case ICE_FLTR_PTYPE_NONF_IPV6_TCP:
 		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_TCP |
 				  ICE_FLOW_SEG_HDR_IPV6 |
@@ -591,6 +1277,216 @@ ice_vc_fdir_set_flow_hdr(struct ice_vf *vf,
 		ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_SCTP |
 				  ICE_FLOW_SEG_HDR_IPV6 |
 				  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GRE_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GRE |
+					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_UDP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_UDP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GRE_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GRE |
+					  ICE_FLOW_SEG_HDR_UDP |
+					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV4_TCP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV4_TCP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GRE_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GRE |
+					  ICE_FLOW_SEG_HDR_TCP |
+					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV6:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV6:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GRE_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GRE |
+					  ICE_FLOW_SEG_HDR_IPV6 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV6_UDP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV6_UDP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GRE_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GRE |
+					  ICE_FLOW_SEG_HDR_UDP |
+					  ICE_FLOW_SEG_HDR_IPV6 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_GRE_IPV6_TCP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_GRE_IPV6_TCP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_GRE_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_GRE |
+					  ICE_FLOW_SEG_HDR_TCP |
+					  ICE_FLOW_SEG_HDR_IPV6 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_CONTROL:
+	case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_L2TPV2) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_L2TPV2 |
+					  ICE_FLOW_SEG_HDR_UDP |
+					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_ETH);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_L2TPV2) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_L2TPV2 |
+					  ICE_FLOW_SEG_HDR_PPP |
+					  ICE_FLOW_SEG_HDR_UDP |
+					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_ETH);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_CONTROL:
+	case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_L2TPV2) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_L2TPV2 |
+					  ICE_FLOW_SEG_HDR_UDP |
+					  ICE_FLOW_SEG_HDR_IPV6 |
+					  ICE_FLOW_SEG_HDR_ETH);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_L2TPV2) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_L2TPV2 |
+					  ICE_FLOW_SEG_HDR_PPP |
+					  ICE_FLOW_SEG_HDR_UDP |
+					  ICE_FLOW_SEG_HDR_IPV6 |
+					  ICE_FLOW_SEG_HDR_ETH);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV4:
+	case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV4:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_L2TPV2_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_L2TPV2 |
+					  ICE_FLOW_SEG_HDR_PPP |
+					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV4_UDP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV4_UDP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_L2TPV2_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_L2TPV2 |
+					  ICE_FLOW_SEG_HDR_PPP |
+					  ICE_FLOW_SEG_HDR_UDP |
+					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV4_TCP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV4_TCP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_L2TPV2_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_L2TPV2 |
+					  ICE_FLOW_SEG_HDR_PPP |
+					  ICE_FLOW_SEG_HDR_TCP |
+					  ICE_FLOW_SEG_HDR_IPV4 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV6:
+	case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV6:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_L2TPV2_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_L2TPV2 |
+					  ICE_FLOW_SEG_HDR_PPP |
+					  ICE_FLOW_SEG_HDR_IPV6 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV6_UDP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV6_UDP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_L2TPV2_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_L2TPV2 |
+					  ICE_FLOW_SEG_HDR_PPP |
+					  ICE_FLOW_SEG_HDR_UDP |
+					  ICE_FLOW_SEG_HDR_IPV6 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
+		break;
+	case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV6_TCP:
+	case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV6_TCP:
+		if (ttype == ICE_FDIR_TUNNEL_TYPE_L2TPV2_INNER) {
+			ICE_FLOW_SET_HDRS(seg, ICE_FLOW_SEG_HDR_L2TPV2 |
+					  ICE_FLOW_SEG_HDR_PPP |
+					  ICE_FLOW_SEG_HDR_TCP |
+					  ICE_FLOW_SEG_HDR_IPV6 |
+					  ICE_FLOW_SEG_HDR_IPV_OTHER);
+		} else {
+			dev_dbg(dev, "Invalid tunnel type 0x%x for VF %d\n",
+				flow, vf->vf_id);
+			return -EINVAL;
+		}
 		break;
 	default:
 		dev_dbg(dev, "Invalid flow type 0x%x for VF %d failed\n",
@@ -675,6 +1571,20 @@ void ice_vc_fdir_rem_prof_all(struct ice_vf *vf)
 }
 
 /**
+ * ice_vc_fdir_reset_cnt_all - reset all FDIR counters for this VF FDIR
+ * @fdir: pointer to the VF FDIR structure
+ */
+static void ice_vc_fdir_reset_cnt_all(struct ice_vf_fdir *fdir)
+{
+	enum ice_fltr_ptype flow = ICE_FLTR_PTYPE_NONF_NONE;
+
+	for (; flow < ICE_FLTR_PTYPE_MAX; flow++) {
+		fdir->fdir_fltr_cnt[flow][0] = 0;
+		fdir->fdir_fltr_cnt[flow][1] = 0;
+	}
+}
+
+/**
  * ice_vc_fdir_write_flow_prof
  * @vf: pointer to the VF structure
  * @flow: filter flow type
@@ -696,7 +1606,6 @@ ice_vc_fdir_write_flow_prof(struct ice_vf *vf,
 	struct ice_flow_seg_info *old_seg;
 	struct ice_flow_prof *prof = NULL;
 	struct ice_fd_hw_prof *vf_prof;
-	enum ice_status status;
 	struct device *dev;
 	struct ice_pf *pf;
 	struct ice_hw *hw;
@@ -719,7 +1628,7 @@ ice_vc_fdir_write_flow_prof(struct ice_vf *vf,
 	vf_prof = fdir->fdir_prof[flow];
 	old_seg = vf_prof->fdir_seg[tun];
 	if (old_seg) {
-		if (!memcmp(old_seg, seg, sizeof(*seg) * ICE_FD_HW_SEG_MAX)) {
+		if (!memcmp(old_seg, seg, sizeof(*seg) * (tun + 1))) {
 			dev_dbg(dev, "Duplicated profile for VF %d!\n",
 				vf->vf_id);
 			return -EEXIST;
@@ -739,29 +1648,26 @@ ice_vc_fdir_write_flow_prof(struct ice_vf *vf,
 	prof_id = ICE_FLOW_PROF_FD(vf_vsi->vsi_num,
 				   flow, tun ? ICE_FLTR_PTYPE_MAX : 0);
 
-	status = ice_flow_add_prof(hw, ICE_BLK_FD, ICE_FLOW_RX, prof_id, seg,
-				   tun + 1, NULL, 0, &prof);
-	ret = ice_status_to_errno(status);
+	ret = ice_flow_add_prof(hw, ICE_BLK_FD, ICE_FLOW_RX, prof_id, seg,
+				tun + 1, NULL, 0, &prof);
 	if (ret) {
 		dev_dbg(dev, "Could not add VSI flow 0x%x for VF %d\n",
 			flow, vf->vf_id);
 		goto err_exit;
 	}
 
-	status = ice_flow_add_entry(hw, ICE_BLK_FD, prof_id, vf_vsi->idx,
-				    vf_vsi->idx, ICE_FLOW_PRIO_NORMAL,
-				    seg, NULL, 0, &entry1_h);
-	ret = ice_status_to_errno(status);
+	ret = ice_flow_add_entry(hw, ICE_BLK_FD, prof_id, vf_vsi->idx,
+				 vf_vsi->idx, ICE_FLOW_PRIO_NORMAL,
+				 seg, NULL, 0, &entry1_h);
 	if (ret) {
 		dev_dbg(dev, "Could not add flow 0x%x VSI entry for VF %d\n",
 			flow, vf->vf_id);
 		goto err_prof;
 	}
 
-	status = ice_flow_add_entry(hw, ICE_BLK_FD, prof_id, vf_vsi->idx,
-				    ctrl_vsi->idx, ICE_FLOW_PRIO_NORMAL,
-				    seg, NULL, 0, &entry2_h);
-	ret = ice_status_to_errno(status);
+	ret = ice_flow_add_entry(hw, ICE_BLK_FD, prof_id, vf_vsi->idx,
+				 ctrl_vsi->idx, ICE_FLOW_PRIO_NORMAL,
+				 seg, NULL, 0, &entry2_h);
 	if (ret) {
 		dev_dbg(dev,
 			"Could not add flow 0x%x Ctrl VSI entry for VF %d\n",
@@ -852,6 +1758,374 @@ ice_vc_fdir_has_prof_conflict(struct ice_vf *vf,
 			    flow_type_b == ICE_FLTR_PTYPE_NONF_IPV6_SCTP)
 				return true;
 			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV4:
+			if (flow_type_b == ICE_FLTR_PTYPE_NONF_IPV4_GTPU ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV4_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV4_TCP)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV4_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV4_TCP:
+			if (flow_type_b == ICE_FLTR_PTYPE_NONF_IPV4_GTPU ||
+			    flow_type_b == ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV4)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4_TCP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV4 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV4_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV4_TCP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV4 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV4_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV4_TCP)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4_UDP:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV4 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV4_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV4 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV4_UDP)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4_TCP:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV4 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV4_TCP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV4 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV4_TCP)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV4:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4_TCP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV4_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV4_TCP)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV4_UDP:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV4)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV4_TCP:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4_TCP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV4)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV4:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4_TCP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV4_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV4_TCP)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV4_UDP:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV4)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV4_TCP:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV4_TCP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV4)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV6:
+			if (flow_type_b == ICE_FLTR_PTYPE_NONF_IPV4_GTPU ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV6_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV6_TCP)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV6_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV6_TCP:
+			if (flow_type_b == ICE_FLTR_PTYPE_NONF_IPV4_GTPU ||
+			    flow_type_b == ICE_FLTR_PTYPE_NONF_IPV4_GTPU_IPV6)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6_TCP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV6 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV6_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV6_TCP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV6 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV6_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV6_TCP)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6_UDP:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV6 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV6_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV6 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV6_UDP)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6_TCP:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV6 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV6_TCP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV6 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV6_TCP)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV6:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6_TCP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV6_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV6_TCP)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV6_UDP:
+			if (flow_type_b ==
+			ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6 ||
+			    flow_type_b ==
+			ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6_UDP ||
+			    flow_type_b ==
+			ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV6)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV6_TCP:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6_TCP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW_IPV6)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV6:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6_TCP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV6_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV6_TCP)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV6_UDP:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV6)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV6_TCP:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_IPV6_TCP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP_IPV6)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_CONTROL ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV4 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV4_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV4_TCP)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV4:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_CONTROL ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV4_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV4_TCP)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV4_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV4_TCP:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_CONTROL ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV4)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV6:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_CONTROL ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV6_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV6_TCP)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV6_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV6_TCP:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_CONTROL ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV4_L2TPV2_PPP_IPV6)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_CONTROL ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV4 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV4_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV4_TCP)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV4:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_CONTROL ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV4_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV4_TCP)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV4_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV4_TCP:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_CONTROL ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV4)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV6:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_CONTROL ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV6_UDP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV6_TCP)
+				return true;
+			break;
+		case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV6_UDP:
+		case ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV6_TCP:
+			if (flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_CONTROL ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2 ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP ||
+			    flow_type_b ==
+				ICE_FLTR_PTYPE_NONF_IPV6_L2TPV2_PPP_IPV6)
+				return true;
+			break;
 		default:
 			break;
 		}
@@ -896,17 +2170,17 @@ ice_vc_fdir_config_input_set(struct ice_vf *vf,
 		return ret;
 	}
 
-	seg = kcalloc(ICE_FD_HW_SEG_MAX, sizeof(*seg), GFP_KERNEL);
+	seg = kcalloc((tun + 1), sizeof(*seg), GFP_KERNEL);
 	if (!seg)
 		return -ENOMEM;
 
-	ret = ice_vc_fdir_set_flow_fld(vf, fltr, conf, &seg[tun]);
+	ret = ice_vc_fdir_set_flow_fld(vf, fltr, conf, seg, tun);
 	if (ret) {
 		dev_dbg(dev, "Set flow field for VF %d failed\n", vf->vf_id);
 		goto err_exit;
 	}
 
-	ret = ice_vc_fdir_set_flow_hdr(vf, conf, &seg[tun]);
+	ret = ice_vc_fdir_set_flow_hdr(vf, conf, seg, tun);
 	if (ret) {
 		dev_dbg(dev, "Set flow hdr for VF %d failed\n", vf->vf_id);
 		goto err_exit;
@@ -926,6 +2200,95 @@ ice_vc_fdir_config_input_set(struct ice_vf *vf,
 err_exit:
 	kfree(seg);
 	return ret;
+}
+
+/**
+ * ice_vc_fdir_is_raw_flow
+ * @proto: virtchnl protocol headers
+ *
+ * Check if the FDIR rule is raw flow (protocol agnostic flow) or not.
+ * Note that common FDIR rule must have non-zero proto->count.
+ * Thus, we choose the tunnel_level and count of proto as the indicators.
+ * If both tunnel_level and count of proto are zeros, this FDIR rule will
+ * be regarded as raw flow.
+ *
+ * Returns wheater headers describe raw flow or not.
+ */
+static bool
+ice_vc_fdir_is_raw_flow(struct virtchnl_proto_hdrs *proto)
+{
+	return (proto->tunnel_level == 0 && proto->count == 0);
+}
+
+/**
+ * ice_vc_fdir_parse_raw
+ * @vf: pointer to the VF info
+ * @proto: virtchnl protocol headers
+ * @conf: FDIR configuration for each filter
+ *
+ * Parse the virtual channel filter's raw flow and store them into @conf
+ *
+ * Return: 0 on success, and other on error.
+ */
+static int
+ice_vc_fdir_parse_raw(struct ice_vf *vf,
+		      struct virtchnl_proto_hdrs *proto,
+		      struct virtchnl_fdir_fltr_conf *conf)
+{
+	int status = -ENOMEM;
+	struct ice_parser_result rslt;
+	struct ice_pf *pf = vf->pf;
+	struct ice_parser *psr;
+	u8 *pkt_buf, *msk_buf;
+	struct ice_hw *hw;
+	u16 udp_port = 0;
+
+	pkt_buf = kzalloc(proto->raw.pkt_len, GFP_KERNEL);
+	msk_buf = kzalloc(proto->raw.pkt_len, GFP_KERNEL);
+	if (!pkt_buf || !msk_buf)
+		goto err_pkt_msk_buf_alloc;
+
+	memcpy(pkt_buf, proto->raw.spec, proto->raw.pkt_len);
+	memcpy(msk_buf, proto->raw.mask, proto->raw.pkt_len);
+
+	hw = &pf->hw;
+	/* Get raw profile info via Parser Lib */
+	if (ice_parser_create(hw, &psr))
+		goto err_parser_process;
+	if (ice_get_open_tunnel_port(hw, TNL_VXLAN, &udp_port))
+		ice_parser_vxlan_tunnel_set(psr, udp_port, true);
+	if (ice_parser_run(psr, pkt_buf, proto->raw.pkt_len, &rslt))
+		goto err_parser_process;
+	ice_parser_destroy(psr);
+
+	conf->prof = kzalloc(sizeof(*conf->prof), GFP_KERNEL);
+	if (!conf->prof)
+		goto err_conf_prof_alloc;
+
+	status = ice_parser_profile_init(&rslt, pkt_buf, msk_buf,
+					 proto->raw.pkt_len, ICE_BLK_FD, true,
+					 conf->prof);
+	if (status)
+		goto err_parser_profile_init;
+
+	/* Store raw flow info into @conf */
+	conf->pkt_len = proto->raw.pkt_len;
+	conf->pkt_buf = pkt_buf;
+	kfree(msk_buf);
+
+	conf->parser_ena = true;
+
+	return 0;
+
+err_parser_profile_init:
+	kfree(conf->prof);
+err_conf_prof_alloc:
+err_parser_process:
+	ice_parser_destroy(psr);
+err_pkt_msk_buf_alloc:
+	kfree(msk_buf);
+	kfree(pkt_buf);
+	return status;
 }
 
 /**
@@ -956,8 +2319,13 @@ ice_vc_fdir_parse_pattern(struct ice_vf *vf,
 		return -EINVAL;
 	}
 
+	/* For Protocol Agnostic Flow Offloading case only */
+	if (ice_vc_fdir_is_raw_flow(proto))
+		return ice_vc_fdir_parse_raw(vf, proto, conf);
+
 	for (i = 0; i < proto->count; i++) {
 		struct virtchnl_proto_hdr *hdr = &proto->proto_hdr[i];
+		struct frag_hdr *ip6h_ef;
 		struct ip_esp_hdr *esph;
 		struct ip_auth_hdr *ah;
 		struct sctphdr *sctph;
@@ -966,22 +2334,76 @@ ice_vc_fdir_parse_pattern(struct ice_vf *vf,
 		struct tcphdr *tcph;
 		struct ethhdr *eth;
 		struct iphdr *iph;
+		u16 frag_offset;
 		u8 msg_type;
 		u8 s_field;
 		u8 *rawh;
+		u16 flags_version;
+		u16 pos;
 
 		switch (hdr->type) {
 		case VIRTCHNL_PROTO_HDR_ETH:
 			eth = (struct ethhdr *)hdr->buffer;
 			input->flow_type = ICE_FLTR_PTYPE_NON_IP_L2;
 
-			if (hdr->field_selector)
+			if (hdr->field_selector) {
+				ether_addr_copy(input->ext_data_outer.dst_mac,
+						eth->h_dest);
+				ether_addr_copy(input->ext_data_outer.src_mac,
+						eth->h_source);
 				input->ext_data.ether_type = eth->h_proto;
+			}
 			break;
 		case VIRTCHNL_PROTO_HDR_IPV4:
 			iph = (struct iphdr *)hdr->buffer;
 			l3 = VIRTCHNL_PROTO_HDR_IPV4;
-			input->flow_type = ICE_FLTR_PTYPE_NONF_IPV4_OTHER;
+
+			if (FDIR_CHK_FTYPE(IPV4_GTPU))
+				FDIR_SET_FTYPE(IPV4_GTPU_IPV4);
+			else if (FDIR_CHK_FTYPE(IPV4_GTPU_EH))
+				FDIR_SET_FTYPE(IPV4_GTPU_EH_IPV4);
+			else if (FDIR_CHK_FTYPE(IPV4_GTPU_EH_DW))
+				FDIR_SET_FTYPE(IPV4_GTPU_EH_DW_IPV4);
+			else if (FDIR_CHK_FTYPE(IPV4_GTPU_EH_UP))
+				FDIR_SET_FTYPE(IPV4_GTPU_EH_UP_IPV4);
+			else if (FDIR_CHK_FTYPE(IPV4_GRE))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV4);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV4);
+			else if (FDIR_CHK_FTYPE(IPV4_GRE_IPV4_GTPU))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV4_GTPU_IPV4);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE_IPV4_GTPU))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV4_GTPU_IPV4);
+			else if (FDIR_CHK_FTYPE(IPV4_GRE_IPV4_GTPU_EH))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV4_GTPU_EH_IPV4);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE_IPV4_GTPU_EH))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV4_GTPU_EH_IPV4);
+			else if (FDIR_CHK_FTYPE(IPV4_GRE_IPV4_GTPU_EH_DW))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV4_GTPU_EH_DW_IPV4);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE_IPV4_GTPU_EH_DW))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV4_GTPU_EH_DW_IPV4);
+			else if (FDIR_CHK_FTYPE(IPV4_GRE_IPV4_GTPU_EH_UP))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV4_GTPU_EH_UP_IPV4);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE_IPV4_GTPU_EH_UP))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV4_GTPU_EH_UP_IPV4);
+			else if (FDIR_CHK_FTYPE(IPV4_L2TPV2_PPP))
+				FDIR_SET_FTYPE(IPV4_L2TPV2_PPP_IPV4);
+			else if (FDIR_CHK_FTYPE(IPV6_L2TPV2_PPP))
+				FDIR_SET_FTYPE(IPV6_L2TPV2_PPP_IPV4);
+			else
+				FDIR_SET_FTYPE(IPV4_OTHER);
+
+			if (FDIR_CHK_TTYPE(GTPU))
+				FDIR_SET_TTYPE(GTPU_INNER);
+			else if (FDIR_CHK_TTYPE(GTPU_EH))
+				FDIR_SET_TTYPE(GTPU_EH_INNER);
+			else if (FDIR_CHK_TTYPE(GRE))
+				FDIR_SET_TTYPE(GRE_INNER);
+			else if (FDIR_CHK_TTYPE(L2TPV2))
+				FDIR_SET_TTYPE(L2TPV2_INNER);
+
+			if (FDIR_CHK_TTYPE(GTPOGRE))
+				FDIR_SET_TTYPE(GTPOGRE_INNER);
 
 			if (hdr->field_selector) {
 				input->ip.v4.src_ip = iph->saddr;
@@ -991,10 +2413,82 @@ ice_vc_fdir_parse_pattern(struct ice_vf *vf,
 				input->ip.v4.proto = iph->protocol;
 			}
 			break;
+		case VIRTCHNL_PROTO_HDR_IPV4_FRAG:
+			iph = (struct iphdr *)hdr->buffer;
+			l3 = VIRTCHNL_PROTO_HDR_IPV4;
+			frag_offset = be16_to_cpu(iph->frag_off);
+
+			if (frag_offset >> ICE_FDIR_IPV4_PKT_FLAG_MF_SHIFT &
+			    ICE_FDIR_IPV4_PKT_FLAG_MF) {
+				input->flow_type = ICE_FLTR_PTYPE_FRAG_IPV4;
+			} else {
+				dev_err(dev, "Invalid fragment fdir for VF %d\n",
+					vf->vf_id);
+				return -EINVAL;
+			}
+			if (hdr->field_selector) {
+				input->ip.v4.src_ip = iph->saddr;
+				input->ip.v4.dst_ip = iph->daddr;
+				input->ip.v4.ttl = iph->ttl;
+				input->ip.v4.tos = iph->tos;
+				input->ip.v4.proto = iph->protocol;
+				input->ip.v4.packet_id = iph->id;
+			}
+			break;
 		case VIRTCHNL_PROTO_HDR_IPV6:
 			ip6h = (struct ipv6hdr *)hdr->buffer;
 			l3 = VIRTCHNL_PROTO_HDR_IPV6;
-			input->flow_type = ICE_FLTR_PTYPE_NONF_IPV6_OTHER;
+
+			if (FDIR_CHK_FTYPE(IPV4_GTPU))
+				FDIR_SET_FTYPE(IPV4_GTPU_IPV6);
+			else if (FDIR_CHK_FTYPE(IPV4_GTPU_EH))
+				FDIR_SET_FTYPE(IPV4_GTPU_EH_IPV6);
+			else if (FDIR_CHK_FTYPE(IPV4_GTPU_EH_DW))
+				FDIR_SET_FTYPE(IPV4_GTPU_EH_DW_IPV6);
+			else if (FDIR_CHK_FTYPE(IPV4_GTPU_EH_UP))
+				FDIR_SET_FTYPE(IPV4_GTPU_EH_UP_IPV6);
+			else if (FDIR_CHK_FTYPE(IPV4_GRE))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV6);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV6);
+			else if (FDIR_CHK_FTYPE(IPV4_GRE_IPV4_GTPU))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV4_GTPU_IPV6);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE_IPV4_GTPU))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV4_GTPU_IPV6);
+			else if (FDIR_CHK_FTYPE(IPV4_GRE_IPV4_GTPU_EH))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV4_GTPU_EH_IPV6);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE_IPV4_GTPU_EH))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV4_GTPU_EH_IPV6);
+			else if (FDIR_CHK_FTYPE(IPV4_GRE_IPV4_GTPU_EH_DW))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV4_GTPU_EH_DW_IPV6);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE_IPV4_GTPU_EH_DW))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV4_GTPU_EH_DW_IPV6);
+			else if (FDIR_CHK_FTYPE(IPV4_GRE_IPV4_GTPU_EH_UP))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV4_GTPU_EH_UP_IPV6);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE_IPV4_GTPU_EH_UP))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV4_GTPU_EH_UP_IPV6);
+			else if (FDIR_CHK_FTYPE(IPV4_GRE))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV6);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV6);
+			else if (FDIR_CHK_FTYPE(IPV4_L2TPV2_PPP))
+				FDIR_SET_FTYPE(IPV4_L2TPV2_PPP_IPV6);
+			else if (FDIR_CHK_FTYPE(IPV6_L2TPV2_PPP))
+				FDIR_SET_FTYPE(IPV6_L2TPV2_PPP_IPV6);
+			else
+				FDIR_SET_FTYPE(IPV6_OTHER);
+
+			if (FDIR_CHK_TTYPE(GTPU))
+				FDIR_SET_TTYPE(GTPU_INNER);
+			else if (FDIR_CHK_TTYPE(GTPU_EH))
+				FDIR_SET_TTYPE(GTPU_EH_INNER);
+			else if (FDIR_CHK_TTYPE(GRE))
+				FDIR_SET_TTYPE(GRE_INNER);
+			else if (FDIR_CHK_TTYPE(L2TPV2))
+				FDIR_SET_TTYPE(L2TPV2_INNER);
+
+			if (FDIR_CHK_TTYPE(GTPOGRE))
+				FDIR_SET_TTYPE(GTPOGRE_INNER);
 
 			if (hdr->field_selector) {
 				memcpy(input->ip.v6.src_ip,
@@ -1009,12 +2503,98 @@ ice_vc_fdir_parse_pattern(struct ice_vf *vf,
 				input->ip.v6.proto = ip6h->nexthdr;
 			}
 			break;
+		case VIRTCHNL_PROTO_HDR_IPV6_EH_FRAG:
+			ip6h_ef = (struct frag_hdr *)hdr->buffer;
+			frag_offset = be16_to_cpu(ip6h_ef->frag_off);
+			if (frag_offset << ICE_FDIR_IPV6_PKT_FLAG_MF_SHIFT &
+			    ICE_FDIR_IPV6_PKT_FLAG_MF) {
+				input->flow_type = ICE_FLTR_PTYPE_FRAG_IPV6;
+			} else {
+				dev_err(dev, "Invalid fragment fdir for VF %d\n",
+					vf->vf_id);
+				return -EINVAL;
+			}
+
+			if (hdr->field_selector)
+				input->ip.v6.packet_id =
+						ip6h_ef->identification;
+
+			break;
 		case VIRTCHNL_PROTO_HDR_TCP:
 			tcph = (struct tcphdr *)hdr->buffer;
-			if (l3 == VIRTCHNL_PROTO_HDR_IPV4)
+			if (l3 == VIRTCHNL_PROTO_HDR_IPV4 && !conf->ttype)
 				input->flow_type = ICE_FLTR_PTYPE_NONF_IPV4_TCP;
-			else if (l3 == VIRTCHNL_PROTO_HDR_IPV6)
+			else if (l3 == VIRTCHNL_PROTO_HDR_IPV6 && !conf->ttype)
 				input->flow_type = ICE_FLTR_PTYPE_NONF_IPV6_TCP;
+
+			if (FDIR_CHK_FTYPE(IPV4_GTPU_IPV4))
+				FDIR_SET_FTYPE(IPV4_GTPU_IPV4_TCP);
+			else if (FDIR_CHK_FTYPE(IPV4_GTPU_EH_IPV4))
+				FDIR_SET_FTYPE(IPV4_GTPU_EH_IPV4_TCP);
+			else if (FDIR_CHK_FTYPE(IPV4_GTPU_EH_DW_IPV4))
+				FDIR_SET_FTYPE(IPV4_GTPU_EH_DW_IPV4_TCP);
+			else if (FDIR_CHK_FTYPE(IPV4_GTPU_EH_UP_IPV4))
+				FDIR_SET_FTYPE(IPV4_GTPU_EH_UP_IPV4_TCP);
+
+			if (FDIR_CHK_FTYPE(IPV4_GTPU_IPV6))
+				FDIR_SET_FTYPE(IPV4_GTPU_IPV6_TCP);
+			else if (FDIR_CHK_FTYPE(IPV4_GTPU_EH_IPV6))
+				FDIR_SET_FTYPE(IPV4_GTPU_EH_IPV6_TCP);
+			else if (FDIR_CHK_FTYPE(IPV4_GTPU_EH_DW_IPV6))
+				FDIR_SET_FTYPE(IPV4_GTPU_EH_DW_IPV6_TCP);
+			else if (FDIR_CHK_FTYPE(IPV4_GTPU_EH_UP_IPV6))
+				FDIR_SET_FTYPE(IPV4_GTPU_EH_UP_IPV6_TCP);
+
+			if (FDIR_CHK_FTYPE(IPV4_GRE_IPV4))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV4_TCP);
+			else if (FDIR_CHK_FTYPE(IPV4_GRE_IPV6))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV6_TCP);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE_IPV4))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV4_TCP);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE_IPV6))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV6_TCP);
+
+			FDIR_REPLACE_FTYPE(IPV4_GRE_IPV4_GTPU_IPV4,
+					   IPV4_GRE_IPV4_GTPU_IPV4_TCP);
+			FDIR_REPLACE_FTYPE(IPV6_GRE_IPV4_GTPU_IPV4,
+					   IPV6_GRE_IPV4_GTPU_IPV4_TCP);
+			FDIR_REPLACE_FTYPE(IPV4_GRE_IPV4_GTPU_IPV6,
+					   IPV4_GRE_IPV4_GTPU_IPV6_TCP);
+			FDIR_REPLACE_FTYPE(IPV6_GRE_IPV4_GTPU_IPV6,
+					   IPV6_GRE_IPV4_GTPU_IPV6_TCP);
+			FDIR_REPLACE_FTYPE(IPV4_GRE_IPV4_GTPU_EH_IPV4,
+					   IPV4_GRE_IPV4_GTPU_EH_IPV4_TCP);
+			FDIR_REPLACE_FTYPE(IPV6_GRE_IPV4_GTPU_EH_IPV4,
+					   IPV6_GRE_IPV4_GTPU_EH_IPV4_TCP);
+			FDIR_REPLACE_FTYPE(IPV4_GRE_IPV4_GTPU_EH_IPV6,
+					   IPV4_GRE_IPV4_GTPU_EH_IPV6_TCP);
+			FDIR_REPLACE_FTYPE(IPV6_GRE_IPV4_GTPU_EH_IPV6,
+					   IPV6_GRE_IPV4_GTPU_EH_IPV6_TCP);
+			FDIR_REPLACE_FTYPE(IPV4_GRE_IPV4_GTPU_EH_DW_IPV4,
+					   IPV4_GRE_IPV4_GTPU_EH_DW_IPV4_TCP);
+			FDIR_REPLACE_FTYPE(IPV6_GRE_IPV4_GTPU_EH_DW_IPV4,
+					   IPV6_GRE_IPV4_GTPU_EH_DW_IPV4_TCP);
+			FDIR_REPLACE_FTYPE(IPV4_GRE_IPV4_GTPU_EH_DW_IPV6,
+					   IPV4_GRE_IPV4_GTPU_EH_DW_IPV6_TCP);
+			FDIR_REPLACE_FTYPE(IPV6_GRE_IPV4_GTPU_EH_DW_IPV6,
+					   IPV6_GRE_IPV4_GTPU_EH_DW_IPV6_TCP);
+			FDIR_REPLACE_FTYPE(IPV4_GRE_IPV4_GTPU_EH_UP_IPV4,
+					   IPV4_GRE_IPV4_GTPU_EH_UP_IPV4_TCP);
+			FDIR_REPLACE_FTYPE(IPV6_GRE_IPV4_GTPU_EH_UP_IPV4,
+					   IPV6_GRE_IPV4_GTPU_EH_UP_IPV4_TCP);
+			FDIR_REPLACE_FTYPE(IPV4_GRE_IPV4_GTPU_EH_UP_IPV6,
+					   IPV4_GRE_IPV4_GTPU_EH_UP_IPV6_TCP);
+			FDIR_REPLACE_FTYPE(IPV6_GRE_IPV4_GTPU_EH_UP_IPV6,
+					   IPV6_GRE_IPV4_GTPU_EH_UP_IPV6_TCP);
+
+			if (FDIR_CHK_FTYPE(IPV4_L2TPV2_PPP_IPV4))
+				FDIR_SET_FTYPE(IPV4_L2TPV2_PPP_IPV4_TCP);
+			else if (FDIR_CHK_FTYPE(IPV4_L2TPV2_PPP_IPV6))
+				FDIR_SET_FTYPE(IPV4_L2TPV2_PPP_IPV6_TCP);
+			else if (FDIR_CHK_FTYPE(IPV6_L2TPV2_PPP_IPV4))
+				FDIR_SET_FTYPE(IPV6_L2TPV2_PPP_IPV4_TCP);
+			else if (FDIR_CHK_FTYPE(IPV6_L2TPV2_PPP_IPV6))
+				FDIR_SET_FTYPE(IPV6_L2TPV2_PPP_IPV6_TCP);
 
 			if (hdr->field_selector) {
 				if (l3 == VIRTCHNL_PROTO_HDR_IPV4) {
@@ -1029,10 +2609,79 @@ ice_vc_fdir_parse_pattern(struct ice_vf *vf,
 		case VIRTCHNL_PROTO_HDR_UDP:
 			udph = (struct udphdr *)hdr->buffer;
 			l4 = VIRTCHNL_PROTO_HDR_UDP;
-			if (l3 == VIRTCHNL_PROTO_HDR_IPV4)
+			if (l3 == VIRTCHNL_PROTO_HDR_IPV4 && !conf->ttype)
 				input->flow_type = ICE_FLTR_PTYPE_NONF_IPV4_UDP;
-			else if (l3 == VIRTCHNL_PROTO_HDR_IPV6)
+			else if (l3 == VIRTCHNL_PROTO_HDR_IPV6 && !conf->ttype)
 				input->flow_type = ICE_FLTR_PTYPE_NONF_IPV6_UDP;
+
+			if (FDIR_CHK_FTYPE(IPV4_GTPU_IPV4))
+				FDIR_SET_FTYPE(IPV4_GTPU_IPV4_UDP);
+			else if (FDIR_CHK_FTYPE(IPV4_GTPU_EH_IPV4))
+				FDIR_SET_FTYPE(IPV4_GTPU_EH_IPV4_UDP);
+			else if (FDIR_CHK_FTYPE(IPV4_GTPU_EH_DW_IPV4))
+				FDIR_SET_FTYPE(IPV4_GTPU_EH_DW_IPV4_UDP);
+			else if (FDIR_CHK_FTYPE(IPV4_GTPU_EH_UP_IPV4))
+				FDIR_SET_FTYPE(IPV4_GTPU_EH_UP_IPV4_UDP);
+
+			if (FDIR_CHK_FTYPE(IPV4_GTPU_IPV6))
+				FDIR_SET_FTYPE(IPV4_GTPU_IPV6_UDP);
+			else if (FDIR_CHK_FTYPE(IPV4_GTPU_EH_IPV6))
+				FDIR_SET_FTYPE(IPV4_GTPU_EH_IPV6_UDP);
+			else if (FDIR_CHK_FTYPE(IPV4_GTPU_EH_DW_IPV6))
+				FDIR_SET_FTYPE(IPV4_GTPU_EH_DW_IPV6_UDP);
+			else if (FDIR_CHK_FTYPE(IPV4_GTPU_EH_UP_IPV6))
+				FDIR_SET_FTYPE(IPV4_GTPU_EH_UP_IPV6_UDP);
+
+			if (FDIR_CHK_FTYPE(IPV4_GRE_IPV4))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV4_UDP);
+			else if (FDIR_CHK_FTYPE(IPV4_GRE_IPV6))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV6_UDP);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE_IPV4))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV4_UDP);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE_IPV6))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV6_UDP);
+
+			FDIR_REPLACE_FTYPE(IPV4_GRE_IPV4_GTPU_IPV4,
+					   IPV4_GRE_IPV4_GTPU_IPV4_UDP);
+			FDIR_REPLACE_FTYPE(IPV6_GRE_IPV4_GTPU_IPV4,
+					   IPV6_GRE_IPV4_GTPU_IPV4_UDP);
+			FDIR_REPLACE_FTYPE(IPV4_GRE_IPV4_GTPU_IPV6,
+					   IPV4_GRE_IPV4_GTPU_IPV6_UDP);
+			FDIR_REPLACE_FTYPE(IPV6_GRE_IPV4_GTPU_IPV6,
+					   IPV6_GRE_IPV4_GTPU_IPV6_UDP);
+			FDIR_REPLACE_FTYPE(IPV4_GRE_IPV4_GTPU_EH_IPV4,
+					   IPV4_GRE_IPV4_GTPU_EH_IPV4_UDP);
+			FDIR_REPLACE_FTYPE(IPV6_GRE_IPV4_GTPU_EH_IPV4,
+					   IPV6_GRE_IPV4_GTPU_EH_IPV4_UDP);
+			FDIR_REPLACE_FTYPE(IPV4_GRE_IPV4_GTPU_EH_IPV6,
+					   IPV4_GRE_IPV4_GTPU_EH_IPV6_UDP);
+			FDIR_REPLACE_FTYPE(IPV6_GRE_IPV4_GTPU_EH_IPV6,
+					   IPV6_GRE_IPV4_GTPU_EH_IPV6_UDP);
+			FDIR_REPLACE_FTYPE(IPV4_GRE_IPV4_GTPU_EH_DW_IPV4,
+					   IPV4_GRE_IPV4_GTPU_EH_DW_IPV4_UDP);
+			FDIR_REPLACE_FTYPE(IPV6_GRE_IPV4_GTPU_EH_DW_IPV4,
+					   IPV6_GRE_IPV4_GTPU_EH_DW_IPV4_UDP);
+			FDIR_REPLACE_FTYPE(IPV4_GRE_IPV4_GTPU_EH_DW_IPV6,
+					   IPV4_GRE_IPV4_GTPU_EH_DW_IPV6_UDP);
+			FDIR_REPLACE_FTYPE(IPV6_GRE_IPV4_GTPU_EH_DW_IPV6,
+					   IPV6_GRE_IPV4_GTPU_EH_DW_IPV6_UDP);
+			FDIR_REPLACE_FTYPE(IPV4_GRE_IPV4_GTPU_EH_UP_IPV4,
+					   IPV4_GRE_IPV4_GTPU_EH_UP_IPV4_UDP);
+			FDIR_REPLACE_FTYPE(IPV6_GRE_IPV4_GTPU_EH_UP_IPV4,
+					   IPV6_GRE_IPV4_GTPU_EH_UP_IPV4_UDP);
+			FDIR_REPLACE_FTYPE(IPV4_GRE_IPV4_GTPU_EH_UP_IPV6,
+					   IPV4_GRE_IPV4_GTPU_EH_UP_IPV6_UDP);
+			FDIR_REPLACE_FTYPE(IPV6_GRE_IPV4_GTPU_EH_UP_IPV6,
+					   IPV6_GRE_IPV4_GTPU_EH_UP_IPV6_UDP);
+
+			if (FDIR_CHK_FTYPE(IPV4_L2TPV2_PPP_IPV4))
+				FDIR_SET_FTYPE(IPV4_L2TPV2_PPP_IPV4_UDP);
+			else if (FDIR_CHK_FTYPE(IPV4_L2TPV2_PPP_IPV6))
+				FDIR_SET_FTYPE(IPV4_L2TPV2_PPP_IPV6_UDP);
+			else if (FDIR_CHK_FTYPE(IPV6_L2TPV2_PPP_IPV4))
+				FDIR_SET_FTYPE(IPV6_L2TPV2_PPP_IPV4_UDP);
+			else if (FDIR_CHK_FTYPE(IPV6_L2TPV2_PPP_IPV6))
+				FDIR_SET_FTYPE(IPV6_L2TPV2_PPP_IPV6_UDP);
 
 			if (hdr->field_selector) {
 				if (l3 == VIRTCHNL_PROTO_HDR_IPV4) {
@@ -1143,63 +2792,102 @@ ice_vc_fdir_parse_pattern(struct ice_vf *vf,
 						cpu_to_be16(PFCP_PORT_NR);
 			}
 			break;
+		case VIRTCHNL_PROTO_HDR_GRE:
+			if (FDIR_CHK_FTYPE(IPV4_OTHER))
+				FDIR_SET_FTYPE(IPV4_GRE);
+			if (FDIR_CHK_FTYPE(IPV6_OTHER))
+				FDIR_SET_FTYPE(IPV6_GRE);
+			FDIR_SET_TTYPE(GRE);
+			break;
 		case VIRTCHNL_PROTO_HDR_GTPU_IP:
 			rawh = (u8 *)hdr->buffer;
-			if (input->flow_type == ICE_FLTR_PTYPE_NONF_IPV4_UDP)
-				input->flow_type =
-				    ICE_FLTR_PTYPE_NONF_IPV4_GTPU;
-			else
-				input->flow_type =
-				    ICE_FLTR_PTYPE_NONF_IPV6_GTPU;
+			if (FDIR_CHK_FTYPE(IPV4_UDP))
+				FDIR_SET_FTYPE(IPV4_GTPU);
+			else if (FDIR_CHK_FTYPE(IPV6_UDP))
+				FDIR_SET_FTYPE(IPV6_GTPU);
+			else if (FDIR_CHK_FTYPE(IPV4_GRE_IPV4_UDP))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV4_GTPU);
+			else if (FDIR_CHK_FTYPE(IPV4_GRE_IPV6_UDP))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV4_GTPU);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE_IPV4_UDP))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV4_GTPU);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE_IPV6_UDP))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV4_GTPU);
+
 			if (hdr->field_selector)
 				input->gtpu_data.teid =
 					*(__force __be32 *)(&rawh[GTPU_TEID_OFFSET]);
 			conf->ttype = ICE_FDIR_TUNNEL_TYPE_GTPU;
+			if (FDIR_CHK_FTYPE(IPV4_GRE_IPV4_GTPU))
+				FDIR_SET_TTYPE(GTPOGRE);
+			if (FDIR_CHK_FTYPE(IPV6_GRE_IPV4_GTPU))
+				FDIR_SET_TTYPE(GTPOGRE);
 			break;
 		case VIRTCHNL_PROTO_HDR_GTPU_EH:
 			rawh = (u8 *)hdr->buffer;
-			if (input->flow_type == ICE_FLTR_PTYPE_NONF_IPV4_GTPU)
-				input->flow_type =
-				    ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH;
-			else
-				input->flow_type =
-				    ICE_FLTR_PTYPE_NONF_IPV6_GTPU_EH;
+			if (FDIR_CHK_FTYPE(IPV4_GTPU))
+				FDIR_SET_FTYPE(IPV4_GTPU_EH);
+			else if (FDIR_CHK_FTYPE(IPV6_GTPU))
+				FDIR_SET_FTYPE(IPV6_GTPU_EH);
+			else if (FDIR_CHK_FTYPE(IPV4_GRE_IPV4_GTPU))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV4_GTPU_EH);
+			else if (FDIR_CHK_FTYPE(IPV4_GRE_IPV6_GTPU))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV4_GTPU_EH);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE_IPV4_GTPU))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV4_GTPU_EH);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE_IPV6_GTPU))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV4_GTPU_EH);
 
 			if (hdr->field_selector)
 				input->gtpu_data.qfi =
 					rawh[GTPU_EH_QFI_OFFSET] &
 					GTPU_EH_QFI_MASK;
-			conf->ttype = ICE_FDIR_TUNNEL_TYPE_GTPU_EH;
+			if (conf->ttype != ICE_FDIR_TUNNEL_TYPE_GTPOGRE)
+				FDIR_SET_TTYPE(GTPU_EH);
 			break;
 		case VIRTCHNL_PROTO_HDR_GTPU_EH_PDU_DWN:
 			rawh = (u8 *)hdr->buffer;
-			if (input->flow_type == ICE_FLTR_PTYPE_NONF_IPV4_GTPU)
-				input->flow_type =
-					ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_DW;
-			else
-				input->flow_type =
-					ICE_FLTR_PTYPE_NONF_IPV6_GTPU_EH_DW;
+			if (FDIR_CHK_FTYPE(IPV4_GTPU))
+				FDIR_SET_FTYPE(IPV4_GTPU_EH_DW);
+			else if (FDIR_CHK_FTYPE(IPV6_GTPU))
+				FDIR_SET_FTYPE(IPV6_GTPU_EH_DW);
+			else if (FDIR_CHK_FTYPE(IPV4_GRE_IPV4_GTPU))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV4_GTPU_EH_DW);
+			else if (FDIR_CHK_FTYPE(IPV4_GRE_IPV6_GTPU))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV4_GTPU_EH_DW);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE_IPV4_GTPU))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV4_GTPU_EH_DW);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE_IPV6_GTPU))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV4_GTPU_EH_DW);
 
 			if (hdr->field_selector)
 				input->gtpu_data.qfi =
 					rawh[GTPU_EH_QFI_OFFSET] &
 					GTPU_EH_QFI_MASK;
-			conf->ttype = ICE_FDIR_TUNNEL_TYPE_GTPU_EH;
+			if (conf->ttype != ICE_FDIR_TUNNEL_TYPE_GTPOGRE)
+				FDIR_SET_TTYPE(GTPU_EH);
 			break;
 		case VIRTCHNL_PROTO_HDR_GTPU_EH_PDU_UP:
 			rawh = (u8 *)hdr->buffer;
-			if (input->flow_type == ICE_FLTR_PTYPE_NONF_IPV4_GTPU)
-				input->flow_type =
-					ICE_FLTR_PTYPE_NONF_IPV4_GTPU_EH_UP;
-			else
-				input->flow_type =
-					ICE_FLTR_PTYPE_NONF_IPV6_GTPU_EH_UP;
+			if (FDIR_CHK_FTYPE(IPV4_GTPU))
+				FDIR_SET_FTYPE(IPV4_GTPU_EH_UP);
+			else if (FDIR_CHK_FTYPE(IPV6_GTPU))
+				FDIR_SET_FTYPE(IPV6_GTPU_EH_UP);
+			else if (FDIR_CHK_FTYPE(IPV4_GRE_IPV4_GTPU))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV4_GTPU_EH_UP);
+			else if (FDIR_CHK_FTYPE(IPV4_GRE_IPV6_GTPU))
+				FDIR_SET_FTYPE(IPV4_GRE_IPV4_GTPU_EH_UP);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE_IPV4_GTPU))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV4_GTPU_EH_UP);
+			else if (FDIR_CHK_FTYPE(IPV6_GRE_IPV6_GTPU))
+				FDIR_SET_FTYPE(IPV6_GRE_IPV4_GTPU_EH_UP);
 
 			if (hdr->field_selector)
 				input->gtpu_data.qfi =
 					rawh[GTPU_EH_QFI_OFFSET] &
 					GTPU_EH_QFI_MASK;
-			conf->ttype = ICE_FDIR_TUNNEL_TYPE_GTPU_EH;
+			if (conf->ttype != ICE_FDIR_TUNNEL_TYPE_GTPOGRE)
+				FDIR_SET_TTYPE(GTPU_EH);
 			break;
 		case VIRTCHNL_PROTO_HDR_ECPRI:
 			rawh = (u8 *)hdr->buffer;
@@ -1224,6 +2912,64 @@ ice_vc_fdir_parse_pattern(struct ice_vf *vf,
 			if (hdr->field_selector)
 				input->ecpri_data.pc_id =
 					*(__force __be16 *)(&rawh[4]);
+			break;
+		case VIRTCHNL_PROTO_HDR_L2TPV2:
+			rawh = (u8 *)hdr->buffer;
+			if (FDIR_CHK_FTYPE(IPV4_UDP))
+				FDIR_SET_FTYPE(IPV4_L2TPV2);
+			else if (FDIR_CHK_FTYPE(IPV6_UDP))
+				FDIR_SET_FTYPE(IPV6_L2TPV2);
+
+			pos = 0;
+			input->l2tpv2_data.flags_version =
+				*(__force __be16 *)(&rawh[pos]);
+			pos += 2;
+
+			flags_version =
+				be16_to_cpu(input->l2tpv2_data.flags_version);
+			if (flags_version & ICE_L2TPV2_FLAGS_CTRL) {
+				if (FDIR_CHK_FTYPE(IPV4_L2TPV2))
+					FDIR_SET_FTYPE(IPV4_L2TPV2_CONTROL);
+				else if (FDIR_CHK_FTYPE(IPV6_L2TPV2))
+					FDIR_SET_FTYPE(IPV6_L2TPV2_CONTROL);
+			}
+
+			if (flags_version & ICE_L2TPV2_FLAGS_LEN) {
+				input->l2tpv2_data.length =
+					*(__force __be16 *)(&rawh[pos]);
+				pos += 2;
+			}
+
+			input->l2tpv2_data.tunnel_id =
+				*(__force __be16 *)(&rawh[pos]);
+			pos += 2;
+
+			input->l2tpv2_data.session_id =
+				*(__force __be16 *)(&rawh[pos]);
+			pos += 2;
+
+			if (flags_version & ICE_L2TPV2_FLAGS_SEQ) {
+				input->l2tpv2_data.ns =
+					*(__force __be16 *)(&rawh[pos]);
+				pos += 2;
+
+				input->l2tpv2_data.nr =
+					*(__force __be16 *)(&rawh[pos]);
+				pos += 2;
+			}
+			/* get l2tpv2 offset */
+			if (flags_version & ICE_L2TPV2_FLAGS_OFF) {
+				input->l2tpv2_data.offset_size =
+					*(__force __be16 *)(&rawh[pos]);
+			}
+
+			conf->ttype = ICE_FDIR_TUNNEL_TYPE_L2TPV2;
+			break;
+		case VIRTCHNL_PROTO_HDR_PPP:
+			if (FDIR_CHK_FTYPE(IPV4_L2TPV2))
+				FDIR_SET_FTYPE(IPV4_L2TPV2_PPP);
+			else if (FDIR_CHK_FTYPE(IPV6_L2TPV2))
+				FDIR_SET_FTYPE(IPV6_L2TPV2_PPP);
 			break;
 		default:
 			dev_dbg(dev, "Invalid header type 0x:%x for VF %d\n",
@@ -1332,8 +3078,10 @@ ice_vc_validate_fdir_fltr(struct ice_vf *vf,
 	struct virtchnl_proto_hdrs *proto = &fltr->rule_cfg.proto_hdrs;
 	int ret;
 
-	if (!ice_vc_validate_pattern(vf, proto))
-		return -EINVAL;
+	/* For Protocol Agnostic Flow Offloading case only */
+	if (!ice_vc_fdir_is_raw_flow(proto))
+		if (!ice_vc_validate_pattern(vf, proto))
+			return -EINVAL;
 
 	ret = ice_vc_fdir_parse_pattern(vf, fltr, conf);
 	if (ret)
@@ -1362,30 +3110,7 @@ ice_vc_fdir_comp_rules(struct virtchnl_fdir_fltr_conf *conf_a,
 
 	if (conf_a->ttype != conf_b->ttype)
 		return false;
-	if (a->flow_type != b->flow_type)
-		return false;
-	if (memcmp(&a->ip, &b->ip, sizeof(a->ip)))
-		return false;
-	if (memcmp(&a->mask, &b->mask, sizeof(a->mask)))
-		return false;
-	if (memcmp(&a->gtpu_data, &b->gtpu_data, sizeof(a->gtpu_data)))
-		return false;
-	if (memcmp(&a->gtpu_mask, &b->gtpu_mask, sizeof(a->gtpu_mask)))
-		return false;
-	if (memcmp(&a->l2tpv3_data, &b->l2tpv3_data, sizeof(a->l2tpv3_data)))
-		return false;
-	if (memcmp(&a->l2tpv3_mask, &b->l2tpv3_mask, sizeof(a->l2tpv3_mask)))
-		return false;
-	if (memcmp(&a->ext_data, &b->ext_data, sizeof(a->ext_data)))
-		return false;
-	if (memcmp(&a->ext_mask, &b->ext_mask, sizeof(a->ext_mask)))
-		return false;
-	if (memcmp(&a->ecpri_data, &b->ecpri_data, sizeof(a->ecpri_data)))
-		return false;
-	if (memcmp(&a->ecpri_mask, &b->ecpri_mask, sizeof(a->ecpri_mask)))
-		return false;
-
-	return true;
+	return ice_fdir_comp_rules_extended(a, b);
 }
 
 /**
@@ -1492,6 +3217,64 @@ static void ice_vc_fdir_flush_entry(struct ice_vf *vf)
 }
 
 /**
+ * ice_vc_fdir_add_del_raw - write raw flow filter rule into hardware
+ * @vf: pointer to the VF info
+ * @conf: FDIR configuration for each filter
+ * @add: true implies add rule, false implies del rules
+ *
+ * Return: 0 on success, and other on error.
+ */
+static int ice_vc_fdir_add_del_raw(struct ice_vf *vf,
+				   struct virtchnl_fdir_fltr_conf *conf,
+				   bool add)
+{
+	struct ice_fdir_fltr *input = &conf->input;
+	struct ice_vsi *vsi, *ctrl_vsi;
+	struct ice_fltr_desc desc;
+	struct device *dev;
+	struct ice_pf *pf;
+	struct ice_hw *hw;
+	int ret;
+	u8 *pkt;
+
+	pf = vf->pf;
+	dev = ice_pf_to_dev(pf);
+	hw = &pf->hw;
+	vsi = ice_get_vf_vsi(vf);
+	if (!vsi) {
+		dev_dbg(dev, "Invalid vsi for VF %d\n", vf->vf_id);
+		return -EINVAL;
+	}
+
+	input->dest_vsi = vsi->idx;
+	input->comp_report = ICE_FXD_FLTR_QW0_COMP_REPORT_SW;
+
+	ctrl_vsi = pf->vsi[vf->ctrl_vsi_idx];
+	if (!ctrl_vsi) {
+		dev_dbg(dev, "Invalid ctrl_vsi for VF %d\n", vf->vf_id);
+		return -EINVAL;
+	}
+
+	pkt = devm_kzalloc(dev, ICE_FDIR_MAX_RAW_PKT_SIZE, GFP_KERNEL);
+	if (!pkt)
+		return -ENOMEM;
+
+	memcpy(pkt, conf->pkt_buf, conf->pkt_len);
+
+	ice_fdir_get_prgm_desc(hw, input, &desc, add);
+
+	ret = ice_prgm_fdir_fltr(ctrl_vsi, &desc, pkt);
+	if (ret)
+		goto err_free_pkt;
+
+	return 0;
+
+err_free_pkt:
+	devm_kfree(dev, pkt);
+	return ret;
+}
+
+/**
  * ice_vc_fdir_write_fltr - write filter rule into hardware
  * @vf: pointer to the VF info
  * @conf: FDIR configuration for each filter
@@ -1508,7 +3291,6 @@ static int ice_vc_fdir_write_fltr(struct ice_vf *vf,
 	struct ice_fdir_fltr *input = &conf->input;
 	struct ice_vsi *vsi, *ctrl_vsi;
 	struct ice_fltr_desc desc;
-	enum ice_status status;
 	struct device *dev;
 	struct ice_pf *pf;
 	struct ice_hw *hw;
@@ -1538,8 +3320,7 @@ static int ice_vc_fdir_write_fltr(struct ice_vf *vf,
 		return -ENOMEM;
 
 	ice_fdir_get_prgm_desc(hw, input, &desc, add);
-	status = ice_fdir_get_gen_prgm_pkt(hw, input, pkt, false, is_tun);
-	ret = ice_status_to_errno(status);
+	ret = ice_fdir_get_gen_prgm_pkt(hw, input, pkt, false, is_tun);
 	if (ret) {
 		dev_dbg(dev, "Gen training pkt for VF %d ptype %d failed\n",
 			vf->vf_id, input->flow_type);
@@ -1603,15 +3384,16 @@ ice_vc_fdir_irq_handler(struct ice_vsi *ctrl_vsi,
 			union ice_32b_rx_flex_desc *rx_desc)
 {
 	struct ice_pf *pf = ctrl_vsi->back;
+	struct ice_vf *vf = ctrl_vsi->vf;
 	struct ice_vf_fdir_ctx *ctx_done;
 	struct ice_vf_fdir_ctx *ctx_irq;
 	struct ice_vf_fdir *fdir;
 	unsigned long flags;
 	struct device *dev;
-	struct ice_vf *vf;
 	int ret;
 
-	vf = &pf->vf[ctrl_vsi->vf_id];
+	if (WARN_ON(!vf))
+		return;
 
 	fdir = &vf->fdir;
 	ctx_done = &fdir->ctx_done;
@@ -1658,11 +3440,16 @@ static void ice_vf_fdir_dump_info(struct ice_vf *vf)
 	hw = &pf->hw;
 	dev = ice_pf_to_dev(pf);
 	vf_vsi = ice_get_vf_vsi(vf);
+	if (!vf_vsi) {
+		dev_dbg(dev, "VF %d: invalid VSI pointer\n", vf->vf_id);
+		return;
+	}
+
 	vsi_num = ice_get_hw_vsi_num(hw, vf_vsi->idx);
 
 	fd_size = rd32(hw, VSIQF_FD_SIZE(vsi_num));
 	fd_cnt = rd32(hw, VSIQF_FD_CNT(vsi_num));
-	dev_dbg(dev, "VF %d: space allocated: guar:0x%x, be:0x%x, space consumed: guar:0x%x, be:0x%x",
+	dev_dbg(dev, "VF %d: space allocated: guar:0x%x, be:0x%x, space consumed: guar:0x%x, be:0x%x\n",
 		vf->vf_id,
 		(fd_size & VSIQF_FD_CNT_FD_GCNT_M) >> VSIQF_FD_CNT_FD_GCNT_S,
 		(fd_size & VSIQF_FD_CNT_FD_BCNT_M) >> VSIQF_FD_CNT_FD_BCNT_S,
@@ -1752,7 +3539,12 @@ err_exit:
 
 static int ice_fdir_is_tunnel(enum ice_fdir_tunnel_type ttype)
 {
-	return ttype == ICE_FDIR_TUNNEL_TYPE_ECPRI;
+	return (ttype == ICE_FDIR_TUNNEL_TYPE_GRE_INNER ||
+		ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_INNER ||
+		ttype == ICE_FDIR_TUNNEL_TYPE_GTPU_EH_INNER ||
+		ttype == ICE_FDIR_TUNNEL_TYPE_GTPOGRE_INNER ||
+		ttype == ICE_FDIR_TUNNEL_TYPE_ECPRI ||
+		ttype == ICE_FDIR_TUNNEL_TYPE_L2TPV2_INNER);
 }
 
 /**
@@ -1894,15 +3686,16 @@ err_exit:
  */
 void ice_flush_fdir_ctx(struct ice_pf *pf)
 {
-	int i;
+	struct ice_vf *vf;
+	unsigned int bkt;
 
 	if (!test_and_clear_bit(ICE_FD_VF_FLUSH_CTX, pf->state))
 		return;
 
-	ice_for_each_vf(pf, i) {
+	mutex_lock(&pf->vfs.table_lock);
+	ice_for_each_vf(pf, bkt, vf) {
 		struct device *dev = ice_pf_to_dev(pf);
 		enum virtchnl_fdir_prgm_status status;
-		struct ice_vf *vf = &pf->vf[i];
 		struct ice_vf_fdir_ctx *ctx;
 		unsigned long flags;
 		int ret;
@@ -1956,6 +3749,7 @@ err_exit:
 		ctx->flags &= ~ICE_VF_FDIR_CTX_VALID;
 		spin_unlock_irqrestore(&vf->fdir.ctx_lock, flags);
 	}
+	mutex_unlock(&pf->vfs.table_lock);
 }
 
 /**
@@ -2016,6 +3810,167 @@ static void ice_vc_fdir_clear_irq_ctx(struct ice_vf *vf)
 }
 
 /**
+ * ice_vc_parser_fv_check_diff -  check two parsed FDIR profile fv context
+ * @fv_a: struct of parsed FDIR profile field vector
+ * @fv_b: struct of parsed FDIR profile field vector
+ *
+ * Check if the two parsed FDIR profile field vector context are different,
+ * including proto_id, offset and mask.
+ *
+ * Return: true on differnet, false on otherwise.
+ */
+static bool ice_vc_parser_fv_check_diff(struct ice_parser_fv *fv_a,
+					struct ice_parser_fv *fv_b)
+{
+	return (fv_a->proto_id	!= fv_b->proto_id ||
+		fv_a->offset	!= fv_b->offset ||
+		fv_a->msk	!= fv_b->msk);
+}
+
+/**
+ * ice_vc_parser_fv_save -  save parsed FDIR profile fv context
+ * @fv: struct of parsed FDIR profile field vector
+ * @fv_src: parsed FDIR profile field vector context to save
+ *
+ * Save the parsed FDIR profile field vector context, including proto_id,
+ * offset and mask.
+ */
+static void ice_vc_parser_fv_save(struct ice_parser_fv *fv,
+				  struct ice_parser_fv *fv_src)
+{
+	fv->proto_id	= fv_src->proto_id;
+	fv->offset	= fv_src->offset;
+	fv->msk		= fv_src->msk;
+}
+
+/**
+ * ice_vc_add_fdir_raw - add a raw FDIR filter for VF
+ * @vf: pointer to the VF info
+ * @conf: FDIR configuration for each filter
+ * @stat: pointer to the VIRTCHNL_OP_ADD_FDIR_FILTER
+ * @len: length of the stat
+ *
+ * Return: 0 on success, and other on error.
+ */
+static int
+ice_vc_add_fdir_raw(struct ice_vf *vf,
+		    struct virtchnl_fdir_fltr_conf *conf,
+		    struct virtchnl_fdir_add *stat, int len)
+{
+	struct ice_vsi *vf_vsi, *ctrl_vsi;
+	enum virtchnl_status_code v_ret;
+	struct ice_fdir_prof_info *pi;
+	struct ice_pf *pf = vf->pf;
+	int ret, ptg, id, i;
+	struct device *dev;
+	struct ice_hw *hw;
+	bool fv_found;
+
+	dev = ice_pf_to_dev(pf);
+	hw = &pf->hw;
+
+	id = find_first_bit(conf->prof->ptypes, ICE_FLOW_PTYPE_MAX);
+	ptg = hw->blk[ICE_BLK_FD].xlt1.t[id];
+
+	v_ret = VIRTCHNL_STATUS_SUCCESS;
+	vf_vsi = ice_get_vf_vsi(vf);
+	if (!vf_vsi) {
+		v_ret = VIRTCHNL_STATUS_ERR_PARAM;
+		stat->status = VIRTCHNL_FDIR_FAILURE_RULE_NORESOURCE;
+		dev_err(dev, "Can not get FDIR vf_vsi for VF %d\n", vf->vf_id);
+		goto err_exit;
+	}
+
+	ctrl_vsi = pf->vsi[vf->ctrl_vsi_idx];
+	if (!ctrl_vsi) {
+		v_ret = VIRTCHNL_STATUS_ERR_PARAM;
+		stat->status = VIRTCHNL_FDIR_FAILURE_RULE_NORESOURCE;
+		dev_err(dev, "Can not get FDIR ctrl_vsi for VF %d\n",
+			vf->vf_id);
+		goto err_exit;
+	}
+
+	fv_found = false;
+
+	/* Check if profile info already existed, then update the counter */
+	pi = &vf->fdir_prof_info[ptg];
+	if (pi->fdir_active_cnt != 0) {
+		for (i = 0; i < ICE_MAX_FV_WORDS; i++)
+			if (ice_vc_parser_fv_check_diff(&pi->prof.fv[i],
+							&conf->prof->fv[i]))
+				break;
+		if (i == ICE_MAX_FV_WORDS) {
+			fv_found = true;
+			pi->fdir_active_cnt++;
+		}
+	}
+
+	/* HW profile setting is only required for the first time */
+	if (!fv_found) {
+		ret = ice_flow_set_hw_prof(hw, vf_vsi->idx,
+					   ctrl_vsi->idx, conf->prof,
+					   ICE_BLK_FD);
+
+		if (ret)
+			goto err_free_conf;
+	}
+
+	ret = ice_vc_fdir_insert_entry(vf, conf, &conf->flow_id);
+	if (ret) {
+		v_ret = VIRTCHNL_STATUS_SUCCESS;
+		stat->status = VIRTCHNL_FDIR_FAILURE_RULE_NORESOURCE;
+		dev_dbg(dev, "VF %d: insert FDIR list failed\n",
+			vf->vf_id);
+		goto err_free_conf;
+	}
+
+	ret = ice_vc_fdir_set_irq_ctx(vf, conf,
+				      VIRTCHNL_OP_ADD_FDIR_FILTER);
+	if (ret) {
+		v_ret = VIRTCHNL_STATUS_SUCCESS;
+		stat->status = VIRTCHNL_FDIR_FAILURE_RULE_NORESOURCE;
+		dev_dbg(dev, "VF %d: set FDIR context failed\n",
+			vf->vf_id);
+		goto err_rem_entry;
+	}
+
+	ret = ice_vc_fdir_add_del_raw(vf, conf, true);
+	if (ret) {
+		v_ret = VIRTCHNL_STATUS_SUCCESS;
+		stat->status = VIRTCHNL_FDIR_FAILURE_RULE_NORESOURCE;
+		ice_dev_err_errno(dev, ret, "VF %d: adding FDIR raw flow rule failed",
+				  vf->vf_id);
+		goto err_clr_irq;
+	}
+
+	/* Save parsed profile fv info of the FDIR rule for the first time */
+	if (!fv_found) {
+		for (i = 0; i < conf->prof->fv_num; i++)
+			ice_vc_parser_fv_save(&pi->prof.fv[i],
+					      &conf->prof->fv[i]);
+		pi->fdir_active_cnt = 1;
+	}
+
+	return 0;
+
+err_clr_irq:
+	ice_vc_fdir_clear_irq_ctx(vf);
+err_rem_entry:
+	ice_vc_fdir_remove_entry(vf, conf, conf->flow_id);
+err_free_conf:
+	if (conf->parser_ena)
+		conf->parser_ena = false;
+	kfree(conf->prof);
+	kfree(conf->pkt_buf);
+	kfree(conf);
+err_exit:
+	ret = ice_vc_send_msg_to_vf(vf, VIRTCHNL_OP_ADD_FDIR_FILTER, v_ret,
+				    (u8 *)stat, len);
+	kfree(stat);
+	return ret;
+}
+
+/**
  * ice_vc_add_fdir_fltr - add a FDIR filter for VF by the msg buffer
  * @vf: pointer to the VF info
  * @msg: pointer to the msg buffer
@@ -2046,8 +4001,8 @@ int ice_vc_add_fdir_fltr(struct ice_vf *vf, u8 *msg)
 	ret = ice_vf_start_ctrl_vsi(vf);
 	if (ret && (ret != -EEXIST)) {
 		v_ret = VIRTCHNL_STATUS_ERR_PARAM;
-		dev_err(dev, "Init FDIR for VF %d failed, ret:%d\n",
-			vf->vf_id, ret);
+		ice_dev_err_errno(dev, ret, "Init FDIR for VF %d failed",
+				  vf->vf_id);
 		goto err_exit;
 	}
 
@@ -2074,6 +4029,10 @@ int ice_vc_add_fdir_fltr(struct ice_vf *vf, u8 *msg)
 		goto err_free_conf;
 	}
 
+	/* For Protocol Agnostic Flow Offloading case only */
+	if (conf->parser_ena)
+		return ice_vc_add_fdir_raw(vf, conf, stat, len);
+
 	if (fltr->validate_only) {
 		v_ret = VIRTCHNL_STATUS_SUCCESS;
 		stat->status = VIRTCHNL_FDIR_SUCCESS;
@@ -2088,8 +4047,9 @@ int ice_vc_add_fdir_fltr(struct ice_vf *vf, u8 *msg)
 	if (ret) {
 		v_ret = VIRTCHNL_STATUS_SUCCESS;
 		stat->status = VIRTCHNL_FDIR_FAILURE_RULE_CONFLICT;
-		dev_err(dev, "VF %d: FDIR input set configure failed, ret:%d\n",
-			vf->vf_id, ret);
+		ice_dev_err_errno(dev, ret,
+				  "VF %d: FDIR input set configure failed",
+				  vf->vf_id);
 		goto err_free_conf;
 	}
 
@@ -2122,8 +4082,8 @@ int ice_vc_add_fdir_fltr(struct ice_vf *vf, u8 *msg)
 	if (ret) {
 		v_ret = VIRTCHNL_STATUS_SUCCESS;
 		stat->status = VIRTCHNL_FDIR_FAILURE_RULE_NORESOURCE;
-		dev_err(dev, "VF %d: writing FDIR rule failed, ret:%d\n",
-			vf->vf_id, ret);
+		ice_dev_err_errno(dev, ret, "VF %d: writing FDIR rule failed",
+				  vf->vf_id);
 		goto err_clr_irq;
 	}
 
@@ -2139,6 +4099,93 @@ err_free_conf:
 	kfree(conf);
 err_exit:
 	ret = ice_vc_send_msg_to_vf(vf, VIRTCHNL_OP_ADD_FDIR_FILTER, v_ret,
+				    (u8 *)stat, len);
+	kfree(stat);
+	return ret;
+}
+
+/**
+ * ice_vc_del_fdir_raw - delete a raw FDIR filter for VF
+ * @vf: pointer to the VF info
+ * @conf: FDIR configuration for each filter
+ * @stat: pointer to the VIRTCHNL_OP_DEL_FDIR_FILTER
+ * @len: length of the stat
+ *
+ * Return: 0 on success, and other on error.
+ */
+static int
+ice_vc_del_fdir_raw(struct ice_vf *vf,
+		    struct virtchnl_fdir_fltr_conf *conf,
+		    struct virtchnl_fdir_del *stat, int len)
+{
+	struct ice_vsi *vf_vsi, *ctrl_vsi;
+	enum ice_block blk = ICE_BLK_FD;
+	enum virtchnl_status_code v_ret;
+	struct ice_fdir_prof_info *pi;
+	struct ice_pf *pf = vf->pf;
+	struct device *dev;
+	struct ice_hw *hw;
+	u16 vsi_num;
+	int ptg;
+	int ret;
+	int id;
+
+	dev = ice_pf_to_dev(pf);
+	hw = &pf->hw;
+
+	id = find_first_bit(conf->prof->ptypes, ICE_FLOW_PTYPE_MAX);
+	ptg = hw->blk[ICE_BLK_FD].xlt1.t[id];
+
+	ret = ice_vc_fdir_add_del_raw(vf, conf, false);
+	if (ret) {
+		v_ret = VIRTCHNL_STATUS_SUCCESS;
+		stat->status = VIRTCHNL_FDIR_FAILURE_RULE_NORESOURCE;
+		ice_dev_err_errno(dev, ret, "VF %d: deleting FDIR raw flow rule failed",
+				  vf->vf_id);
+		goto err_del_tmr;
+	}
+
+	vf_vsi = ice_get_vf_vsi(vf);
+	if (!vf_vsi) {
+		v_ret = VIRTCHNL_STATUS_SUCCESS;
+		stat->status = VIRTCHNL_FDIR_FAILURE_RULE_NORESOURCE;
+		dev_err(dev, "Can not get FDIR vf_vsi for VF %d\n", vf->vf_id);
+		goto err_exit;
+	}
+
+	ctrl_vsi = pf->vsi[vf->ctrl_vsi_idx];
+	if (!ctrl_vsi) {
+		v_ret = VIRTCHNL_STATUS_SUCCESS;
+		stat->status = VIRTCHNL_FDIR_FAILURE_RULE_NORESOURCE;
+		dev_err(dev, "Can not get FDIR ctrl_vsi for VF %d\n",
+			vf->vf_id);
+		goto err_exit;
+	}
+
+	pi = &vf->fdir_prof_info[ptg];
+	if (pi->fdir_active_cnt != 0) {
+		pi->fdir_active_cnt--;
+		/* Remove the profile id flow if no active FDIR rule left */
+		if (!pi->fdir_active_cnt) {
+			vsi_num = ice_get_hw_vsi_num(hw, ctrl_vsi->idx);
+			ice_rem_prof_id_flow(hw, blk, vsi_num, id);
+
+			vsi_num = ice_get_hw_vsi_num(hw, vf_vsi->idx);
+			ice_rem_prof_id_flow(hw, blk, vsi_num, id);
+		}
+	}
+
+	kfree(conf->prof);
+	kfree(conf->pkt_buf);
+	conf->parser_ena = false;
+	kfree(stat);
+
+	return ret;
+
+err_del_tmr:
+	ice_vc_fdir_clear_irq_ctx(vf);
+err_exit:
+	ret = ice_vc_send_msg_to_vf(vf, VIRTCHNL_OP_DEL_FDIR_FILTER, v_ret,
 				    (u8 *)stat, len);
 	kfree(stat);
 	return ret;
@@ -2209,13 +4256,17 @@ int ice_vc_del_fdir_fltr(struct ice_vf *vf, u8 *msg)
 		goto err_exit;
 	}
 
+	/* For Protocol Agnostic Flow Offloading case only */
+	if (conf->parser_ena)
+		return ice_vc_del_fdir_raw(vf, conf, stat, len);
+
 	is_tun = ice_fdir_is_tunnel(conf->ttype);
 	ret = ice_vc_fdir_write_fltr(vf, conf, false, is_tun);
 	if (ret) {
 		v_ret = VIRTCHNL_STATUS_SUCCESS;
 		stat->status = VIRTCHNL_FDIR_FAILURE_RULE_NORESOURCE;
-		dev_err(dev, "VF %d: writing FDIR rule failed, ret:%d\n",
-			vf->vf_id, ret);
+		ice_dev_err_errno(dev, ret, "VF %d: writing FDIR rule failed",
+				  vf->vf_id);
 		goto err_del_tmr;
 	}
 
@@ -2252,6 +4303,7 @@ void ice_vf_fdir_init(struct ice_vf *vf)
 	spin_lock_init(&fdir->ctx_lock);
 	fdir->ctx_irq.flags = 0;
 	fdir->ctx_done.flags = 0;
+	ice_vc_fdir_reset_cnt_all(fdir);
 }
 
 /**

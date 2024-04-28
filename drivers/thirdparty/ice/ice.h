@@ -17,9 +17,9 @@
 #include <linux/cpumask.h>
 #include <linux/rtnetlink.h>
 #include <linux/if_vlan.h>
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 #include <linux/if_macvlan.h>
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 #include <linux/dma-mapping.h>
 #include <linux/pci.h>
 #include <linux/workqueue.h>
@@ -30,6 +30,10 @@
 #include <linux/timer.h>
 #include <linux/delay.h>
 #include <linux/bitmap.h>
+#ifdef HAVE_INCLUDE_BITFIELD
+#include <linux/bitfield.h>
+#endif /* HAVE_INCLUDE_BITFIELD */
+#include <linux/hashtable.h>
 #include <linux/log2.h>
 #include <linux/ip.h>
 #include <linux/sctp.h>
@@ -38,6 +42,10 @@
 #include <linux/if_bridge.h>
 #include <linux/string.h>
 #include <linux/ctype.h>
+#include <linux/sizes.h>
+#ifdef HAVE_LINKMODE
+#include <linux/linkmode.h>
+#endif /* HAVE_LINKMODE */
 #ifdef HAVE_XDP_SUPPORT
 #include <linux/bpf.h>
 #include <linux/filter.h>
@@ -49,14 +57,12 @@
 #if IS_ENABLED(CONFIG_NET_DEVLINK)
 #include <net/devlink.h>
 #endif /* CONFIG_NET_DEVLINK */
-#if IS_ENABLED(CONFIG_DCB)
-#include <scsi/iscsi_proto.h>
-#endif /* CONFIG_DCB */
 #ifdef HAVE_CONFIG_DIMLIB
 #include <linux/dim.h>
 #else
 #include "kcompat_dim.h"
 #endif
+#include "ice_ddp.h"
 #include "ice_devids.h"
 #include "ice_type.h"
 #include "ice_txrx.h"
@@ -65,17 +71,20 @@
 #include "ice_common.h"
 #include "ice_flow.h"
 #include "ice_sched.h"
-#include <linux/mfd/core.h>
+#ifdef USE_INTEL_AUX_BUS
+#include "linux/auxiliary_bus.h"
+#else
+#include <linux/auxiliary_bus.h>
+#endif /* USE_INTEL_AUX_BUS */
 #include <linux/idr.h>
 #include "ice_idc_int.h"
 #include "virtchnl.h"
-#include "ice_virtchnl_pf.h"
 #include "ice_sriov.h"
+#include "ice_vf_mbx.h"
 #include "ice_ptp.h"
-#include "ice_cgu.h"
-#include "ice_cgu_ops.h"
-#include "ice_cgu_util.h"
 #include "ice_fdir.h"
+#include "ice_vdcm.h"
+#include "ice_siov.h"
 #ifdef HAVE_AF_XDP_ZC_SUPPORT
 #include "ice_xsk.h"
 #endif /* HAVE_AF_XDP_ZC_SUPPORT */
@@ -97,6 +106,9 @@
 #include <net/geneve.h>
 #endif
 #endif /* HAVE_GENEVE_RX_OFFLOAD || HAVE_GENEVE_TYPE */
+#ifdef HAVE_GTP_SUPPORT
+#include <net/gtp.h>
+#endif /* HAVE_GTP_SUPPORT */
 #ifdef HAVE_UDP_ENC_RX_OFFLOAD
 #include <net/udp_tunnel.h>
 #endif
@@ -113,10 +125,12 @@
 #include "ice_repr.h"
 #include "ice_eswitch.h"
 #include "ice_vsi_vlan_ops.h"
+#include "ice_gnss.h"
 
 extern const char ice_drv_ver[];
-#define ICE_BAR0		0
-#define ICE_BAR3		3
+#define ICE_BAR0			0
+#define ICE_BAR_RDMA_DOORBELL_OFFSET	0x7f0000
+#define ICE_BAR3			3
 #ifdef CONFIG_DEBUG_FS
 #define ICE_MAX_CSR_SPACE	(8 * 1024 * 1024 - 64 * 1024)
 #endif /* CONFIG_DEBUG_FS */
@@ -124,7 +138,11 @@ extern const char ice_drv_ver[];
 #define ICE_MIN_NUM_DESC	64
 #define ICE_MAX_NUM_DESC	8160
 #define ICE_DFLT_MIN_RX_DESC	512
+#ifdef CONFIG_ICE_USE_SKB
+#define ICE_DFLT_NUM_RX_DESC    512
+#else
 #define ICE_DFLT_NUM_RX_DESC	2048
+#endif /* CONFIG_ICE_USE_SKB */
 #define ICE_DFLT_NUM_TX_DESC	256
 
 #define ICE_DFLT_TXQ_VMDQ_VSI	1
@@ -133,9 +151,10 @@ extern const char ice_drv_ver[];
 #define ICE_MAX_NUM_VMDQ_VSI	16
 #define ICE_MAX_TXQ_VMDQ_VSI	4
 #define ICE_MAX_RXQ_VMDQ_VSI	4
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 #define ICE_MAX_MACVLANS	64
 #endif
+#define ICE_MAX_SCALABLE	100
 #define ICE_DFLT_TRAFFIC_CLASS	BIT(0)
 #define ICE_INT_NAME_STR_LEN	(IFNAMSIZ + 16)
 #define ICE_AQ_LEN		192
@@ -192,8 +211,9 @@ extern const char ice_drv_ver[];
 #define ICE_TX_CTX_DESC(R, i) (&(((struct ice_tx_ctx_desc *)((R)->desc))[i]))
 #define ICE_TX_FDIRDESC(R, i) (&(((struct ice_fltr_desc *)((R)->desc))[i]))
 
-#define ICE_ACL_ENTIRE_SLICE	1
-#define ICE_ACL_HALF_SLICE	2
+#define ICE_ACL_ENTIRE_SLICE         1
+#define ICE_ACL_HALF_SLICE           2
+#define ICE_TCAM_DIVIDER_THRESHOLD   6
 
 /* Minimum BW limit is 500 Kbps for any scheduler node */
 #define ICE_MIN_BW_LIMIT		500
@@ -202,9 +222,29 @@ extern const char ice_drv_ver[];
  */
 #define ICE_BW_KBPS_DIVISOR		125
 
-#if defined(HAVE_TC_FLOWER_ENC) && defined(HAVE_TC_INDIR_BLOCK)
-#define ICE_GTP_TNL_WELLKNOWN_PORT 2152
-#endif /* HAVE_TC_FLOWER_ENC && HAVE_TC_INDIR_BLOCK */
+#if defined(HAVE_TCF_MIRRED_DEV) || defined(HAVE_TC_FLOW_RULE_INFRASTRUCTURE)
+#define ICE_GTPU_PORT 2152
+#endif /* HAVE_TCF_MIRRED_DEC || HAVE_TC_FLOW_RULE_INFRASTRUCTURE */
+#ifdef HAVE_GTP_SUPPORT
+#define ICE_GTPC_PORT 2123
+#endif /* HAVE_GTP_SUPPORT */
+
+#ifdef HAVE_TC_SETUP_CLSFLOWER
+/* prio 5..7 can be used as advanced switch filter priority. Default recipes
+ * have prio 4 and below, hence prio value between 5..7 can be used as filter
+ * prio for advanced switch filter (advanced switch filter means it needs
+ * new recipe to be created to represent specified extraction sequence because
+ * default recipe extraction sequence does not represent custom extraction)
+ */
+#define ICE_SWITCH_FLTR_PRIO_QUEUE     7
+/* prio 6 is reserved for future use (e.g. switch filter with L3 fields +
+ * (Optional: IP TOS/TTL) + L4 fields + (optionally: TCP fields such as
+ * SYN/FIN/RST))
+ */
+#define ICE_SWITCH_FLTR_PRIO_RSVD      6
+#define ICE_SWITCH_FLTR_PRIO_VSI       5
+#define ICE_SWITCH_FLTR_PRIO_QGRP      ICE_SWITCH_FLTR_PRIO_VSI
+#endif /* ifdef HAVE_TC_SETUP_CLSFLOWER*/
 
 /* Macro for each VSI in a PF */
 #define ice_for_each_vsi(pf, i) \
@@ -254,23 +294,13 @@ struct ice_fwlog_user_input {
 enum ice_feature {
 	ICE_F_DSCP,
 	ICE_F_PTP_EXTTS,
+	ICE_F_CGU,
+	ICE_F_PHY_RCLK,
+	ICE_F_SMA_CTRL,
+	ICE_F_GNSS,
+	ICE_F_FIXED_TIMING_PINS,
+	ICE_F_LAG,
 	ICE_F_MAX
-};
-
-
-enum ice_channel_fltr_type {
-	ICE_CHNL_FLTR_TYPE_INVALID,
-	ICE_CHNL_FLTR_TYPE_SRC_PORT,
-	ICE_CHNL_FLTR_TYPE_DEST_PORT,
-	ICE_CHNL_FLTR_TYPE_SRC_DEST_PORT, /* for future use cases */
-	ICE_CHNL_FLTR_TYPE_TENANT_ID,
-	ICE_CHNL_FLTR_TYPE_SRC_IPV4,
-	ICE_CHNL_FLTR_TYPE_DEST_IPV4,
-	ICE_CHNL_FLTR_TYPE_SRC_DEST_IPV4,
-	ICE_CHNL_FLTR_TYPE_SRC_IPV6,
-	ICE_CHNL_FLTR_TYPE_DEST_IPV6,
-	ICE_CHNL_FLTR_TYPE_SRC_DEST_IPV6,
-	ICE_CHNL_FLTR_TYPE_LAST /* must be last */
 };
 
 struct ice_channel {
@@ -293,7 +323,9 @@ struct ice_channel {
 	atomic_t fd_queue;
 	/* packets services thru' inline-FD filter */
 	u64 fd_pkt_cnt;
-	enum ice_channel_fltr_type fltr_type;
+	u8 inline_fd:1;
+	u8 qps_per_poller;
+	u32 poller_timeout;
 	struct ice_vsi *ch_vsi;
 };
 
@@ -301,6 +333,8 @@ struct ice_channel {
 /* To convert BPS BW parameter into Mbps*/
 #define ICE_BW_MBIT_PS_DIVISOR	125000 /* rate / (1000000 / 8) Mbps */
 #endif /* HAVE_TC_CB_AND_SETUP_QDISC_MQPRIO */
+
+#define ICE_ADQ_MAX_QPS	256
 
 struct ice_txq_meta {
 	u32 q_teid;	/* Tx-scheduler element identifier */
@@ -344,8 +378,6 @@ struct ice_sw {
 	struct ice_pf *pf;
 	u16 sw_id;		/* switch ID for this switch */
 	u16 bridge_mode;	/* VEB/VEPA/Port Virtualizer */
-	struct ice_vsi *dflt_vsi;	/* default VSI for this switch */
-	u8 dflt_vsi_ena:1;	/* true if above dflt_vsi is enabled */
 };
 
 enum ice_pf_state {
@@ -354,9 +386,9 @@ enum ice_pf_state {
 	ICE_NEEDS_RESTART,
 	ICE_PREPARED_FOR_RESET,	/* set by driver when prepared */
 	ICE_RESET_OICR_RECV,		/* set by driver after rcv reset OICR */
-	ICE_PFR_REQ,			/* set by driver and peers */
-	ICE_CORER_REQ,		/* set by driver and peers */
-	ICE_GLOBR_REQ,		/* set by driver and peers */
+	ICE_PFR_REQ,			/* set by driver and aux drivers */
+	ICE_CORER_REQ,		/* set by driver and aux drivers */
+	ICE_GLOBR_REQ,		/* set by driver and aux drivers */
 	ICE_CORER_RECV,		/* set by OICR handler */
 	ICE_GLOBR_RECV,		/* set by OICR handler */
 	ICE_EMPR_RECV,		/* set by OICR handler */
@@ -382,8 +414,6 @@ enum ice_pf_state {
 	ICE_VF_DIS,
 	ICE_CFG_BUSY,
 	ICE_SERVICE_SCHED,
-	ICE_PTP_TX_TS_READY,
-	ICE_PTP_EXT_TS_READY,
 	ICE_SERVICE_DIS,
 	ICE_FD_FLUSH_REQ,
 	ICE_OICR_INTR_DIS,		/* Global OICR interrupt disabled */
@@ -393,6 +423,7 @@ enum ice_pf_state {
 	ICE_LINK_DEFAULT_OVERRIDE_PENDING,
 	ICE_PHY_INIT_COMPLETE,
 	ICE_FD_VF_FLUSH_CTX,		/* set at FD Rx IRQ or timeout */
+	ICE_AUX_ERR_PENDING,
 	ICE_STATE_NBITS		/* must be last */
 };
 
@@ -403,14 +434,12 @@ enum ice_vsi_state {
 	ICE_VSI_NETDEV_REGISTERED,
 	ICE_VSI_UMAC_FLTR_CHANGED,
 	ICE_VSI_MMAC_FLTR_CHANGED,
-	ICE_VSI_VLAN_FLTR_CHANGED,
 	ICE_VSI_PROMISC_CHANGED,
 	ICE_VSI_STATE_NBITS		/* must be last */
 };
 
 enum ice_chnl_feature {
 	ICE_CHNL_FEATURE_FD_ENA, /* for side-band flow-director */
-	ICE_CHNL_FEATURE_INLINE_FD_ENA, /* for inline flow-director */
 	/* using the SO_MARK socket option will trigger skb->mark to be set.
 	 * Driver should act on skb->mark of not (to align flow to HW queue
 	 * binding) is additionally controlled via ethtool private flag and
@@ -448,10 +477,10 @@ struct ice_vsi {
 	struct ice_port_info *port_info; /* back pointer to port_info */
 	struct ice_ring **rx_rings;	 /* Rx ring array */
 	struct ice_ring **tx_rings;	 /* Tx ring array */
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 	/* Initial VSI tx_rings array when L2 offload is off */
 	struct ice_ring **base_tx_rings;
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 	struct ice_q_vector **q_vectors; /* q_vector array */
 
 	irqreturn_t (*irq_handler)(int irq, void *data);
@@ -472,7 +501,7 @@ struct ice_vsi {
 	u16 vsi_num;			/* HW (absolute) index of this VSI */
 	u16 idx;			/* software index in pf->vsi[] */
 
-	s16 vf_id;			/* VF ID for SR-IOV VSIs */
+	struct ice_vf *vf;		/* VF associated with this VSI */
 
 	u16 ethtype;			/* Ethernet protocol for pause frame */
 	u16 num_gfltr;
@@ -516,7 +545,6 @@ struct ice_vsi {
 	struct ice_vsi_vlan_ops outer_vlan_ops;
 	u16 num_vlan;
 
-
 	/* queue information */
 	u8 tx_mapping_mode;		 /* ICE_MAP_MODE_[CONTIG|SCATTER] */
 	u8 rx_mapping_mode;		 /* ICE_MAP_MODE_[CONTIG|SCATTER] */
@@ -539,6 +567,7 @@ struct ice_vsi {
 	u8 xdp_mapping_mode;		 /* ICE_MAP_MODE_[CONTIG|SCATTER] */
 #endif /* HAVE_XDP_SUPPORT */
 #ifdef HAVE_AF_XDP_ZC_SUPPORT
+	unsigned long *af_xdp_zc_qps;    /* tracks AF_XDP ZC enabled qps */
 #ifndef HAVE_AF_XDP_NETDEV_UMEM
 	struct xdp_umem **xsk_umems;
 	u16 num_xsk_umems_used;
@@ -549,10 +578,6 @@ struct ice_vsi {
 #ifdef HAVE_TC_CB_AND_SETUP_QDISC_MQPRIO
 	struct tc_mqprio_qopt_offload mqprio_qopt;/* queue parameters */
 #endif /* HAVE_TC_CB_AND_SETUP_QDISC_MQPRIO */
-	DECLARE_BITMAP(ptp_tx_idx, INDEX_PER_QUAD);
-	struct sk_buff *ptp_tx_skb[INDEX_PER_QUAD];
-	u32 tx_hwtstamp_skipped;
-	u8 ptp_tx:1;
 
 	/* Channel Specific Fields */
 	struct ice_vsi *tc_map_vsi[ICE_CHNL_MAX_TC];
@@ -599,7 +624,7 @@ struct ice_vsi {
 	u16 old_ena_tc;
 
 	struct ice_channel *ch;
-	struct net_device **target_netdevs;
+	u8 num_tc_devlink_params;
 
 	/* setup back reference, to which aggregator node this VSI
 	 * corresponds to
@@ -756,24 +781,30 @@ struct ice_q_vector {
 #ifdef ADQ_PERF_COUNTERS
 	struct ice_q_vector_ch_stats ch_stats;
 #endif /* ADQ_PERF_COUNTERS */
+	u64 last_wd_jiffy;
 } ____cacheline_internodealigned_in_smp;
 
 enum ice_pf_flags {
 	ICE_FLAG_FLTR_SYNC,
 	ICE_FLAG_VMDQ_ENA,
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 	ICE_FLAG_MACVLAN_ENA,
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 	ICE_FLAG_IWARP_ENA,
 	ICE_FLAG_RSS_ENA,
 	ICE_FLAG_SRIOV_ENA,
 	ICE_FLAG_SRIOV_CAPABLE,
+	ICE_FLAG_SIOV_ENA,
+	ICE_FLAG_SIOV_CAPABLE,
 	ICE_FLAG_DCB_CAPABLE,
 	ICE_FLAG_DCB_ENA,
 	ICE_FLAG_FD_ENA,
-	ICE_FLAG_PTP_ENA,		/* NVM PTP support */
+	ICE_FLAG_PTP_SUPPORTED,		/* NVM PTP support */
 	ICE_FLAG_PTP,			/* PTP successfully initialized */
-	ICE_FLAG_PEER_ENA,
+	ICE_FLAG_AUX_ENA,
+	ICE_FLAG_PLUG_AUX_DEV,
+	ICE_FLAG_UNPLUG_AUX_DEV,
+	ICE_FLAG_MTU_CHANGED,
 	ICE_FLAG_ADV_FEATURES,
 #ifdef NETIF_F_HW_TC
 	ICE_FLAG_TC_MQPRIO,		/* support for Multi queue TC */
@@ -787,23 +818,28 @@ enum ice_pf_flags {
 	ICE_FLAG_BASE_R_FEC,
 #endif /* !ETHTOOL_GFECPARAM */
 	ICE_FLAG_FW_LLDP_AGENT,
-	ICE_FLAG_CHNL_INLINE_FD_ENA,
 	ICE_FLAG_CHNL_INLINE_FD_MARK_ENA,
 	ICE_FLAG_CHNL_PKT_INSPECT_OPT_ENA,
 	ICE_FLAG_CHNL_PKT_CLEAN_BP_STOP_ENA,
 	ICE_FLAG_CHNL_PKT_CLEAN_BP_STOP_CFG,
 	ICE_FLAG_MOD_POWER_UNSUPPORTED,
+	ICE_FLAG_PHY_FW_LOAD_FAILED,
 	ICE_FLAG_ETHTOOL_CTXT,		/* set when ethtool holds RTNL lock */
 	ICE_FLAG_LEGACY_RX,
 	ICE_FLAG_VF_TRUE_PROMISC_ENA,
 	ICE_FLAG_MDD_AUTO_RESET_VF,
-	ICE_FLAG_VF_VLAN_PRUNE_DIS,
+	ICE_FLAG_VF_VLAN_PRUNING,
 	ICE_FLAG_LINK_LENIENT_MODE_ENA,
 	ICE_FLAG_ESWITCH_CAPABLE,
+	ICE_FLAG_DPLL_FAST_LOCK,
+	ICE_FLAG_DPLL_MONITOR,
+	ICE_FLAG_EXTTS_FILTER,
+	ICE_FLAG_GNSS,			/* GNSS successfully initialized */
+	ICE_FLAG_ALLOW_FEC_DIS_AUTO,
 	ICE_PF_FLAGS_NBITS		/* must be last */
 };
 
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 struct ice_macvlan {
 	struct list_head list;
 	int id;
@@ -812,7 +848,7 @@ struct ice_macvlan {
 	struct ice_vsi *vsi;
 	u8 mac[ETH_ALEN];
 };
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 
 struct ice_switchdev_info {
 	struct ice_vsi *control_vsi;
@@ -845,16 +881,30 @@ struct ice_agg_node {
 	u8 valid;
 };
 
-enum ice_flash_update_preservation {
-	/* Preserve all settings and fields */
-	ICE_FLASH_UPDATE_PRESERVE_ALL = 0,
-	/* Preserve limited fields, such as VPD, PCI serial ID, MACs, etc */
-	ICE_FLASH_UPDATE_PRESERVE_LIMITED,
-	/* Return all fields to factory settings */
-	ICE_FLASH_UPDATE_PRESERVE_FACTORY_SETTINGS,
-	/* Do not perform any preservation */
-	ICE_FLASH_UPDATE_PRESERVE_NONE,
+#ifdef HAVE_DEVLINK_HEALTH
+enum ice_mdd_src {
+	ICE_MDD_SRC_NONE = 0,
+	ICE_MDD_SRC_TX_PQM,
+	ICE_MDD_SRC_TX_TCLAN,
+	ICE_MDD_SRC_TX_TDPU,
+	ICE_MDD_SRC_RX
 };
+
+struct ice_mdd_event {
+	struct list_head list;
+	enum ice_mdd_src src;
+	u8 pf_num;
+	u16 vf_num;
+	u8 event;
+	u16 queue;
+};
+
+struct ice_mdd_reporter {
+	struct devlink_health_reporter *reporter;
+	u16 count;
+	struct list_head event_list;
+};
+#endif /* HAVE_DEVLINK_HEALTH */
 
 struct ice_pf {
 	struct pci_dev *pdev;
@@ -862,10 +912,14 @@ struct ice_pf {
 #if IS_ENABLED(CONFIG_NET_DEVLINK)
 #ifdef HAVE_DEVLINK_REGIONS
 	struct devlink_region *nvm_region;
+	struct devlink_region *sram_region;
 	struct devlink_region *devcaps_region;
 #endif /* HAVE_DEVLINK_REGIONS */
 	/* devlink port data */
 	struct devlink_port devlink_port;
+#ifdef HAVE_DEVLINK_HEALTH
+	struct ice_mdd_reporter mdd_reporter;
+#endif /* HAVE_DEVLINK_HEALTH */
 #endif /* CONFIG_NET_DEVLINK */
 
 	/* OS reserved IRQ details */
@@ -885,15 +939,7 @@ struct ice_pf {
 #ifdef CONFIG_DEBUG_FS
 	struct dentry *ice_debugfs_pf;
 #endif /* CONFIG_DEBUG_FS */
-	/* Virtchnl/SR-IOV config info */
-	struct ice_vf *vf;
-	u16 num_alloc_vfs;	/* actual number of VFs allocated */
-	u16 num_vfs_supported;		/* num VFs supported for this PF */
-	u16 num_qps_per_vf;
-	u16 num_msix_per_vf;
-	/* used to ratelimit the MDD event logging */
-	unsigned long last_printed_mdd_jiffies;
-	DECLARE_BITMAP(malvfs, ICE_MAX_VF_COUNT);
+	struct ice_vfs vfs;
 	DECLARE_BITMAP(features, ICE_F_MAX);
 	DECLARE_BITMAP(state, ICE_STATE_NBITS);
 	DECLARE_BITMAP(flags, ICE_PF_FLAGS_NBITS);
@@ -906,28 +952,33 @@ struct ice_pf {
 	struct mutex avail_q_mutex;	/* protects access to avail_[rx|tx]qs */
 	struct mutex sw_mutex;		/* lock for protecting VSI alloc flow */
 	struct mutex tc_mutex;		/* lock to protect TC changes */
+	struct mutex adev_mutex;	/* lock to protect aux device access */
+	struct mutex lag_mutex;		/* lock protects the lag struct */
 	u32 msg_enable;
 	struct ice_ptp ptp;
-	struct ice_cgu_info cgu_info;
+	struct tty_driver *ice_gnss_tty_driver;
+	struct tty_port *gnss_tty_port;
+	struct gnss_serial *gnss_serial;
 	u16 num_rdma_msix;	/* Total MSIX vectors for RDMA driver */
 	u16 rdma_base_vector;
-	struct ice_peer_obj *rdma_peer;
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 	/* MACVLAN specific variables */
 	DECLARE_BITMAP(avail_macvlan, ICE_MAX_MACVLANS);
 	struct list_head macvlan_list;
 	u16 num_macvlan;
 	u16 max_num_macvlan;
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 
 	/* spinlock to protect the AdminQ wait list */
 	spinlock_t aq_wait_lock;
 	struct hlist_head aq_wait_list;
 	wait_queue_head_t aq_wait_queue;
+	bool fw_emp_reset_disabled;
 
 	wait_queue_head_t reset_wait_queue;
 
 	u32 hw_csum_rx_error;
+	u32 oicr_err_reg;
 	u16 oicr_idx;		/* Other interrupt cause MSIX vector index */
 	u16 num_avail_sw_msix;	/* remaining MSIX SW vectors left unclaimed */
 	u16 max_pf_txqs;	/* Total Tx queues PF wide */
@@ -975,8 +1026,8 @@ struct ice_pf {
 	unsigned long tx_timeout_last_recovery;
 	u32 tx_timeout_recovery_level;
 	char int_name[ICE_INT_NAME_STR_LEN];
-	struct ice_peer_obj_int **peers;
-	int peer_idx;
+	struct iidc_core_dev_info **cdev_infos;
+	int aux_idx;
 	u32 sw_int_count;
 #ifdef HAVE_TC_SETUP_CLSFLOWER
 	/* count of tc_flower filters specific to channel (aka where filter
@@ -985,6 +1036,9 @@ struct ice_pf {
 	u16 num_dmac_chnl_fltrs;
 	struct hlist_head tc_flower_fltr_list;
 #endif /* HAVE_TC_SETUP_CLSFLOWER */
+
+	u16 max_qps;
+	u16 max_adq_qps;
 
 	struct ice_dcf dcf;
 	__le64 nvm_phy_type_lo; /* NVM PHY type low */
@@ -1000,13 +1054,19 @@ struct ice_pf {
 	 */
 	spinlock_t tnl_lock;
 	struct list_head tnl_list;
+#ifdef HAVE_UDP_TUNNEL_NIC_INFO
+#ifdef HAVE_UDP_TUNNEL_NIC_SHARED
+	struct udp_tunnel_nic_shared udp_tunnel_shared;
+#endif /* HAVE_UDP_TUNNEL_NIC_SHARED */
+	struct udp_tunnel_nic_info udp_tunnel_nic;
+#endif /* HAVE_UDP_TUNNEL_NIC_INFO */
 	struct ice_switchdev_info switchdev;
 
 #define ICE_INVALID_AGG_NODE_ID		0
 #define ICE_PF_AGG_NODE_ID_START	1
 #define ICE_MAX_PF_AGG_NODES		32
 	struct ice_agg_node pf_agg_node[ICE_MAX_PF_AGG_NODES];
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 #define ICE_MACVLAN_AGG_NODE_ID_START	(ICE_PF_AGG_NODE_ID_START + \
 					 ICE_MAX_PF_AGG_NODES)
 #define ICE_MAX_MACVLAN_AGG_NODES	32
@@ -1015,7 +1075,19 @@ struct ice_pf {
 #define ICE_VF_AGG_NODE_ID_START	65
 #define ICE_MAX_VF_AGG_NODES		32
 	struct ice_agg_node vf_agg_node[ICE_MAX_VF_AGG_NODES];
+	enum ice_cgu_state synce_dpll_state;
+	u8 synce_ref_pin;
+	enum ice_cgu_state ptp_dpll_state;
+	u8 ptp_ref_pin;
+	s64 ptp_dpll_phase_offset;
+
+	u32 phc_recalc;
+
+	u8 n_quanta_prof_used;
 };
+
+extern struct workqueue_struct *ice_wq;
+extern struct workqueue_struct *ice_lag_wq;
 
 struct ice_netdev_priv {
 	struct ice_vsi *vsi;
@@ -1038,9 +1110,6 @@ struct ice_netdev_priv {
 	struct ice_repr *repr;
 };
 
-extern struct ida ice_peer_index_ida;
-
-
 /**
  * ice_vector_ch_enabled
  * @qv: pointer to q_vector, can be NULL
@@ -1050,6 +1119,19 @@ extern struct ida ice_peer_index_ida;
 static inline bool ice_vector_ch_enabled(struct ice_q_vector *qv)
 {
 	return !!qv->ch; /* Enable it to run with TC */
+}
+
+/**
+ * ice_vector_ind_poller
+ * @qv: pointer to q_vector
+ *
+ * This function returns true if vector is channel enabled and
+ * independent pollers are enabled on the associated channel.
+ */
+static inline bool ice_vector_ind_poller(struct ice_q_vector *qv)
+{
+	return (ice_vector_ch_enabled(qv) && qv->ch->qps_per_poller &&
+		qv->ch->poller_timeout);
 }
 
 /**
@@ -1063,45 +1145,6 @@ static inline bool ice_vector_busypoll_intr(struct ice_q_vector *qv)
 {
 	return (qv->state_flags & ICE_CHNL_PREV_IN_BP) &&
 	      !(qv->state_flags & ICE_CHNL_IN_BP);
-}
-
-/**
- * ice_vector_ever_in_busypoll
- * @qv: pointer to q_vector
- *
- * This function returns true if vectors current OR previous state
- * is BUSY_POLL
- */
-static inline bool ice_vector_ever_in_busypoll(struct ice_q_vector *qv)
-{
-	return (qv->state_flags & ICE_CHNL_PREV_IN_BP) ||
-	       (qv->state_flags & ICE_CHNL_IN_BP);
-}
-
-/**
- * ice_vector_state_curr_prev_intr
- * @qv: pointer to q_vector
- *
- * This function returns true if vectors current AND previous state
- * is INTERRUPT
- */
-static inline bool ice_vector_state_curr_prev_intr(struct ice_q_vector *qv)
-{
-	return !(qv->state_flags & ICE_CHNL_PREV_IN_BP) &&
-	       !(qv->state_flags & ICE_CHNL_IN_BP);
-}
-
-/**
- * ice_vector_intr_busypoll
- * @qv: pointer to q_vector
- *
- * This function returns true if vector is transitioning from INTERRUPT
- * to BUSY_POLL based on current and previous state of vector
- */
-static inline bool ice_vector_intr_busypoll(struct ice_q_vector *qv)
-{
-	return !(qv->state_flags & ICE_CHNL_PREV_IN_BP) &&
-		(qv->state_flags & ICE_CHNL_IN_BP);
 }
 
 /**
@@ -1152,33 +1195,6 @@ ice_sw_intr_cntr(struct ice_q_vector *q_vector, bool napi_codepath)
 #endif /* ADQ_PERF_COUNTERS */
 
 /**
- * ice_force_wb - trigger force write-back by setting WB_ON_ITR bit
- * @hw: ptr to HW
- * @q_vector: pointer to q_vector
- *
- * This function is used to force write-backs by setting WB_ON_ITR bit
- * in DYN_CTLN register. WB_ON_ITR and INTENA are mutually exclusive bits.
- * Setting WB_ON_ITR bits means Tx and Rx descriptors are written back based
- * on ITR expiration irrespective of INTENA setting
- */
-static inline void
-ice_force_wb(struct ice_hw *hw, struct ice_q_vector *q_vector)
-{
-	if (q_vector->num_ring_rx || q_vector->num_ring_tx) {
-#ifdef ADQ_PERF_COUNTERS
-		q_vector->ch_stats.num_wb_on_itr_set++;
-#endif /* ADQ_PERF_COUNTERS */
-		wr32(hw, GLINT_DYN_CTL(q_vector->reg_idx),
-		     ICE_GLINT_DYN_CTL_WB_ON_ITR(0, ICE_RX_ITR));
-	}
-
-	/* needed to avoid triggering WB_ON_ITR again which typically
-	 * happens from ice_set_wb_on_itr function
-	 */
-	q_vector->wb_on_itr = true;
-}
-
-/**
  * ice_irq_dynamic_ena - Enable default interrupt generation settings
  * @hw: pointer to HW struct
  * @vsi: pointer to VSI struct, can be NULL
@@ -1215,12 +1231,30 @@ static inline struct ice_pf *ice_netdev_to_pf(struct net_device *netdev)
 	return np->vsi->back;
 }
 
-#ifdef HAVE_XDP_SUPPORT
-static inline bool ice_is_xdp_ena_vsi(struct ice_vsi *vsi)
+/**
+ * ice_kobj_to_pf - Retrieve the PF struct associated with a kobj
+ * @kobj: pointer to the kobject
+ *
+ * Returns a pointer to PF or NULL if there is no association.
+ */
+static inline struct ice_pf *ice_kobj_to_pf(struct kobject *kobj)
 {
-	return !!vsi->xdp_prog;
+	if (!kobj || !kobj->parent)
+		return NULL;
+
+	return pci_get_drvdata(to_pci_dev(kobj_to_dev(kobj->parent)));
 }
 
+static inline bool ice_is_xdp_ena_vsi(struct ice_vsi *vsi)
+{
+#ifdef HAVE_XDP_SUPPORT
+	return !!vsi->xdp_prog;
+#else
+	return false;
+#endif
+}
+
+#ifdef HAVE_XDP_SUPPORT
 static inline void ice_set_ring_xdp(struct ice_ring *ring)
 {
 	ring->flags |= ICE_TX_FLAGS_RING_XDP;
@@ -1229,37 +1263,38 @@ static inline void ice_set_ring_xdp(struct ice_ring *ring)
 #endif /* HAVE_XDP_SUPPORT */
 #ifdef HAVE_AF_XDP_ZC_SUPPORT
 /**
- * ice_xsk_umem - get XDP UMEM bound to a ring
- * @ring: ring to use
+ * ice_xsk_pool - get XSK buffer pool bound to a ring
+ * @ring: Rx ring to use
  *
- * Returns a pointer to xdp_umem structure if there is an UMEM present,
+ * Returns a pointer to xdp_umem structure if there is a buffer pool present,
  * NULL otherwise.
  */
 #ifdef HAVE_NETDEV_BPF_XSK_POOL
-static inline struct xsk_buff_pool *ice_xsk_umem(struct ice_ring *ring)
+static inline struct xsk_buff_pool *ice_xsk_pool(struct ice_ring *ring)
 #else
-static inline struct xdp_umem *ice_xsk_umem(struct ice_ring *ring)
+static inline struct xdp_umem *ice_xsk_pool(struct ice_ring *ring)
 #endif
 {
+	struct ice_vsi *vsi = ring->vsi;
 #ifndef HAVE_AF_XDP_NETDEV_UMEM
-	struct xdp_umem **umems = ring->vsi->xsk_umems;
+	struct xdp_umem **umems = vsi->xsk_umems;
 #endif /* !HAVE_AF_XDP_NETDEV_UMEM */
 	u16 qid = ring->q_index;
 
 	if (ice_ring_is_xdp(ring))
-		qid -= ring->vsi->num_xdp_txq;
+		qid -= vsi->num_xdp_txq;
 
 #ifndef HAVE_AF_XDP_NETDEV_UMEM
-	if (qid >= ring->vsi->num_xsk_umems || !umems || !umems[qid] ||
-	    !ice_is_xdp_ena_vsi(ring->vsi))
+	if (qid >= vsi->num_xsk_umems || !umems || !umems[qid] ||
+	    !ice_is_xdp_ena_vsi(vsi) || !test_bit(qid, vsi->af_xdp_zc_qps))
 		return NULL;
 
 	return umems[qid];
 #else
-	if (!ice_is_xdp_ena_vsi(ring->vsi))
+	if (!ice_is_xdp_ena_vsi(vsi) || !test_bit(qid, vsi->af_xdp_zc_qps))
 		return NULL;
 
-	return xsk_get_pool_from_qid(ring->vsi->netdev, qid);
+	return xsk_get_pool_from_qid(vsi->netdev, qid);
 #endif /* !HAVE_AF_XDP_NETDEV_UMEM */
 }
 #endif /* HAVE_AF_XDP_ZC_SUPPORT */
@@ -1272,10 +1307,7 @@ static inline struct xdp_umem *ice_xsk_umem(struct ice_ring *ring)
  */
 static inline struct ice_vsi *ice_get_main_vsi(struct ice_pf *pf)
 {
-	if (pf->vsi)
-		return pf->vsi[0];
-
-	return NULL;
+	return pf->vsi[0];
 }
 
 /**
@@ -1323,6 +1355,21 @@ static inline struct ice_vsi *ice_get_ctrl_vsi(struct ice_pf *pf)
 		return NULL;
 
 	return pf->vsi[pf->ctrl_vsi_idx];
+}
+
+/**
+ * ice_find_vsi - Find the VSI from VSI ID
+ * @pf: The PF pointer to search in
+ * @vsi_num: The VSI ID to search for
+ */
+static inline struct ice_vsi *ice_find_vsi(struct ice_pf *pf, u16 vsi_num)
+{
+	int i;
+
+	ice_for_each_vsi(pf, i)
+		if (pf->vsi[i] && pf->vsi[i]->vsi_num == vsi_num)
+			return  pf->vsi[i];
+	return NULL;
 }
 
 /**
@@ -1385,19 +1432,6 @@ enum ice_fd_stat_idx {
 static inline bool ice_vsi_fd_ena(struct ice_vsi *vsi)
 {
 	return !!test_bit(ICE_CHNL_FEATURE_FD_ENA, vsi->features);
-}
-
-/**
- * ice_vsi_inline_fd_ena
- * @vsi: pointer to VSI
- *
- * This function returns true if VSI is enabled for usage of flow-director
- * otherwise returns false. This is controlled thru' ethtool priv-flag
- * 'channel-inline-flow-director'
- */
-static inline bool ice_vsi_inline_fd_ena(struct ice_vsi *vsi)
-{
-	return !!test_bit(ICE_CHNL_FEATURE_INLINE_FD_ENA, vsi->features);
 }
 
 static inline bool ice_vsi_inline_fd_mark_ena(struct ice_vsi *vsi)
@@ -1529,12 +1563,12 @@ static inline bool ice_active_vmdqs(struct ice_pf *pf)
 	return !!ice_find_first_vsi_by_type(pf, ICE_VSI_VMDQ2);
 }
 
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 static inline bool ice_is_offloaded_macvlan_ena(struct ice_pf *pf)
 {
 	return test_bit(ICE_FLAG_MACVLAN_ENA, pf->flags);
 }
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 
 #ifdef CONFIG_DEBUG_FS
 void ice_debugfs_pf_init(struct ice_pf *pf);
@@ -1563,12 +1597,14 @@ int ice_vsi_recfg_qs(struct ice_vsi *vsi, int new_rx, int new_tx);
 void ice_update_pf_stats(struct ice_pf *pf);
 void ice_update_vsi_stats(struct ice_vsi *vsi);
 int ice_up(struct ice_vsi *vsi);
+void ice_fetch_u64_stats_per_ring(struct ice_ring *ring, u64 *pkts, u64 *bytes);
 int ice_down(struct ice_vsi *vsi);
+int ice_down_up(struct ice_vsi *vsi);
 int ice_vsi_cfg(struct ice_vsi *vsi);
 struct ice_vsi *ice_lb_vsi_setup(struct ice_pf *pf, struct ice_port_info *pi);
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 int ice_vsi_cfg_netdev_tc0(struct ice_vsi *vsi);
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 #ifdef HAVE_XDP_SUPPORT
 int ice_prepare_xdp_rings(struct ice_vsi *vsi, struct bpf_prog *prog);
 int ice_destroy_xdp_rings(struct ice_vsi *vsi);
@@ -1590,33 +1626,71 @@ int ice_get_rss_key(struct ice_vsi *vsi, u8 *seed);
 void ice_fill_rss_lut(u8 *lut, u16 rss_table_size, u16 rss_size);
 int ice_schedule_reset(struct ice_pf *pf, enum ice_reset_req reset);
 void ice_print_link_msg(struct ice_vsi *vsi, bool isup);
-#if IS_ENABLED(CONFIG_MFD_CORE)
-int ice_init_peer_devices(struct ice_pf *pf);
+int ice_plug_aux_dev(struct iidc_core_dev_info *cdev_info, const char *name);
+void ice_unplug_aux_dev(struct iidc_core_dev_info *cdev_info);
+int ice_plug_aux_devs(struct ice_pf *pf);
+void ice_unplug_aux_devs(struct ice_pf *pf);
+int ice_init_aux_devices(struct ice_pf *pf);
 int
-ice_for_each_peer(struct ice_pf *pf, void *data,
-		  int (*fn)(struct ice_peer_obj_int *, void *));
+ice_for_each_aux(struct ice_pf *pf, void *data,
+		 int (*fn)(struct iidc_core_dev_info *, void *));
 #ifdef CONFIG_PM
-void ice_peer_refresh_msix(struct ice_pf *pf);
+void ice_cdev_info_refresh_msix(struct ice_pf *pf);
 #endif /* CONFIG_PM */
-#else /* !CONFIG_MFD_CORE */
-static inline int ice_init_peer_devices(struct ice_pf *pf) { return 0; }
-
-static inline int
-ice_for_each_peer(struct ice_pf *pf, void *data,
-		  int (*fn)(struct ice_peer_obj_int *, void *))
+#ifdef HAVE_NETDEV_UPPER_INFO
+/**
+ * ice_set_sriov_cap - enable SRIOV in PF flags
+ * @pf: PF struct
+ */
+static inline void ice_set_sriov_cap(struct ice_pf *pf)
 {
-	return 0;
+	if (pf->hw.func_caps.common_cap.sr_iov_1_1)
+		set_bit(ICE_FLAG_SRIOV_CAPABLE, pf->flags);
 }
 
-#ifdef CONFIG_PM
-static inline void ice_peer_refresh_msix(struct ice_pf *pf) { }
-#endif /* CONFIG_PM */
-#endif /* !CONFIG_MFD_CORE */
-const char *ice_stat_str(enum ice_status stat_err);
+/**
+ * ice_clear_sriov_cap - disable SRIOV in PF flags
+ * @pf: PF struct
+ */
+static inline void ice_clear_sriov_cap(struct ice_pf *pf)
+{
+	clear_bit(ICE_FLAG_SRIOV_CAPABLE, pf->flags);
+}
+
+/**
+ * ice_set_rdma_cap - enable RDMA in PF flags
+ * @pf: PF struct
+ */
+static inline void ice_set_rdma_cap(struct ice_pf *pf)
+{
+	if (pf->hw.func_caps.common_cap.iwarp && pf->num_rdma_msix) {
+		set_bit(ICE_FLAG_IWARP_ENA, pf->flags);
+	}
+}
+
+/**
+ * ice_clear_rdma_cap - disable RDMA in PF flags
+ * @pf: PF struct
+ */
+static inline void ice_clear_rdma_cap(struct ice_pf *pf)
+{
+	clear_bit(ICE_FLAG_IWARP_ENA, pf->flags);
+}
+
+#endif /* HAVE_NETDEV_UPPER_INFO */
+/** ice_chk_rdma_cap - check the status of RDMA if PF flags
+ * @pf: PF struct
+ */
+static inline bool ice_chk_rdma_cap(struct ice_pf *pf)
+{
+	return test_bit(ICE_FLAG_IWARP_ENA, pf->flags);
+}
+
 const char *ice_aq_str(enum ice_aq_err aq_err);
 bool ice_is_wol_supported(struct ice_hw *hw);
 int ice_aq_wait_for_event(struct ice_pf *pf, u16 opcode, unsigned long timeout,
 			  struct ice_rq_event_info *event);
+void ice_fdir_del_all_fltrs(struct ice_vsi *vsi);
 int
 ice_fdir_write_fltr(struct ice_pf *pf, struct ice_fdir_fltr *input, bool add,
 		    bool is_tun);
@@ -1648,6 +1722,7 @@ int
 ice_ntuple_update_list_entry(struct ice_pf *pf, struct ice_fdir_fltr *input,
 			     int fltr_idx);
 void ice_update_ring_dest_vsi(struct ice_vsi *vsi, u16 *dest_vsi, u32 *ring);
+void ice_ch_vsi_update_ring_vecs(struct ice_vsi *vsi);
 int ice_open(struct net_device *netdev);
 int ice_open_internal(struct net_device *netdev);
 int ice_stop(struct net_device *netdev);

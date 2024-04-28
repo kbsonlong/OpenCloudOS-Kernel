@@ -23,12 +23,13 @@
 #include "ice_tc_lib.h"
 #include "ice_vsi_vlan_ops.h"
 #include "ice_fwlog.h"
+#include "ice_irq.h"
 
 #define DRV_VERSION_MAJOR 1
-#define DRV_VERSION_MINOR 6
-#define DRV_VERSION_BUILD 7
+#define DRV_VERSION_MINOR 10
+#define DRV_VERSION_BUILD 1
 
-#define DRV_VERSION	"1.6.7.1.1"
+#define DRV_VERSION	"1.10.1.2"
 #define DRV_SUMMARY	"Intel(R) Ethernet Connection E800 Series Linux Driver"
 #ifdef ICE_ADD_PROBES
 #define DRV_VERSION_EXTRA "_probes"
@@ -61,8 +62,6 @@ MODULE_PARM_DESC(debug, "netif level (0=none,...,16=all), hw debug_mask (0x8XXXX
 #else
 MODULE_PARM_DESC(debug, "netif level (0=none,...,16=all)");
 #endif /* !CONFIG_DYNAMIC_DEBUG */
-
-
 
 static ushort fwlog_level = ICE_FWLOG_LEVEL_NONE;
 module_param(fwlog_level, ushort, 0644);
@@ -105,12 +104,27 @@ static unsigned long fwlog_events; /* no enabled events by default */
 module_param(fwlog_events, ulong, 0644);
 MODULE_PARM_DESC(fwlog_events, "FW events to log (32-bit mask)\n");
 
-static struct workqueue_struct *ice_wq;
+/**
+ * ice_hw_to_dev - Get device pointer from the hardware structure
+ * @hw: pointer to the device HW structure
+ *
+ * Used to access the device pointer from compilation units which can't easily
+ * include the definition of struct ice_pf without leading to circular header
+ * dependencies.
+ */
+struct device *ice_hw_to_dev(struct ice_hw *hw)
+{
+	struct ice_pf *pf = container_of(hw, struct ice_pf, hw);
+
+	return &pf->pdev->dev;
+}
+
+struct workqueue_struct *ice_wq;
+struct workqueue_struct *ice_lag_wq;
 
 static const struct net_device_ops ice_netdev_recovery_ops;
 static const struct net_device_ops ice_netdev_safe_mode_ops;
 static const struct net_device_ops ice_netdev_ops;
-static void ice_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type);
 
 static void ice_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type);
 static void ice_vsi_release_all(struct ice_pf *pf);
@@ -120,16 +134,15 @@ static int ice_rebuild_channels(struct ice_pf *pf);
 static void ice_remove_q_channels(struct ice_vsi *vsi, bool rem_adv_fltr);
 #endif /* HAVE_TC_CB_AND_SETUP_QDISC_MQPRIO */
 
-
 bool netif_is_ice(struct net_device *dev)
 {
 	return dev && (dev->netdev_ops == &ice_netdev_ops);
 }
 
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 static void ice_deinit_macvlan(struct ice_vsi *vsi);
 
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 #ifdef HAVE_TC_INDIR_BLOCK
 #if defined(HAVE_TC_FLOW_INDIR_DEV) && defined(HAVE_FLOW_INDIR_BLOCK_QDISC)
 static int
@@ -221,13 +234,13 @@ static void ice_chnl_subtask_handle_interrupt(struct ice_pf *pf)
 static inline void ice_flush_vsi_fd_fltrs(struct ice_vsi *vsi)
 {
 	struct device *dev = ice_pf_to_dev(vsi->back);
-	enum ice_status status;
+	int status;
 
 	status = ice_clear_vsi_fd_table(&vsi->back->hw, vsi->vsi_num);
 	if (status)
-		dev_err(dev, "Failed to clear FD table for %s, vsi_num: %u, status: %s\n",
+		dev_err(dev, "Failed to clear FD table for %s, vsi_num: %u, status: %d\n",
 			ice_vsi_type_str(vsi->type), vsi->vsi_num,
-			ice_stat_str(status));
+			status);
 }
 
 /**
@@ -465,7 +478,6 @@ static void ice_check_for_hang_subtask(struct ice_pf *pf)
  */
 static int ice_init_mac_fltr(struct ice_pf *pf)
 {
-	enum ice_status status;
 	struct ice_vsi *vsi;
 	u8 *perm_addr;
 
@@ -474,11 +486,7 @@ static int ice_init_mac_fltr(struct ice_pf *pf)
 		return -EINVAL;
 
 	perm_addr = vsi->port_info->mac.perm_addr;
-	status = ice_fltr_add_mac_and_broadcast(vsi, perm_addr, ICE_FWD_TO_VSI);
-	if (status)
-		return -EIO;
-
-	return 0;
+	return ice_fltr_add_mac_and_broadcast(vsi, perm_addr, ICE_FWD_TO_VSI);
 }
 
 /**
@@ -518,6 +526,14 @@ static int ice_add_mac_to_unsync_list(struct net_device *netdev, const u8 *addr)
 	struct ice_netdev_priv *np = netdev_priv(netdev);
 	struct ice_vsi *vsi = np->vsi;
 
+	/* Under some circumstances, we might receive a request to delete our
+	 * own device address from our uc list. Because we store the device
+	 * address in the VSI's MAC filter list, we need to ignore such
+	 * requests and not delete our device address from this list.
+	 */
+	if (ether_addr_equal(addr, netdev->dev_addr))
+		return 0;
+
 	if (ice_fltr_add_mac_to_list(vsi, &vsi->tmp_unsync_list, addr,
 				     ICE_FWD_TO_VSI))
 		return -EINVAL;
@@ -534,8 +550,7 @@ static int ice_add_mac_to_unsync_list(struct net_device *netdev, const u8 *addr)
 static bool ice_vsi_fltr_changed(struct ice_vsi *vsi)
 {
 	return test_bit(ICE_VSI_UMAC_FLTR_CHANGED, vsi->state) ||
-	       test_bit(ICE_VSI_MMAC_FLTR_CHANGED, vsi->state) ||
-	       test_bit(ICE_VSI_VLAN_FLTR_CHANGED, vsi->state);
+	       test_bit(ICE_VSI_MMAC_FLTR_CHANGED, vsi->state);
 }
 
 /**
@@ -546,18 +561,22 @@ static bool ice_vsi_fltr_changed(struct ice_vsi *vsi)
  */
 static int ice_set_promisc(struct ice_vsi *vsi, u8 promisc_m)
 {
-	enum ice_status status;
+	int status;
 
 	if (vsi->type != ICE_VSI_PF)
 		return 0;
 
-	if (ice_vsi_has_non_zero_vlans(vsi))
-		status = ice_fltr_set_vlan_vsi_promisc(&vsi->back->hw, vsi, promisc_m);
-	else
-		status = ice_fltr_set_vsi_promisc(&vsi->back->hw, vsi->idx, promisc_m, 0,
+	if (ice_vsi_has_non_zero_vlans(vsi)) {
+		promisc_m |= (ICE_PROMISC_VLAN_RX | ICE_PROMISC_VLAN_TX);
+		status = ice_fltr_set_vlan_vsi_promisc(&vsi->back->hw, vsi,
+						       promisc_m);
+	} else {
+		status = ice_fltr_set_vsi_promisc(&vsi->back->hw, vsi->idx,
+						  promisc_m, 0,
 						  vsi->port_info->lport);
+	}
 
-	if (status)
+	if (status && status != -EEXIST)
 		return -EIO;
 
 	return 0;
@@ -571,23 +590,41 @@ static int ice_set_promisc(struct ice_vsi *vsi, u8 promisc_m)
  */
 static int ice_clear_promisc(struct ice_vsi *vsi, u8 promisc_m)
 {
-	enum ice_status status;
+	int status;
 
 	if (vsi->type != ICE_VSI_PF)
 		return 0;
 
-	if (ice_vsi_has_non_zero_vlans(vsi))
-		status = ice_fltr_clear_vlan_vsi_promisc(&vsi->back->hw, vsi, promisc_m);
-	else
-		status = ice_fltr_clear_vsi_promisc(&vsi->back->hw, vsi->idx, promisc_m, 0,
+	if (ice_vsi_has_non_zero_vlans(vsi)) {
+		promisc_m |= (ICE_PROMISC_VLAN_RX | ICE_PROMISC_VLAN_TX);
+		status = ice_fltr_clear_vlan_vsi_promisc(&vsi->back->hw, vsi,
+							 promisc_m);
+	} else {
+		status = ice_fltr_clear_vsi_promisc(&vsi->back->hw, vsi->idx,
+						    promisc_m, 0,
 						    vsi->port_info->lport);
+	}
 
-	if (status)
-		return -EIO;
-
-	return 0;
+	return status;
 }
 
+#if IS_ENABLED(CONFIG_NET_DEVLINK)
+#ifdef HAVE_NDO_GET_DEVLINK_PORT
+/**
+ * ice_get_devlink_port - Get devlink port from netdev
+ * @netdev:  the netdevice structure
+ */
+static struct devlink_port *ice_get_devlink_port(struct net_device *netdev)
+{
+	struct ice_pf *pf = ice_netdev_to_pf(netdev);
+
+	if (!ice_is_switchdev_running(pf))
+		return NULL;
+
+	return &pf->devlink_port;
+}
+#endif /* HAVE_NDO_GET_DEVLINK_PORT */
+#endif /* CONFIG_NET_DEVLINK */
 
 /**
  * ice_vsi_sync_fltr - Update the VSI filter list to the HW
@@ -603,10 +640,8 @@ static int ice_vsi_sync_fltr(struct ice_vsi *vsi)
 	bool promisc_forced_on = false;
 	struct ice_pf *pf = vsi->back;
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status = 0;
 	u32 changed_flags = 0;
-	u8 promisc_m;
-	int err = 0;
+	int err;
 
 	if (!vsi->netdev)
 		return -EINVAL;
@@ -623,7 +658,6 @@ static int ice_vsi_sync_fltr(struct ice_vsi *vsi)
 	if (ice_vsi_fltr_changed(vsi)) {
 		clear_bit(ICE_VSI_UMAC_FLTR_CHANGED, vsi->state);
 		clear_bit(ICE_VSI_MMAC_FLTR_CHANGED, vsi->state);
-		clear_bit(ICE_VSI_VLAN_FLTR_CHANGED, vsi->state);
 
 		/* grab the netdev's addr_list_lock */
 		netif_addr_lock_bh(netdev);
@@ -636,25 +670,23 @@ static int ice_vsi_sync_fltr(struct ice_vsi *vsi)
 	}
 
 	/* Remove MAC addresses in the unsync list */
-	status = ice_fltr_remove_mac_list(vsi, &vsi->tmp_unsync_list);
+	err = ice_fltr_remove_mac_list(vsi, &vsi->tmp_unsync_list);
 	ice_fltr_free_list(dev, &vsi->tmp_unsync_list);
-	if (status) {
+	if (err) {
 		netdev_err(netdev, "Failed to delete MAC filters\n");
 		/* if we failed because of alloc failures, just bail */
-		if (status == ICE_ERR_NO_MEMORY) {
-			err = -ENOMEM;
+		if (err == -ENOMEM)
 			goto out;
-		}
 	}
 
 	/* Add MAC addresses in the sync list */
-	status = ice_fltr_add_mac_list(vsi, &vsi->tmp_sync_list);
+	err = ice_fltr_add_mac_list(vsi, &vsi->tmp_sync_list);
 	ice_fltr_free_list(dev, &vsi->tmp_sync_list);
 	/* If filter is added successfully or already exists, do not go into
 	 * 'if' condition and report it as error. Instead continue processing
 	 * rest of the function.
 	 */
-	if (status && status != ICE_ERR_ALREADY_EXISTS) {
+	if (err && err != -EEXIST) {
 		netdev_err(netdev, "Failed to add MAC filters\n");
 		/* If there is no more space for new umac filters, VSI
 		 * should go into promiscuous mode. There should be some
@@ -667,36 +699,22 @@ static int ice_vsi_sync_fltr(struct ice_vsi *vsi)
 			netdev_warn(netdev, "Reached MAC filter limit, forcing promisc mode on VSI %d\n",
 				    vsi->vsi_num);
 		} else {
-			err = -EIO;
 			goto out;
 		}
 	}
+	err = 0;
 	/* check for changes in promiscuous modes */
 	if (changed_flags & IFF_ALLMULTI) {
 		if (vsi->current_netdev_flags & IFF_ALLMULTI) {
-			if (ice_vsi_has_non_zero_vlans(vsi))
-				promisc_m = ICE_MCAST_VLAN_PROMISC_BITS;
-			else
-				promisc_m = ICE_MCAST_PROMISC_BITS;
-
-			err = ice_set_promisc(vsi, promisc_m);
+			err = ice_set_promisc(vsi, ICE_MCAST_PROMISC_BITS);
 			if (err) {
-				netdev_err(netdev, "Error setting Multicast promiscuous mode on VSI %i\n",
-					   vsi->vsi_num);
 				vsi->current_netdev_flags &= ~IFF_ALLMULTI;
 				goto out_promisc;
 			}
 		} else {
 			/* !(vsi->current_netdev_flags & IFF_ALLMULTI) */
-			if (ice_vsi_has_non_zero_vlans(vsi))
-				promisc_m = ICE_MCAST_VLAN_PROMISC_BITS;
-			else
-				promisc_m = ICE_MCAST_PROMISC_BITS;
-
-			err = ice_clear_promisc(vsi, promisc_m);
+			err = ice_clear_promisc(vsi, ICE_MCAST_PROMISC_BITS);
 			if (err) {
-				netdev_err(netdev, "Error clearing Multicast promiscuous mode on VSI %i\n",
-					   vsi->vsi_num);
 				vsi->current_netdev_flags |= IFF_ALLMULTI;
 				goto out_promisc;
 			}
@@ -707,33 +725,29 @@ static int ice_vsi_sync_fltr(struct ice_vsi *vsi)
 	    test_bit(ICE_VSI_PROMISC_CHANGED, vsi->state)) {
 		clear_bit(ICE_VSI_PROMISC_CHANGED, vsi->state);
 		if (vsi->current_netdev_flags & IFF_PROMISC) {
+
 			/* Apply Rx filter rule to get traffic from wire */
-			if (!ice_is_dflt_vsi_in_use(pf->first_sw)) {
-				err = ice_set_dflt_vsi(pf->first_sw, vsi);
-				if (err && err != -EEXIST) {
-					netdev_err(netdev, "Error %d setting default VSI %i Rx rule\n",
-						   err, vsi->vsi_num);
-					vsi->current_netdev_flags &=
-						~IFF_PROMISC;
-					goto out_promisc;
-				}
-				vlan_ops->dis_rx_filtering(vsi);
+			err = ice_set_dflt_vsi(vsi);
+			if (err) {
+				netdev_err(netdev, "Error %d setting default VSI %i Rx rule\n",
+					   err, vsi->vsi_num);
+				vsi->current_netdev_flags &= ~IFF_PROMISC;
+				goto out_promisc;
 			}
+			vlan_ops->dis_rx_filtering(vsi);
 		} else {
 			/* Clear Rx filter to remove traffic from wire */
-			if (ice_is_vsi_dflt_vsi(pf->first_sw, vsi)) {
-				err = ice_clear_dflt_vsi(pf->first_sw);
-				if (err) {
-					netdev_err(netdev, "Error %d clearing default VSI %i Rx rule\n",
-						   err, vsi->vsi_num);
-					vsi->current_netdev_flags |=
-						IFF_PROMISC;
-					goto out_promisc;
-				}
-				if (vsi->current_netdev_flags &
-				    NETIF_F_HW_VLAN_CTAG_FILTER)
-					vlan_ops->ena_rx_filtering(vsi);
+			err = ice_clear_dflt_vsi(vsi);
+			if (err) {
+				netdev_err(netdev, "Error %d clearing default VSI %i Rx rule\n",
+					   err, vsi->vsi_num);
+				vsi->current_netdev_flags |=
+					IFF_PROMISC;
+				goto out_promisc;
 			}
+			if (vsi->current_netdev_flags &
+				NETIF_F_HW_VLAN_CTAG_FILTER)
+				vlan_ops->ena_rx_filtering(vsi);
 		}
 	}
 	goto exit;
@@ -792,11 +806,54 @@ static void ice_pf_dis_all_vsi(struct ice_pf *pf, bool locked)
 	for (node = 0; node < ICE_MAX_VF_AGG_NODES; node++)
 		pf->vf_agg_node[node].num_vsis = 0;
 
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 	for (node = 0; node < ICE_MAX_MACVLAN_AGG_NODES; node++)
 		pf->macvlan_agg_node[node].num_vsis = 0;
 #endif
 }
+
+#ifdef HAVE_UDP_TUNNEL_NIC_INFO
+static int ice_udp_tunnel_add(struct net_device *netdev, unsigned int table,
+			      unsigned int idx, struct udp_tunnel_info *ti);
+static int ice_udp_tunnel_del(struct net_device *netdev, unsigned int table,
+			      unsigned int idx, struct udp_tunnel_info *ti);
+
+static void ice_udp_tunnel_prepare(struct ice_pf *pf)
+{
+	int vxlan_cnt = 0, geneve_cnt = 0, i;
+	struct ice_hw *hw;
+
+	hw = &pf->hw;
+	for (i = 0; i < hw->tnl.count; i++) {
+		if (hw->tnl.tbl[i].boost_entry) {
+			if (hw->tnl.tbl[i].type == TNL_VXLAN)
+				vxlan_cnt++;
+			else if (hw->tnl.tbl[i].type == TNL_GENEVE)
+				geneve_cnt++;
+		}
+	}
+
+	pf->udp_tunnel_nic.set_port = ice_udp_tunnel_add;
+	pf->udp_tunnel_nic.unset_port = ice_udp_tunnel_del;
+	pf->udp_tunnel_nic.flags = UDP_TUNNEL_NIC_INFO_MAY_SLEEP;
+#ifdef HAVE_UDP_TUNNEL_NIC_SHARED
+	pf->udp_tunnel_nic.shared = &pf->udp_tunnel_shared;
+#endif /* HAVE_UDP_TUNNEL_NIC_SHARED */
+	i = 0;
+	if (vxlan_cnt) {
+		pf->udp_tunnel_nic.tables[i].n_entries = vxlan_cnt;
+		pf->udp_tunnel_nic.tables[i].tunnel_types =
+			UDP_TUNNEL_TYPE_VXLAN;
+		i++;
+	}
+	if (geneve_cnt) {
+		pf->udp_tunnel_nic.tables[i].n_entries =
+			geneve_cnt;
+		pf->udp_tunnel_nic.tables[i].tunnel_types =
+			UDP_TUNNEL_TYPE_GENEVE;
+	}
+}
+#endif /* HAVE_UDP_TUNNEL_NIC_INFO */
 
 #ifdef HAVE_TC_SETUP_CLSFLOWER
 /**
@@ -880,7 +937,8 @@ ice_prepare_for_reset(struct ice_pf *pf, enum ice_reset_req reset_type)
 #ifdef HAVE_TC_CB_AND_SETUP_QDISC_MQPRIO
 	struct ice_vsi *vsi;
 #endif /* HAVE_TC_CB_AND_SETUP_QDISC_MQPRIO */
-	unsigned int i;
+	struct ice_vf *vf;
+	unsigned int bkt;
 
 	dev_dbg(ice_pf_to_dev(pf), "reset_type=%d\n", reset_type);
 
@@ -888,13 +946,21 @@ ice_prepare_for_reset(struct ice_pf *pf, enum ice_reset_req reset_type)
 	if (test_bit(ICE_PREPARED_FOR_RESET, pf->state))
 		return;
 
+	ice_unplug_aux_devs(pf);
+
 	/* Notify VFs of impending reset */
 	if (ice_check_sq_alive(hw, &hw->mailboxq))
 		ice_vc_notify_reset(pf);
 
-	/* Disable VFs until reset is completed */
-	ice_for_each_vf(pf, i)
-		ice_set_vf_state_qs_dis(&pf->vf[i]);
+	mutex_lock(&pf->vfs.table_lock);
+	ice_for_each_vf(pf, bkt, vf) {
+		/* Disable VFs until reset is completed */
+		ice_set_vf_state_qs_dis(vf);
+
+		if (vf->vf_ops->clear_reset_state)
+			vf->vf_ops->clear_reset_state(vf);
+	}
+	mutex_unlock(&pf->vfs.table_lock);
 
 #ifdef HAVE_TC_CB_AND_SETUP_QDISC_MQPRIO
 	/* release ADQ specific HW and SW resources */
@@ -902,7 +968,7 @@ ice_prepare_for_reset(struct ice_pf *pf, enum ice_reset_req reset_type)
 	if (!vsi)
 		goto skip;
 
-	/* to be on safer size, reset orig_rss_size so that normal flow
+	/* to be on safe side, reset orig_rss_size so that normal flow
 	 * of deciding rss_size can take precedence
 	 */
 	vsi->orig_rss_size = 0;
@@ -914,8 +980,8 @@ ice_prepare_for_reset(struct ice_pf *pf, enum ice_reset_req reset_type)
 		} else {
 			ice_remove_q_channels(vsi, true);
 
-			/* for other reset type, do not support "rebuild
-			 * of channel, hence reset needed info
+			/* for other reset type, do not support channel rebuild
+			 * hence reset needed info
 			 */
 			vsi->old_ena_tc = 0;
 			vsi->all_enatc = 0;
@@ -943,17 +1009,19 @@ skip:
 	/* disable the VSIs and their queues that are not already DOWN */
 	ice_pf_dis_all_vsi(pf, false);
 
-	if (test_bit(ICE_FLAG_PTP_ENA, pf->flags))
-		ice_ptp_release(pf);
+	if (test_bit(ICE_FLAG_PTP_SUPPORTED, pf->flags))
+		ice_ptp_prepare_for_reset(pf);
+
+	if (ice_is_feature_supported(pf, ICE_F_GNSS))
+		ice_gnss_exit(pf);
 
 	if (hw->port_info)
 		ice_sched_clear_port(hw->port_info);
 
-	ice_shutdown_all_ctrlq(hw);
+	ice_shutdown_all_ctrlq(hw, false);
 
 	set_bit(ICE_PREPARED_FOR_RESET, pf->state);
 }
-
 
 /**
  * ice_print_recovery_msg - print recovery mode message
@@ -1011,7 +1079,9 @@ static void ice_remove_recovery_mode(struct ice_pf *pf)
 
 	ice_reset(&pf->hw, ICE_RESET_PFR);
 	pci_disable_pcie_error_reporting(pf->pdev);
+#ifndef HAVE_DEVLINK_NOTIFY_REGISTER
 	ice_devlink_unregister(pf);
+#endif /* !HAVE_DEVLINK_NOTIFY_REGISTER */
 }
 
 /**
@@ -1121,7 +1191,7 @@ static void ice_do_reset(struct ice_pf *pf, enum ice_reset_req reset_type)
 		clear_bit(ICE_PREPARED_FOR_RESET, pf->state);
 		clear_bit(ICE_PFR_REQ, pf->state);
 		wake_up(&pf->reset_wait_queue);
-		ice_reset_all_vfs(pf, true);
+		ice_reset_all_vfs(pf);
 	}
 }
 
@@ -1154,9 +1224,7 @@ static void ice_reset_subtask(struct ice_pf *pf)
 		/* return if no valid reset type requested */
 		if (reset_type == ICE_RESET_INVAL)
 			return;
-		if (ice_is_peer_ena(pf))
-			ice_for_each_peer(pf, &reset_type,
-					  ice_close_peer_for_reset);
+
 		ice_prepare_for_reset(pf, reset_type);
 
 		/* make sure we are ready to rebuild */
@@ -1172,8 +1240,6 @@ static void ice_reset_subtask(struct ice_pf *pf)
 				ice_prepare_for_recovery_mode(pf);
 			return;
 		}
-
-
 
 		/* came out of reset. check if an NVM rollback happened */
 		if (ice_get_fw_mode(&pf->hw) == ICE_FW_MODE_ROLLBACK)
@@ -1191,7 +1257,7 @@ static void ice_reset_subtask(struct ice_pf *pf)
 		clear_bit(ICE_CORER_REQ, pf->state);
 		clear_bit(ICE_GLOBR_REQ, pf->state);
 		wake_up(&pf->reset_wait_queue);
-		ice_reset_all_vfs(pf, true);
+		ice_reset_all_vfs(pf);
 		return;
 	}
 
@@ -1212,7 +1278,6 @@ static void ice_reset_subtask(struct ice_pf *pf)
 		ice_do_reset(pf, reset_type);
 	}
 }
-
 
 /**
  * ice_sync_udp_fltr_subtask - sync the VSI filter list with HW
@@ -1256,12 +1321,12 @@ void ice_print_link_msg(struct ice_vsi *vsi, bool isup)
 {
 	struct ice_aqc_get_phy_caps_data *caps;
 	const char *an_advertised;
-	enum ice_status status;
 	const char *fec_req;
 	const char *speed;
 	const char *fec;
 	const char *fc;
 	const char *an;
+	int status;
 
 	if (!vsi)
 		return;
@@ -1408,7 +1473,6 @@ static void ice_vsi_link_event(struct ice_vsi *vsi, bool link_up)
 	}
 }
 
-
 /**
  * ice_set_dflt_mib - send a default config MIB to the FW
  * @pf: private PF struct
@@ -1424,9 +1488,9 @@ static void ice_set_dflt_mib(struct ice_pf *pf)
 {
 	struct device *dev = ice_pf_to_dev(pf);
 	u8 mib_type, *buf, *lldpmib = NULL;
-	u16 len, typelen, offset = 0;
 	struct ice_lldp_org_tlv *tlv;
 	struct ice_hw *hw = &pf->hw;
+	u16 len, typelen, offset;
 	u32 ouisubtype;
 
 	mib_type = SET_LOCAL_MIB_TYPE_LOCAL_MIB;
@@ -1455,7 +1519,7 @@ static void ice_set_dflt_mib(struct ice_pf *pf)
 	 */
 	buf[5] = 0x64;
 	len = (typelen & ICE_LLDP_TLV_LEN_M) >> ICE_LLDP_TLV_LEN_S;
-	offset += len + 2;
+	offset = len + 2;
 	tlv = (struct ice_lldp_org_tlv *)
 		((char *)tlv + sizeof(tlv->typelen) + len);
 
@@ -1498,6 +1562,29 @@ static void ice_set_dflt_mib(struct ice_pf *pf)
 }
 
 /**
+ * ice_check_phy_fw_load - check if PHY FW load failed
+ * @pf: pointer to PF struct
+ * @link_cfg_err: bitmap from the link info structure
+ *
+ * check if external PHY FW load failed and print an error message if it did
+ */
+static void ice_check_phy_fw_load(struct ice_pf *pf, u8 link_cfg_err)
+{
+	if (!(link_cfg_err & ICE_AQ_LINK_EXTERNAL_PHY_LOAD_FAILURE)) {
+		clear_bit(ICE_FLAG_PHY_FW_LOAD_FAILED, pf->flags);
+		return;
+	}
+
+	if (test_bit(ICE_FLAG_PHY_FW_LOAD_FAILED, pf->flags))
+		return;
+
+	if (link_cfg_err & ICE_AQ_LINK_EXTERNAL_PHY_LOAD_FAILURE) {
+		dev_err(ice_pf_to_dev(pf), "Device failed to load the FW for the external PHY. Please download and install the latest NVM for your device and try again\n");
+		set_bit(ICE_FLAG_PHY_FW_LOAD_FAILED, pf->flags);
+	}
+}
+
+/**
  * ice_check_module_power
  * @pf: pointer to PF struct
  * @link_cfg_err: bitmap from the link info structure
@@ -1530,6 +1617,20 @@ static void ice_check_module_power(struct ice_pf *pf, u8 link_cfg_err)
 }
 
 /**
+ * ice_check_link_cfg_err - check if link configuration failed
+ * @pf: pointer to the PF struct
+ * @link_cfg_err: bitmap from the link info structure
+ *
+ * print if any link configuration failure happens due to the value in the
+ * link_cfg_err parameter in the link info structure
+ */
+static void ice_check_link_cfg_err(struct ice_pf *pf, u8 link_cfg_err)
+{
+	ice_check_module_power(pf, link_cfg_err);
+	ice_check_phy_fw_load(pf, link_cfg_err);
+}
+
+/**
  * ice_link_event - process the link event
  * @pf: PF that the link event is associated with
  * @pi: port_info for the port that the link event is associated with
@@ -1544,10 +1645,11 @@ ice_link_event(struct ice_pf *pf, struct ice_port_info *pi, bool link_up,
 {
 	struct device *dev = ice_pf_to_dev(pf);
 	struct ice_phy_info *phy_info;
-	enum ice_status status;
+	struct iidc_event *iev;
 	struct ice_vsi *vsi;
 	u16 old_link_speed;
 	bool old_link;
+	int status;
 
 	phy_info = &pi->phy;
 	phy_info->link_info_old = phy_info->link_info;
@@ -1560,17 +1662,26 @@ ice_link_event(struct ice_pf *pf, struct ice_port_info *pi, bool link_up,
 	 */
 	status = ice_update_link_info(pi);
 	if (status)
-		dev_dbg(dev, "Failed to update link status on port %d, err %s aq_err %s\n",
-			pi->lport, ice_stat_str(status),
+		dev_dbg(dev, "Failed to update link status on port %d, err %d aq_err %s\n",
+			pi->lport, status,
 			ice_aq_str(pi->hw->adminq.sq_last_status));
 
-	ice_check_module_power(pf, pi->phy.link_info.link_cfg_err);
+	ice_check_link_cfg_err(pf, pi->phy.link_info.link_cfg_err);
 
 	/* Check if the link state is up after updating link info, and treat
 	 * this event as an UP event since the link is actually UP now.
 	 */
 	if (phy_info->link_info.link_info & ICE_AQ_LINK_UP)
 		link_up = true;
+
+	iev = kzalloc(sizeof(*iev), GFP_KERNEL);
+	if (!iev)
+		return -ENOMEM;
+
+	set_bit(IIDC_EVENT_LINK_CHNG, iev->type);
+	iev->info.link_up = link_up;
+	ice_send_event_to_auxs(pf, iev);
+	kfree(iev);
 
 	vsi = ice_get_main_vsi(pf);
 	if (!vsi || !vsi->port_info)
@@ -1583,27 +1694,23 @@ ice_link_event(struct ice_pf *pf, struct ice_port_info *pi, bool link_up,
 		ice_set_link(vsi, false);
 	}
 
-
 	/* if the old link up/down and speed is the same as the new */
 	if (link_up == old_link && link_speed == old_link_speed)
 		return 0;
 
-	if (!ice_is_e810(&pf->hw))
-		ice_ptp_link_change(pf, pf->hw.pf_id, link_up);
+	ice_ptp_link_change(pf, pf->hw.pf_id, link_up);
 
-	if (ice_is_dcb_active(pf)) {
-		if (test_bit(ICE_FLAG_DCB_ENA, pf->flags))
-			ice_dcb_rebuild(pf);
-	} else {
+	/* Need to check if number of TC > 1 or any PFC enabled */
+	if (test_bit(ICE_FLAG_DCB_ENA, pf->flags) ||
+	    pf->hw.port_info->qos_cfg.local_dcbx_cfg.pfc.pfcena)
+		ice_dcb_rebuild(pf);
+	else
 		if (link_up)
 			ice_set_dflt_mib(pf);
-	}
 	ice_vsi_link_event(vsi, link_up);
 	ice_print_link_msg(vsi, link_up);
 
 	ice_vc_notify_link_state(pf);
-
-
 	return 0;
 }
 
@@ -1626,8 +1733,6 @@ static void ice_watchdog_subtask(struct ice_pf *pf)
 		return;
 
 	pf->serv_tmr_prev = jiffies;
-	if (!ice_is_e810(&pf->hw))
-		ice_ptp_set_timestamp_offsets(pf);
 	/* Update the stats for active netdevs so the network stack
 	 * can look at updated numbers whenever it cares to
 	 */
@@ -1655,7 +1760,8 @@ static int ice_init_link_events(struct ice_port_info *pi)
 	}
 
 	mask = ~((u16)(ICE_AQ_LINK_EVENT_UPDOWN | ICE_AQ_LINK_EVENT_MEDIA_NA |
-		       ICE_AQ_LINK_EVENT_MODULE_QUAL_FAIL));
+		       ICE_AQ_LINK_EVENT_MODULE_QUAL_FAIL |
+		       ICE_AQ_LINK_EVENT_PHY_FW_LOAD_FAIL));
 
 	if (ice_aq_set_event_mask(pi->hw, pi->lport, mask, NULL)) {
 		dev_dbg(ice_hw_to_dev(pi->hw), "Failed to set link event mask for port %d\n",
@@ -1693,12 +1799,11 @@ ice_handle_link_event(struct ice_pf *pf, struct ice_rq_event_info *event)
 				!!(link_data->link_info & ICE_AQ_LINK_UP),
 				le16_to_cpu(link_data->link_speed));
 	if (status)
-		dev_dbg(ice_pf_to_dev(pf), "Could not process link event, error %d\n",
-			status);
+		ice_dev_dbg_errno(ice_pf_to_dev(pf), status,
+				  "Could not process link event");
 
 	return status;
 }
-
 
 /**
  * ice_print_health_status_string - Print message for given FW health event
@@ -1872,6 +1977,11 @@ ice_print_health_status_string(struct ice_pf *pf,
 		netdev_err(netdev, "Possible Solution: Update to the latest NVM image.\n");
 		netdev_err(netdev, "Port Number: %d.\n", internal_data1);
 		break;
+	case ICE_AQC_HEALTH_STATUS_ERR_PHY_FW_LOAD:
+		netdev_err(netdev, "Failed to load the firmware image in the external PHY.\n");
+		netdev_err(netdev, "Possible Solution: Update to the latest NVM image.\n");
+		netdev_err(netdev, "Port Number: %d.\n", internal_data1);
+		break;
 	default:
 		break;
 	}
@@ -1910,7 +2020,6 @@ static void ice_process_health_status_event(struct ice_pf *pf,
 		health_info++;
 	}
 }
-
 
 enum ice_aq_task_state {
 	ICE_AQ_TASK_WAITING = 0,
@@ -2163,15 +2272,15 @@ static int __ice_clean_ctrlq(struct ice_pf *pf, enum ice_ctl_q q_type)
 		return 0;
 
 	do {
-		enum ice_status ret;
 		u16 opcode;
+		int ret;
 
 		ret = ice_clean_rq_elem(hw, cq, &event, &pending);
-		if (ret == ICE_ERR_AQ_NO_WORK)
+		if (ret == -EALREADY)
 			break;
 		if (ret) {
-			dev_err(dev, "%s Receive Queue event error %s\n", qtype,
-				ice_stat_str(ret));
+			dev_err(dev, "%s Receive Queue event error %d\n", qtype,
+				ret);
 			break;
 		}
 
@@ -2201,6 +2310,11 @@ static int __ice_clean_ctrlq(struct ice_pf *pf, enum ice_ctl_q q_type)
 		case ice_aqc_opc_get_health_status:
 			ice_process_health_status_event(pf, &event);
 			break;
+#if IS_ENABLED(CONFIG_PTP_1588_CLOCK)
+		case ice_aqc_opc_event_cgu_err:
+			ice_ptp_process_cgu_err(&pf->hw, &event);
+			break;
+#endif /* IS_ENABLED(CONFIG_PTP_1588_CLOCK) */
 		default:
 			dev_dbg(dev, "%s Receive Queue unknown event 0x%04x ignored\n",
 				qtype, opcode);
@@ -2395,7 +2509,8 @@ static void ice_handle_mdd_event(struct ice_pf *pf)
 {
 	struct device *dev = ice_pf_to_dev(pf);
 	struct ice_hw *hw = &pf->hw;
-	unsigned int i;
+	struct ice_vf *vf;
+	unsigned int bkt;
 	u32 reg;
 
 	if (!test_and_clear_bit(ICE_MDD_EVENT_PENDING, pf->state)) {
@@ -2421,6 +2536,10 @@ static void ice_handle_mdd_event(struct ice_pf *pf)
 		if (netif_msg_tx_err(pf))
 			dev_info(dev, "Malicious Driver Detection event %d on TX queue %d PF# %d VF# %d\n",
 				 event, queue, pf_num, vf_num);
+#ifdef HAVE_DEVLINK_HEALTH
+		ice_devlink_report_mdd_event(pf, ICE_MDD_SRC_TX_PQM, pf_num,
+					     vf_num, event, queue);
+#endif /* HAVE_DEVLINK_HEALTH */
 		wr32(hw, GL_MDET_TX_PQM, 0xffffffff);
 	}
 
@@ -2438,6 +2557,10 @@ static void ice_handle_mdd_event(struct ice_pf *pf)
 		if (netif_msg_tx_err(pf))
 			dev_info(dev, "Malicious Driver Detection event %d on TX queue %d PF# %d VF# %d\n",
 				 event, queue, pf_num, vf_num);
+#ifdef HAVE_DEVLINK_HEALTH
+		ice_devlink_report_mdd_event(pf, ICE_MDD_SRC_TX_TCLAN, pf_num,
+					     vf_num, event, queue);
+#endif /* HAVE_DEVLINK_HEALTH */
 		wr32(hw, GL_MDET_TX_TCLAN, 0xffffffff);
 	}
 
@@ -2455,6 +2578,10 @@ static void ice_handle_mdd_event(struct ice_pf *pf)
 		if (netif_msg_rx_err(pf))
 			dev_info(dev, "Malicious Driver Detection event %d on RX queue %d PF# %d VF# %d\n",
 				 event, queue, pf_num, vf_num);
+#ifdef HAVE_DEVLINK_HEALTH
+		ice_devlink_report_mdd_event(pf, ICE_MDD_SRC_RX, pf_num,
+					     vf_num, event, queue);
+#endif /* HAVE_DEVLINK_HEALTH */
 		wr32(hw, GL_MDET_RX, 0xffffffff);
 	}
 
@@ -2483,47 +2610,46 @@ static void ice_handle_mdd_event(struct ice_pf *pf)
 	/* Check to see if one of the VFs caused an MDD event, and then
 	 * increment counters and set print pending
 	 */
-	ice_for_each_vf(pf, i) {
-		struct ice_vf *vf = &pf->vf[i];
-
-		reg = rd32(hw, VP_MDET_TX_PQM(i));
+	mutex_lock(&pf->vfs.table_lock);
+	ice_for_each_vf(pf, bkt, vf) {
+		reg = rd32(hw, VP_MDET_TX_PQM(vf->vf_id));
 		if (reg & VP_MDET_TX_PQM_VALID_M) {
-			wr32(hw, VP_MDET_TX_PQM(i), 0xFFFF);
+			wr32(hw, VP_MDET_TX_PQM(vf->vf_id), 0xFFFF);
 			vf->mdd_tx_events.count++;
 			set_bit(ICE_MDD_VF_PRINT_PENDING, pf->state);
 			if (netif_msg_tx_err(pf))
 				dev_info(dev, "Malicious Driver Detection event TX_PQM detected on VF %d\n",
-					 i);
+					 vf->vf_id);
 		}
 
-		reg = rd32(hw, VP_MDET_TX_TCLAN(i));
+		reg = rd32(hw, VP_MDET_TX_TCLAN(vf->vf_id));
 		if (reg & VP_MDET_TX_TCLAN_VALID_M) {
-			wr32(hw, VP_MDET_TX_TCLAN(i), 0xFFFF);
+			wr32(hw, VP_MDET_TX_TCLAN(vf->vf_id), 0xFFFF);
 			vf->mdd_tx_events.count++;
 			set_bit(ICE_MDD_VF_PRINT_PENDING, pf->state);
 			if (netif_msg_tx_err(pf))
 				dev_info(dev, "Malicious Driver Detection event TX_TCLAN detected on VF %d\n",
-					 i);
+					 vf->vf_id);
 		}
 
-		reg = rd32(hw, VP_MDET_TX_TDPU(i));
+		reg = rd32(hw, VP_MDET_TX_TDPU(vf->vf_id));
 		if (reg & VP_MDET_TX_TDPU_VALID_M) {
-			wr32(hw, VP_MDET_TX_TDPU(i), 0xFFFF);
+			wr32(hw, VP_MDET_TX_TDPU(vf->vf_id), 0xFFFF);
 			vf->mdd_tx_events.count++;
 			set_bit(ICE_MDD_VF_PRINT_PENDING, pf->state);
 			if (netif_msg_tx_err(pf))
 				dev_info(dev, "Malicious Driver Detection event TX_TDPU detected on VF %d\n",
-					 i);
+					 vf->vf_id);
 		}
 
-		reg = rd32(hw, VP_MDET_RX(i));
+		reg = rd32(hw, VP_MDET_RX(vf->vf_id));
 		if (reg & VP_MDET_RX_VALID_M) {
-			wr32(hw, VP_MDET_RX(i), 0xFFFF);
+			wr32(hw, VP_MDET_RX(vf->vf_id), 0xFFFF);
 			vf->mdd_rx_events.count++;
 			set_bit(ICE_MDD_VF_PRINT_PENDING, pf->state);
 			if (netif_msg_rx_err(pf))
 				dev_info(dev, "Malicious Driver Detection event RX detected on VF %d\n",
-					 i);
+					 vf->vf_id);
 
 			/* Since the queue is disabled on VF Rx MDD events, the
 			 * PF can be configured to reset the VF through ethtool
@@ -2534,10 +2660,11 @@ static void ice_handle_mdd_event(struct ice_pf *pf)
 				 * reset, so print the event prior to reset.
 				 */
 				ice_print_vf_rx_mdd_event(vf);
-				ice_reset_vf(&pf->vf[i], false);
+				ice_reset_vf(vf, ICE_VF_RESET_LOCK);
 			}
 		}
 	}
+	mutex_unlock(&pf->vfs.table_lock);
 
 	ice_print_vfs_mdd_events(pf);
 }
@@ -2628,19 +2755,16 @@ static int ice_init_nvm_phy_type(struct ice_port_info *pi)
 {
 	struct ice_aqc_get_phy_caps_data *pcaps;
 	struct ice_pf *pf = pi->hw->back;
-	enum ice_status status;
-	int err = 0;
+	int err;
 
 	pcaps = kzalloc(sizeof(*pcaps), GFP_KERNEL);
 	if (!pcaps)
 		return -ENOMEM;
 
-	status = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_TOPO_CAP_NO_MEDIA, pcaps,
-				     NULL);
-
-	if (status) {
+	err = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_TOPO_CAP_NO_MEDIA,
+				  pcaps, NULL);
+	if (err) {
 		dev_err(ice_pf_to_dev(pf), "Get PHY capability failed.\n");
-		err = -EIO;
 		goto out;
 	}
 
@@ -2739,8 +2863,7 @@ static int ice_init_phy_user_cfg(struct ice_port_info *pi)
 	struct ice_aqc_get_phy_caps_data *pcaps;
 	struct ice_phy_info *phy = &pi->phy;
 	struct ice_pf *pf = pi->hw->back;
-	enum ice_status status;
-	int err = 0;
+	int err;
 
 	if (!(phy->link_info.link_info & ICE_AQ_MEDIA_AVAILABLE))
 		return -EIO;
@@ -2750,14 +2873,13 @@ static int ice_init_phy_user_cfg(struct ice_port_info *pi)
 		return -ENOMEM;
 
 	if (ice_fw_supports_report_dflt_cfg(pi->hw))
-		status = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_DFLT_CFG,
-					     pcaps, NULL);
+		err = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_DFLT_CFG,
+					  pcaps, NULL);
 	else
-		status = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_TOPO_CAP_MEDIA,
-					     pcaps, NULL);
-	if (status) {
+		err = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_TOPO_CAP_MEDIA,
+					  pcaps, NULL);
+	if (err) {
 		dev_err(ice_pf_to_dev(pf), "Get PHY capability failed.\n");
-		err = -EIO;
 		goto err_out;
 	}
 
@@ -2811,8 +2933,7 @@ static int ice_configure_phy(struct ice_vsi *vsi)
 	struct ice_aqc_set_phy_cfg_data *cfg;
 	struct ice_phy_info *phy = &pi->phy;
 	struct ice_pf *pf = vsi->back;
-	enum ice_status status;
-	int err = 0;
+	int err;
 
 	/* Ensure we have media as we cannot configure a medialess port */
 	if (!(phy->link_info.link_info & ICE_AQ_MEDIA_AVAILABLE))
@@ -2832,12 +2953,11 @@ static int ice_configure_phy(struct ice_vsi *vsi)
 		return -ENOMEM;
 
 	/* Get current PHY config */
-	status = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_ACTIVE_CFG, pcaps,
-				     NULL);
-	if (status) {
-		dev_err(dev, "Failed to get PHY configuration, VSI %d error %s\n",
-			vsi->vsi_num, ice_stat_str(status));
-		err = -EIO;
+	err = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_ACTIVE_CFG, pcaps,
+				  NULL);
+	if (err) {
+		dev_err(dev, "Failed to get PHY configuration, VSI %d error %d\n",
+			vsi->vsi_num, err);
 		goto done;
 	}
 
@@ -2851,15 +2971,14 @@ static int ice_configure_phy(struct ice_vsi *vsi)
 	/* Use PHY topology as baseline for configuration */
 	memset(pcaps, 0, sizeof(*pcaps));
 	if (ice_fw_supports_report_dflt_cfg(pi->hw))
-		status = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_DFLT_CFG,
-					     pcaps, NULL);
+		err = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_DFLT_CFG,
+					  pcaps, NULL);
 	else
-		status = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_TOPO_CAP_MEDIA,
-					     pcaps, NULL);
-	if (status) {
-		dev_err(dev, "Failed to get PHY caps, VSI %d error %s\n",
-			vsi->vsi_num, ice_stat_str(status));
-		err = -EIO;
+		err = ice_aq_get_phy_caps(pi, false, ICE_AQC_REPORT_TOPO_CAP_MEDIA,
+					  pcaps, NULL);
+	if (err) {
+		dev_err(dev, "Failed to get PHY caps, VSI %d error %d\n",
+			vsi->vsi_num, err);
 		goto done;
 	}
 
@@ -2896,8 +3015,12 @@ static int ice_configure_phy(struct ice_vsi *vsi)
 	/* FEC */
 	ice_cfg_phy_fec(pi, cfg, phy->curr_user_fec_req);
 
-	/* Can't provide what was requested; use PHY capabilities */
-	if (cfg->link_fec_opt !=
+	/* Can't provide what was requested; use PHY capabilities.
+	 * The user can force FEC disabled Auto mode via ethtool private
+	 * flag allow-no-fec-modules-in-auto, so allow ICE_FEC_DIS_AUTO.
+	 */
+	if (phy->curr_user_fec_req != ICE_FEC_DIS_AUTO &&
+	    cfg->link_fec_opt !=
 	    (cfg->link_fec_opt & pcaps->link_fec_options)) {
 		cfg->caps |= pcaps->caps & ICE_AQC_PHY_EN_AUTO_FEC;
 		cfg->link_fec_opt = pcaps->link_fec_options;
@@ -2911,12 +3034,10 @@ static int ice_configure_phy(struct ice_vsi *vsi)
 	/* Enable link and link update */
 	cfg->caps |= ICE_AQ_PHY_ENA_AUTO_LINK_UPDT | ICE_AQ_PHY_ENA_LINK;
 
-	status = ice_aq_set_phy_cfg(&pf->hw, pi, cfg, NULL);
-	if (status) {
-		dev_err(dev, "Failed to set phy config, VSI %d error %s\n",
-			vsi->vsi_num, ice_stat_str(status));
-		err = -EIO;
-	}
+	err = ice_aq_set_phy_cfg(&pf->hw, pi, cfg, NULL);
+	if (err)
+		dev_err(dev, "Failed to set phy config, VSI %d error %d\n",
+			vsi->vsi_num, err);
 
 	kfree(cfg);
 done:
@@ -2951,7 +3072,7 @@ static void ice_check_media_subtask(struct ice_pf *pf)
 	if (err)
 		return;
 
-	ice_check_module_power(pf, pi->phy.link_info.link_cfg_err);
+	ice_check_link_cfg_err(pf, pi->phy.link_info.link_cfg_err);
 
 	if (pi->phy.link_info.link_info & ICE_AQ_MEDIA_AVAILABLE) {
 		if (!test_bit(ICE_PHY_INIT_COMPLETE, pf->state))
@@ -2973,7 +3094,6 @@ static void ice_check_media_subtask(struct ice_pf *pf)
 		 */
 	}
 }
-
 
 /**
  * ice_find_tnl - return the matching tunnel entry if it exists
@@ -3027,7 +3147,7 @@ static void ice_handle_tunnel(struct ice_pf *pf)
 	struct ice_tnl_entry *entry, *tmp;
 	LIST_HEAD(tmp_del_list);
 	LIST_HEAD(tmp_add_list);
-	enum ice_status status;
+	int status;
 
 	if (list_empty(&pf->tnl_list))
 		return;
@@ -3061,12 +3181,12 @@ static void ice_handle_tunnel(struct ice_pf *pf)
 		struct ice_tnl_entry *tnl;
 
 		status = ice_create_tunnel(&pf->hw, entry->type, entry->port);
-		if (status == ICE_ERR_OUT_OF_RANGE)
+		if (status == -EIO)
 			dev_dbg(dev, "Max tunneled UDP ports reached, port %d not added\n",
 				entry->port);
 		else if (status)
-			dev_err(dev, "Error adding UDP tunnel - %s for tnl port %u\n",
-				ice_stat_str(status), entry->port);
+			dev_err(dev, "Error adding UDP tunnel - %d for tnl port %u\n",
+				status, entry->port);
 
 		/* delete entry from original tunnel list if failed to add,
 		 * otherwise set state to ACTIVE
@@ -3113,6 +3233,35 @@ static void ice_service_task(struct work_struct *work)
 		ice_service_task_complete(pf);
 		return;
 	}
+	if (test_and_clear_bit(ICE_AUX_ERR_PENDING, pf->state)) {
+		struct iidc_event *event;
+
+		event =  kzalloc(sizeof(*event), GFP_KERNEL);
+		if (event) {
+			set_bit(IIDC_EVENT_CRIT_ERR, event->type);
+			/* report the entire OICR value to AUX driver */
+			pf->oicr_err_reg = event->info.reg;
+			ice_send_event_to_auxs(pf, event);
+			kfree(event);
+		}
+	}
+	if (test_and_clear_bit(ICE_FLAG_MTU_CHANGED, pf->flags)) {
+		struct iidc_event *event;
+
+		event = kzalloc(sizeof(*event), GFP_KERNEL);
+		if (event) {
+			set_bit(IIDC_EVENT_AFTER_MTU_CHANGE, event->type);
+			ice_send_event_to_auxs(pf, event);
+			kfree(event);
+		}
+	}
+
+	if (test_and_clear_bit(ICE_FLAG_UNPLUG_AUX_DEV, pf->flags))
+		ice_unplug_aux_devs(pf);
+
+	if (test_and_clear_bit(ICE_FLAG_PLUG_AUX_DEV, pf->flags)) {
+		ice_plug_aux_devs(pf);
+	}
 
 	/* If we are in FW recovery mode, need to exit service tasks here */
 	if (test_bit(ICE_RECOVERY_MODE, pf->state))
@@ -3129,17 +3278,12 @@ static void ice_service_task(struct work_struct *work)
 		ice_service_task_complete(pf);
 		return;
 	}
-
-	/* Invoke remaining initialization of peer_objs */
-	ice_for_each_peer(pf, NULL, ice_finish_init_peer_obj);
-
 	ice_chnl_subtask_handle_interrupt(pf);
 	ice_channel_sync_global_cntrs(pf);
 	ice_process_vflr_event(pf);
 	ice_sync_udp_fltr_subtask(pf);
 	ice_clean_mailboxq_subtask(pf);
 	ice_clean_sbq_subtask(pf);
-	ice_clean_ptp_subtask(pf);
 	ice_sync_arfs_fltrs(pf);
 	ice_flush_fdir_ctx(pf);
 
@@ -3265,66 +3409,103 @@ static int ice_vsi_ena_irq(struct ice_vsi *vsi)
 }
 
 /**
+ * ice_vsi_req_single_irq_msix - get a single MSI-X vector from the OS for VSI
+ * @vsi: the VSI being configured
+ * @basename: name for the vector
+ * @vector_id: index of the vector in VSI
+ */
+static
+int ice_vsi_req_single_irq_msix(struct ice_vsi *vsi, char *basename,
+				u16 vector_id)
+{
+	struct ice_q_vector *q_vector = vsi->q_vectors[vector_id];
+	struct ice_pf *pf = vsi->back;
+	int base = vsi->base_vector;
+	u16 rx_irq_idx, tx_irq_idx;
+	struct device *dev;
+	int irq_num, err;
+
+	dev = ice_pf_to_dev(pf);
+	irq_num = ice_get_irq_num(pf, base + vector_id);
+
+	ice_vsi_get_q_vector_q_base(vsi, vector_id, &tx_irq_idx, &rx_irq_idx);
+
+	if (q_vector->tx.ring && q_vector->rx.ring) {
+		if (q_vector->num_ring_rx == 1) {
+			snprintf(q_vector->name, sizeof(q_vector->name),
+				 "%s-%s-%u", basename, "TxRx",
+				 rx_irq_idx);
+		} else {
+			u32 num_rx = q_vector->num_ring_rx;
+
+			snprintf(q_vector->name, sizeof(q_vector->name),
+				 "%s-%s-%u-%u", basename, "TxRx",
+				 rx_irq_idx, rx_irq_idx + num_rx - 1);
+		}
+	} else if (q_vector->rx.ring) {
+		snprintf(q_vector->name, sizeof(q_vector->name),
+			 "%s-%s-%u", basename, "rx", rx_irq_idx);
+	} else if (q_vector->tx.ring) {
+		snprintf(q_vector->name, sizeof(q_vector->name),
+			 "%s-%s-%u", basename, "tx", tx_irq_idx);
+	} else {
+		/* skip this unused q_vector */
+		return 0;
+	}
+	if (vsi->type == ICE_VSI_CTRL && vsi->vf)
+		err = devm_request_irq(dev, irq_num, vsi->irq_handler,
+				       IRQF_SHARED, q_vector->name,
+				       q_vector);
+	else
+		err = devm_request_irq(dev, irq_num, vsi->irq_handler,
+				       0, q_vector->name, q_vector);
+	if (err) {
+		netdev_err(vsi->netdev, "MSIX request_irq failed, error: %d\n",
+			   err);
+		return err;
+	}
+
+	/* register for affinity change notifications */
+	if (!IS_ENABLED(CONFIG_RFS_ACCEL)) {
+		struct irq_affinity_notify *affinity_notify;
+
+		affinity_notify = &q_vector->affinity_notify;
+		affinity_notify->notify = ice_irq_affinity_notify;
+		affinity_notify->release = ice_irq_affinity_release;
+		irq_set_affinity_notifier(irq_num, affinity_notify);
+	}
+
+	/* assign the mask for this irq */
+	irq_set_affinity_hint(irq_num, &q_vector->affinity_mask);
+
+	return 0;
+}
+
+/**
  * ice_vsi_req_irq_msix - get MSI-X vectors from the OS for the VSI
  * @vsi: the VSI being configured
  * @basename: name for the vector
  */
 static int ice_vsi_req_irq_msix(struct ice_vsi *vsi, char *basename)
 {
-	int q_vectors = vsi->num_q_vectors;
 	struct ice_pf *pf = vsi->back;
 	int base = vsi->base_vector;
 	struct device *dev;
-	int rx_int_idx = 0;
-	int tx_int_idx = 0;
 	int vector, err;
 	int irq_num;
 
 	dev = ice_pf_to_dev(pf);
-	for (vector = 0; vector < q_vectors; vector++) {
-		struct ice_q_vector *q_vector = vsi->q_vectors[vector];
-
-		irq_num = pf->msix_entries[base + vector].vector;
-
-		if (q_vector->tx.ring && q_vector->rx.ring) {
-			snprintf(q_vector->name, sizeof(q_vector->name) - 1,
-				 "%s-%s-%d", basename, "TxRx", rx_int_idx++);
-			tx_int_idx++;
-		} else if (q_vector->rx.ring) {
-			snprintf(q_vector->name, sizeof(q_vector->name) - 1,
-				 "%s-%s-%d", basename, "rx", rx_int_idx++);
-		} else if (q_vector->tx.ring) {
-			snprintf(q_vector->name, sizeof(q_vector->name) - 1,
-				 "%s-%s-%d", basename, "tx", tx_int_idx++);
-		} else {
-			/* skip this unused q_vector */
-			continue;
-		}
-		if (vsi->type == ICE_VSI_CTRL && vsi->vf_id != ICE_INVAL_VFID)
-			err = devm_request_irq(dev, irq_num, vsi->irq_handler,
-					       IRQF_SHARED, q_vector->name,
-					       q_vector);
-		else
-			err = devm_request_irq(dev, irq_num, vsi->irq_handler,
-					       0, q_vector->name, q_vector);
-		if (err) {
-			netdev_err(vsi->netdev, "MSIX request_irq failed, error: %d\n",
-				   err);
+	ice_for_each_q_vector(vsi, vector) {
+		err = ice_vsi_req_single_irq_msix(vsi, basename, vector);
+		if (err)
 			goto free_q_irqs;
-		}
+	}
 
-		/* register for affinity change notifications */
-		if (!IS_ENABLED(CONFIG_RFS_ACCEL)) {
-			struct irq_affinity_notify *affinity_notify;
-
-			affinity_notify = &q_vector->affinity_notify;
-			affinity_notify->notify = ice_irq_affinity_notify;
-			affinity_notify->release = ice_irq_affinity_release;
-			irq_set_affinity_notifier(irq_num, affinity_notify);
-		}
-
-		/* assign the mask for this irq */
-		irq_set_affinity_hint(irq_num, &q_vector->affinity_mask);
+	err = ice_set_cpu_rx_rmap(vsi);
+	if (err) {
+		netdev_err(vsi->netdev, "Failed to setup CPU RMAP on VSI %u: %pe\n",
+			   vsi->vsi_num, ERR_PTR(err));
+		goto free_q_irqs;
 	}
 
 	vsi->irqs_ready = true;
@@ -3333,7 +3514,7 @@ static int ice_vsi_req_irq_msix(struct ice_vsi *vsi, char *basename)
 free_q_irqs:
 	while (vector) {
 		vector--;
-		irq_num = pf->msix_entries[base + vector].vector;
+		irq_num = ice_get_irq_num(pf, base + vector);
 		if (!IS_ENABLED(CONFIG_RFS_ACCEL))
 			irq_set_affinity_notifier(irq_num, NULL);
 		irq_set_affinity_hint(irq_num, NULL);
@@ -3374,7 +3555,7 @@ static int ice_xdp_alloc_setup_rings(struct ice_vsi *vsi)
 			goto free_xdp_rings;
 		ice_set_ring_xdp(xdp_ring);
 #ifdef HAVE_AF_XDP_ZC_SUPPORT
-		xdp_ring->xsk_pool = ice_xsk_umem(xdp_ring);
+		xdp_ring->xsk_pool = ice_xsk_pool(xdp_ring);
 #endif /* HAVE_AF_XDP_ZC_SUPPORT */
 	}
 
@@ -3398,14 +3579,13 @@ static void ice_vsi_assign_bpf_prog(struct ice_vsi *vsi, struct bpf_prog *prog)
 	int i;
 
 	old_prog = xchg(&vsi->xdp_prog, prog);
-	if (old_prog)
+	if (old_prog && old_prog != prog)
 		bpf_prog_put(old_prog);
 
 	ice_for_each_rxq(vsi, i)
 		WRITE_ONCE(vsi->rx_rings[i]->xdp_prog, vsi->xdp_prog);
 }
 
-#ifdef HAVE_XDP_SUPPORT
 #ifdef ICE_ADD_PROBES
 /**
  * ice_clear_xdp_stats - clear all Rx XDP statistics on VSI
@@ -3423,7 +3603,120 @@ static void ice_clear_xdp_stats(struct ice_vsi *vsi)
 	}
 }
 #endif /* ICE_ADD_PROBES */
-#endif /* HAVE_XDP_SUPPORT */
+
+/**
+ * ice_ch_vsi_map_xdp_rings_to_vecs - map channel VSIs q_vectors to
+ * xdp rings based on qps_per_poller settings.
+ * @vsi: VSI to operate on
+ */
+static void ice_ch_vsi_map_xdp_rings_to_vecs(struct ice_vsi *vsi)
+{
+	struct ice_channel *ch;
+	u8 qps_per_poller;
+
+	list_for_each_entry(ch, &vsi->ch_list, list) {
+		struct ice_q_vector *ch_q_vector = NULL;
+		struct ice_vsi *ch_vsi = ch->ch_vsi;
+		u16 num_qps = ch_vsi->num_txq;
+		int i;
+
+		ch_vsi->num_xdp_txq = num_qps;
+
+		qps_per_poller = ch->qps_per_poller;
+		if (qps_per_poller <= 1)
+			continue;
+
+		for (i = 0; i < num_qps; i++) {
+			struct ice_ring *xdp_ring;
+
+			xdp_ring = vsi->xdp_rings[ch->base_q + i];
+			if (!xdp_ring || !xdp_ring->q_vector)
+				continue;
+
+			if (!ch_q_vector || (i % qps_per_poller == 0)) {
+				ch_q_vector = xdp_ring->q_vector;
+				continue;
+			}
+
+			xdp_ring->q_vector = ch_q_vector;
+			xdp_ring->next = ch_q_vector->tx.ring;
+			ch_q_vector->tx.ring = xdp_ring;
+		}
+	}
+}
+
+/**
+ * ice_ch_vsi_map_rings_to_vecs - map channel VSIs q_vectors to
+ * tx/rx rings based on the qps_per_poller settings.
+ * @vsi: VSI to operate on
+ */
+static void ice_ch_vsi_map_rings_to_vecs(struct ice_vsi *vsi)
+{
+	struct ice_channel *ch;
+	u8 qps_per_poller;
+
+	list_for_each_entry(ch, &vsi->ch_list, list) {
+		struct ice_q_vector *ch_q_vector = NULL;
+		struct ice_vsi *ch_vsi;
+		u16 num_qps, base_q;
+		int i;
+
+		ch_vsi = ch->ch_vsi;
+		num_qps = ch_vsi->num_rxq;
+
+		qps_per_poller = ch->qps_per_poller;
+		if (qps_per_poller <= 1)
+			continue;
+
+		base_q = ch->base_q;
+
+		for (i = 0; i < num_qps; i++) {
+			struct ice_ring *tx_ring, *rx_ring;
+			struct ice_q_vector *q_vector;
+
+			tx_ring = vsi->tx_rings[base_q + i];
+			rx_ring = vsi->rx_rings[base_q + i];
+			if (!tx_ring || !tx_ring->q_vector || !rx_ring)
+				continue;
+
+			if (!ch_q_vector || (i % qps_per_poller == 0)) {
+				ch_q_vector = tx_ring->q_vector;
+				continue;
+			}
+
+			q_vector = tx_ring->q_vector;
+			q_vector->num_ring_tx = 0;
+			q_vector->num_ring_rx = 0;
+			q_vector->tx.ring = NULL;
+			q_vector->rx.ring = NULL;
+
+			tx_ring->q_vector = ch_q_vector;
+			tx_ring->next = ch_q_vector->tx.ring;
+			ch_q_vector->tx.ring = tx_ring;
+			ch_q_vector->num_ring_tx++;
+
+			rx_ring->q_vector = ch_q_vector;
+			rx_ring->next = ch_q_vector->rx.ring;
+			ch_q_vector->rx.ring = rx_ring;
+			ch_q_vector->num_ring_rx++;
+		}
+	}
+}
+
+/**
+ * ice_ch_vsi_update_ring_vecs - update channel VSIs q_vectors to
+ * ring mappings.
+ * @vsi: VSI to operate on
+ */
+void ice_ch_vsi_update_ring_vecs(struct ice_vsi *vsi)
+{
+	rtnl_lock();
+	ice_dis_vsi(vsi, true);
+	ice_vsi_map_rings_to_vectors(vsi);
+	ice_ch_vsi_map_rings_to_vecs(vsi);
+	ice_ena_vsi(vsi, true);
+	rtnl_unlock();
+}
 
 /**
  * ice_prepare_xdp_rings - Allocate, configure and setup Tx rings for XDP
@@ -3447,9 +3740,9 @@ int ice_prepare_xdp_rings(struct ice_vsi *vsi, struct bpf_prog *prog)
 		.vsi_map_offset = vsi->alloc_txq,
 		.mapping_mode = ICE_VSI_MAP_CONTIG
 	};
-	enum ice_status status;
 	struct device *dev;
 	int i, v_idx;
+	int status;
 
 	dev = ice_pf_to_dev(pf);
 	vsi->xdp_rings = devm_kcalloc(dev, vsi->num_xdp_txq,
@@ -3483,6 +3776,9 @@ int ice_prepare_xdp_rings(struct ice_vsi *vsi, struct bpf_prog *prog)
 		xdp_rings_rem -= xdp_rings_per_v;
 	}
 
+	if (vsi->all_numtc)
+		ice_ch_vsi_map_xdp_rings_to_vecs(vsi);
+
 	/* omit the scheduler update if in reset path; XDP queues will be
 	 * taken into account at the end of ice_vsi_rebuild, where
 	 * ice_cfg_vsi_lan is being called
@@ -3499,8 +3795,8 @@ int ice_prepare_xdp_rings(struct ice_vsi *vsi, struct bpf_prog *prog)
 	status = ice_cfg_vsi_lan(vsi->port_info, vsi->idx, vsi->tc_cfg.ena_tc,
 				 max_txqs);
 	if (status) {
-		dev_err(dev, "Failed VSI LAN queue config for XDP, error: %s\n",
-			ice_stat_str(status));
+		dev_err(dev, "Failed VSI LAN queue config for XDP, error: %d\n",
+			status);
 		goto clear_xdp_rings;
 	}
 	ice_vsi_assign_bpf_prog(vsi, prog);
@@ -3539,7 +3835,7 @@ int ice_destroy_xdp_rings(struct ice_vsi *vsi)
 	int i, v_idx;
 
 	/* q_vectors are freed in reset path so there's no point in detaching
-	 * rings; in case of rebuild being triggered not from reset reset bits
+	 * rings; in case of rebuild being triggered not from reset bits
 	 * in pf->state won't be set, so additionally check first q_vector
 	 * against NULL
 	 */
@@ -3646,11 +3942,9 @@ ice_xdp_setup_prog(struct ice_vsi *vsi, struct bpf_prog *prog,
 		xdp_ring_err = ice_prepare_xdp_rings(vsi, prog);
 		if (xdp_ring_err)
 			NL_SET_ERR_MSG_MOD(extack, "Setting up XDP Tx resources failed");
-#ifdef HAVE_XDP_SUPPORT
 #ifdef ICE_ADD_PROBES
 		ice_clear_xdp_stats(vsi);
 #endif /* ICE_ADD_PROBES */
-#endif /* HAVE_XDP_SUPPORT */
 	} else if (ice_is_xdp_ena_vsi(vsi) && !prog) {
 		xdp_ring_err = ice_destroy_xdp_rings(vsi);
 		if (xdp_ring_err)
@@ -3676,15 +3970,40 @@ ice_xdp_setup_prog(struct ice_vsi *vsi, struct bpf_prog *prog,
 }
 
 /**
+ * ice_xdp_safe_mode - XDP handler for safe mode
+ * @dev: netdevice
+ * @xdp: XDP command
+ */
+static int ice_xdp_safe_mode(struct net_device __always_unused *dev,
+			     struct netdev_bpf *xdp)
+{
+	NL_SET_ERR_MSG_MOD(xdp->extack,
+			   "Please provide working DDP firmware package in order to use XDP. Refer to Documentation/networking/device_drivers/ethernet/intel/ice.rst");
+
+#ifdef HAVE_XDP_QUERY_PROG
+	/* In safe mode, when running kernel that still has XDP_QUERY command
+	 * implemented, driver has to return *success* even if XDP is not
+	 * supported in safe mode. This is because with ndo_bpf implemented
+	 * (to present proper extack message) driver can be occasionally
+	 * called with XDP_QUERY action and would need to return correct values.
+	 */
+	if (xdp->command == XDP_QUERY_PROG) {
+#ifndef NO_NETDEV_BPF_PROG_ATTACHED
+		xdp->prog_attached = false;
+#endif /* !NO_NETDEV_BPF_PROG_ATTACHED */
+		xdp->prog_id = 0;
+		return 0;
+	}
+#endif /* HAVE_XDP_QUERY_PROG */
+	return -EOPNOTSUPP;
+}
+
+/**
  * ice_xdp - implements XDP handler
  * @dev: netdevice
  * @xdp: XDP command
  */
-#ifdef HAVE_NDO_BPF
 static int ice_xdp(struct net_device *dev, struct netdev_bpf *xdp)
-#else
-static int ice_xdp(struct net_device *dev, struct netdev_xdp *xdp)
-#endif
 {
 	struct ice_netdev_priv *np = netdev_priv(dev);
 	struct ice_vsi *vsi = np->vsi;
@@ -3708,7 +4027,7 @@ static int ice_xdp(struct net_device *dev, struct netdev_xdp *xdp)
 #ifdef HAVE_AF_XDP_ZC_SUPPORT
 	case XDP_SETUP_XSK_POOL:
 #ifdef HAVE_NETDEV_BPF_XSK_POOL
-		return ice_xsk_umem_setup(vsi, xdp->xsk.pool,
+		return ice_xsk_pool_setup(vsi, xdp->xsk.pool,
 #else
 		return ice_xsk_umem_setup(vsi, xdp->xsk.umem,
 #endif /* HAVE_NETDEV_BPF_XSK_POOL */
@@ -3855,7 +4174,8 @@ static irqreturn_t ice_misc_intr(int __always_unused irq, void *data)
 
 	if (oicr & PFINT_OICR_TSYN_TX_M) {
 		ena_mask &= ~PFINT_OICR_TSYN_TX_M;
-		set_bit(ICE_PTP_TX_TS_READY, pf->state);
+		if (!hw->reset_ongoing)
+			ret = IRQ_WAKE_THREAD;
 	}
 
 	if (oicr & PFINT_OICR_TSYN_EVNT_M) {
@@ -3867,23 +4187,14 @@ static irqreturn_t ice_misc_intr(int __always_unused irq, void *data)
 						     GLTSYN_STAT_EVENT1_M |
 						     GLTSYN_STAT_EVENT2_M);
 		ena_mask &= ~PFINT_OICR_TSYN_EVNT_M;
-		set_bit(ICE_PTP_EXT_TS_READY, pf->state);
+		kthread_queue_work(pf->ptp.kworker, &pf->ptp.extts_work);
 	}
 	if (oicr & (PFINT_OICR_PE_CRITERR_M | PFINT_OICR_HMC_ERR_M | PFINT_OICR_PE_PUSH_M)) {
-		struct ice_event *event;
-
+		pf->oicr_err_reg |= oicr;
+		set_bit(ICE_AUX_ERR_PENDING, pf->state);
 		ena_mask &= ~PFINT_OICR_HMC_ERR_M;
 		ena_mask &= ~PFINT_OICR_PE_CRITERR_M;
 		ena_mask &= ~PFINT_OICR_PE_PUSH_M;
-		event = kzalloc(sizeof(*event), GFP_ATOMIC);
-		if (event) {
-			set_bit(ICE_EVENT_CRIT_ERR, event->type);
-			event->reporter = NULL;
-			/* report the entire OICR value to peer */
-			event->info.reg = oicr;
-			ice_for_each_peer(pf, event, ice_peer_check_for_reg);
-			kfree(event);
-		}
 	}
 
 	/* Report any remaining unexpected interrupts */
@@ -3899,10 +4210,32 @@ static irqreturn_t ice_misc_intr(int __always_unused irq, void *data)
 			ice_service_task_schedule(pf);
 		}
 	}
-	ret = IRQ_HANDLED;
+	if (!ret)
+		ret = IRQ_HANDLED;
 
 	ice_service_task_schedule(pf);
 	ice_irq_dynamic_ena(hw, NULL, NULL);
+
+	return ret;
+}
+
+/**
+ * ice_misc_intr_thread_fn - misc interrupt thread function
+ * @irq: interrupt number
+ * @data: pointer to a q_vector
+ */
+static irqreturn_t ice_misc_intr_thread_fn(int __always_unused irq, void *data)
+{
+	struct ice_pf *pf = (struct ice_pf *)data;
+	irqreturn_t ret = IRQ_HANDLED;
+	bool irq_handled;
+
+	if (ice_is_reset_in_progress(pf->state))
+		return ret;
+
+	irq_handled = ice_ptp_process_ts(pf);
+	if (!irq_handled)
+		ret = IRQ_WAKE_THREAD;
 
 	return ret;
 }
@@ -3937,6 +4270,7 @@ static void ice_dis_ctrlq_interrupts(struct ice_hw *hw)
  */
 static void ice_free_irq_msix_misc(struct ice_pf *pf)
 {
+	int irq_num = ice_get_irq_num(pf, pf->oicr_idx);
 	struct ice_hw *hw = &pf->hw;
 
 	ice_dis_ctrlq_interrupts(hw);
@@ -3945,11 +4279,8 @@ static void ice_free_irq_msix_misc(struct ice_pf *pf)
 	wr32(hw, PFINT_OICR_ENA, 0);
 	ice_flush(hw);
 
-	if (pf->msix_entries) {
-		synchronize_irq(pf->msix_entries[pf->oicr_idx].vector);
-		devm_free_irq(ice_pf_to_dev(pf),
-			      pf->msix_entries[pf->oicr_idx].vector, pf);
-	}
+	synchronize_irq(irq_num);
+	devm_free_irq(ice_pf_to_dev(pf), irq_num, pf);
 
 	pf->num_avail_sw_msix += 1;
 	ice_free_res(pf->irq_tracker, pf->oicr_idx, ICE_RES_MISC_VEC_ID);
@@ -4019,11 +4350,12 @@ static int ice_req_irq_msix_misc(struct ice_pf *pf)
 	pf->num_avail_sw_msix -= 1;
 	pf->oicr_idx = (u16)oicr_idx;
 
-	err = devm_request_irq(dev, pf->msix_entries[pf->oicr_idx].vector,
-			       ice_misc_intr, 0, pf->int_name, pf);
+	err = devm_request_threaded_irq(dev, ice_get_irq_num(pf, pf->oicr_idx),
+					ice_misc_intr, ice_misc_intr_thread_fn,
+					0, pf->int_name, pf);
 	if (err) {
-		dev_err(dev, "devm_request_irq for %s failed: %d\n",
-			pf->int_name, err);
+		ice_dev_err_errno(dev, err, "devm_request_threaded_irq for %s failed",
+				  pf->int_name);
 		ice_free_res(pf->irq_tracker, 1, ICE_RES_MISC_VEC_ID);
 		pf->num_avail_sw_msix += 1;
 		return err;
@@ -4076,6 +4408,9 @@ static void ice_set_ops(struct net_device *netdev)
 		return;
 	}
 	netdev->netdev_ops = &ice_netdev_ops;
+#ifdef HAVE_UDP_TUNNEL_NIC_INFO
+	netdev->udp_tunnel_nic_info = &pf->udp_tunnel_nic;
+#endif
 	ice_set_ethtool_ops(netdev);
 }
 
@@ -4175,16 +4510,20 @@ static void ice_set_netdev_features(struct net_device *netdev)
 	 * type turns on the other has to be turned off. This is enforced by the
 	 * ice_fix_features() ndo callback.
 	 */
-	if (is_dvm_ena) {
+	if (is_dvm_ena)
 		netdev->hw_features |= NETIF_F_HW_VLAN_STAG_RX |
 			NETIF_F_HW_VLAN_STAG_TX;
-	}
+#ifdef HAVE_NDO_DFWD_OPS
 
-#ifdef HAVE_NETDEV_SB_DEV
 	/* Enable macvlan offloads */
 	if (test_bit(ICE_FLAG_VMDQ_ENA, pf->flags))
 		netdev->hw_features |= NETIF_F_HW_L2FW_DOFFLOAD;
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
+
+	/* Leave CRC / FCS stripping enabled by default, but allow the value to
+	 * be changed at runtime
+	 */
+	netdev->hw_features |= NETIF_F_RXFCS;
 }
 
 /**
@@ -4195,21 +4534,27 @@ static void ice_set_netdev_features(struct net_device *netdev)
  */
 static int ice_cfg_netdev(struct ice_vsi *vsi)
 {
+	int alloc_txq = vsi->alloc_txq;
+	int alloc_rxq = vsi->alloc_rxq;
 	struct ice_netdev_priv *np;
 	struct net_device *netdev;
 	u8 mac_addr[ETH_ALEN];
 
-#ifdef HAVE_NETDEV_SB_DEV
+	if (vsi->type == ICE_VSI_PF) {
+		alloc_txq = vsi->back->max_adq_qps;
+		alloc_rxq = vsi->back->max_adq_qps;
+	}
+
+#ifdef HAVE_NDO_DFWD_OPS
 	/* Inform Kernel beforehand about max number of MACVLAN queues
 	 * supported.
 	 */
 	netdev = alloc_etherdev_mqs(sizeof(*np),
-				    ICE_MAX_MACVLANS + vsi->alloc_txq,
-				    ICE_MAX_MACVLANS + vsi->alloc_rxq);
-#else /* !HAVE_NETDEV_SB_DEV */
-	netdev = alloc_etherdev_mqs(sizeof(*np), vsi->alloc_txq,
-				    vsi->alloc_rxq);
-#endif /* !HAVE_NETDEV_SB_DEV */
+				    ICE_MAX_MACVLANS + alloc_txq,
+				    ICE_MAX_MACVLANS + alloc_rxq);
+#else /* !HAVE_NDO_DFWD_OPS */
+	netdev = alloc_etherdev_mqs(sizeof(*np), alloc_txq, alloc_rxq);
+#endif /* !HAVE_NDO_DFWD_OPS */
 	if (!netdev)
 		return -ENOMEM;
 
@@ -4225,7 +4570,7 @@ static int ice_cfg_netdev(struct ice_vsi *vsi)
 	if (vsi->type == ICE_VSI_PF) {
 		SET_NETDEV_DEV(netdev, ice_pf_to_dev(vsi->back));
 		ether_addr_copy(mac_addr, vsi->port_info->mac.perm_addr);
-		ether_addr_copy(netdev->dev_addr, mac_addr);
+		eth_hw_addr_set(netdev, mac_addr);
 		ether_addr_copy(netdev->perm_addr, mac_addr);
 	}
 
@@ -4275,7 +4620,7 @@ void ice_fill_rss_lut(u8 *lut, u16 rss_table_size, u16 rss_size)
 static struct ice_vsi *
 ice_pf_vsi_setup(struct ice_pf *pf, struct ice_port_info *pi)
 {
-	return ice_vsi_setup(pf, pi, ICE_VSI_PF, ICE_INVAL_VFID, NULL, 0);
+	return ice_vsi_setup(pf, pi, ICE_VSI_PF, NULL, NULL, 0);
 }
 
 #ifdef HAVE_TC_CB_AND_SETUP_QDISC_MQPRIO
@@ -4283,11 +4628,11 @@ static struct ice_vsi *
 ice_chnl_vsi_setup(struct ice_pf *pf, struct ice_port_info *pi,
 		   struct ice_channel *ch)
 {
-	return ice_vsi_setup(pf, pi, ICE_VSI_CHNL, ICE_INVAL_VFID, ch, 0);
+	return ice_vsi_setup(pf, pi, ICE_VSI_CHNL, NULL, ch, 0);
 }
 #endif /* HAVE_TC_CB_AND_SETUP_QDISC_MQPRIO */
 
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 /**
  * ice_macvlan_vsi_setup - Set up a MACVLAN VSI
  * @pf: board private structure
@@ -4299,10 +4644,10 @@ ice_chnl_vsi_setup(struct ice_pf *pf, struct ice_port_info *pi,
 static struct ice_vsi *
 ice_macvlan_vsi_setup(struct ice_pf *pf, struct ice_port_info *pi)
 {
-	return ice_vsi_setup(pf, pi, ICE_VSI_OFFLOAD_MACVLAN, ICE_INVAL_VFID,
+	return ice_vsi_setup(pf, pi, ICE_VSI_OFFLOAD_MACVLAN, NULL,
 			     NULL, 0);
 }
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 
 /**
  * ice_ctrl_vsi_setup - Set up a control VSI
@@ -4315,7 +4660,7 @@ ice_macvlan_vsi_setup(struct ice_pf *pf, struct ice_port_info *pi)
 static struct ice_vsi *
 ice_ctrl_vsi_setup(struct ice_pf *pf, struct ice_port_info *pi)
 {
-	return ice_vsi_setup(pf, pi, ICE_VSI_CTRL, ICE_INVAL_VFID, NULL, 0);
+	return ice_vsi_setup(pf, pi, ICE_VSI_CTRL, NULL, NULL, 0);
 }
 
 /**
@@ -4329,7 +4674,7 @@ ice_ctrl_vsi_setup(struct ice_pf *pf, struct ice_port_info *pi)
 struct ice_vsi *
 ice_lb_vsi_setup(struct ice_pf *pf, struct ice_port_info *pi)
 {
-	return ice_vsi_setup(pf, pi, ICE_VSI_LB, ICE_INVAL_VFID, NULL, 0);
+	return ice_vsi_setup(pf, pi, ICE_VSI_LB, NULL, NULL, 0);
 }
 
 /**
@@ -4352,6 +4697,20 @@ ice_vlan_rx_add_vid(struct net_device *netdev, __be16 proto, u16 vid)
 	if (!vid)
 		return 0;
 
+	while (test_and_set_bit(ICE_CFG_BUSY, vsi->state))
+		usleep_range(1000, 2000);
+
+	/* Add multicast promisc rule for the VLAN ID to be added if
+	 * all-multicast is currently enabled.
+	 */
+	if (vsi->current_netdev_flags & IFF_ALLMULTI) {
+		ret = ice_fltr_set_vsi_promisc(&vsi->back->hw, vsi->idx,
+					       ICE_MCAST_VLAN_PROMISC_BITS,
+					       vid, vsi->port_info->lport);
+		if (ret)
+			goto finish;
+	}
+
 	vlan_ops = ice_get_compat_vsi_vlan_ops(vsi);
 
 	/* Add a switch rule for this VLAN ID so its corresponding VLAN tagged
@@ -4359,8 +4718,25 @@ ice_vlan_rx_add_vid(struct net_device *netdev, __be16 proto, u16 vid)
 	 */
 	vlan = ICE_VLAN(be16_to_cpu(proto), vid, 0, ICE_FWD_TO_VSI);
 	ret = vlan_ops->add_vlan(vsi, &vlan);
-	if (!ret)
-		set_bit(ICE_VSI_VLAN_FLTR_CHANGED, vsi->state);
+	if (ret)
+		goto finish;
+
+	/* If all-multicast is currently enabled and this VLAN ID is only one
+	 * besides VLAN-0 we have to update look-up type of multicast promisc
+	 * rule for VLAN-0 from ICE_SW_LKUP_PROMISC to ICE_SW_LKUP_PROMISC_VLAN.
+	 */
+	if ((vsi->current_netdev_flags & IFF_ALLMULTI) &&
+	    ice_vsi_num_non_zero_vlans(vsi) == 1) {
+		ice_fltr_clear_vsi_promisc(&vsi->back->hw, vsi->idx,
+					   ICE_MCAST_PROMISC_BITS, 0,
+					   vsi->port_info->lport);
+		ice_fltr_set_vsi_promisc(&vsi->back->hw, vsi->idx,
+					 ICE_MCAST_VLAN_PROMISC_BITS, 0,
+					 vsi->port_info->lport);
+	}
+
+finish:
+	clear_bit(ICE_CFG_BUSY, vsi->state);
 
 	return ret;
 }
@@ -4393,10 +4769,35 @@ ice_vlan_rx_kill_vid(struct net_device *netdev, __be16 proto, u16 vid)
 	vlan = ICE_VLAN(be16_to_cpu(proto), vid, 0, ICE_FWD_TO_VSI);
 	ret = vlan_ops->del_vlan(vsi, &vlan);
 	if (ret)
-		return ret;
+		goto finish;
 
-	set_bit(ICE_VSI_VLAN_FLTR_CHANGED, vsi->state);
-	return 0;
+	/* Remove multicast promisc rule for the removed VLAN ID if
+	 * all-multicast is enabled.
+	 */
+	if (vsi->current_netdev_flags & IFF_ALLMULTI)
+		ice_fltr_clear_vsi_promisc(&vsi->back->hw, vsi->idx,
+					   ICE_MCAST_VLAN_PROMISC_BITS, vid,
+					   vsi->port_info->lport);
+
+	if (!ice_vsi_has_non_zero_vlans(vsi)) {
+		/* Update look-up type of multicast promisc rule for VLAN 0
+		 * from ICE_SW_LKUP_PROMISC_VLAN to ICE_SW_LKUP_PROMISC when
+		 * all-multicast is enabled and VLAN 0 is the only VLAN rule.
+		 */
+		if (vsi->current_netdev_flags & IFF_ALLMULTI) {
+			ice_fltr_clear_vsi_promisc(&vsi->back->hw, vsi->idx,
+						   ICE_MCAST_VLAN_PROMISC_BITS,
+						   0, vsi->port_info->lport);
+			ice_fltr_set_vsi_promisc(&vsi->back->hw, vsi->idx,
+						 ICE_MCAST_PROMISC_BITS, 0,
+						 vsi->port_info->lport);
+		}
+	}
+
+finish:
+	clear_bit(ICE_CFG_BUSY, vsi->state);
+
+	return ret;
 }
 
 /**
@@ -4433,7 +4834,6 @@ static void ice_pf_reset_stats(struct ice_pf *pf)
 	pf->rx_ad_vlano = 0;
 #endif
 }
-
 
 #ifdef HAVE_TC_INDIR_BLOCK
 #ifdef HAVE_FLOW_BLOCK_API
@@ -4511,6 +4911,26 @@ static int ice_tc_indir_block_register(struct ice_vsi *vsi)
 #endif /* HAVE_TC_INDIR_BLOCK */
 
 /**
+ * ice_setup_default_rules - Setup default ICE rules
+ * @vsi: VSI struct to set up the default rules for
+ *
+ * Returns 0 on success, negative value on failure
+ */
+static int ice_setup_default_rules(struct ice_vsi *vsi)
+{
+	struct ice_pf *pf = vsi->back;
+	struct device *dev;
+
+	dev = ice_pf_to_dev(pf);
+
+	if (ice_init_mac_fltr(pf)) {
+		dev_err(dev, "error initializing MAC filter\n");
+		return -EINVAL;
+	}
+	return 0;
+}
+
+/**
  * ice_setup_pf_sw - Setup the HW switch on startup or after reset
  * @pf: board private structure
  *
@@ -4518,14 +4938,12 @@ static int ice_tc_indir_block_register(struct ice_vsi *vsi)
  */
 static int ice_setup_pf_sw(struct ice_pf *pf)
 {
-	struct device *dev = ice_pf_to_dev(pf);
 	bool dvm = ice_is_dvm_ena(&pf->hw);
 	struct ice_vsi *vsi;
 	int status = 0;
 
 	if (ice_is_reset_in_progress(pf->state))
 		return -EBUSY;
-
 
 	status = ice_aq_set_port_params(pf->hw.port_info, 0, false, false, dvm,
 					NULL);
@@ -4540,10 +4958,8 @@ static int ice_setup_pf_sw(struct ice_pf *pf)
 	INIT_LIST_HEAD(&vsi->ch_list);
 
 	status = ice_cfg_netdev(vsi);
-	if (status) {
-		status = -ENODEV;
+	if (status)
 		goto unroll_vsi_setup;
-	}
 
 	/* netdev has to be configured before setting frame size */
 	ice_vsi_cfg_frame_size(vsi);
@@ -4552,7 +4968,7 @@ static int ice_setup_pf_sw(struct ice_pf *pf)
 	/* init indirect block notifications */
 	status = ice_tc_indir_block_register(vsi);
 	if (status) {
-		dev_err(dev, "Failed to register netdev notifier\n");
+		dev_err(ice_pf_to_dev(pf), "Failed to register netdev notifier\n");
 		goto unroll_cfg_netdev;
 	}
 #endif /* HAVE_TC_INDIR_BLOCK */
@@ -4566,17 +4982,10 @@ static int ice_setup_pf_sw(struct ice_pf *pf)
 	 */
 	ice_napi_add(vsi);
 
-	status = ice_init_mac_fltr(pf);
+	status = ice_setup_default_rules(vsi);
+
 	if (status)
 		goto unroll_napi_add;
-
-	status = ice_set_cpu_rx_rmap(vsi);
-	if (status) {
-		dev_err(dev, "Failed to set CPU Rx map VSI %d error %d\n",
-			vsi->vsi_num, status);
-		status = -EINVAL;
-		goto unroll_napi_add;
-	}
 
 	return status;
 
@@ -4644,9 +5053,12 @@ u16 ice_get_avail_rxq_count(struct ice_pf *pf)
 static void ice_deinit_pf(struct ice_pf *pf)
 {
 	ice_service_task_stop(pf);
+	mutex_destroy(&pf->lag_mutex);
+	mutex_destroy(&pf->adev_mutex);
 	mutex_destroy(&pf->sw_mutex);
 	mutex_destroy(&pf->tc_mutex);
 	mutex_destroy(&pf->avail_q_mutex);
+	mutex_destroy(&pf->vfs.table_lock);
 
 	if (pf->avail_txqs) {
 		bitmap_free(pf->avail_txqs);
@@ -4656,6 +5068,25 @@ static void ice_deinit_pf(struct ice_pf *pf)
 	if (pf->avail_rxqs) {
 		bitmap_free(pf->avail_rxqs);
 		pf->avail_rxqs = NULL;
+	}
+}
+
+#define ICE_PF_PCI_BAR_0 0
+/**
+ * ice_set_siov_cap - enable S-IOV in PF flags
+ * @pf: PF struct
+ */
+static void ice_set_siov_cap(struct ice_pf *pf)
+{
+	struct device *dev = ice_pf_to_dev(pf);
+	u64 size;
+	int pos;
+
+	pos = pci_find_ext_capability(pf->pdev, PCI_EXT_CAP_ID_PASID);
+	size = pci_resource_len(pf->pdev, ICE_PF_PCI_BAR_0);
+	if (pos && size >= SZ_128M) {
+		set_bit(ICE_FLAG_SIOV_CAPABLE, pf->flags);
+		dev_dbg(dev, "Device supports Scalable IOV\n");
 	}
 }
 
@@ -4671,11 +5102,12 @@ static void ice_set_pf_caps(struct ice_pf *pf)
 	if (func_caps->common_cap.vmdq)
 		set_bit(ICE_FLAG_VMDQ_ENA, pf->flags);
 	clear_bit(ICE_FLAG_IWARP_ENA, pf->flags);
-	clear_bit(ICE_FLAG_PEER_ENA, pf->flags);
-	if (func_caps->common_cap.iwarp && IS_ENABLED(CONFIG_MFD_CORE)) {
+	clear_bit(ICE_FLAG_AUX_ENA, pf->flags);
+	if (func_caps->common_cap.iwarp) {
 		set_bit(ICE_FLAG_IWARP_ENA, pf->flags);
-		set_bit(ICE_FLAG_PEER_ENA, pf->flags);
+		set_bit(ICE_FLAG_AUX_ENA, pf->flags);
 	}
+	set_bit(ICE_FLAG_AUX_ENA, pf->flags);
 	clear_bit(ICE_FLAG_DCB_CAPABLE, pf->flags);
 	if (func_caps->common_cap.dcb)
 		set_bit(ICE_FLAG_DCB_CAPABLE, pf->flags);
@@ -4684,9 +5116,10 @@ static void ice_set_pf_caps(struct ice_pf *pf)
 	if (func_caps->common_cap.sr_iov_1_1) {
 		set_bit(ICE_FLAG_SRIOV_CAPABLE, pf->flags);
 		set_bit(ICE_FLAG_ESWITCH_CAPABLE, pf->flags);
-		pf->num_vfs_supported = min_t(int, func_caps->num_allocd_vfs,
-					      ICE_MAX_VF_COUNT);
+		pf->vfs.num_supported = min_t(int, func_caps->num_allocd_vfs,
+					      ICE_MAX_SRIOV_VFS);
 	}
+	ice_set_siov_cap(pf);
 	clear_bit(ICE_FLAG_RSS_ENA, pf->flags);
 	if (func_caps->common_cap.rss_table_size)
 		set_bit(ICE_FLAG_RSS_ENA, pf->flags);
@@ -4707,9 +5140,9 @@ static void ice_set_pf_caps(struct ice_pf *pf)
 		ice_alloc_fd_shrd_item(&pf->hw, &unused,
 				       func_caps->fd_fltr_best_effort);
 	}
-	clear_bit(ICE_FLAG_PTP_ENA, pf->flags);
+	clear_bit(ICE_FLAG_PTP_SUPPORTED, pf->flags);
 	if (func_caps->common_cap.ieee_1588)
-		set_bit(ICE_FLAG_PTP_ENA, pf->flags);
+		set_bit(ICE_FLAG_PTP_SUPPORTED, pf->flags);
 
 	pf->max_pf_txqs = func_caps->common_cap.num_txq;
 	pf->max_pf_rxqs = func_caps->common_cap.num_rxq;
@@ -4725,6 +5158,8 @@ static int ice_init_pf(struct ice_pf *pf)
 
 	mutex_init(&pf->sw_mutex);
 	mutex_init(&pf->tc_mutex);
+	mutex_init(&pf->adev_mutex);
+	mutex_init(&pf->lag_mutex);
 
 	INIT_HLIST_HEAD(&pf->aq_wait_list);
 	spin_lock_init(&pf->aq_wait_lock);
@@ -4754,218 +5189,8 @@ static int ice_init_pf(struct ice_pf *pf)
 	spin_lock_init(&pf->tnl_lock);
 	INIT_LIST_HEAD(&pf->tnl_list);
 
-	return 0;
-}
-
-static int ice_alloc_msix_entries(struct ice_pf *pf, u16 num_entries)
-{
-	u16 i;
-
-	pf->msix_entries = devm_kcalloc(ice_pf_to_dev(pf), num_entries,
-					sizeof(*pf->msix_entries), GFP_KERNEL);
-	if (!pf->msix_entries)
-		return -ENOMEM;
-
-	for (i = 0; i < num_entries; i++)
-		pf->msix_entries[i].entry = i;
-
-	return 0;
-}
-
-static void ice_free_msix_entries(struct ice_pf *pf)
-{
-	devm_kfree(ice_pf_to_dev(pf), pf->msix_entries);
-	pf->msix_entries = NULL;
-}
-
-/**
- * ice_ena_msix_range - request a range of MSI-X vectors from the OS
- * @pf: board private structure
- *
- * The driver first tries to enable best-case scenario MSI-X vectors. If that
- * doesn't succeeed then a fall-back method is employed.
- *
- * The fall-back logic is described below with each [#] being an attempt at
- * enabling a certain number of MSI-X. If any of the steps succeed, then return
- * the number of MSI-X enabled from pci_ena_msix_exact(). If any of the attempts
- * fail, then goto the next step.
- *
- * Attempt [0]: Enable the best-case scenario MSI-X vectors.
- *
- * Attempt [1]: Enable MSI-X vectors with eswitch support disabled
- *
- * Attempt [2]: Enable MSI-X vectors with MACVLAN support disabled, which
- * reduces the request by the MSI-X vectors needed for MACVLAN.
- *
- * Attempt [3]: Enable MSI-X vectors with the number of pf->num_lan_msix reduced
- * by a factor of 2 from the previous attempts (i.e. num_online_cpus() / 2).
- * Also, with the number of pf->num_rdma_msix reduced by a factor of ~2 from the
- * previous attempts (i.e. num_online_cpus() / 2 + ICE_RDMA_NUM_AEQ_MSIX).
- *
- * Attempt [4]: Same as attempt [3], except reduce both by a factor of 4.
- *
- * Attempt [5]: Enable the bare-minimum MSI-X vectors.
- *
- * Also, if the adjusted_base_msix ever hits the mimimum required for LAN or
- * RDMA, then just set the needed MSI-X for that feature to the minimum (similar
- * to attempt [5]).
- */
-static int ice_ena_msix_range(struct ice_pf *pf)
-{
-	int err = -ENOSPC, num_cpus, attempt, adjusted_msix_divisor = 1, needed;
-	struct device *dev = ice_pf_to_dev(pf);
-
-	num_cpus = num_online_cpus();
-
-#define ICE_MAX_ENABLE_MSIX_ATTEMPTS 5
-	/* make multiple passes at enabling MSI-X vectors in case there aren't
-	 * enough available for the best-case scenario
-	 */
-	for (attempt = 0; attempt <= ICE_MAX_ENABLE_MSIX_ATTEMPTS; attempt++) {
-		int adjusted_base_msix = num_cpus / adjusted_msix_divisor;
-
-		/* attempt to enable minimum MSI-X range */
-		if (attempt == ICE_MAX_ENABLE_MSIX_ATTEMPTS) {
-			needed = ICE_MIN_MSIX;
-			pf->num_lan_msix = ICE_MIN_LAN_MSIX;
-
-			if (test_bit(ICE_FLAG_IWARP_ENA, pf->flags)) {
-				needed += ICE_MIN_RDMA_MSIX;
-				pf->num_rdma_msix = ICE_MIN_RDMA_MSIX;
-			}
-		} else {
-			if (adjusted_base_msix > ICE_MIN_LAN_MSIX)
-				pf->num_lan_msix = adjusted_base_msix;
-			else
-				pf->num_lan_msix = ICE_MIN_LAN_MSIX;
-
-			needed = pf->num_lan_msix + ICE_OICR_MSIX;
-
-			if (attempt == 0 &&
-			    test_bit(ICE_FLAG_ESWITCH_CAPABLE, pf->flags)) {
-				needed += ICE_ESWITCH_MSIX;
-			} else if (attempt == 1) {
-				dev_warn(dev, "Not enough MSI-X for eswitch support, disabling feature\n");
-				clear_bit(ICE_FLAG_ESWITCH_CAPABLE, pf->flags);
-			}
-#ifdef HAVE_NETDEV_SB_DEV
-
-			/* only reserve MACVLAN MSI-X on the first and second
-			 * attempt
-			 */
-			if ((attempt == 0 || attempt == 1) &&
-			    test_bit(ICE_FLAG_VMDQ_ENA, pf->flags)) {
-				needed += ICE_MAX_MACVLANS * ICE_DFLT_VEC_VMDQ_VSI;
-			} else if (attempt == 2) {
-				dev_warn(dev, "Not enough MSI-X for hardware MACVLAN support, disabling feature.\n");
-				clear_bit(ICE_FLAG_VMDQ_ENA, pf->flags);
-			}
-#endif /* HAVE_NETDEV_SB_DEV */
-
-			/* reserve vectors for RDMA peer driver */
-			if (test_bit(ICE_FLAG_IWARP_ENA, pf->flags)) {
-				if (adjusted_base_msix > ICE_MIN_RDMA_MSIX)
-					pf->num_rdma_msix = adjusted_base_msix +
-						ICE_RDMA_NUM_AEQ_MSIX;
-				else
-					pf->num_rdma_msix = ICE_MIN_RDMA_MSIX;
-
-				needed += pf->num_rdma_msix;
-			}
-		}
-
-		if (test_bit(ICE_FLAG_FD_ENA, pf->flags))
-			needed += ICE_FDIR_MSIX;
-
-		err = ice_alloc_msix_entries(pf, needed);
-		if (err)
-			goto err_out;
-
-		dev_dbg(dev, "attempting to enable %d MSI-X vectors\n", needed);
-		err = pci_enable_msix_exact(pf->pdev, pf->msix_entries, needed);
-		if (err < 0) {
-			ice_free_msix_entries(pf);
-			dev_notice(dev, "Couldn't get %d MSI-X vectors due to OS, Platform, and/or PCI-function limitations. Reducing request and retrying.",
-				   needed);
-
-			/* MACVLAN support already disabled and we still failed
-			 * to enable MSI-X, so  make another attempt at enabling
-			 * MSI-X by reducing the needed amount
-			 */
-			if (attempt > 1)
-				adjusted_msix_divisor *= 2;
-		} else {
-			if (pf->num_lan_msix != num_cpus)
-				dev_notice(dev, "Enabled %d MSI-X vectors for LAN traffic.\n",
-					   pf->num_lan_msix);
-
-			if (test_bit(ICE_FLAG_IWARP_ENA, pf->flags) &&
-			    pf->num_rdma_msix != (num_cpus + ICE_RDMA_NUM_AEQ_MSIX))
-				dev_notice(dev, "Enabled %d MSI-X vectors for RDMA.\n",
-					   pf->num_rdma_msix);
-
-			return needed;
-		}
-	}
-
-err_out:
-	dev_err(dev, "failed to enable MSI-X vectors\n");
-	pf->num_lan_msix = 0;
-	pf->num_rdma_msix = 0;
-	return err;
-}
-
-/**
- * ice_dis_msix - Disable MSI-X interrupt setup in OS
- * @pf: board private structure
- */
-static void ice_dis_msix(struct ice_pf *pf)
-{
-	pci_disable_msix(pf->pdev);
-	ice_free_msix_entries(pf);
-}
-
-/**
- * ice_clear_interrupt_scheme - Undo things done by ice_init_interrupt_scheme
- * @pf: board private structure
- */
-static void ice_clear_interrupt_scheme(struct ice_pf *pf)
-{
-	ice_dis_msix(pf);
-
-	if (pf->irq_tracker) {
-		devm_kfree(ice_pf_to_dev(pf), pf->irq_tracker);
-		pf->irq_tracker = NULL;
-	}
-}
-
-/**
- * ice_init_interrupt_scheme - Determine proper interrupt scheme
- * @pf: board private structure to initialize
- */
-static int ice_init_interrupt_scheme(struct ice_pf *pf)
-{
-	int vectors;
-
-	vectors = ice_ena_msix_range(pf);
-
-	if (vectors < 0)
-		return vectors;
-
-	/* set up vector assignment tracking */
-	pf->irq_tracker =
-		devm_kzalloc(ice_pf_to_dev(pf),
-			     struct_size(pf->irq_tracker, list, vectors),
-			     GFP_KERNEL);
-	if (!pf->irq_tracker) {
-		ice_dis_msix(pf);
-		return -ENOMEM;
-	}
-
-	/* populate SW interrupts pool with number of OS granted IRQs. */
-	pf->num_avail_sw_msix = (u16)vectors;
-	pf->irq_tracker->num_entries = (u16)vectors;
-	pf->irq_tracker->end = pf->irq_tracker->num_entries;
+	mutex_init(&pf->vfs.table_lock);
+	hash_init(pf->vfs.table);
 
 	return 0;
 }
@@ -5047,8 +5272,8 @@ static void ice_set_safe_mode_vlan_cfg(struct ice_pf *pf)
 {
 	struct ice_vsi *vsi = ice_get_main_vsi(pf);
 	struct ice_vsi_ctx *ctxt;
-	enum ice_status status;
 	struct ice_hw *hw;
+	int status;
 
 	if (!vsi)
 		return;
@@ -5078,9 +5303,8 @@ static void ice_set_safe_mode_vlan_cfg(struct ice_pf *pf)
 
 	status = ice_update_vsi(hw, vsi->idx, ctxt, NULL);
 	if (status) {
-		dev_err(ice_pf_to_dev(vsi->back), "Failed to update VSI for safe mode VLANs, err %s aq_err %s\n",
-			ice_stat_str(status),
-			ice_aq_str(hw->adminq.sq_last_status));
+		dev_err(ice_pf_to_dev(vsi->back), "Failed to update VSI for safe mode VLANs, err %d aq_err %s\n",
+			status, ice_aq_str(hw->adminq.sq_last_status));
 	} else {
 		vsi->info.sec_flags = ctxt->info.sec_flags;
 		vsi->info.sw_flags2 = ctxt->info.sw_flags2;
@@ -5093,109 +5317,84 @@ static void ice_set_safe_mode_vlan_cfg(struct ice_pf *pf)
 /**
  * ice_log_pkg_init - log result of DDP package load
  * @hw: pointer to hardware info
- * @status: status of package load
+ * @state: state of package load
  */
-static void
-ice_log_pkg_init(struct ice_hw *hw, enum ice_status *status)
+static void ice_log_pkg_init(struct ice_hw *hw, enum ice_ddp_state state)
 {
 	struct ice_pf *pf = hw->back;
 	struct device *dev;
 
 	dev = ice_pf_to_dev(pf);
-	switch (*status) {
-	case ICE_SUCCESS:
-		/* The package download AdminQ command returned success because
-		 * this download succeeded or ICE_ERR_AQ_NO_WORK since there is
-		 * already a package loaded on the device.
-		 */
-		if (hw->pkg_ver.major == hw->active_pkg_ver.major &&
-		    hw->pkg_ver.minor == hw->active_pkg_ver.minor &&
-		    hw->pkg_ver.update == hw->active_pkg_ver.update &&
-		    hw->pkg_ver.draft == hw->active_pkg_ver.draft &&
-		    !memcmp(hw->pkg_name, hw->active_pkg_name,
-			    sizeof(hw->pkg_name))) {
-			if (hw->pkg_dwnld_status == ICE_AQ_RC_EEXIST)
-				dev_info(dev, "DDP package already present on device: %s version %d.%d.%d.%d\n",
-					 hw->active_pkg_name,
-					 hw->active_pkg_ver.major,
-					 hw->active_pkg_ver.minor,
-					 hw->active_pkg_ver.update,
-					 hw->active_pkg_ver.draft);
-			else
-				dev_info(dev, "The DDP package was successfully loaded: %s version %d.%d.%d.%d\n",
-					 hw->active_pkg_name,
-					 hw->active_pkg_ver.major,
-					 hw->active_pkg_ver.minor,
-					 hw->active_pkg_ver.update,
-					 hw->active_pkg_ver.draft);
-		} else if (hw->active_pkg_ver.major != ICE_PKG_SUPP_VER_MAJ ||
-			   hw->active_pkg_ver.minor != ICE_PKG_SUPP_VER_MNR) {
-			dev_err(dev, "The device has a DDP package that is not supported by the driver.  The device has package '%s' version %d.%d.x.x.  The driver requires version %d.%d.x.x.  Entering Safe Mode.\n",
-				hw->active_pkg_name,
-				hw->active_pkg_ver.major,
-				hw->active_pkg_ver.minor,
-				ICE_PKG_SUPP_VER_MAJ, ICE_PKG_SUPP_VER_MNR);
-			*status = ICE_ERR_NOT_SUPPORTED;
-		} else if (hw->active_pkg_ver.major == ICE_PKG_SUPP_VER_MAJ &&
-			   hw->active_pkg_ver.minor == ICE_PKG_SUPP_VER_MNR) {
-			dev_info(dev, "The driver could not load the DDP package file because a compatible DDP package is already present on the device.  The device has package '%s' version %d.%d.%d.%d.  The package file found by the driver: '%s' version %d.%d.%d.%d.\n",
-				 hw->active_pkg_name,
-				 hw->active_pkg_ver.major,
-				 hw->active_pkg_ver.minor,
-				 hw->active_pkg_ver.update,
-				 hw->active_pkg_ver.draft,
-				 hw->pkg_name,
-				 hw->pkg_ver.major,
-				 hw->pkg_ver.minor,
-				 hw->pkg_ver.update,
-				 hw->pkg_ver.draft);
-		} else {
-			dev_err(dev, "An unknown error occurred when loading the DDP package, please reboot the system.  If the problem persists, update the NVM.  Entering Safe Mode.\n");
-			*status = ICE_ERR_NOT_SUPPORTED;
-		}
+
+	switch (state) {
+	case ICE_DDP_PKG_SUCCESS:
+		dev_info(dev, "The DDP package was successfully loaded: %s version %d.%d.%d.%d\n",
+			 hw->active_pkg_name,
+			 hw->active_pkg_ver.major,
+			 hw->active_pkg_ver.minor,
+			 hw->active_pkg_ver.update,
+			 hw->active_pkg_ver.draft);
 		break;
-	case ICE_ERR_FW_DDP_MISMATCH:
+	case ICE_DDP_PKG_SAME_VERSION_ALREADY_LOADED:
+		dev_info(dev, "DDP package already present on device: %s version %d.%d.%d.%d\n",
+			 hw->active_pkg_name,
+			 hw->active_pkg_ver.major,
+			 hw->active_pkg_ver.minor,
+			 hw->active_pkg_ver.update,
+			 hw->active_pkg_ver.draft);
+		break;
+	case ICE_DDP_PKG_ALREADY_LOADED_NOT_SUPPORTED:
+		dev_err(dev, "The device has a DDP package that is not supported by the driver.  The device has package '%s' version %d.%d.x.x.  The driver requires version %d.%d.x.x.  Entering Safe Mode.\n",
+			hw->active_pkg_name,
+			hw->active_pkg_ver.major,
+			hw->active_pkg_ver.minor,
+			ICE_PKG_SUPP_VER_MAJ, ICE_PKG_SUPP_VER_MNR);
+		break;
+	case ICE_DDP_PKG_COMPATIBLE_ALREADY_LOADED:
+		dev_info(dev, "The driver could not load the DDP package file because a compatible DDP package is already present on the device.  The device has package '%s' version %d.%d.%d.%d.  The package file found by the driver: '%s' version %d.%d.%d.%d.\n",
+			 hw->active_pkg_name,
+			 hw->active_pkg_ver.major,
+			 hw->active_pkg_ver.minor,
+			 hw->active_pkg_ver.update,
+			 hw->active_pkg_ver.draft,
+			 hw->pkg_name,
+			 hw->pkg_ver.major,
+			 hw->pkg_ver.minor,
+			 hw->pkg_ver.update,
+			 hw->pkg_ver.draft);
+		break;
+	case ICE_DDP_PKG_FW_MISMATCH:
 		dev_err(dev, "The firmware loaded on the device is not compatible with the DDP package.  Please update the device's NVM.  Entering safe mode.\n");
 		break;
-	case ICE_ERR_BUF_TOO_SHORT:
-	case ICE_ERR_CFG:
+	case ICE_DDP_PKG_INVALID_FILE:
 		dev_err(dev, "The DDP package file is invalid. Entering Safe Mode.\n");
 		break;
-	case ICE_ERR_NOT_SUPPORTED:
-		/* Package File version not supported */
-		if (hw->pkg_ver.major > ICE_PKG_SUPP_VER_MAJ ||
-		    (hw->pkg_ver.major == ICE_PKG_SUPP_VER_MAJ &&
-		     hw->pkg_ver.minor > ICE_PKG_SUPP_VER_MNR))
-			dev_err(dev, "The DDP package file version is higher than the driver supports.  Please use an updated driver.  Entering Safe Mode.\n");
-		else if (hw->pkg_ver.major < ICE_PKG_SUPP_VER_MAJ ||
-			 (hw->pkg_ver.major == ICE_PKG_SUPP_VER_MAJ &&
-			  hw->pkg_ver.minor < ICE_PKG_SUPP_VER_MNR))
-			dev_err(dev, "The DDP package file version is lower than the driver supports.  The driver requires version %d.%d.x.x.  Please use an updated DDP Package file.  Entering Safe Mode.\n",
-				ICE_PKG_SUPP_VER_MAJ, ICE_PKG_SUPP_VER_MNR);
+	case ICE_DDP_PKG_FILE_VERSION_TOO_HIGH:
+		dev_err(dev, "The DDP package file version is higher than the driver supports.  Please use an updated driver.  Entering Safe Mode.\n");
 		break;
-	case ICE_ERR_AQ_ERROR:
-		switch (hw->pkg_dwnld_status) {
-		case ICE_AQ_RC_ENOSEC:
-		case ICE_AQ_RC_EBADSIG:
-			dev_err(dev, "The DDP package could not be loaded because its signature is not valid.  Please use a valid DDP Package.  Entering Safe Mode.\n");
-			return;
-		case ICE_AQ_RC_ESVN:
-			dev_err(dev, "The DDP Package could not be loaded because its security revision is too low.  Please use an updated DDP Package.  Entering Safe Mode.\n");
-			return;
-		case ICE_AQ_RC_EBADMAN:
-		case ICE_AQ_RC_EBADBUF:
-			dev_err(dev, "An error occurred on the device while loading the DDP package.  The device will be reset.\n");
-			/* poll for reset to complete */
-			if (ice_check_reset(hw))
-				dev_err(dev, "Error resetting device. Please reload the driver\n");
-			return;
-		default:
-			break;
-		}
-		/* fall-through */
+	case ICE_DDP_PKG_FILE_VERSION_TOO_LOW:
+		dev_err(dev, "The DDP package file version is lower than the driver supports.  The driver requires version %d.%d.x.x.  Please use an updated DDP Package file.  Entering Safe Mode.\n",
+			ICE_PKG_SUPP_VER_MAJ, ICE_PKG_SUPP_VER_MNR);
+		break;
+	case ICE_DDP_PKG_NO_SEC_MANIFEST:
+		dev_err(dev, "The DDP package could not be loaded because its security manifest is missing.  Please use a valid DDP Package.  Entering Safe Mode.\n");
+		break;
+	case ICE_DDP_PKG_FILE_SIGNATURE_INVALID:
+		dev_err(dev, "The DDP package could not be loaded because its signature is not valid.  Please use a valid DDP Package.  Entering Safe Mode.\n");
+		break;
+	case ICE_DDP_PKG_SECURE_VERSION_NBR_TOO_LOW:
+		dev_err(dev, "The DDP Package could not be loaded because its security revision is too low.  Please use an updated DDP Package.  Entering Safe Mode.\n");
+		break;
+	case ICE_DDP_PKG_MANIFEST_INVALID:
+	case ICE_DDP_PKG_BUFFER_INVALID:
+		dev_err(dev, "An error occurred on the device while loading the DDP package.  The device will be reset.\n");
+		/* poll for reset to complete */
+		if (ice_check_reset(hw))
+			dev_err(dev, "Error resetting device. Please reload the driver\n");
+		break;
+	case ICE_DDP_PKG_ERR:
 	default:
-		dev_err(dev, "An unknown error (%d) occurred when loading the DDP package.  Entering Safe Mode.\n",
-			*status);
+		dev_err(dev, "An unknown error occurred when loading the DDP package.  Entering Safe Mode.\n");
 		break;
 	}
 }
@@ -5211,24 +5410,24 @@ ice_log_pkg_init(struct ice_hw *hw, enum ice_status *status)
 static void
 ice_load_pkg(const struct firmware *firmware, struct ice_pf *pf)
 {
-	enum ice_status status = ICE_ERR_PARAM;
+	enum ice_ddp_state state = ICE_DDP_PKG_ERR;
 	struct device *dev = ice_pf_to_dev(pf);
 	struct ice_hw *hw = &pf->hw;
 
 	/* Load DDP Package */
 	if (firmware && !hw->pkg_copy) {
-		status = ice_copy_and_init_pkg(hw, firmware->data,
-					       firmware->size);
-		ice_log_pkg_init(hw, &status);
+		state = ice_copy_and_init_pkg(hw, firmware->data,
+					      firmware->size);
+		ice_log_pkg_init(hw, state);
 	} else if (!firmware && hw->pkg_copy) {
 		/* Reload package during rebuild after CORER/GLOBR reset */
-		status = ice_init_pkg(hw, hw->pkg_copy, hw->pkg_size);
-		ice_log_pkg_init(hw, &status);
+		state = ice_init_pkg(hw, hw->pkg_copy, hw->pkg_size);
+		ice_log_pkg_init(hw, state);
 	} else {
 		dev_err(dev, "The DDP package file failed to load. Entering Safe Mode.\n");
 	}
 
-	if (status) {
+	if (!ice_is_init_pkg_successful(state)) {
 		/* Safe Mode */
 		clear_bit(ICE_FLAG_ADV_FEATURES, pf->flags);
 		return;
@@ -5280,7 +5479,19 @@ static int ice_prepare_for_safe_mode(struct ice_pf *pf)
 	if (test_bit(ICE_FLAG_SRIOV_ENA, pf->flags))
 		ice_free_vfs(pf);
 
-#ifdef HAVE_NETDEV_SB_DEV
+	if (test_bit(ICE_FLAG_SIOV_ENA, pf->flags)) {
+		u32 reg;
+
+		ice_vdcm_deinit(pf->pdev);
+
+		/* disable PASID mailbox */
+		reg = rd32(&pf->hw, GL_MBX_PASID);
+		reg &= ~GL_MBX_PASID_PASID_MODE_M;
+		wr32(&pf->hw, GL_MBX_PASID, reg);
+		clear_bit(ICE_FLAG_SIOV_ENA, pf->flags);
+	}
+
+#ifdef HAVE_NDO_DFWD_OPS
 	if (test_bit(ICE_FLAG_MACVLAN_ENA, pf->flags)) {
 		int v;
 
@@ -5291,7 +5502,7 @@ static int ice_prepare_for_safe_mode(struct ice_pf *pf)
 				ice_deinit_macvlan(vsi);
 		}
 	}
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 
 	ice_set_safe_mode_vlan_cfg(pf);
 
@@ -5308,14 +5519,13 @@ static int ice_prepare_for_safe_mode(struct ice_pf *pf)
 	ice_set_pf_caps(pf);
 	err = ice_cfg_netdev(pf_vsi);
 	if (err) {
-		dev_err(ice_pf_to_dev(pf), "could not allocate netdev, err %d\n",
-			err);
+		ice_dev_err_errno(ice_pf_to_dev(pf), err,
+				  "could not allocate netdev");
 		return err;
 	}
 
 	return 0;
 }
-
 
 /**
  * ice_verify_cacheline_size - verify driver's assumption of 64 Byte cache lines
@@ -5336,9 +5546,9 @@ static void ice_verify_cacheline_size(struct ice_pf *pf)
  * ice_send_version - update firmware with driver version
  * @pf: PF struct
  *
- * Returns ICE_SUCCESS on success, else error code
+ * Returns 0 on success, else error code
  */
-static enum ice_status ice_send_version(struct ice_pf *pf)
+static int ice_send_version(struct ice_pf *pf)
 {
 	struct ice_driver_ver dv;
 
@@ -5361,18 +5571,19 @@ int ice_init_acl(struct ice_pf *pf)
 {
 	struct ice_acl_tbl_params params;
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
 	int divider;
 	u16 scen_id;
+	int status;
 
 	/* Creates a single ACL table that consist of src_ip(4 byte),
 	 * dest_ip(4 byte), src_port(2 byte) and dst_port(2 byte) for a total
 	 * of 12 bytes (96 bits), hence 120 bit wide keys, i.e. 3 TCAM slices.
-	 * If the given hardware card contains less than 8 PFs (ports) then
-	 * each PF will have its own TCAM slices. For 8 PFs, a given slice will
-	 * be shared by 2 different PFs.
+	 * If the given hardware card contains less than
+	 * ICE_TCAM_DIVIDER_THRESHOLD PFs (ports) then each PF will have its
+	 * own TCAM slices. For ICE_TCAM_DIVIDER_THRESHOLD PFs, a given slice
+	 * will be shared by 2 different PFs.
 	 */
-	if (hw->dev_caps.num_funcs < 8)
+	if (hw->dev_caps.num_funcs < ICE_TCAM_DIVIDER_THRESHOLD)
 		divider = ICE_ACL_ENTIRE_SLICE;
 	else
 		divider = ICE_ACL_HALF_SLICE;
@@ -5383,13 +5594,11 @@ int ice_init_acl(struct ice_pf *pf)
 	params.entry_act_pairs = 1;
 	params.concurr = false;
 
-
 	status = ice_acl_create_tbl(hw, &params);
 	if (status)
-		return ice_status_to_errno(status);
+		return status;
 
-	return ice_status_to_errno(ice_acl_create_scen(hw, params.width,
-						       params.depth, &scen_id));
+	return ice_acl_create_scen(hw, params.width, params.depth, &scen_id);
 }
 
 /**
@@ -5483,11 +5692,11 @@ static char *ice_get_opt_fw_name(struct ice_pf *pf)
 /**
  * ice_request_fw - Device initialization routine
  * @pf: pointer to the PF instance
+ * @firmware: double pointer to firmware struct
  */
-static void ice_request_fw(struct ice_pf *pf)
+static int ice_request_fw(struct ice_pf *pf, const struct firmware **firmware)
 {
 	char *opt_fw_filename = ice_get_opt_fw_name(pf);
-	const struct firmware *firmware = NULL;
 	struct device *dev = ice_pf_to_dev(pf);
 	int err = 0;
 
@@ -5496,29 +5705,16 @@ static void ice_request_fw(struct ice_pf *pf)
 	 * and warning messages for other errors.
 	 */
 	if (opt_fw_filename) {
-		err = firmware_request_nowarn(&firmware, opt_fw_filename, dev);
-		if (err) {
-			kfree(opt_fw_filename);
-			goto dflt_pkg_load;
-		}
-
-		/* request for firmware was successful. Download to device */
-		ice_load_pkg(firmware, pf);
+		err = firmware_request_nowarn(firmware, opt_fw_filename, dev);
 		kfree(opt_fw_filename);
-		release_firmware(firmware);
-		return;
+		if (!err)
+			return err;
 	}
-
-dflt_pkg_load:
-	err = request_firmware(&firmware, ICE_DDP_PKG_FILE, dev);
-	if (err) {
+	err = request_firmware(firmware, ICE_DDP_PKG_FILE, dev);
+	if (err)
 		dev_err(dev, "The DDP package file was not found or could not be read. Entering Safe Mode\n");
-		return;
-	}
 
-	/* request for firmware was successful. Download to device */
-	ice_load_pkg(firmware, pf);
-	release_firmware(firmware);
+	return err;
 }
 
 /**
@@ -5574,8 +5770,8 @@ static void ice_print_wake_reason(struct ice_pf *pf)
 static void
 ice_config_health_events(struct ice_pf *pf, bool enable)
 {
-	enum ice_status ret;
 	u8 enable_bits = 0;
+	int ret;
 
 	if (!ice_is_fw_health_report_supported(&pf->hw))
 		return;
@@ -5587,13 +5783,12 @@ ice_config_health_events(struct ice_pf *pf, bool enable)
 	ret = ice_aq_set_health_status_config(&pf->hw, enable_bits, NULL);
 
 	if (ret)
-		dev_err(ice_pf_to_dev(pf), "Failed to %sable firmware health events, err %s aq_err %s\n",
-			enable ? "en" : "dis",
-			ice_stat_str(ret),
+		dev_err(ice_pf_to_dev(pf), "Failed to %sable firmware health events, err %d aq_err %s\n",
+			enable ? "en" : "dis", ret,
 			ice_aq_str(pf->hw.adminq.sq_last_status));
 }
 
-/*
+/**
  * ice_register_netdev - register netdev and devlink port
  * @pf: pointer to the PF struct
  */
@@ -5633,7 +5828,6 @@ err_register_netdev:
 	return err;
 }
 
-
 /**
  * ice_pf_fwlog_is_input_valid - validate user input level/events
  * @pf: pointer to the PF struct
@@ -5658,10 +5852,8 @@ ice_pf_fwlog_is_input_valid(struct ice_pf *pf,
 		return false;
 	}
 
-
 	return true;
 }
-
 
 /**
  * ice_pf_fwlog_populate_cfg - populate FW log configuration
@@ -5706,7 +5898,7 @@ static int
 ice_pf_fwlog_set(struct ice_pf *pf, struct ice_fwlog_user_input *user_input)
 {
 	struct ice_fwlog_cfg cfg = {};
-	enum ice_status status;
+	int status;
 
 	if (!ice_pf_fwlog_is_input_valid(pf, user_input))
 		return -EINVAL;
@@ -5717,7 +5909,7 @@ ice_pf_fwlog_set(struct ice_pf *pf, struct ice_fwlog_user_input *user_input)
 	if (status) {
 		dev_err(ice_pf_to_dev(pf), "Failed to set FW log configuration. fwlog_events: 0x%lx fwlog_level: %u\n",
 			user_input->events, user_input->log_level);
-		return ice_status_to_errno(status);
+		return status;
 	}
 
 	return 0;
@@ -5736,7 +5928,7 @@ static int
 ice_pf_fwlog_init(struct ice_pf *pf, struct ice_fwlog_user_input *user_input)
 {
 	struct ice_fwlog_cfg cfg = {};
-	enum ice_status status;
+	int status;
 
 	if (!ice_pf_fwlog_is_input_valid(pf, user_input))
 		return -EINVAL;
@@ -5749,10 +5941,88 @@ ice_pf_fwlog_init(struct ice_pf *pf, struct ice_fwlog_user_input *user_input)
 	if (status) {
 		dev_err(ice_pf_to_dev(pf), "Failed to init FW log configuration. fwlog_events: 0x%lx fwlog_level: %u\n",
 			user_input->events, user_input->log_level);
-		return ice_status_to_errno(status);
+		return status;
 	}
 
 	return 0;
+}
+
+/**
+ * ice_init_tx_topology - performs Tx topology initialization
+ * @hw: pointer to the hardware structure
+ * @firmware: pointer to firmware structure
+ */
+static int
+ice_init_tx_topology(struct ice_hw *hw, const struct firmware *firmware)
+{
+	u8 num_tx_sched_layers = hw->num_tx_sched_layers;
+	struct ice_pf *pf = hw->back;
+	struct device *dev;
+	u8 *buf_copy;
+	int err;
+
+	dev = ice_pf_to_dev(pf);
+	/* ice_cfg_tx_topo buf argument is not a constant,
+	 * so we have to make a copy
+	 */
+	buf_copy = kmemdup(firmware->data, firmware->size, GFP_KERNEL);
+
+	err = ice_cfg_tx_topo(hw, buf_copy, firmware->size);
+	if (!err) {
+		if (hw->num_tx_sched_layers > num_tx_sched_layers)
+			dev_info(dev, "Transmit balancing feature disabled\n");
+		else
+			dev_info(dev, "Transmit balancing feature enabled\n");
+		/* if there was a change in topology ice_cfg_tx_topo triggered
+		 * a CORER and we need to re-init hw
+		 */
+		ice_deinit_hw(hw);
+		err = ice_init_hw(hw);
+		if (err) {
+			kfree(buf_copy);
+			return -EIO;
+		}
+	} else if (err == -EIO) {
+		dev_info(dev, "DDP package does not support transmit balancing feature - please update to the latest DDP package and try again\n");
+	}
+
+	kfree(buf_copy);
+
+	/* This feature is opt-in so we return 0 */
+	return 0;
+}
+
+/**
+ * ice_init_ddp_config - DDP related configuration
+ * @hw: pointer to the hardware structure
+ * @pf: pointer to pf structure
+ *
+ * This function loads DDP file from the disk, then initializes Tx
+ * topology. At the end DDP package is loaded on the card.
+ */
+static int ice_init_ddp_config(struct ice_hw *hw, struct ice_pf *pf)
+{
+	struct device *dev = ice_pf_to_dev(pf);
+	const struct firmware *firmware = NULL;
+	int err;
+
+	err = ice_request_fw(pf, &firmware);
+	if (err)
+		return err;
+
+	err = ice_init_tx_topology(hw, firmware);
+	if (err) {
+		dev_err(dev, "ice_init_hw during change of tx topology failed: %d\n",
+			err);
+		release_firmware(firmware);
+		return err;
+	}
+
+	/* Download firmware to device */
+	ice_load_pkg(firmware, pf);
+	release_firmware(firmware);
+
+	return err;
 }
 
 /**
@@ -5771,19 +6041,20 @@ ice_probe(struct pci_dev *pdev, const struct pci_device_id __always_unused *ent)
 	struct ice_hw *hw;
 	int err;
 
-	/* this driver uses devres, see
-	 * Documentation/driver-api/driver-model/devres.rst
-	 */
-	err = pcim_enable_device(pdev);
+	if (pdev->is_virtfn) {
+		dev_err(dev, "can't probe a virtual function\n");
+		return -EINVAL;
+	}
+
+	err = pci_enable_device(pdev);
 	if (err)
 		return err;
 
-	err = pcim_iomap_regions(pdev, BIT(ICE_BAR0), dev_driver_string(dev));
+	err = pci_request_mem_regions(pdev, dev_driver_string(dev));
 	if (err) {
-		dev_err(dev, "BAR0 I/O map error %d\n", err);
+		dev_err(dev, "pci_request_mem_regions failed %d\n", err);
 		return err;
 	}
-
 
 	pf = ice_allocate_pf(dev);
 	if (!pf)
@@ -5791,8 +6062,6 @@ ice_probe(struct pci_dev *pdev, const struct pci_device_id __always_unused *ent)
 
 	/* set up for high or low DMA */
 	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
-	if (err)
-		err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (err) {
 		dev_err(dev, "DMA configuration failed: 0x%x\n", err);
 		return err;
@@ -5808,7 +6077,18 @@ ice_probe(struct pci_dev *pdev, const struct pci_device_id __always_unused *ent)
 	set_bit(ICE_SERVICE_DIS, pf->state);
 
 	hw = &pf->hw;
-	hw->hw_addr = pcim_iomap_table(pdev)[ICE_BAR0];
+
+	/* Map only upto RDMA doorbell offset in the BAR.
+	 * This will all be UC.
+	 */
+	hw->hw_addr = (u8 __iomem *)ioremap(pci_resource_start(pdev, 0),
+				    ICE_BAR_RDMA_DOORBELL_OFFSET);
+	if (!hw->hw_addr) {
+		err = -EIO;
+		dev_err(dev, "ioremap failed\n");
+		goto err_init_iomap_fail;
+	}
+
 	pci_save_state(pdev);
 
 	hw->back = pf;
@@ -5823,11 +6103,9 @@ ice_probe(struct pci_dev *pdev, const struct pci_device_id __always_unused *ent)
 
 	pf->msg_enable = netif_msg_init(debug, ICE_DFLT_NETIF_M);
 
-	err = ice_devlink_register(pf);
-	if (err) {
-		dev_err(dev, "ice_devlink_register failed: %d\n", err);
-		goto err_exit_unroll;
-	}
+#ifndef HAVE_DEVLINK_NOTIFY_REGISTER
+	ice_devlink_register(pf);
+#endif /* !HAVE_DEVLINK_NOTIFY_REGISTER */
 
 #ifndef CONFIG_DYNAMIC_DEBUG
 	if (debug < -1)
@@ -5843,12 +6121,10 @@ ice_probe(struct pci_dev *pdev, const struct pci_device_id __always_unused *ent)
 		return 0;
 	}
 
-	ice_debugfs_pf_init(pf);
-
 	user_input.log_level = fwlog_level;
 	user_input.events = fwlog_events;
 	if (ice_pf_fwlog_init(pf, &user_input)) {
-		dev_err(dev, "failed to initialize FW logging: %d\n", err);
+		ice_dev_err_errno(dev, err, "failed to initialize FW logging");
 		err = -EIO;
 		goto err_exit_unroll;
 	}
@@ -5862,9 +6138,11 @@ ice_probe(struct pci_dev *pdev, const struct pci_device_id __always_unused *ent)
 
 	ice_init_feature_support(pf);
 
-	ice_request_fw(pf);
+	ice_debugfs_pf_init(pf);
 
-	/* if ice_request_fw fails, ICE_FLAG_ADV_FEATURES bit won't be
+	ice_init_ddp_config(hw, pf);
+
+	/* if ice_init_ddp_config fails, ICE_FLAG_ADV_FEATURES bit won't be
 	 * set in pf->state, which will cause ice_is_safe_mode to return
 	 * true
 	 */
@@ -5875,14 +6153,16 @@ ice_probe(struct pci_dev *pdev, const struct pci_device_id __always_unused *ent)
 		 * device/function capabilities, override them.
 		 */
 		ice_set_safe_mode_caps(hw);
+		pf->max_qps = 1;
+	} else {
+		pf->max_qps = num_online_cpus();
 	}
 
 	ice_set_umac_shared(hw);
 
-
 	err = ice_init_pf(pf);
 	if (err) {
-		dev_err(dev, "ice_init_pf failed: %d\n", err);
+		ice_dev_err_errno(dev, err, "ice_init_pf failed");
 		goto err_init_pf_unroll;
 	}
 	ice_verify_eeprom(pf);
@@ -5906,7 +6186,13 @@ ice_probe(struct pci_dev *pdev, const struct pci_device_id __always_unused *ent)
 #endif /* ETHTOOL_GFECPARAM */
 
 	ice_devlink_init_regions(pf);
-	ice_devlink_params_publish(pf);
+#ifdef HAVE_DEVLINK_HEALTH
+	ice_devlink_init_mdd_reporter(pf);
+#endif /* HAVE_DEVLINK_HEALTH */
+
+#ifdef HAVE_UDP_TUNNEL_NIC_INFO
+	ice_udp_tunnel_prepare(pf);
+#endif /* HAVE_UDP_TUNNEL_NIC_INFO */
 
 	pf->num_alloc_vsi = hw->func_caps.guar_num_vsi;
 	if (!pf->num_alloc_vsi) {
@@ -5923,7 +6209,8 @@ ice_probe(struct pci_dev *pdev, const struct pci_device_id __always_unused *ent)
 
 	err = ice_init_interrupt_scheme(pf);
 	if (err) {
-		dev_err(dev, "ice_init_interrupt_scheme failed: %d\n", err);
+		ice_dev_err_errno(dev, err,
+				  "ice_init_interrupt_scheme failed");
 		err = -EIO;
 		goto err_init_vsi_unroll;
 	}
@@ -5935,10 +6222,9 @@ ice_probe(struct pci_dev *pdev, const struct pci_device_id __always_unused *ent)
 	 */
 	err = ice_req_irq_msix_misc(pf);
 	if (err) {
-		dev_err(dev, "setup of misc vector failed: %d\n", err);
+		ice_dev_err_errno(dev, err, "setup of misc vector failed");
 		goto err_init_interrupt_unroll;
 	}
-
 
 	/* create switch struct for the switch element created by FW on boot */
 	pf->first_sw = devm_kzalloc(dev, sizeof(*pf->first_sw), GFP_KERNEL);
@@ -5959,7 +6245,8 @@ ice_probe(struct pci_dev *pdev, const struct pci_device_id __always_unused *ent)
 
 	err = ice_setup_pf_sw(pf);
 	if (err) {
-		dev_err(dev, "probe failed due to setup PF switch: %d\n", err);
+		ice_dev_err_errno(dev, err,
+				  "probe failed due to setup PF switch");
 		goto err_alloc_sw_unroll;
 	}
 
@@ -5981,14 +6268,14 @@ ice_probe(struct pci_dev *pdev, const struct pci_device_id __always_unused *ent)
 
 	err = ice_init_link_events(pf->hw.port_info);
 	if (err) {
-		dev_err(dev, "ice_init_link_events failed: %d\n", err);
+		ice_dev_err_errno(dev, err, "ice_init_link_events failed");
 		goto err_send_version_unroll;
 	}
 
 	/* not a fatal error if this fails */
 	err = ice_init_nvm_phy_type(pf->hw.port_info);
 	if (err)
-		dev_err(dev, "ice_init_nvm_phy_type failed: %d\n", err);
+		ice_dev_err_errno(dev, err, "ice_init_nvm_phy_type failed");
 
 	ice_init_link_dflt_override(pf->hw.port_info);
 
@@ -5997,7 +6284,8 @@ ice_probe(struct pci_dev *pdev, const struct pci_device_id __always_unused *ent)
 	if (err)
 		dev_err(dev, "ice_update_link_info failed: %d\n", err);
 
-	ice_check_module_power(pf, pf->hw.port_info->phy.link_info.link_cfg_err);
+	ice_check_link_cfg_err(pf,
+			       pf->hw.port_info->phy.link_info.link_cfg_err);
 
 	/* if media available, initialize PHY settings */
 	if (pf->hw.port_info->phy.link_info.link_info &
@@ -6005,7 +6293,8 @@ ice_probe(struct pci_dev *pdev, const struct pci_device_id __always_unused *ent)
 		/* not a fatal error if this fails */
 		err = ice_init_phy_user_cfg(pf->hw.port_info);
 		if (err)
-			dev_err(dev, "ice_init_phy_user_cfg failed: %d\n", err);
+			ice_dev_err_errno(dev, err,
+					  "ice_init_phy_user_cfg failed");
 
 		if (!test_bit(ICE_FLAG_LINK_DOWN_ON_CLOSE_ENA, pf->flags)) {
 			struct ice_vsi *vsi = ice_get_main_vsi(pf);
@@ -6031,34 +6320,17 @@ ice_probe(struct pci_dev *pdev, const struct pci_device_id __always_unused *ent)
 	/* Disable WoL at init, wait for user to enable */
 	device_set_wakeup_enable(dev, false);
 
-	/* init peers only if supported */
-	if (ice_is_peer_ena(pf)) {
-		pf->peers = devm_kcalloc(dev, ICE_MAX_NUM_PEERS,
-					 sizeof(*pf->peers), GFP_KERNEL);
-		if (!pf->peers) {
-			err = -ENOMEM;
-			goto err_init_peer_unroll;
-		}
-
-		err = ice_init_peer_devices(pf);
-		if (err) {
-			dev_err(dev, "Failed to initialize peer_objs: 0x%x\n",
-				err);
-			err = -EIO;
-			goto err_init_peer_unroll;
-		}
-	} else {
-		dev_warn(dev, "RDMA is not supported on this device\n");
-	}
-
 	if (ice_is_safe_mode(pf)) {
 		ice_set_safe_mode_vlan_cfg(pf);
 		goto probe_done;
 	}
 
 	/* initialize DDP driven features */
-	if (test_bit(ICE_FLAG_PTP_ENA, pf->flags))
+	if (test_bit(ICE_FLAG_PTP_SUPPORTED, pf->flags))
 		ice_ptp_init(pf);
+
+	if (ice_is_feature_supported(pf, ICE_F_GNSS))
+		ice_gnss_init(pf);
 
 	/* Note: Flow director init failure is non-fatal to load */
 	if (ice_init_fdir(pf))
@@ -6070,8 +6342,8 @@ ice_probe(struct pci_dev *pdev, const struct pci_device_id __always_unused *ent)
 		/* Note: ACL init failure is non-fatal to load */
 		err = ice_init_acl(pf);
 		if (err)
-			dev_err(&pf->pdev->dev,
-				"Failed to initialize ACL: %d\n", err);
+			ice_dev_err_errno(&pf->pdev->dev, err,
+					  "Failed to initialize ACL");
 	}
 
 	/* set DCF UDP tunnel enable flag as false by default */
@@ -6097,49 +6369,89 @@ probe_done:
 	if (err)
 		goto err_netdev_reg;
 
+	err = ice_devlink_register_params(pf);
+	if (err)
+		goto err_netdev_reg;
+
 	ice_config_health_events(pf, true);
 
 	/* ready to go, so clear down state bit */
 	clear_bit(ICE_DOWN, pf->state);
+	/* init peers only if supported */
+	if (ice_is_aux_ena(pf)) {
+		pf->cdev_infos = devm_kcalloc(dev, IIDC_MAX_NUM_AUX,
+					      sizeof(*pf->cdev_infos),
+					      GFP_KERNEL);
+		if (!pf->cdev_infos) {
+			err = -ENOMEM;
+			goto err_devlink_reg_param;
+		}
 
+		err = ice_init_aux_devices(pf);
+		if (err) {
+			dev_err(dev, "Failed to initialize aux devs: %d\n",
+				err);
+			err = -EIO;
+			goto err_init_aux_unroll;
+		}
+	} else {
+		dev_warn(dev, "Aux drivers are not supported on this device\n");
+	}
+
+	if (test_bit(ICE_FLAG_SIOV_CAPABLE, pf->flags))
+		ice_initialize_siov_res(pf);
+
+#ifdef HAVE_DEVLINK_NOTIFY_REGISTER
+	ice_devlink_register(pf);
+#endif /* HAVE_DEVLINK_NOTIFY_REGISTER */
 	return 0;
 
 	/* Unwind non-managed device resources, etc. if something failed */
-err_netdev_reg:
-err_init_peer_unroll:
-	if (ice_is_peer_ena(pf)) {
-		ice_for_each_peer(pf, NULL, ice_unroll_peer);
-		if (pf->peers) {
-			devm_kfree(dev, pf->peers);
-			pf->peers = NULL;
-		}
+err_init_aux_unroll:
+	if (ice_is_aux_ena(pf)) {
+		ice_for_each_aux(pf, NULL, ice_unroll_cdev_info);
+		pf->cdev_infos = NULL;
 	}
+err_devlink_reg_param:
+	ice_devlink_unregister_params(pf);
+err_netdev_reg:
+	if (test_bit(ICE_FLAG_PTP_SUPPORTED, pf->flags))
+		ice_ptp_release(pf);
 err_send_version_unroll:
 	ice_vsi_release_all(pf);
 err_alloc_sw_unroll:
 	set_bit(ICE_SERVICE_DIS, pf->state);
 	set_bit(ICE_DOWN, pf->state);
 	devm_kfree(dev, pf->first_sw);
+	pf->first_sw = NULL;
 err_msix_misc_unroll:
 	ice_free_irq_msix_misc(pf);
 err_init_interrupt_unroll:
 	ice_clear_interrupt_scheme(pf);
 err_init_vsi_unroll:
 	devm_kfree(dev, pf->vsi);
+	pf->vsi = NULL;
 err_init_pf_unroll:
 	ice_deinit_pf(pf);
-	ice_devlink_params_unpublish(pf);
+	iounmap(hw->hw_addr);
+err_init_iomap_fail:
+#ifdef HAVE_DEVLINK_HEALTH
+	ice_devlink_destroy_mdd_reporter(pf);
+#endif /* HAVE_DEVLINK_HEALTH */
 	ice_devlink_destroy_regions(pf);
 	ice_deinit_hw(hw);
+	hw->hw_addr = NULL;
 err_exit_unroll:
 	ice_debugfs_pf_exit(pf);
 err_rec_mode:
+#ifndef HAVE_DEVLINK_NOTIFY_REGISTER
 	ice_devlink_unregister(pf);
+#endif /* !HAVE_DEVLINK_NOTIFY_REGISTER */
 	pci_disable_pcie_error_reporting(pdev);
+	pci_release_mem_regions(pdev);
 	pci_disable_device(pdev);
 	return err;
 }
-
 
 /**
  * ice_set_wake - enable or disable Wake on LAN
@@ -6174,9 +6486,9 @@ static void ice_setup_mc_magic_wake(struct ice_pf *pf)
 {
 	struct device *dev = ice_pf_to_dev(pf);
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
 	u8 mac_addr[ETH_ALEN];
 	struct ice_vsi *vsi;
+	int status;
 	u8 flags;
 
 	if (!pf->wol_ena)
@@ -6198,9 +6510,8 @@ static void ice_setup_mc_magic_wake(struct ice_pf *pf)
 
 	status = ice_aq_manage_mac_write(hw, mac_addr, flags, NULL);
 	if (status)
-		dev_err(dev, "Failed to enable Multicast Magic Packet wake, err %s aq_err %s\n",
-			ice_stat_str(status),
-			ice_aq_str(hw->adminq.sq_last_status));
+		dev_err(dev, "Failed to enable Multicast Magic Packet wake, err %d aq_err %s\n",
+			status, ice_aq_str(hw->adminq.sq_last_status));
 }
 
 /**
@@ -6210,11 +6521,14 @@ static void ice_setup_mc_magic_wake(struct ice_pf *pf)
 static void ice_remove(struct pci_dev *pdev)
 {
 	struct ice_pf *pf = pci_get_drvdata(pdev);
+	struct device *dev = &pf->pdev->dev;
+	struct ice_hw *hw;
 	int i;
 
 	if (!pf)
 		return;
 
+	hw = &pf->hw;
 	/* ICE_PREPPED_RECOVERY_MODE is set when the up and running
 	 * driver transitions to recovery mode. If this is not set
 	 * it means that the driver went into recovery mode on load.
@@ -6228,6 +6542,10 @@ static void ice_remove(struct pci_dev *pdev)
 		return;
 	}
 
+#ifdef HAVE_DEVLINK_NOTIFY_REGISTER
+	ice_devlink_unregister(pf);
+#endif /* HAVE_DEVLINK_NOTIFY_REGISTER */
+
 	for (i = 0; i < ICE_MAX_RESET_WAIT; i++) {
 		if (!ice_is_reset_in_progress(pf->state))
 			break;
@@ -6240,43 +6558,45 @@ static void ice_remove(struct pci_dev *pdev)
 	ice_tc_indir_block_remove(pf);
 #endif /* HAVE_TC_INDIR_BLOCK */
 
-
 	if (test_bit(ICE_FLAG_SRIOV_ENA, pf->flags)) {
 		set_bit(ICE_VF_RESETS_DISABLED, pf->state);
 		ice_free_vfs(pf);
 	}
+	if (test_bit(ICE_FLAG_SIOV_ENA, pf->flags)) {
+		u32 val;
+
+		ice_vdcm_deinit(pf->pdev);
+
+		/* disable PASID mailbox */
+		val = rd32(hw, GL_MBX_PASID);
+		val &= ~GL_MBX_PASID_PASID_MODE_M;
+		wr32(hw, GL_MBX_PASID, val);
+		clear_bit(ICE_FLAG_SIOV_ENA, pf->flags);
+	}
+	ice_unplug_aux_devs(pf);
+	ice_for_each_aux(pf, NULL, ice_unroll_cdev_info);
+	devm_kfree(dev, pf->cdev_infos);
 
 	ice_service_task_stop(pf);
 
 	ice_aq_cancel_waiting_tasks(pf);
-
-	if (ice_is_peer_ena(pf)) {
-		enum ice_close_reason reason;
-
-		reason = ICE_REASON_INTERFACE_DOWN;
-		ice_for_each_peer(pf, &reason, ice_peer_close);
-	}
+	ice_devlink_unregister_params(pf);
 	set_bit(ICE_DOWN, pf->state);
 
 	if (test_bit(ICE_FLAG_FD_ENA, pf->flags))
 		ice_deinit_acl(pf);
-	mutex_destroy(&(&pf->hw)->fdir_fltr_lock);
+	mutex_destroy(&hw->fdir_fltr_lock);
 #ifdef HAVE_NETDEV_UPPER_INFO
 	ice_deinit_lag(pf);
 #endif /* HAVE_NETDEV_UPPER_INFO */
-	if (test_bit(ICE_FLAG_PTP_ENA, pf->flags))
+	if (test_bit(ICE_FLAG_PTP_SUPPORTED, pf->flags))
 		ice_ptp_release(pf);
+	if (ice_is_feature_supported(pf, ICE_F_GNSS))
+		ice_gnss_exit(pf);
 	if (!ice_is_safe_mode(pf))
 		ice_remove_arfs(pf);
 	ice_setup_mc_magic_wake(pf);
 	ice_vsi_release_all(pf);
-	if (ice_is_peer_ena(pf)) {
-#if IS_ENABLED(CONFIG_MFD_CORE)
-		ida_simple_remove(&ice_peer_index_ida, pf->peer_idx);
-#endif
-		ice_for_each_peer(pf, NULL, ice_unreg_peer_obj);
-		devm_kfree(&pdev->dev, pf->peers);
-	}
 	ice_set_wake(pf);
 	ice_free_irq_msix_misc(pf);
 	ice_for_each_vsi(pf, i) {
@@ -6286,21 +6606,27 @@ static void ice_remove(struct pci_dev *pdev)
 	}
 
 	ice_deinit_pf(pf);
-	ice_devlink_params_unpublish(pf);
+#ifdef HAVE_DEVLINK_HEALTH
+	ice_devlink_destroy_mdd_reporter(pf);
+#endif /* HAVE_DEVLINK_HEALTH */
 	ice_devlink_destroy_regions(pf);
-	if (ice_fwlog_unregister(&pf->hw))
+	if (ice_fwlog_unregister(hw))
 		dev_dbg(&pdev->dev, "failed to unregister from FW logging\n");
-	ice_deinit_hw(&pf->hw);
+	ice_deinit_hw(hw);
+#ifndef HAVE_DEVLINK_NOTIFY_REGISTER
 	ice_devlink_unregister(pf);
+#endif /* !HAVE_DEVLINK_NOTIFY_REGISTER */
 	ice_debugfs_pf_exit(pf);
 	/* Issue a PFR as part of the prescribed driver unload flow.  Do not
 	 * do it via ice_schedule_reset() since there is no need to rebuild
 	 * and the service task is already stopped.
 	 */
-	ice_reset(&pf->hw, ICE_RESET_PFR);
+	ice_reset(hw, ICE_RESET_PFR);
+	iounmap(hw->hw_addr);
 	pci_wait_for_pending_transaction(pdev);
 	ice_clear_interrupt_scheme(pf);
 	pci_disable_pcie_error_reporting(pdev);
+	pci_release_mem_regions(pdev);
 	pci_disable_device(pdev);
 }
 
@@ -6335,7 +6661,6 @@ static void ice_prepare_for_shutdown(struct ice_pf *pf)
 	/* Notify VFs of impending reset */
 	if (ice_check_sq_alive(hw, &hw->mailboxq))
 		ice_vc_notify_reset(pf);
-
 	dev_dbg(ice_pf_to_dev(pf), "Tearing down internal switch for shutdown\n");
 
 	/* disable the VSIs and their queues that are not already DOWN */
@@ -6345,7 +6670,7 @@ static void ice_prepare_for_shutdown(struct ice_pf *pf)
 		if (pf->vsi[v])
 			pf->vsi[v]->vsi_num = 0;
 
-	ice_shutdown_all_ctrlq(hw);
+	ice_shutdown_all_ctrlq(hw, true);
 }
 
 /**
@@ -6369,7 +6694,8 @@ static int ice_reinit_interrupt_scheme(struct ice_pf *pf)
 
 	ret = ice_init_interrupt_scheme(pf);
 	if (ret) {
-		dev_err(dev, "Failed to re-initialize interrupt %d\n", ret);
+		ice_dev_err_errno(dev, ret,
+				  "Failed to re-initialize interrupt");
 		return ret;
 	}
 
@@ -6386,8 +6712,8 @@ static int ice_reinit_interrupt_scheme(struct ice_pf *pf)
 
 	ret = ice_req_irq_msix_misc(pf);
 	if (ret) {
-		dev_err(dev, "Setting up misc vector failed after device suspend %d\n",
-			ret);
+		ice_dev_err_errno(dev, ret,
+				  "Setting up misc vector failed after device suspend");
 		goto err_reinit;
 	}
 
@@ -6429,12 +6755,7 @@ static int __maybe_unused ice_suspend(struct device *dev)
 	 */
 	disabled = ice_service_task_stop(pf);
 
-	if (ice_is_peer_ena(pf)) {
-		enum ice_close_reason reason;
-
-		reason = ICE_REASON_INTERFACE_DOWN;
-		ice_for_each_peer(pf, &reason, ice_peer_close);
-	}
+	ice_unplug_aux_devs(pf);
 
 	/* Already suspended?, then there is nothing to do */
 	if (test_and_set_bit(ICE_SUSPENDED, pf->state)) {
@@ -6512,9 +6833,9 @@ static int __maybe_unused ice_resume(struct device *dev)
 	 */
 	ret = ice_reinit_interrupt_scheme(pf);
 	if (ret)
-		dev_err(dev, "Cannot restore interrupt scheme: %d\n", ret);
+		ice_dev_err_errno(dev, ret, "Cannot restore interrupt scheme");
 
-	ice_peer_refresh_msix(pf);
+	ice_cdev_info_refresh_msix(pf);
 
 	clear_bit(ICE_DOWN, pf->state);
 	/* Now perform PF reset and rebuild */
@@ -6582,8 +6903,8 @@ static pci_ers_result_t ice_pci_err_slot_reset(struct pci_dev *pdev)
 
 	err = pci_enable_device_mem(pdev);
 	if (err) {
-		dev_err(&pdev->dev, "Cannot re-enable PCI device after reset, error %d\n",
-			err);
+		ice_dev_err_errno(&pdev->dev, err,
+				  "Cannot re-enable PCI device after reset");
 		result = PCI_ERS_RESULT_DISCONNECT;
 	} else {
 		pci_set_master(pdev);
@@ -6601,8 +6922,8 @@ static pci_ers_result_t ice_pci_err_slot_reset(struct pci_dev *pdev)
 
 	err = pci_aer_clear_nonfatal_status(pdev);
 	if (err)
-		dev_dbg(&pdev->dev, "pci_aer_clear_nonfatal_status failed, error %d\n",
-			err);
+		ice_dev_dbg_errno(&pdev->dev, err,
+				  "pci_aer_clear_nonfatal_status failed");
 		/* non-fatal, continue */
 
 	return result;
@@ -6718,6 +7039,11 @@ static const struct pci_device_id ice_pci_tbl[] = {
 	{ PCI_VDEVICE(INTEL, ICE_DEV_ID_E823L_10G_BASE_T), 0 },
 	{ PCI_VDEVICE(INTEL, ICE_DEV_ID_E823L_1GBE), 0 },
 	{ PCI_VDEVICE(INTEL, ICE_DEV_ID_E823L_QSFP), 0 },
+	{ PCI_VDEVICE(INTEL, ICE_DEV_ID_E825C_BACKPLANE), 0 },
+	{ PCI_VDEVICE(INTEL, ICE_DEV_ID_E825C_QSFP), 0 },
+	{ PCI_VDEVICE(INTEL, ICE_DEV_ID_E825C_SFP), 0 },
+	{ PCI_VDEVICE(INTEL, ICE_DEV_ID_E825C_SGMII), 0 },
+	{ PCI_VDEVICE(INTEL, ICE_DEV_ID_E822_SI_DFLT), 0 },
 	/* required last entry */
 	{ 0, }
 };
@@ -6779,13 +7105,17 @@ static int __init ice_module_init(void)
 	pr_info("%s - version %s\n", ice_driver_string, ice_drv_ver);
 	pr_info("%s\n", ice_copyright);
 
-
 	ice_wq = alloc_workqueue("%s", 0, 0, KBUILD_MODNAME);
 	if (!ice_wq) {
 		pr_err("Failed to create workqueue\n");
 		return -ENOMEM;
 	}
 
+	ice_lag_wq = alloc_ordered_workqueue("ice_lag_wq", 0);
+	if (!ice_lag_wq) {
+		pr_err("Failed to create LAG workqueue\n");
+		return -ENOMEM;
+	}
 #ifdef HAVE_RHEL7_PCI_DRIVER_RH
 	/* The size member must be initialized in the driver via a call to
 	 * set_pci_driver_rh_size before pci_register_driver is called
@@ -6800,10 +7130,8 @@ static int __init ice_module_init(void)
 	if (status) {
 		pr_err("failed to register PCI driver, err %d\n", status);
 		destroy_workqueue(ice_wq);
+		destroy_workqueue(ice_lag_wq);
 		ice_debugfs_exit();
-#if IS_ENABLED(CONFIG_MFD_CORE)
-		ida_destroy(&ice_peer_index_ida);
-#endif
 	}
 
 	return status;
@@ -6820,13 +7148,8 @@ static void __exit ice_module_exit(void)
 {
 	pci_unregister_driver(&ice_driver);
 	destroy_workqueue(ice_wq);
+	destroy_workqueue(ice_lag_wq);
 	ice_debugfs_exit();
-	/* release all cached layer within ida tree, associated with
-	 * ice_peer_index_ida object
-	 */
-#if IS_ENABLED(CONFIG_MFD_CORE)
-	ida_destroy(&ice_peer_index_ida);
-#endif
 	pr_info("module unloaded\n");
 }
 module_exit(ice_module_exit);
@@ -6845,10 +7168,10 @@ static int ice_set_mac_address(struct net_device *netdev, void *pi)
 	struct ice_pf *pf = vsi->back;
 	struct ice_hw *hw = &pf->hw;
 	struct sockaddr *addr = pi;
-	enum ice_status status;
+	u8 old_mac[ETH_ALEN];
 	u8 flags = 0;
-	int err = 0;
 	u8 *mac;
+	int err;
 
 	mac = (u8 *)addr->sa_data;
 
@@ -6856,7 +7179,7 @@ static int ice_set_mac_address(struct net_device *netdev, void *pi)
 		return -EADDRNOTAVAIL;
 
 	if (ether_addr_equal(netdev->dev_addr, mac)) {
-		netdev_warn(netdev, "already using mac %pM\n", mac);
+		netdev_dbg(netdev, "already using mac %pM\n", mac);
 		return 0;
 	}
 
@@ -6869,55 +7192,59 @@ static int ice_set_mac_address(struct net_device *netdev, void *pi)
 
 #ifdef HAVE_TC_SETUP_CLSFLOWER
 	if (ice_chnl_dmac_fltr_cnt(pf)) {
-		netdev_err(netdev,
-			   "can't set mac %pM. Device has tc-flower filters, delete all of them and try again\n",
+		netdev_err(netdev, "can't set mac %pM. Device has tc-flower filters, delete all of them and try again\n",
 			   mac);
 		return -EAGAIN;
 	}
 #endif /* HAVE_TC_SETUP_CLSFLOWER */
 
+	netif_addr_lock_bh(netdev);
+	ether_addr_copy(old_mac, netdev->dev_addr);
+	/* change the netdev's MAC address */
+	eth_hw_addr_set(netdev, mac);
+	netif_addr_unlock_bh(netdev);
+
 	/* Clean up old MAC filter. Not an error if old filter doesn't exist */
-	status = ice_fltr_remove_mac(vsi, netdev->dev_addr, ICE_FWD_TO_VSI);
-	if (status && status != ICE_ERR_DOES_NOT_EXIST) {
+	err = ice_fltr_remove_mac(vsi, old_mac, ICE_FWD_TO_VSI);
+	if (err && err != -ENOENT) {
 		err = -EADDRNOTAVAIL;
 		goto err_update_filters;
 	}
 
 	/* Add filter for new MAC. If filter exists, return success */
-	status = ice_fltr_add_mac(vsi, mac, ICE_FWD_TO_VSI);
-	if (status == ICE_ERR_ALREADY_EXISTS) {
+	err = ice_fltr_add_mac(vsi, mac, ICE_FWD_TO_VSI);
+	if (err == -EEXIST) {
 		/* Although this MAC filter is already present in hardware it's
 		 * possible in some cases (e.g. bonding) that dev_addr was
 		 * modified outside of the driver and needs to be restored back
 		 * to this value.
 		 */
-		memcpy(netdev->dev_addr, mac, netdev->addr_len);
 		netdev_dbg(netdev, "filter for MAC %pM already exists\n", mac);
 		return 0;
-	}
-
-	/* error if the new filter addition failed */
-	if (status)
+	} else if (err) {
+		/* error if the new filter addition failed */
 		err = -EADDRNOTAVAIL;
+	}
 
 err_update_filters:
 	if (err) {
 		netdev_err(netdev, "can't set MAC %pM. filter update failed\n",
 			   mac);
+		netif_addr_lock_bh(netdev);
+		eth_hw_addr_set(netdev, old_mac);
+		netif_addr_unlock_bh(netdev);
 		return err;
 	}
 
-	/* change the netdev's MAC address */
-	memcpy(netdev->dev_addr, mac, netdev->addr_len);
 	netdev_dbg(vsi->netdev, "updated MAC address to %pM\n",
 		   netdev->dev_addr);
 
 	/* write new MAC address to the firmware */
 	flags = ICE_AQC_MAN_MAC_UPDATE_LAA_WOL;
-	status = ice_aq_manage_mac_write(hw, mac, flags, NULL);
-	if (status) {
-		netdev_err(netdev, "can't set MAC %pM. write to firmware failed error %s\n",
-			   mac, ice_stat_str(status));
+	err = ice_aq_manage_mac_write(hw, mac, flags, NULL);
+	if (err) {
+		netdev_err(netdev, "can't set MAC %pM. write to firmware failed error %d\n",
+			   mac, err);
 	}
 	return 0;
 }
@@ -6960,8 +7287,8 @@ ice_set_tx_maxrate(struct net_device *netdev, int queue_index, u32 maxrate)
 {
 	struct ice_netdev_priv *np = netdev_priv(netdev);
 	struct ice_vsi *vsi = np->vsi;
-	enum ice_status status;
 	u16 q_handle;
+	int status;
 	u8 tc;
 
 	/* Validate maxrate requested is within permitted range */
@@ -6981,13 +7308,11 @@ ice_set_tx_maxrate(struct net_device *netdev, int queue_index, u32 maxrate)
 	else
 		status = ice_cfg_q_bw_lmt(vsi->port_info, vsi->idx, tc,
 					  q_handle, ICE_MAX_BW, maxrate * 1000);
-	if (status) {
-		netdev_err(netdev, "Unable to set Tx max rate, error %s\n",
-			   ice_stat_str(status));
-		return -EIO;
-	}
+	if (status)
+		netdev_err(netdev, "Unable to set Tx max rate, error %d\n",
+			   status);
 
-	return 0;
+	return status;
 }
 #endif /* HAVE_NDO_SET_TX_MAXRATE */
 
@@ -7044,7 +7369,7 @@ ice_fdb_add(struct ndmsg *ndm, struct nlattr __always_unused *tb[],
 	return err;
 }
 
-#ifdef HAVE_NDO_FDB_ADD_VID
+#ifdef HAVE_NDO_FDB_DEL_EXTACK
 /**
  * ice_fdb_del - delete an entry from the hardware database
  * @ndm: the input from the stack
@@ -7052,7 +7377,13 @@ ice_fdb_add(struct ndmsg *ndm, struct nlattr __always_unused *tb[],
  * @dev: the net device pointer
  * @addr: the MAC address entry being added
  * @vid: VLAN ID
+ * @extack: netlink extended ack
  */
+static int
+ice_fdb_del(struct ndmsg *ndm, __always_unused struct nlattr *tb[],
+	    struct net_device *dev, const unsigned char *addr,
+	    __always_unused u16 vid, struct netlink_ext_ack *extack)
+#elif defined(HAVE_NDO_FDB_ADD_VID)
 static int
 ice_fdb_del(struct ndmsg *ndm, __always_unused struct nlattr *tb[],
 	    struct net_device *dev, const unsigned char *addr,
@@ -7080,7 +7411,7 @@ ice_fdb_del(struct ndmsg *ndm, __always_unused struct nlattr *tb[],
 	return err;
 }
 
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 /**
  * ice_vsi_cfg_netdev_tc0 - Setup the netdev TC 0 configuration
  * @vsi: the VSI being configured
@@ -7127,7 +7458,6 @@ ice_fwd_add_macvlan(struct net_device *netdev, struct net_device *vdev)
 	struct ice_pf *pf = parent_vsi->back;
 	struct ice_macvlan *mv = NULL;
 	int avail_id, ret, offset, i;
-	enum ice_status status;
 	struct device *dev;
 	u8 mac[ETH_ALEN];
 
@@ -7162,10 +7492,10 @@ ice_fwd_add_macvlan(struct net_device *netdev, struct net_device *vdev)
 		return ERR_PTR(-EIO);
 	}
 
-
 	pf->num_macvlan++;
 	offset = parent_vsi->alloc_txq + avail_id;
 
+#ifdef HAVE_NETDEV_SB_DEV
 	ret = netdev_set_sb_channel(vdev, avail_id + 1);
 	if (ret) {
 		netdev_err(netdev, "Error setting netdev_set_sb_channel %d\n",
@@ -7183,11 +7513,23 @@ ice_fwd_add_macvlan(struct net_device *netdev, struct net_device *vdev)
 			   ret);
 		goto bind_sb_channel_err;
 	}
+#endif /* HAVE_NETDEV_SB_DEV */
 
 	vsi->netdev = vdev;
 	/* Set MACVLAN ring in root device Tx rings */
 	ice_for_each_txq(vsi, i)
 		parent_vsi->tx_rings[offset + i] = vsi->tx_rings[i];
+
+	ret = ice_vsi_cfg_netdev_tc0(vsi);
+	if (ret)
+		goto netdev_tx_cfg_err;
+
+	ret = netif_set_real_num_tx_queues(vdev, vsi->num_txq);
+	if (ret) {
+		netdev_err(netdev, "Error setting netif_set_real_num_tx_queues %d\n",
+			   ret);
+		goto netdev_tx_cfg_err;
+	}
 
 	ice_napi_add(vsi);
 
@@ -7196,13 +7538,13 @@ ice_fwd_add_macvlan(struct net_device *netdev, struct net_device *vdev)
 		goto vsi_open_err;
 
 	ether_addr_copy(mac, vdev->dev_addr);
-	status = ice_fltr_add_mac(vsi, mac, ICE_FWD_TO_VSI);
-	if (status == ICE_ERR_ALREADY_EXISTS) {
-		dev_info(dev, "can't add MAC filters %pM for VSI %d, error %s\n",
-			 mac, vsi->idx, ice_stat_str(status));
-	} else if (status) {
-		dev_err(dev, "can't add MAC filters %pM for VSI %d, error %s\n",
-			mac, vsi->idx, ice_stat_str(status));
+	ret = ice_fltr_add_mac(vsi, mac, ICE_FWD_TO_VSI);
+	if (ret == -EEXIST) {
+		dev_info(dev, "can't add MAC filters %pM for VSI %d, error %d\n",
+			 mac, vsi->idx, ret);
+	} else if (ret) {
+		dev_err(dev, "can't add MAC filters %pM for VSI %d, error %d\n",
+			mac, vsi->idx, ret);
 		ret = -ENOMEM;
 		goto add_mac_err;
 	}
@@ -7231,10 +7573,13 @@ add_mac_err:
 vsi_open_err:
 	ice_napi_del(vsi);
 	vsi->netdev = NULL;
+netdev_tx_cfg_err:
+#ifdef HAVE_NETDEV_SB_DEV
 	netdev_unbind_sb_channel(netdev, vdev);
 bind_sb_channel_err:
 	netdev_set_sb_channel(vdev, 0);
 set_sb_channel_err:
+#endif /* HAVE_NETDEV_SB_DEV */
 	pf->num_macvlan--;
 	ice_vsi_release(vsi);
 	return ERR_PTR(ret);
@@ -7253,8 +7598,10 @@ static void ice_fwd_del_macvlan(struct net_device *netdev, void *accel_priv)
 	struct ice_pf *pf = parent_vsi->back;
 	struct net_device *vdev = mv->vdev;
 
+#ifdef HAVE_NETDEV_SB_DEV
 	netdev_unbind_sb_channel(netdev, vdev);
 	netdev_set_sb_channel(vdev, 0);
+#endif /* HAVE_NETDEV_SB_DEV */
 
 	ice_vsi_release(mv->vsi);
 	parent_vsi->tx_rings[parent_vsi->num_txq + mv->id] = NULL;
@@ -7409,17 +7756,23 @@ static void ice_deinit_macvlan(struct ice_vsi *vsi)
  */
 static void ice_vsi_replay_macvlan(struct ice_pf *pf)
 {
+#ifdef HAVE_NETDEV_SB_DEV
 	struct device *dev = ice_pf_to_dev(pf);
+#endif /* HAVE_NETDEV_SB_DEV */
 	struct ice_macvlan *mv, *mv_temp;
 
 	list_for_each_entry_safe(mv, mv_temp, &pf->macvlan_list, list) {
 		struct ice_vsi *vsi = mv->parent_vsi;
 		int offset = vsi->alloc_txq + mv->id;
-		int ret = 0, i;
+#ifdef HAVE_NETDEV_SB_DEV
+		int ret;
+#endif /* HAVE_NETDEV_SB_DEV */
+		int i;
 
 		ice_for_each_txq(mv->vsi, i)
 			vsi->tx_rings[offset + i] = mv->vsi->tx_rings[i];
 
+#ifdef HAVE_NETDEV_SB_DEV
 		ret = netdev_set_sb_channel(mv->vdev, mv->id + 1);
 		if (ret) {
 			dev_dbg(dev, "Error setting netdev_set_sb_channel %d\n",
@@ -7446,14 +7799,18 @@ static void ice_vsi_replay_macvlan(struct ice_pf *pf)
 			ice_fwd_del_macvlan(mv->parent_vsi->netdev, mv);
 			continue;
 		}
+#endif /* HAVE_NETDEV_SB_DEV */
 	}
 }
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 
 #define NETIF_VLAN_OFFLOAD_FEATURES	(NETIF_F_HW_VLAN_CTAG_RX | \
 					 NETIF_F_HW_VLAN_CTAG_TX | \
 					 NETIF_F_HW_VLAN_STAG_RX | \
 					 NETIF_F_HW_VLAN_STAG_TX)
+
+#define NETIF_VLAN_STRIPPING_FEATURES	(NETIF_F_HW_VLAN_CTAG_RX | \
+					 NETIF_F_HW_VLAN_STAG_RX)
 
 #define NETIF_VLAN_FILTERING_FEATURES	(NETIF_F_HW_VLAN_CTAG_FILTER | \
 					 NETIF_F_HW_VLAN_STAG_FILTER)
@@ -7499,25 +7856,38 @@ static netdev_features_t
 ice_fix_features(struct net_device *netdev, netdev_features_t features)
 {
 	struct ice_netdev_priv *np = netdev_priv(netdev);
-	netdev_features_t supported_vlan_filtering;
-	netdev_features_t requested_vlan_filtering;
-	struct ice_vsi *vsi = np->vsi;
+	netdev_features_t req_vlan_fltr, cur_vlan_fltr;
+	bool cur_ctag, cur_stag, req_ctag, req_stag;
 
-	requested_vlan_filtering = features & NETIF_VLAN_FILTERING_FEATURES;
+	cur_vlan_fltr = netdev->features & NETIF_VLAN_FILTERING_FEATURES;
+	cur_ctag = cur_vlan_fltr & NETIF_F_HW_VLAN_CTAG_FILTER;
+	cur_stag = cur_vlan_fltr & NETIF_F_HW_VLAN_STAG_FILTER;
 
-	/* make sure supported_vlan_filtering works for both SVM and DVM */
-	supported_vlan_filtering = NETIF_F_HW_VLAN_CTAG_FILTER;
-	if (ice_is_dvm_ena(&vsi->back->hw))
-		supported_vlan_filtering |= NETIF_F_HW_VLAN_STAG_FILTER;
+	req_vlan_fltr = features & NETIF_VLAN_FILTERING_FEATURES;
+	req_ctag = req_vlan_fltr & NETIF_F_HW_VLAN_CTAG_FILTER;
+	req_stag = req_vlan_fltr & NETIF_F_HW_VLAN_STAG_FILTER;
 
-	if (requested_vlan_filtering &&
-	    requested_vlan_filtering != supported_vlan_filtering) {
-		if (requested_vlan_filtering & NETIF_F_HW_VLAN_CTAG_FILTER) {
-			netdev_warn(netdev, "cannot support requested VLAN filtering settings, enabling all supported VLAN filtering settings\n");
-			features |= supported_vlan_filtering;
+	if (req_vlan_fltr != cur_vlan_fltr) {
+		if (ice_is_dvm_ena(&np->vsi->back->hw)) {
+			if (req_ctag && req_stag) {
+				features |= NETIF_VLAN_FILTERING_FEATURES;
+			} else if (!req_ctag && !req_stag) {
+				features &= ~NETIF_VLAN_FILTERING_FEATURES;
+			} else if ((!cur_ctag && req_ctag && !cur_stag) ||
+					(!cur_stag && req_stag && !cur_ctag)) {
+				features |= NETIF_VLAN_FILTERING_FEATURES;
+				netdev_warn(netdev,  "802.1Q and 802.1ad VLAN filtering must be either both on or both off.  VLAN filtering has been enabled for both types.\n");
+			} else if ((cur_ctag && !req_ctag && cur_stag) ||
+					(cur_stag && !req_stag && cur_ctag)) {
+				features &= ~NETIF_VLAN_FILTERING_FEATURES;
+				netdev_warn(netdev,  "802.1Q and 802.1ad VLAN filtering must be either both on or both off.  VLAN filtering has been disabled for both types.\n");
+			}
 		} else {
-			netdev_warn(netdev, "cannot support requested VLAN filtering settings, clearing all supported VLAN filtering settings\n");
-			features &= ~supported_vlan_filtering;
+			if (req_vlan_fltr & NETIF_F_HW_VLAN_STAG_FILTER)
+				netdev_warn(netdev, "cannot support requested 802.1ad filtering setting in SVM mode\n");
+
+			if (req_vlan_fltr & NETIF_F_HW_VLAN_CTAG_FILTER)
+				features |= NETIF_F_HW_VLAN_CTAG_FILTER;
 		}
 	}
 
@@ -7526,6 +7896,14 @@ ice_fix_features(struct net_device *netdev, netdev_features_t features)
 		netdev_warn(netdev, "cannot support CTAG and STAG VLAN stripping and/or insertion simultaneously since CTAG and STAG offloads are mutually exclusive, clearing STAG offload settings\n");
 		features &= ~(NETIF_F_HW_VLAN_STAG_RX |
 			      NETIF_F_HW_VLAN_STAG_TX);
+	}
+
+	if (!(netdev->features & NETIF_F_RXFCS) &&
+	    (features & NETIF_F_RXFCS) &&
+	    (features & NETIF_VLAN_STRIPPING_FEATURES) &&
+	    !ice_vsi_has_non_zero_vlans(np->vsi)) {
+		netdev_warn(netdev, "Disabling VLAN stripping as FCS/CRC stripping is also disabled and there is no VLAN configured\n");
+		features &= ~NETIF_VLAN_STRIPPING_FEATURES;
 	}
 
 	return features;
@@ -7621,6 +7999,13 @@ ice_set_vlan_features(struct net_device *netdev, netdev_features_t features)
 	current_vlan_features = netdev->features & NETIF_VLAN_OFFLOAD_FEATURES;
 	requested_vlan_features = features & NETIF_VLAN_OFFLOAD_FEATURES;
 	if (current_vlan_features ^ requested_vlan_features) {
+		if ((features & NETIF_F_RXFCS) &&
+		    (features & NETIF_VLAN_STRIPPING_FEATURES)) {
+			dev_err(ice_pf_to_dev(vsi->back),
+				"To enable VLAN stripping, you must first enable FCS/CRC stripping\n");
+			return -EIO;
+		}
+
 		err = ice_set_vlan_offload_features(vsi, features);
 		if (err)
 			return err;
@@ -7646,37 +8031,53 @@ ice_set_vlan_features(struct net_device *netdev, netdev_features_t features)
 static int
 ice_set_features(struct net_device *netdev, netdev_features_t features)
 {
+	netdev_features_t changed = netdev->features ^ features;
 	struct ice_netdev_priv *np = netdev_priv(netdev);
 	struct ice_vsi *vsi = np->vsi;
 	struct ice_pf *pf = vsi->back;
 	int ret = 0;
 
 	/* Don't set any netdev advanced features with device in Safe Mode */
-	if (ice_is_safe_mode(vsi->back)) {
-		dev_err(ice_pf_to_dev(vsi->back), "Device is in Safe Mode - not enabling advanced netdev features\n");
+	if (ice_is_safe_mode(pf)) {
+		dev_err(ice_pf_to_dev(pf),
+			"Device is in Safe Mode - not enabling advanced netdev features\n");
 		return ret;
 	}
 
 	/* Do not change setting during reset */
 	if (ice_is_reset_in_progress(pf->state)) {
-		dev_err(ice_pf_to_dev(vsi->back), "Device is resetting, changing advanced netdev features temporarily unavailable.\n");
+		dev_err(ice_pf_to_dev(pf),
+			"Device is resetting, changing advanced netdev features temporarily unavailable.\n");
 		return -EBUSY;
 	}
 
 	/* Multiple features can be changed in one call so keep features in
 	 * separate if/else statements to guarantee each feature is checked
 	 */
-	if (features & NETIF_F_RXHASH && !(netdev->features & NETIF_F_RXHASH))
-		ice_vsi_manage_rss_lut(vsi, true);
-	else if (!(features & NETIF_F_RXHASH) &&
-		 netdev->features & NETIF_F_RXHASH)
-		ice_vsi_manage_rss_lut(vsi, false);
+	if (changed & NETIF_F_RXHASH)
+		ice_vsi_manage_rss_lut(vsi, !!(features & NETIF_F_RXHASH));
 
 	ret = ice_set_vlan_features(netdev, features);
 	if (ret)
 		return ret;
 
-#ifdef HAVE_NETDEV_SB_DEV
+	/* Turn on receive of FCS aka CRC, and after setting this
+	 * flag the packet data will have the 4 byte CRC appended
+	 */
+	if (changed & NETIF_F_RXFCS) {
+		if ((features & NETIF_F_RXFCS) &&
+		    (features & NETIF_VLAN_STRIPPING_FEATURES)) {
+			dev_err(ice_pf_to_dev(vsi->back),
+				"To disable FCS/CRC stripping, you must first disable VLAN stripping\n");
+			return -EIO;
+		}
+
+		ice_vsi_cfg_crc_strip(vsi, !!(features & NETIF_F_RXFCS));
+		ret = ice_down_up(vsi);
+		if (ret)
+			return ret;
+	}
+#ifdef HAVE_NDO_DFWD_OPS
 
 	if ((features & NETIF_F_HW_L2FW_DOFFLOAD) &&
 	    !(netdev->features & NETIF_F_HW_L2FW_DOFFLOAD)) {
@@ -7687,16 +8088,13 @@ ice_set_features(struct net_device *netdev, netdev_features_t features)
 		 (netdev->features & NETIF_F_HW_L2FW_DOFFLOAD)) {
 		ice_deinit_macvlan(vsi);
 	}
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 
-	if ((features & NETIF_F_NTUPLE) &&
-	    !(netdev->features & NETIF_F_NTUPLE)) {
-		ice_vsi_manage_fdir(vsi, true);
-		ice_init_arfs(vsi);
-	} else if (!(features & NETIF_F_NTUPLE) &&
-		 (netdev->features & NETIF_F_NTUPLE)) {
-		ice_vsi_manage_fdir(vsi, false);
-		ice_clear_arfs(vsi);
+	if (changed & NETIF_F_NTUPLE) {
+		bool ena = !!(features & NETIF_F_NTUPLE);
+
+		ice_vsi_manage_fdir(vsi, ena);
+		ena ? ice_init_arfs(vsi) : ice_clear_arfs(vsi);
 	}
 
 #ifdef NETIF_F_HW_TC
@@ -7706,11 +8104,12 @@ ice_set_features(struct net_device *netdev, netdev_features_t features)
 		return -EACCES;
 	}
 
-	if ((features & NETIF_F_HW_TC) &&
-	    !(netdev->features & NETIF_F_HW_TC))
-		set_bit(ICE_FLAG_CLS_FLOWER, pf->flags);
-	else
-		clear_bit(ICE_FLAG_CLS_FLOWER, pf->flags);
+	if (changed & NETIF_F_HW_TC) {
+		bool ena = !!(features & NETIF_F_HW_TC);
+
+		ena ? set_bit(ICE_FLAG_CLS_FLOWER, pf->flags) :
+		      clear_bit(ICE_FLAG_CLS_FLOWER, pf->flags);
+	}
 #endif /* NETIF_F_HW_TC */
 
 	return 0;
@@ -7732,11 +8131,7 @@ static int ice_vsi_vlan_setup(struct ice_vsi *vsi)
 	if (err)
 		return err;
 
-	err = ice_vsi_add_vlan_zero(vsi);
-	if (err)
-		return err;
-
-	return 0;
+	return ice_vsi_add_vlan_zero(vsi);
 }
 
 /**
@@ -7774,7 +8169,7 @@ int ice_vsi_cfg(struct ice_vsi *vsi)
  * The ice driver hardware works differently than the hardware that DIMLIB was
  * originally made for. ice hardware doesn't have packet count limits that
  * can trigger an interrupt, but it *does* have interrupt rate limit support,
- * which is hard-coded to limit to 250,000 ints/second.
+ * which is hard-coded to a limit of 250,000 ints/second.
  * If not using dynamic moderation, the INTRL value can be modified
  * by ethtool rx-usecs-high.
  */
@@ -7785,8 +8180,8 @@ struct ice_dim {
 	u16 itr;
 };
 
-/* Make a different profile for RX that doesn't allow quite so aggressive
- * moderation at the high end (it maxxes out at 126us or about 8k interrupts a
+/* Make a different profile for Rx that doesn't allow quite so aggressive
+ * moderation at the high end (it maxes out at 126us or about 8k interrupts a
  * second.
  */
 static const struct ice_dim rx_profile[] = {
@@ -7857,7 +8252,8 @@ static void ice_rx_dim_work(struct work_struct *work)
  * Set up interrupt moderation registers, with the intent to do the right thing
  * when called from reset or from probe, and whether or not dynamic moderation
  * is enabled or not. Take special care to write all the registers in both
- * dynamic mode or not in order to make sure hardware is in a known state.
+ * dynamic moderation mode or not in order to make sure hardware is in a known
+ * state.
  */
 static void ice_init_moderation(struct ice_q_vector *q_vector)
 {
@@ -7890,24 +8286,30 @@ static void ice_init_moderation(struct ice_q_vector *q_vector)
 }
 
 /**
+ * ice_napi_enable - Enable NAPI for a single q_vector of a VSI
+ * @q_vector: a queue interrupt vector being configured
+ */
+static void ice_napi_enable(struct ice_q_vector *q_vector)
+{
+	ice_init_moderation(q_vector);
+
+	if (q_vector->rx.ring || q_vector->tx.ring)
+		napi_enable(&q_vector->napi);
+}
+
+/**
  * ice_napi_enable_all - Enable NAPI for all q_vectors in the VSI
  * @vsi: the VSI being configured
  */
 static void ice_napi_enable_all(struct ice_vsi *vsi)
 {
-	int q_idx;
+	int v_idx;
 
 	if (!vsi->netdev)
 		return;
 
-	ice_for_each_q_vector(vsi, q_idx) {
-		struct ice_q_vector *q_vector = vsi->q_vectors[q_idx];
-
-		ice_init_moderation(q_vector);
-
-		if (q_vector->rx.ring || q_vector->tx.ring)
-			napi_enable(&q_vector->napi);
-	}
+	ice_for_each_q_vector(vsi, v_idx)
+		ice_napi_enable(vsi->q_vectors[v_idx]);
 }
 
 /**
@@ -7931,7 +8333,6 @@ static int ice_up_complete(struct ice_vsi *vsi)
 	if (err)
 		return err;
 
-
 	clear_bit(ICE_VSI_DOWN, vsi->state);
 	ice_napi_enable_all(vsi);
 	ice_vsi_ena_irq(vsi);
@@ -7939,14 +8340,17 @@ static int ice_up_complete(struct ice_vsi *vsi)
 	if (vsi->port_info &&
 	    (vsi->port_info->phy.link_info.link_info & ICE_AQ_LINK_UP) &&
 	    vsi->netdev && vsi->type == ICE_VSI_PF) {
+		ice_force_phys_link_state(vsi, true);
 		ice_print_link_msg(vsi, true);
 		netif_tx_start_all_queues(vsi->netdev);
 		netif_carrier_on(vsi->netdev);
-		if (!ice_is_e810(&pf->hw))
-			ice_ptp_link_change(pf, pf->hw.pf_id, true);
+		ice_ptp_link_change(pf, pf->hw.pf_id, true);
 	}
 
-
+	/* Perform an initial read of the statistics registers now to
+	 * set the baseline so counters are ready when interface is up
+	 */
+	ice_update_eth_stats(vsi);
 
 	if (vsi->type == ICE_VSI_PF)
 		ice_service_task_schedule(pf);
@@ -7978,7 +8382,7 @@ int ice_up(struct ice_vsi *vsi)
  * This function fetches stats from the ring considering the atomic operations
  * that needs to be performed to read u64 values in 32 bit machine.
  */
-static void
+void
 ice_fetch_u64_stats_per_ring(struct ice_ring *ring, u64 *pkts, u64 *bytes)
 {
 	unsigned int start;
@@ -7997,14 +8401,16 @@ ice_fetch_u64_stats_per_ring(struct ice_ring *ring, u64 *pkts, u64 *bytes)
 /**
  * ice_update_vsi_tx_ring_stats - Update VSI Tx ring stats counters
  * @vsi: the VSI to be updated
+ * @vsi_stats: the stats struct to be updated
  * @rings: rings to work on
  * @count: number of rings
  */
 static void
-ice_update_vsi_tx_ring_stats(struct ice_vsi *vsi, struct ice_ring **rings,
+ice_update_vsi_tx_ring_stats(struct ice_vsi *vsi,
+			     struct rtnl_link_stats64 *vsi_stats,
+			     struct ice_ring **rings,
 			     u16 count)
 {
-	struct rtnl_link_stats64 *vsi_stats = &vsi->net_stats;
 	u16 i;
 
 	for (i = 0; i < count; i++) {
@@ -8015,6 +8421,7 @@ ice_update_vsi_tx_ring_stats(struct ice_vsi *vsi, struct ice_ring **rings,
 		ice_fetch_u64_stats_per_ring(ring, &pkts, &bytes);
 		vsi_stats->tx_packets += pkts;
 		vsi_stats->tx_bytes += bytes;
+
 		vsi->tx_restart += ring->tx_stats.restart_q;
 		vsi->tx_busy += ring->tx_stats.tx_busy;
 		vsi->tx_linearize += ring->tx_stats.tx_linearize;
@@ -8027,15 +8434,12 @@ ice_update_vsi_tx_ring_stats(struct ice_vsi *vsi, struct ice_ring **rings,
  */
 static void ice_update_vsi_ring_stats(struct ice_vsi *vsi)
 {
-	struct rtnl_link_stats64 *vsi_stats = &vsi->net_stats;
-	u64 pkts, bytes;
+	struct rtnl_link_stats64 *vsi_stats;
 	int i;
 
-	/* reset netdev stats */
-	vsi_stats->tx_packets = 0;
-	vsi_stats->tx_bytes = 0;
-	vsi_stats->rx_packets = 0;
-	vsi_stats->rx_bytes = 0;
+	vsi_stats = kzalloc(sizeof(*vsi_stats), GFP_ATOMIC);
+	if (!vsi_stats)
+		return;
 
 	/* reset non-netdev (extended) stats */
 	vsi->tx_restart = 0;
@@ -8050,11 +8454,13 @@ static void ice_update_vsi_ring_stats(struct ice_vsi *vsi)
 	rcu_read_lock();
 
 	/* update Tx rings counters */
-	ice_update_vsi_tx_ring_stats(vsi, vsi->tx_rings, vsi->num_txq);
+	ice_update_vsi_tx_ring_stats(vsi, vsi_stats, vsi->tx_rings,
+				     vsi->num_txq);
 
 	/* update Rx rings counters */
 	ice_for_each_rxq(vsi, i) {
 		struct ice_ring *ring = READ_ONCE(vsi->rx_rings[i]);
+		u64 pkts, bytes;
 
 		ice_fetch_u64_stats_per_ring(ring, &pkts, &bytes);
 		vsi_stats->rx_packets += pkts;
@@ -8069,11 +8475,18 @@ static void ice_update_vsi_ring_stats(struct ice_vsi *vsi)
 #ifdef HAVE_XDP_SUPPORT
 	/* update XDP Tx rings counters */
 	if (ice_is_xdp_ena_vsi(vsi))
-		ice_update_vsi_tx_ring_stats(vsi, vsi->xdp_rings,
+		ice_update_vsi_tx_ring_stats(vsi, vsi_stats, vsi->xdp_rings,
 					     vsi->num_xdp_txq);
 
 #endif /* HAVE_XDP_SUPPORT */
 	rcu_read_unlock();
+
+	vsi->net_stats.tx_packets = vsi_stats->tx_packets;
+	vsi->net_stats.tx_bytes = vsi_stats->tx_bytes;
+	vsi->net_stats.rx_packets = vsi_stats->rx_packets;
+	vsi->net_stats.rx_bytes = vsi_stats->rx_bytes;
+
+	kfree(vsi_stats);
 }
 
 /**
@@ -8288,7 +8701,6 @@ void ice_update_pf_stats(struct ice_pf *pf)
 	ice_stat_update32(hw, GLPRT_RJC(port), pf->stat_prev_loaded,
 			  &prev_ps->rx_jabber, &cur_ps->rx_jabber);
 
-
 	cur_ps->fd_sb_status = test_bit(ICE_FLAG_FD_ENA, pf->flags) ? 1 : 0;
 
 	pf->stat_prev_loaded = true;
@@ -8327,6 +8739,7 @@ ice_get_stats64(struct net_device *netdev, struct rtnl_link_stats64 *stats)
 	 */
 	if (!test_bit(ICE_VSI_DOWN, vsi->state))
 		ice_update_vsi_ring_stats(vsi);
+
 	stats->tx_packets = vsi_stats->tx_packets;
 	stats->tx_bytes = vsi_stats->tx_bytes;
 	stats->rx_packets = vsi_stats->rx_packets;
@@ -8398,25 +8811,24 @@ static void ice_napi_disable_all(struct ice_vsi *vsi)
 /**
  * ice_down - Shutdown the connection
  * @vsi: The VSI being stopped
+ *
+ * Caller of this function is expected to set the vsi->state ICE_DOWN bit
  */
 int ice_down(struct ice_vsi *vsi)
 {
 	int link_err = 0, vlan_err = 0;
 	int i, tx_err, rx_err;
 
-	/* Caller of this function is expected to set the
-	 * vsi->state ICE_DOWN bit
-	 */
+	WARN_ON(!test_bit(ICE_VSI_DOWN, vsi->state));
+
 	if (vsi->netdev && vsi->type == ICE_VSI_PF) {
 		vlan_err = ice_vsi_del_vlan_zero(vsi);
-		if (!ice_is_e810(&vsi->back->hw))
-			ice_ptp_link_change(vsi->back, vsi->back->hw.pf_id, false);
+		ice_ptp_link_change(vsi->back, vsi->back->hw.pf_id, false);
 		netif_carrier_off(vsi->netdev);
 		netif_tx_disable(vsi->netdev);
 	} else if (vsi->type == ICE_VSI_SWITCHDEV_CTRL) {
 		ice_eswitch_stop_all_tx_queues(vsi->back);
 	}
-
 
 	ice_vsi_dis_irq(vsi);
 
@@ -8463,6 +8875,31 @@ int ice_down(struct ice_vsi *vsi)
 }
 
 /**
+ * ice_down_up - shutdown the VSI connection and bring it up
+ * @vsi: the VSI to be reconnected
+ */
+int ice_down_up(struct ice_vsi *vsi)
+{
+	int ret;
+
+	/* if DOWN already set, nothing to do */
+	if (test_and_set_bit(ICE_VSI_DOWN, vsi->state))
+		return 0;
+
+	ret = ice_down(vsi);
+	if (ret)
+		return ret;
+
+	ret = ice_up(vsi);
+	if (ret) {
+		netdev_err(vsi->netdev, "reallocating resources failed during netdev features change, may need to reload driver\n");
+		return ret;
+	}
+
+	return 0;
+}
+
+/**
  * ice_vsi_setup_tx_rings - Allocate VSI Tx queue resources
  * @vsi: VSI having resources allocated
  *
@@ -8479,13 +8916,15 @@ int ice_vsi_setup_tx_rings(struct ice_vsi *vsi)
 	}
 
 	ice_for_each_txq(vsi, i) {
-		struct ice_ring *ring = vsi->tx_rings[i];
+		struct ice_ring *tx_ring = vsi->tx_rings[i];
 
-		if (!ring)
+		if (!tx_ring)
 			return -EINVAL;
+
 		if (vsi->netdev)
-			ring->netdev = vsi->netdev;
-		err = ice_setup_tx_ring(ring);
+			tx_ring->netdev = vsi->netdev;
+
+		err = ice_setup_tx_ring(tx_ring);
 		if (err)
 			break;
 	}
@@ -8614,7 +9053,7 @@ int ice_vsi_open(struct ice_vsi *vsi)
 		goto err_setup_rx;
 
 	if (vsi->type == ICE_VSI_PF) {
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 		unsigned int total_qs = vsi->num_txq;
 
 		if (test_bit(ICE_FLAG_MACVLAN_ENA, pf->flags))
@@ -8625,7 +9064,7 @@ int ice_vsi_open(struct ice_vsi *vsi)
 #else
 		/* Notify the stack of the actual queue counts. */
 		err = netif_set_real_num_tx_queues(vsi->netdev, vsi->num_txq);
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 		if (err)
 			goto err_set_qs;
 
@@ -8686,7 +9125,6 @@ static void ice_vsi_release_all(struct ice_pf *pf)
 static int ice_vsi_rebuild_by_type(struct ice_pf *pf, enum ice_vsi_type type)
 {
 	struct device *dev = ice_pf_to_dev(pf);
-	enum ice_status status;
 	int i, err;
 
 	ice_for_each_vsi(pf, i) {
@@ -8698,18 +9136,18 @@ static int ice_vsi_rebuild_by_type(struct ice_pf *pf, enum ice_vsi_type type)
 		/* rebuild the VSI */
 		err = ice_vsi_rebuild(vsi, true);
 		if (err) {
-			dev_err(dev, "rebuild VSI failed, err %d, VSI index %d, type %s\n",
-				err, vsi->idx, ice_vsi_type_str(type));
+			ice_dev_err_errno(dev, err,
+					  "rebuild VSI failed, VSI index %d, type %s",
+					  vsi->idx, ice_vsi_type_str(type));
 			return err;
 		}
 
 		/* replay filters for the VSI */
-		status = ice_replay_vsi(&pf->hw, vsi->idx);
-		if (status) {
-			dev_err(dev, "replay VSI failed, status %s, VSI index %d, type %s\n",
-				ice_stat_str(status), vsi->idx,
-				ice_vsi_type_str(type));
-			return -EIO;
+		err = ice_replay_vsi(&pf->hw, vsi->idx);
+		if (err) {
+			dev_err(dev, "replay VSI failed, status %d, VSI index %d, type %s\n",
+				err, vsi->idx, ice_vsi_type_str(type));
+			return err;
 		}
 
 		/* Re-map HW VSI number, using VSI handle that has been
@@ -8720,8 +9158,9 @@ static int ice_vsi_rebuild_by_type(struct ice_pf *pf, enum ice_vsi_type type)
 		/* enable the VSI */
 		err = ice_ena_vsi(vsi, false);
 		if (err) {
-			dev_err(dev, "enable VSI failed, err %d, VSI index %d, type %s\n",
-				err, vsi->idx, ice_vsi_type_str(type));
+			ice_dev_err_errno(dev, err,
+					  "enable VSI failed, VSI index %d, type %s",
+					  vsi->idx, ice_vsi_type_str(type));
 			return err;
 		}
 
@@ -8773,7 +9212,7 @@ static void ice_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type)
 	struct ice_fwlog_user_input user_input = { 0 };
 	struct device *dev = ice_pf_to_dev(pf);
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status ret;
+	struct ice_vsi *vsi;
 	bool dvm;
 	int err;
 
@@ -8783,14 +9222,19 @@ static void ice_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type)
 	dev_dbg(dev, "rebuilding PF after reset_type=%d\n", reset_type);
 
 #define ICE_EMP_RESET_SLEEP 5000
-	if (reset_type == ICE_RESET_EMPR)
+	if (reset_type == ICE_RESET_EMPR) {
+		/* If an EMP reset has occurred, any previously pending flash
+		 * update will have completed. We no longer know whether or
+		 * not the NVM update EMP reset is restricted.
+		 */
+		pf->fw_emp_reset_disabled = false;
+
 		msleep(ICE_EMP_RESET_SLEEP);
+	}
 
-
-	ret = ice_init_all_ctrlq(hw);
-	if (ret) {
-		dev_err(dev, "control queues init failed %s\n",
-			ice_stat_str(ret));
+	err = ice_init_all_ctrlq(hw);
+	if (err) {
+		dev_err(dev, "control queues init failed %d\n", err);
 		goto err_init_ctrlq;
 	}
 
@@ -8822,41 +9266,40 @@ static void ice_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type)
 		}
 	}
 
-	ret = ice_clear_pf_cfg(hw);
-	if (ret) {
-		dev_err(dev, "clear PF configuration failed %s\n",
-			ice_stat_str(ret));
+	/* Restore necessary config for Scalable IOV */
+	if (test_bit(ICE_FLAG_SIOV_ENA, pf->flags))
+		ice_restore_pasid_config(pf, reset_type);
+
+	err = ice_clear_pf_cfg(hw);
+	if (err) {
+		dev_err(dev, "clear PF configuration failed %d\n", err);
 		goto err_init_ctrlq;
 	}
-
-	if (pf->first_sw->dflt_vsi_ena)
-		dev_info(dev, "Clearing default VSI, re-enable after reset completes\n");
-	/* clear the default VSI configuration if it exists */
-	pf->first_sw->dflt_vsi = NULL;
-	pf->first_sw->dflt_vsi_ena = false;
 
 	ice_clear_pxe_mode(hw);
 
-	ret = ice_init_nvm(hw);
-	if (ret) {
-		dev_err(dev, "ice_init_nvm failed %s\n", ice_stat_str(ret));
+	err = ice_init_nvm(hw);
+	if (err) {
+		dev_err(dev, "ice_init_nvm failed %d\n", err);
 		goto err_init_ctrlq;
 	}
 
-	ret = ice_get_caps(hw);
-	if (ret) {
-		dev_err(dev, "ice_get_caps failed %s\n", ice_stat_str(ret));
+	err = ice_get_caps(hw);
+	if (err) {
+		dev_err(dev, "ice_get_caps failed %d\n", err);
 		goto err_init_ctrlq;
 	}
 
-	ret = ice_aq_set_mac_cfg(hw, ICE_AQ_SET_MAC_FRAME_SIZE_MAX, NULL);
-	if (ret) {
-		dev_err(dev, "set_mac_cfg failed %s\n", ice_stat_str(ret));
+	err = ice_aq_set_mac_cfg(hw, ICE_AQ_SET_MAC_FRAME_SIZE_MAX, false,
+				 NULL);
+	if (err) {
+		dev_err(dev, "set_mac_cfg failed %d\n", err);
 		goto err_init_ctrlq;
 	}
 
 	dvm = ice_is_dvm_ena(hw);
 
+	pf->max_qps = num_online_cpus();
 	err = ice_aq_set_port_params(pf->hw.port_info, 0, false, false, dvm,
 				     NULL);
 	if (err)
@@ -8866,13 +9309,12 @@ static void ice_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type)
 	if (err)
 		goto err_sched_init_port;
 
-
 	ice_pf_reset_stats(pf);
 
 	/* start misc vector */
 	err = ice_req_irq_msix_misc(pf);
 	if (err) {
-		dev_err(dev, "misc vector setup failed: %d\n", err);
+		ice_dev_err_errno(dev, err, "misc vector setup failed");
 		goto err_sched_init_port;
 	}
 
@@ -8898,32 +9340,35 @@ static void ice_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type)
 	 * the VSI rebuild. If not, this causes the PTP link status events to
 	 * fail.
 	 */
-	if (test_bit(ICE_FLAG_PTP_ENA, pf->flags))
-		ice_ptp_init(pf);
+	if (test_bit(ICE_FLAG_PTP_SUPPORTED, pf->flags))
+		ice_ptp_reset(pf);
 
+	if (ice_is_feature_supported(pf, ICE_F_GNSS))
+		ice_gnss_init(pf);
 
 	/* rebuild PF VSI */
 	err = ice_vsi_rebuild_by_type(pf, ICE_VSI_PF);
 	if (err) {
-		dev_err(dev, "PF VSI rebuild failed: %d\n", err);
+		ice_dev_err_errno(dev, err, "PF VSI rebuild failed");
 		goto err_vsi_rebuild;
 	}
-	if (ice_is_peer_ena(pf)) {
-		struct ice_vsi *vsi = ice_get_main_vsi(pf);
+	/* configure PTP timestamping after VSI rebuild */
+	ice_ptp_cfg_timestamp(pf, false);
 
-		if (!vsi) {
-			dev_err(dev, "No PF_VSI to update peer\n");
-			goto err_vsi_rebuild;
-		}
-		ice_for_each_peer(pf, vsi, ice_peer_update_vsi);
+	vsi = ice_get_main_vsi(pf);
+
+	if (!vsi) {
+		dev_err(dev, "No PF_VSI to update aux drivers\n");
+		goto err_vsi_rebuild;
 	}
-#ifdef HAVE_NETDEV_SB_DEV
+	ice_cdev_info_update_vsi(ice_find_cdev_info_by_id(pf, IIDC_RDMA_ID),
+				 vsi);
+#ifdef HAVE_NDO_DFWD_OPS
 	if (test_bit(ICE_FLAG_MACVLAN_ENA, pf->flags)) {
-		struct ice_vsi *vsi;
-
 		err = ice_vsi_rebuild_by_type(pf, ICE_VSI_OFFLOAD_MACVLAN);
 		if (err) {
-			dev_err(dev, "MACVLAN VSI rebuild failed: %d\n", err);
+			ice_dev_err_errno(dev, err,
+					  "MACVLAN VSI rebuild failed");
 			goto err_vsi_rebuild;
 		}
 
@@ -8941,11 +9386,12 @@ static void ice_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type)
 
 		ice_vsi_replay_macvlan(pf);
 	}
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 
 	err = ice_vsi_rebuild_by_type(pf, ICE_VSI_SWITCHDEV_CTRL);
 	if (err) {
-		dev_err(dev, "Switchdev CTRL VSI rebuild failed: %d\n", err);
+		ice_dev_err_errno(dev, err,
+				  "Switchdev CTRL VSI rebuild failed");
 		goto err_vsi_rebuild;
 	}
 
@@ -8953,8 +9399,8 @@ static void ice_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type)
 	if (reset_type == ICE_RESET_PFR) {
 		err = ice_rebuild_channels(pf);
 		if (err) {
-			dev_err(dev, "failed to rebuild and replay ADQ VSIs, err %d\n",
-				err);
+			ice_dev_err_errno(dev, err,
+					  "failed to rebuild and replay ADQ VSIs");
 			goto err_vsi_rebuild;
 		}
 	}
@@ -8964,7 +9410,8 @@ static void ice_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type)
 	if (test_bit(ICE_FLAG_FD_ENA, pf->flags)) {
 		err = ice_vsi_rebuild_by_type(pf, ICE_VSI_CTRL);
 		if (err) {
-			dev_err(dev, "control VSI rebuild failed: %d\n", err);
+			ice_dev_err_errno(dev, err,
+					  "control VSI rebuild failed");
 			goto err_vsi_rebuild;
 		}
 
@@ -8978,22 +9425,25 @@ static void ice_rebuild(struct ice_pf *pf, enum ice_reset_req reset_type)
 		ice_rebuild_arfs(pf);
 	}
 
-
 	ice_update_pf_netdev_link(pf);
 
 	ice_config_health_events(pf, true);
 
 	/* tell the firmware we are up */
-	ret = ice_send_version(pf);
-	if (ret) {
-		dev_err(dev, "Rebuild failed due to error sending driver version: %s\n",
-			ice_stat_str(ret));
+	err = ice_send_version(pf);
+	if (err) {
+		dev_err(dev, "Rebuild failed due to error sending driver version: %d\n",
+			err);
 		goto err_vsi_rebuild;
 	}
 
 	ice_replay_post(hw);
 	/* if we get here, reset flow is successful */
 	clear_bit(ICE_RESET_FAILED, pf->state);
+#ifdef HAVE_DEVLINK_HEALTH
+	ice_devlink_clear_after_reset(pf);
+#endif /* HAVE_DEVLINK_HEALTH */
+	set_bit(ICE_FLAG_PLUG_AUX_DEV, pf->flags);
 	return;
 
 err_vsi_rebuild:
@@ -9001,7 +9451,7 @@ err_vsi_rebuild:
 err_sched_init_port:
 	ice_sched_cleanup_all(hw);
 err_init_ctrlq:
-	ice_shutdown_all_ctrlq(hw);
+	ice_shutdown_all_ctrlq(hw, false);
 	set_bit(ICE_RESET_FAILED, pf->state);
 clear_recovery:
 	/* set this bit in PF state to control service task scheduling */
@@ -9035,7 +9485,6 @@ static int ice_change_mtu(struct net_device *netdev, int new_mtu)
 	struct ice_netdev_priv *np = netdev_priv(netdev);
 	struct ice_vsi *vsi = np->vsi;
 	struct ice_pf *pf = vsi->back;
-	struct ice_event *event;
 	u8 count = 0;
 	int err = 0;
 
@@ -9056,39 +9505,10 @@ static int ice_change_mtu(struct net_device *netdev, int new_mtu)
 	}
 
 #endif /* HAVE_XDP_SUPPORT */
-#ifdef HAVE_NETDEVICE_MIN_MAX_MTU
-#ifdef HAVE_RHEL7_EXTENDED_MIN_MAX_MTU
-	if (new_mtu < netdev->extended->min_mtu) {
-		netdev_err(netdev, "new MTU invalid. min_mtu is %d\n",
-			   netdev->extended->min_mtu);
-		return -EINVAL;
-	} else if (new_mtu > netdev->extended->max_mtu) {
-		netdev_err(netdev, "new MTU invalid. max_mtu is %d\n",
-			   netdev->extended->min_mtu);
-		return -EINVAL;
-	}
-#else /* HAVE_RHEL7_EXTENDED_MIN_MAX_MTU */
-	if (new_mtu < (int)netdev->min_mtu) {
-		netdev_err(netdev, "new MTU invalid. min_mtu is %d\n",
-			   netdev->min_mtu);
-		return -EINVAL;
-	} else if (new_mtu > (int)netdev->max_mtu) {
-		netdev_err(netdev, "new MTU invalid. max_mtu is %d\n",
-			   netdev->min_mtu);
-		return -EINVAL;
-	}
-#endif /* HAVE_RHEL7_EXTENDED_MIN_MAX_MTU */
-#else /* HAVE_NETDEVICE_MIN_MAX_MTU */
-	if (new_mtu < ETH_MIN_MTU) {
-		netdev_err(netdev, "new MTU invalid. min_mtu is %d\n",
-			   ETH_MIN_MTU);
-		return -EINVAL;
-	} else if (new_mtu > ICE_MAX_MTU) {
-		netdev_err(netdev, "new MTU invalid. max_mtu is %d\n",
-			   ICE_MAX_MTU);
-		return -EINVAL;
-	}
-#endif /* HAVE_NETDEVICE_MIN_MAX_MTU */
+	err = ice_check_mtu_valid(netdev, new_mtu);
+	if (err)
+		return err;
+
 	/* if a reset is in progress, wait for some time for it to complete */
 	do {
 		if (ice_is_reset_in_progress(pf->state)) {
@@ -9105,10 +9525,6 @@ static int ice_change_mtu(struct net_device *netdev, int new_mtu)
 		return -EBUSY;
 	}
 
-	event = kzalloc(sizeof(*event), GFP_KERNEL);
-	if (!event)
-		return -ENOMEM;
-
 	netdev->mtu = (unsigned int)new_mtu;
 
 	/* if VSI is up, bring it down and then back up */
@@ -9116,38 +9532,29 @@ static int ice_change_mtu(struct net_device *netdev, int new_mtu)
 		err = ice_down(vsi);
 		if (err) {
 			netdev_err(netdev, "change MTU if_down err %d\n", err);
-			goto free_event;
+			return err;
 		}
 
 		err = ice_up(vsi);
 		if (err) {
 			netdev_err(netdev, "change MTU if_up err %d\n", err);
-			goto free_event;
+			return err;
 		}
 	}
 
-	if (ice_is_safe_mode(pf))
-		goto out;
-
-	set_bit(ICE_EVENT_MTU_CHANGE, event->type);
-	event->reporter = NULL;
-	event->info.mtu = (u16)new_mtu;
-	ice_for_each_peer(pf, event, ice_peer_check_for_reg);
-
-out:
 	netdev_dbg(netdev, "changed MTU to %d\n", new_mtu);
-free_event:
-	kfree(event);
-	return err;
+	set_bit(ICE_FLAG_MTU_CHANGED, pf->flags);
+
+	return 0;
 }
 
 /**
- * ice_do_ioctl - Access the hwtstamp interface
+ * ice_eth_ioctl - Access the hwtstamp interface
  * @netdev: network interface device structure
  * @ifr: interface request data
  * @cmd: ioctl command
  */
-static int ice_do_ioctl(struct net_device *netdev, struct ifreq *ifr, int cmd)
+static int ice_eth_ioctl(struct net_device *netdev, struct ifreq *ifr, int cmd)
 {
 	struct ice_netdev_priv *np = netdev_priv(netdev);
 	struct ice_pf *pf = np->vsi->back;
@@ -9237,78 +9644,6 @@ const char *ice_aq_str(enum ice_aq_err aq_err)
 }
 
 /**
- * ice_stat_str - convert status err code to a string
- * @stat_err: the status error code to convert
- */
-const char *ice_stat_str(enum ice_status stat_err)
-{
-	switch (stat_err) {
-	case ICE_SUCCESS:
-		return "OK";
-	case ICE_ERR_PARAM:
-		return "ICE_ERR_PARAM";
-	case ICE_ERR_NOT_IMPL:
-		return "ICE_ERR_NOT_IMPL";
-	case ICE_ERR_NOT_READY:
-		return "ICE_ERR_NOT_READY";
-	case ICE_ERR_NOT_SUPPORTED:
-		return "ICE_ERR_NOT_SUPPORTED";
-	case ICE_ERR_BAD_PTR:
-		return "ICE_ERR_BAD_PTR";
-	case ICE_ERR_INVAL_SIZE:
-		return "ICE_ERR_INVAL_SIZE";
-	case ICE_ERR_DEVICE_NOT_SUPPORTED:
-		return "ICE_ERR_DEVICE_NOT_SUPPORTED";
-	case ICE_ERR_RESET_FAILED:
-		return "ICE_ERR_RESET_FAILED";
-	case ICE_ERR_FW_API_VER:
-		return "ICE_ERR_FW_API_VER";
-	case ICE_ERR_NO_MEMORY:
-		return "ICE_ERR_NO_MEMORY";
-	case ICE_ERR_CFG:
-		return "ICE_ERR_CFG";
-	case ICE_ERR_OUT_OF_RANGE:
-		return "ICE_ERR_OUT_OF_RANGE";
-	case ICE_ERR_ALREADY_EXISTS:
-		return "ICE_ERR_ALREADY_EXISTS";
-	case ICE_ERR_NVM:
-		return "ICE_ERR_NVM";
-	case ICE_ERR_NVM_CHECKSUM:
-		return "ICE_ERR_NVM_CHECKSUM";
-	case ICE_ERR_BUF_TOO_SHORT:
-		return "ICE_ERR_BUF_TOO_SHORT";
-	case ICE_ERR_NVM_BLANK_MODE:
-		return "ICE_ERR_NVM_BLANK_MODE";
-	case ICE_ERR_IN_USE:
-		return "ICE_ERR_IN_USE";
-	case ICE_ERR_MAX_LIMIT:
-		return "ICE_ERR_MAX_LIMIT";
-	case ICE_ERR_RESET_ONGOING:
-		return "ICE_ERR_RESET_ONGOING";
-	case ICE_ERR_HW_TABLE:
-		return "ICE_ERR_HW_TABLE";
-	case ICE_ERR_DOES_NOT_EXIST:
-		return "ICE_ERR_DOES_NOT_EXIST";
-	case ICE_ERR_FW_DDP_MISMATCH:
-		return "ICE_ERR_FW_DDP_MISMATCH";
-	case ICE_ERR_AQ_ERROR:
-		return "ICE_ERR_AQ_ERROR";
-	case ICE_ERR_AQ_TIMEOUT:
-		return "ICE_ERR_AQ_TIMEOUT";
-	case ICE_ERR_AQ_FULL:
-		return "ICE_ERR_AQ_FULL";
-	case ICE_ERR_AQ_NO_WORK:
-		return "ICE_ERR_AQ_NO_WORK";
-	case ICE_ERR_AQ_EMPTY:
-		return "ICE_ERR_AQ_EMPTY";
-	case ICE_ERR_AQ_FW_CRITICAL:
-		return "ICE_ERR_AQ_FW_CRITICAL";
-	}
-
-	return "ICE_ERR_UNKNOWN";
-}
-
-/**
  * ice_set_rss_lut - Set RSS LUT
  * @vsi: Pointer to VSI structure
  * @lut: Lookup table
@@ -9320,7 +9655,7 @@ int ice_set_rss_lut(struct ice_vsi *vsi, u8 *lut, u16 lut_size)
 {
 	struct ice_aq_get_set_rss_lut_params params = {};
 	struct ice_hw *hw = &vsi->back->hw;
-	enum ice_status status;
+	int status;
 
 	if (!lut)
 		return -EINVAL;
@@ -9333,14 +9668,11 @@ int ice_set_rss_lut(struct ice_vsi *vsi, u8 *lut, u16 lut_size)
 		params.global_lut_id = *vsi->global_lut_id;
 
 	status = ice_aq_set_rss_lut(hw, &params);
-	if (status) {
-		dev_err(ice_pf_to_dev(vsi->back), "Cannot set RSS lut, err %s aq_err %s\n",
-			ice_stat_str(status),
-			ice_aq_str(hw->adminq.sq_last_status));
-		return -EIO;
-	}
+	if (status)
+		dev_err(ice_pf_to_dev(vsi->back), "Cannot set RSS lut, err %d aq_err %s\n",
+			status, ice_aq_str(hw->adminq.sq_last_status));
 
-	return 0;
+	return status;
 }
 
 /**
@@ -9353,20 +9685,17 @@ int ice_set_rss_lut(struct ice_vsi *vsi, u8 *lut, u16 lut_size)
 int ice_set_rss_key(struct ice_vsi *vsi, u8 *seed)
 {
 	struct ice_hw *hw = &vsi->back->hw;
-	enum ice_status status;
+	int status;
 
 	if (!seed)
 		return -EINVAL;
 
 	status = ice_aq_set_rss_key(hw, vsi->idx, (struct ice_aqc_get_set_rss_keys *)seed);
-	if (status) {
-		dev_err(ice_pf_to_dev(vsi->back), "Cannot set RSS key, err %s aq_err %s\n",
-			ice_stat_str(status),
-			ice_aq_str(hw->adminq.sq_last_status));
-		return -EIO;
-	}
+	if (status)
+		dev_err(ice_pf_to_dev(vsi->back), "Cannot set RSS key, err %d aq_err %s\n",
+			status, ice_aq_str(hw->adminq.sq_last_status));
 
-	return 0;
+	return status;
 }
 
 /**
@@ -9381,7 +9710,7 @@ int ice_get_rss_lut(struct ice_vsi *vsi, u8 *lut, u16 lut_size)
 {
 	struct ice_aq_get_set_rss_lut_params params = {};
 	struct ice_hw *hw = &vsi->back->hw;
-	enum ice_status status;
+	int status;
 
 	if (!lut)
 		return -EINVAL;
@@ -9394,14 +9723,11 @@ int ice_get_rss_lut(struct ice_vsi *vsi, u8 *lut, u16 lut_size)
 		params.global_lut_id = *vsi->global_lut_id;
 
 	status = ice_aq_get_rss_lut(hw, &params);
-	if (status) {
-		dev_err(ice_pf_to_dev(vsi->back), "Cannot get RSS lut, err %s aq_err %s\n",
-			ice_stat_str(status),
-			ice_aq_str(hw->adminq.sq_last_status));
-		return -EIO;
-	}
+	if (status)
+		dev_err(ice_pf_to_dev(vsi->back), "Cannot get RSS lut, err %d aq_err %s\n",
+			status, ice_aq_str(hw->adminq.sq_last_status));
 
-	return 0;
+	return status;
 }
 
 /**
@@ -9414,20 +9740,17 @@ int ice_get_rss_lut(struct ice_vsi *vsi, u8 *lut, u16 lut_size)
 int ice_get_rss_key(struct ice_vsi *vsi, u8 *seed)
 {
 	struct ice_hw *hw = &vsi->back->hw;
-	enum ice_status status;
+	int status;
 
 	if (!seed)
 		return -EINVAL;
 
 	status = ice_aq_get_rss_key(hw, vsi->idx, (struct ice_aqc_get_set_rss_keys *)seed);
-	if (status) {
-		dev_err(ice_pf_to_dev(vsi->back), "Cannot get RSS key, err %s aq_err %s\n",
-			ice_stat_str(status),
-			ice_aq_str(hw->adminq.sq_last_status));
-		return -EIO;
-	}
+	if (status)
+		dev_err(ice_pf_to_dev(vsi->back), "Cannot get RSS key, err %d aq_err %s\n",
+			status, ice_aq_str(hw->adminq.sq_last_status));
 
-	return 0;
+	return status;
 }
 
 /**
@@ -9486,8 +9809,7 @@ static int ice_vsi_update_bridge_mode(struct ice_vsi *vsi, u16 bmode)
 	struct ice_aqc_vsi_props *vsi_props;
 	struct ice_hw *hw = &vsi->back->hw;
 	struct ice_vsi_ctx *ctxt;
-	enum ice_status status;
-	int ret = 0;
+	int ret;
 
 	vsi_props = &vsi->info;
 
@@ -9508,12 +9830,10 @@ static int ice_vsi_update_bridge_mode(struct ice_vsi *vsi, u16 bmode)
 
 	ctxt->info.valid_sections = cpu_to_le16(ICE_AQ_VSI_PROP_SW_VALID);
 
-	status = ice_update_vsi(hw, vsi->idx, ctxt, NULL);
-	if (status) {
-		dev_err(ice_pf_to_dev(vsi->back), "update VSI for bridge mode failed, bmode = %d err %s aq_err %s\n",
-			bmode, ice_stat_str(status),
-			ice_aq_str(hw->adminq.sq_last_status));
-		ret = -EIO;
+	ret = ice_update_vsi(hw, vsi->idx, ctxt, NULL);
+	if (ret) {
+		dev_err(ice_pf_to_dev(vsi->back), "update VSI for bridge mode failed, bmode = %d err %d aq_err %s\n",
+			bmode, ret, ice_aq_str(hw->adminq.sq_last_status));
 		goto out;
 	}
 	/* Update sw flags for book keeping */
@@ -9553,9 +9873,8 @@ static int ice_bridge_setlink(struct net_device *dev, struct nlmsghdr *nlh)
 	struct ice_pf *pf = np->vsi->back;
 	struct nlattr *attr, *br_spec;
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
 	struct ice_sw *pf_sw;
-	int rem, v, err = 0;
+	int rem, v, err;
 
 	pf_sw = pf->first_sw;
 	/* find the attribute in the netlink message */
@@ -9587,14 +9906,14 @@ static int ice_bridge_setlink(struct net_device *dev, struct nlmsghdr *nlh)
 		/* Update the unicast switch filter rules for the corresponding
 		 * switch of the netdev
 		 */
-		status = ice_update_sw_rule_bridge_mode(hw);
-		if (status) {
-			netdev_err(dev, "switch rule update failed, mode = %d err %s aq_err %s\n",
-				   mode, ice_stat_str(status),
+		err = ice_update_sw_rule_bridge_mode(hw);
+		if (err) {
+			netdev_err(dev, "switch rule update failed, mode = %d err %d aq_err %s\n",
+				   mode, err,
 				   ice_aq_str(hw->adminq.sq_last_status));
 			/* revert hw->evb_veb */
 			hw->evb_veb = (pf_sw->bridge_mode == BRIDGE_MODE_VEB);
-			return -EIO;
+			return err;
 		}
 
 		pf_sw->bridge_mode = mode;
@@ -9713,8 +10032,10 @@ static void ice_tx_timeout(struct net_device *netdev)
 
 	ice_service_task_schedule(pf);
 	pf->tx_timeout_recovery_level++;
+
 }
 
+#ifndef HAVE_UDP_TUNNEL_NIC_INFO
 /**
  * ice_udp_tunnel_add - Get notifications about UDP tunnel ports that come up
  * @netdev: This physical port's netdev
@@ -9722,6 +10043,11 @@ static void ice_tx_timeout(struct net_device *netdev)
  */
 static void __maybe_unused
 ice_udp_tunnel_add(struct net_device *netdev, struct udp_tunnel_info *ti)
+#else /* !HAVE_UDP_TUNNEL_NIC_INFO */
+static int
+ice_udp_tunnel_add(struct net_device *netdev, unsigned int table,
+		   unsigned int idx, struct udp_tunnel_info *ti)
+#endif /* HAVE_UDP_TUNNEL_NIC_INFO */
 {
 	struct ice_netdev_priv *np = netdev_priv(netdev);
 	struct ice_tnl_entry *tnl_entry;
@@ -9729,11 +10055,15 @@ ice_udp_tunnel_add(struct net_device *netdev, struct udp_tunnel_info *ti)
 	struct ice_pf *pf = vsi->back;
 	enum ice_tunnel_type tnl_type;
 	u16 port = ntohs(ti->port);
-	enum ice_status status;
+	int status;
 
 	if (ice_dcf_is_udp_tunnel_capable(&pf->hw)) {
 		netdev_info(netdev, "Cannot config tunnel, the capability is used by DCF\n");
+#ifdef HAVE_UDP_TUNNEL_NIC_INFO
+		return -EINVAL;
+#else
 		return;
+#endif /* HAVE_UDP_TUNNEL_NIC_INFO */
 	}
 
 	switch (ti->type) {
@@ -9745,14 +10075,22 @@ ice_udp_tunnel_add(struct net_device *netdev, struct udp_tunnel_info *ti)
 		break;
 	default:
 		netdev_err(netdev, "Unknown tunnel type\n");
+#ifdef HAVE_UDP_TUNNEL_NIC_INFO
+		return -EINVAL;
+#else
 		return;
+#endif
 	}
 
 	status = ice_is_create_tunnel_possible(&pf->hw, tnl_type, port);
-	if (status == ICE_ERR_OUT_OF_RANGE) {
+	if (status == -EIO) {
 		netdev_info(netdev, "Max tunneled UDP ports reached, port %d not added\n",
 			    port);
+#ifdef HAVE_UDP_TUNNEL_NIC_INFO
+		return -EPERM;
+#else
 		return;
+#endif
 	}
 
 	spin_lock(&pf->tnl_lock);
@@ -9767,7 +10105,11 @@ ice_udp_tunnel_add(struct net_device *netdev, struct udp_tunnel_info *ti)
 					 sizeof(*tnl_entry), GFP_ATOMIC);
 		if (!tnl_entry) {
 			spin_unlock(&pf->tnl_lock);
+#ifdef HAVE_UDP_TUNNEL_NIC_INFO
+			return -ENOMEM;
+#else
 			return;
+#endif
 		}
 		tnl_entry->type = tnl_type;
 		tnl_entry->port = port;
@@ -9780,8 +10122,12 @@ ice_udp_tunnel_add(struct net_device *netdev, struct udp_tunnel_info *ti)
 
 	/* kick the service_task so that it can create the tunnel */
 	ice_service_task_schedule(vsi->back);
+#ifdef HAVE_UDP_TUNNEL_NIC_INFO
+	return 0;
+#endif
 }
 
+#ifndef HAVE_UDP_TUNNEL_NIC_INFO
 /**
  * ice_udp_tunnel_del - Get notifications about UDP tunnel ports that go away
  * @netdev: This physical port's netdev
@@ -9789,6 +10135,11 @@ ice_udp_tunnel_add(struct net_device *netdev, struct udp_tunnel_info *ti)
  */
 static void __maybe_unused
 ice_udp_tunnel_del(struct net_device *netdev, struct udp_tunnel_info *ti)
+#else /* !HAVE_UDP_TUNNEL_NIC_INFO */
+static int
+ice_udp_tunnel_del(struct net_device *netdev, unsigned int table,
+		   unsigned int idx, struct udp_tunnel_info *ti)
+#endif /* HAVE_UDP_TUNNEL_NIC_INFO */
 {
 	struct ice_netdev_priv *np = netdev_priv(netdev);
 	struct ice_vsi *vsi = np->vsi;
@@ -9796,10 +10147,17 @@ ice_udp_tunnel_del(struct net_device *netdev, struct udp_tunnel_info *ti)
 	enum ice_tunnel_type tnl_type;
 	struct ice_tnl_entry *entry;
 	u16 port = ntohs(ti->port);
+#ifdef HAVE_UDP_TUNNEL_NIC_INFO
+	int ret = 0;
+#endif
 
 	if (ice_dcf_is_udp_tunnel_capable(&pf->hw)) {
 		netdev_info(netdev, "Cannot config tunnel, the capability is used by DCF\n");
+#ifdef HAVE_UDP_TUNNEL_NIC_INFO
+		return -EINVAL;
+#else
 		return;
+#endif
 	}
 
 	switch (ti->type) {
@@ -9811,7 +10169,11 @@ ice_udp_tunnel_del(struct net_device *netdev, struct udp_tunnel_info *ti)
 		break;
 	default:
 		netdev_err(netdev, "Unknown tunnel type\n");
+#ifdef HAVE_UDP_TUNNEL_NIC_INFO
+		return -EINVAL;
+#else
 		return;
+#endif
 	}
 
 	spin_lock(&pf->tnl_lock);
@@ -9829,11 +10191,17 @@ ice_udp_tunnel_del(struct net_device *netdev, struct udp_tunnel_info *ti)
 	} else {
 		netdev_err(netdev, "Unable to find Tunnel, port %u, tnl_type %u\n",
 			   port, tnl_type);
+#ifdef HAVE_UDP_TUNNEL_NIC_INFO
+		ret = -EINVAL;
+#endif
 	}
 	spin_unlock(&pf->tnl_lock);
 
 	/* kick the service_task so that it can destroy the tunnel */
 	ice_service_task_schedule(vsi->back);
+#ifdef HAVE_UDP_TUNNEL_NIC_INFO
+	return ret;
+#endif
 }
 
 #if defined(HAVE_VXLAN_RX_OFFLOAD) && !defined(HAVE_UDP_ENC_RX_OFFLOAD)
@@ -9970,12 +10338,11 @@ ice_setup_tc_cls_flower(struct ice_netdev_priv *np,
 static int
 ice_setup_tc_block_cb(enum tc_setup_type type, void *type_data, void *cb_priv)
 {
-	struct ice_netdev_priv *np = (struct ice_netdev_priv *)cb_priv;
+	struct ice_netdev_priv *np = cb_priv;
 
 	switch (type) {
 	case TC_SETUP_CLSFLOWER:
 		return ice_setup_tc_cls_flower(np, np->vsi->netdev,
-					       (struct flow_cls_offload *)
 					       type_data);
 	default:
 		return -EOPNOTSUPP;
@@ -10024,41 +10391,29 @@ ice_validate_mqprio_qopt(struct ice_vsi *vsi,
 		if (!qcount)
 			return -EINVAL;
 
-		if (!i && !is_power_of_2(qcount)) {
-			dev_err(dev, "TC0:qcount[%d] must be a power of 2\n",
-				qcount);
-			return -EINVAL;
-		} else if (non_power_of_2_qcount) {
-			if (qcount > non_power_of_2_qcount) {
-				dev_err(dev, "TC%d:qcount[%d] > non_power_of_2_qcount [%d]\n",
-					i, qcount, non_power_of_2_qcount);
+		if (is_power_of_2(qcount)) {
+			if (non_power_of_2_qcount &&
+			    qcount > non_power_of_2_qcount) {
+				dev_err(dev, "qcount[%d] cannot be greater than non power of 2 qcount[%d]\n",
+					qcount, non_power_of_2_qcount);
 				return -EINVAL;
-			} else if (qcount < non_power_of_2_qcount) {
-				/* it must be power of 2, otherwise fail */
-				if (!is_power_of_2(qcount)) {
-					dev_err(dev, "qcount must be a power of 2, TC%d: qcnt[%d] < non_power_of_2_qcount [%d]\n",
-						i, qcount,
-						non_power_of_2_qcount);
-					return -EINVAL;
-				}
 			}
-		} else if (!is_power_of_2(qcount)) {
-			/* after tc0, next TCs qcount can be non-power of 2,
-			 * if so, set channel RSS size to be the count of that
-			 * TC
-			 */
-			non_power_of_2_qcount = qcount;
-			max_rss_q_cnt = qcount;
-			dev_dbg(dev, "TC%d:count[%d] non power of 2\n", i,
-				qcount);
-		}
-
-		/* figure out max_rss_q_cnt based on TC's qcount */
-		if (max_rss_q_cnt) {
 			if (qcount > max_rss_q_cnt)
 				max_rss_q_cnt = qcount;
 		} else {
+			if (non_power_of_2_qcount &&
+			    qcount != non_power_of_2_qcount) {
+				dev_err(dev, "Only one non power of 2 qcount allowed[%d,%d]\n",
+					qcount, non_power_of_2_qcount);
+				return -EINVAL;
+			}
+			if (qcount < max_rss_q_cnt) {
+				dev_err(dev, "non power of 2 qcount[%d] cannot be less than other qcount[%d]\n",
+					qcount, max_rss_q_cnt);
+				return -EINVAL;
+			}
 			max_rss_q_cnt = qcount;
+			non_power_of_2_qcount = qcount;
 		}
 
 		/* Convert input bandwidth from Bytes/s to Kbps */
@@ -10105,10 +10460,7 @@ ice_validate_mqprio_qopt(struct ice_vsi *vsi,
 		    (mqprio_qopt->qopt.offset[i] + qcount))
 			return -EINVAL;
 	}
-	if (vsi->num_rxq <
-	    (mqprio_qopt->qopt.offset[i] + mqprio_qopt->qopt.count[i]))
-		return -EINVAL;
-	if (vsi->num_txq <
+	if (pf->max_adq_qps <
 	    (mqprio_qopt->qopt.offset[i] + mqprio_qopt->qopt.count[i]))
 		return -EINVAL;
 
@@ -10149,7 +10501,6 @@ static int ice_add_vsi_to_fdir(struct ice_pf *pf, struct ice_vsi *vsi)
 	for (flow = 0; flow < ICE_FLTR_PTYPE_MAX; flow++) {
 		enum ice_block blk = ICE_BLK_FD;
 		struct ice_fd_hw_prof *prof;
-		enum ice_status status;
 		u64 entry_h;
 		int tun;
 
@@ -10159,6 +10510,7 @@ static int ice_add_vsi_to_fdir(struct ice_pf *pf, struct ice_vsi *vsi)
 
 		for (tun = 0; tun < ICE_FD_HW_SEG_MAX; tun++) {
 			enum ice_flow_priority prio;
+			int status;
 			u64 prof_id;
 
 			/* add this VSI to FDir profile for this flow */
@@ -10243,11 +10595,6 @@ static int ice_add_channel(struct ice_pf *pf, u16 sw_id, struct ice_channel *ch)
 	/* set/clear inline flow-director bits for newly created VSI based
 	 * on PF level private flags
 	 */
-	if (test_bit(ICE_FLAG_CHNL_INLINE_FD_ENA, pf->flags))
-		set_bit(ICE_CHNL_FEATURE_INLINE_FD_ENA, vsi->features);
-	else
-		clear_bit(ICE_CHNL_FEATURE_INLINE_FD_ENA, vsi->features);
-
 	if (test_bit(ICE_FLAG_CHNL_INLINE_FD_MARK_ENA, pf->flags))
 		set_bit(ICE_CHNL_FEATURE_INLINE_FD_MARK_ENA, vsi->features);
 	else
@@ -10269,8 +10616,6 @@ static int ice_add_channel(struct ice_pf *pf, u16 sw_id, struct ice_channel *ch)
 	ch->vsi_num = vsi->vsi_num;
 	ch->info.mapping_flags = vsi->info.mapping_flags;
 	ch->ch_vsi = vsi;
-	/* initialize filter type to be INVALID */
-	ch->fltr_type = ICE_CHNL_FLTR_TYPE_INVALID;
 	/* set the back pointer of channel for newly created VSI */
 	vsi->ch = ch;
 
@@ -10292,7 +10637,6 @@ static int ice_add_channel(struct ice_pf *pf, u16 sw_id, struct ice_channel *ch)
 static void ice_chnl_cfg_res(struct ice_vsi *vsi, struct ice_channel *ch)
 {
 	int i;
-
 
 	for (i = 0; i < ch->num_txq; i++) {
 		struct ice_q_vector *tx_q_vector, *rx_q_vector;
@@ -10453,10 +10797,9 @@ ice_setup_channel(struct ice_pf *pf, struct ice_vsi *vsi,
 
 /**
  * ice_set_bw_limit - setup BW limit for Tx traffic based on max_tx_rate
- * ice_set_min_bw_limit - setup minimum BW limit for Tx based on min_tx_rate
  * @vsi: VSI to be configured
  * @max_tx_rate: max Tx rate in Kbps to be configured as maximum BW limit
- * @min_tx_rate: min Tx rate in Kbps to be configured as mimimum BW limit
+ * @min_tx_rate: min Tx rate in Kbps to be configured as minimum BW limit
  */
 static int
 ice_set_bw_limit(struct ice_vsi *vsi, u64 max_tx_rate, u64 min_tx_rate)
@@ -10467,11 +10810,7 @@ ice_set_bw_limit(struct ice_vsi *vsi, u64 max_tx_rate, u64 min_tx_rate)
 	if (err)
 		return err;
 
-	err = ice_set_max_bw_limit(vsi, max_tx_rate);
-	if (err)
-		return err;
-
-	return 0;
+	return ice_set_max_bw_limit(vsi, max_tx_rate);
 }
 
 /**
@@ -10497,7 +10836,7 @@ static int ice_create_q_channel(struct ice_vsi *vsi, struct ice_channel *ch)
 	}
 
 	if (!vsi->cnt_q_avail || vsi->cnt_q_avail < ch->num_txq) {
-		dev_err(dev, "Error: cnt_q_avail (%u) less than num_queues %d\n",
+		dev_err(dev, "cnt_q_avail (%u) less than num_queues %d\n",
 			vsi->cnt_q_avail, ch->num_txq);
 		return -EINVAL;
 	}
@@ -10543,7 +10882,7 @@ static void ice_rem_all_chnl_fltrs(struct ice_pf *pf)
 				  &pf->tc_flower_fltr_list,
 				  tc_flower_node) {
 		struct ice_rule_query_data rule;
-		enum ice_status status;
+		int status;
 
 		/* for now process only channel specific filters */
 		if (!ice_is_chnl_fltr(fltr))
@@ -10551,16 +10890,14 @@ static void ice_rem_all_chnl_fltrs(struct ice_pf *pf)
 
 		rule.rid = fltr->rid;
 		rule.rule_id = fltr->rule_id;
-		rule.vsi_handle = fltr->dest_id;
+		rule.vsi_handle = fltr->dest_vsi_handle;
 		status = ice_rem_adv_rule_by_id(&pf->hw, &rule);
 		if (status) {
-			if (status == ICE_ERR_DOES_NOT_EXIST)
-				dev_dbg(ice_pf_to_dev(pf),
-					"TC flower filter (rule_id %u) does not exist\n",
+			if (status == -ENOENT)
+				dev_dbg(ice_pf_to_dev(pf), "TC flower filter (rule_id %u) does not exist\n",
 					rule.rule_id);
 			else
-				dev_err(ice_pf_to_dev(pf),
-					"failed to delete TC flower filter, status %d\n",
+				dev_err(ice_pf_to_dev(pf), "failed to delete TC flower filter, status %d\n",
 					status);
 		} else if (fltr->dest_vsi) {
 			/* update advanced switch filter count */
@@ -10579,7 +10916,6 @@ static void ice_rem_all_chnl_fltrs(struct ice_pf *pf)
 	}
 }
 #endif /* HAVE_TC_SETUP_CLSFLOWER */
-
 
 /**
  * ice_remove_q_channels - Remove queue channels for the TCs
@@ -10604,6 +10940,15 @@ static void ice_remove_q_channels(struct ice_vsi *vsi,
 	if (rem_fltr)
 		ice_rem_all_chnl_fltrs(pf);
 #endif /* HAVE_TC_SETUP_CLSFLOWER */
+
+	/* remove ntuple filters since queue configuration is being changed */
+	if  (vsi->netdev->features & NETIF_F_NTUPLE) {
+		struct ice_hw *hw = &pf->hw;
+
+		mutex_lock(&hw->fdir_fltr_lock);
+		ice_fdir_del_all_fltrs(vsi);
+		mutex_unlock(&hw->fdir_fltr_lock);
+	}
 
 	/* perform cleanup for channels if they exist */
 	list_for_each_entry_safe(ch, ch_tmp, &vsi->ch_list, list) {
@@ -10637,7 +10982,7 @@ static void ice_remove_q_channels(struct ice_vsi *vsi,
 		/* Release FD resources for the channel VSI */
 		ice_fdir_rem_adq_chnl(&pf->hw, ch->ch_vsi->idx);
 
-		/* clear the VSI from schedular tree */
+		/* clear the VSI from scheduler tree */
 		ice_rm_vsi_lan_cfg(ch->ch_vsi->port_info, ch->ch_vsi->idx);
 
 		/* Delete VSI from FW */
@@ -10683,7 +11028,6 @@ static int ice_rebuild_channels(struct ice_pf *pf)
 	    main_vsi->old_numtc == 1)
 		return 0; /* nothing to be done */
 
-
 	/* reconfigure main VSI based on old value of TC and cached values
 	 * for MQPRIO opts
 	 */
@@ -10707,8 +11051,9 @@ static int ice_rebuild_channels(struct ice_pf *pf)
 		/* rebuild ADQ VSI */
 		err = ice_vsi_rebuild(vsi, true);
 		if (err) {
-			dev_err(dev, "VSI (type:%s) at index %d rebuild failed, err %d\n",
-				ice_vsi_type_str(type), vsi->idx, err);
+			ice_dev_err_errno(dev, err,
+					  "VSI (type:%s) at index %d rebuild failed",
+					  ice_vsi_type_str(type), vsi->idx);
 			goto cleanup;
 		}
 
@@ -10734,7 +11079,7 @@ static int ice_rebuild_channels(struct ice_pf *pf)
 		main_vsi->tc_map_vsi[tc_idx++] = vsi;
 	}
 
-	/* ADQ VSI(s) has been rebuild successfully, so setup
+	/* ADQ VSI(s) has been rebuilt successfully, so setup
 	 * channel for main VSI's Tx and Rx rings
 	 */
 	list_for_each_entry(ch, &main_vsi->ch_list, list) {
@@ -10747,16 +11092,17 @@ static int ice_rebuild_channels(struct ice_pf *pf)
 		/* reconfig channel resources */
 		ice_cfg_chnl_all_res(main_vsi, ch);
 
-		/* replay BW rate limit it it is non-zero */
+		/* replay BW rate limit if it is non-zero */
 		if (!ch->max_tx_rate && !ch->min_tx_rate)
 			continue;
 
 		err = ice_set_bw_limit(ch_vsi, ch->max_tx_rate,
 				       ch->min_tx_rate);
 		if (err)
-			dev_err(dev, "failed (err:%d) to rebuild BW rate limit, max_tx_rate: %llu Kbps, min_tx_rate: %llu Kbps for VSI(%u)\n",
-				err, ch->max_tx_rate, ch->min_tx_rate,
-				ch_vsi->vsi_num);
+			ice_dev_err_errno(dev, err,
+					  "failed to rebuild BW rate limit, max_tx_rate: %llu Kbps, min_tx_rate: %llu Kbps for VSI(%u)",
+					  ch->max_tx_rate, ch->min_tx_rate,
+					  ch_vsi->vsi_num);
 		else
 			dev_dbg(dev, "successfully rebuild BW rate limit, max_tx_rate: %llu Kbps, min_tx_rate: %llu Kbps for VSI(%u)\n",
 				ch->max_tx_rate, ch->min_tx_rate,
@@ -10818,7 +11164,7 @@ static int ice_cfg_q_channels(struct ice_vsi *vsi)
 		list_add_tail(&ch->list, &vsi->ch_list);
 		vsi->tc_map_vsi[i] = ch->ch_vsi;
 		dev_dbg(ice_pf_to_dev(pf),
-			"successfully created channel: VSI %pK\n", ch->ch_vsi);
+			"successfully created channel: VSI %p\n", ch->ch_vsi);
 	}
 	return ret;
 
@@ -10852,6 +11198,7 @@ static int ice_setup_tc_qdisc(struct net_device *netdev, void *type_data)
 	mode = mqprio_qopt->mode;
 	if (!hw) {
 		clear_bit(ICE_FLAG_TC_MQPRIO, pf->flags);
+		pf->max_qps = num_online_cpus();
 		vsi->ch_rss_size = 0;
 		memcpy(&vsi->mqprio_qopt, mqprio_qopt, sizeof(*mqprio_qopt));
 		goto config_tcf;
@@ -10879,6 +11226,7 @@ static int ice_setup_tc_qdisc(struct net_device *netdev, void *type_data)
 		}
 		memcpy(&vsi->mqprio_qopt, mqprio_qopt, sizeof(*mqprio_qopt));
 		set_bit(ICE_FLAG_TC_MQPRIO, pf->flags);
+		pf->max_qps = pf->max_adq_qps;
 		/* don't assume state of hw_tc_offload during driver load
 		 * and set the flag for TC flower filter if hw_tc_offload
 		 * already ON
@@ -11003,6 +11351,13 @@ config_tcf:
 	if (vsi->ch_rss_size)
 		ice_vsi_cfg_rss_lut_key(vsi);
 
+#ifdef HAVE_DEVLINK_PARAMS
+	if (hw)
+		ret = ice_devlink_tc_params_register(vsi);
+	else
+		ice_devlink_tc_params_unregister(vsi);
+#endif /* HAVE_DEVLINK_PARAMS */
+
 exit:
 	/* if error, reset the all_numtc and all_enatc */
 	if (ret) {
@@ -11076,13 +11431,13 @@ ice_setup_tc(struct net_device *netdev, u32 __always_unused handle,
 				}
 			}
 		}
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 		if (ice_is_offloaded_macvlan_ena(pf)) {
 			netdev_err(netdev, "TC_SETUP_QDISC_MQPRIO not supported when MACVLAN offloade support is ON. Turn off MACVLAN offload support thru ethtool and try again\n");
 			mutex_unlock(&pf->tc_mutex);
 			return -EOPNOTSUPP;
 		}
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
 		if (ice_is_dcf_enabled(pf)) {
 			netdev_err(netdev, "TC_SETUP_QDISC_MQPRIO not supported when Device Control Functionality is enabled.\n");
 			mutex_unlock(&pf->tc_mutex);
@@ -11123,9 +11478,11 @@ ice_indr_block_priv_lookup(struct ice_netdev_priv *np,
 {
 	struct ice_indr_block_priv *cb_priv;
 
+#ifndef HAVE_FLOW_INDR_BLOCK_LOCK
 	/* All callback list access should be protected by RTNL. */
 	ASSERT_RTNL();
 
+#endif /* HAVE_FLOW_INDR_BLOCK_LOCK */
 	list_for_each_entry(cb_priv, &np->tc_indr_block_priv_list, list) {
 		if (!cb_priv->netdev)
 			return NULL;
@@ -11177,7 +11534,10 @@ ice_indr_setup_tc_block(struct net_device *netdev, struct ice_netdev_priv *np,
 	int tunnel_type = ice_tc_tun_get_type(netdev, NULL);
 
 	if (tunnel_type != TNL_VXLAN && tunnel_type != TNL_GENEVE &&
-	    !(is_vlan_dev(netdev) &&
+#ifdef HAVE_GTP_SUPPORT
+	    tunnel_type != TNL_GTPU && tunnel_type != TNL_GTPC &&
+#endif /* HAVE_GTP_SUPPORT */
+	    tunnel_type != TNL_GRETAP && !(is_vlan_dev(netdev) &&
 	    vlan_dev_real_dev(netdev) == np->vsi->netdev))
 		return -EOPNOTSUPP;
 #endif
@@ -11311,8 +11671,9 @@ ice_indr_register_block(struct ice_netdev_priv *np, struct net_device *netdev)
 	err = __flow_indr_block_cb_register(netdev, np, ice_indr_setup_tc_cb,
 					    np);
 	if (err) {
-		dev_err(ice_pf_to_dev(pf), "Failed to register remote block notifier for %s err=%d\n",
-			netdev_name(netdev), err);
+		ice_dev_err_errno(ice_pf_to_dev(pf), err,
+				  "Failed to register remote block notifier for %s",
+				  netdev_name(netdev));
 	}
 	return err;
 }
@@ -11343,6 +11704,9 @@ ice_netdevice_event(struct notifier_block *nb, unsigned long event, void *ptr)
 	int tunnel_type = ice_tc_tun_get_type(netdev, NULL);
 
 	if (tunnel_type != TNL_VXLAN && tunnel_type != TNL_GENEVE &&
+#ifdef HAVE_GTP_SUPPORT
+	    tunnel_type != TNL_GTPU && tunnel_type != TNL_GTPC &&
+#endif /* HAVE_GTP_SUPPORT */
 	    !(is_vlan_dev(netdev) &&
 	    vlan_dev_real_dev(netdev) == np->vsi->netdev))
 		return NOTIFY_OK;
@@ -11401,7 +11765,6 @@ int ice_open_internal(struct net_device *netdev)
 	struct ice_vsi *vsi = np->vsi;
 	struct ice_pf *pf = vsi->back;
 	struct ice_port_info *pi;
-	enum ice_status status;
 	int err;
 
 	/* disallow open if eeprom is corrupted */
@@ -11416,14 +11779,14 @@ int ice_open_internal(struct net_device *netdev)
 	netif_carrier_off(netdev);
 
 	pi = vsi->port_info;
-	status = ice_update_link_info(pi);
-	if (status) {
-		netdev_err(netdev, "Failed to get link info, error %s\n",
-			   ice_stat_str(status));
-		return -EIO;
+	err = ice_update_link_info(pi);
+	if (err) {
+		netdev_err(netdev, "Failed to get link info, error %d\n",
+			   err);
+		return err;
 	}
 
-	ice_check_module_power(pf, pi->phy.link_info.link_cfg_err);
+	ice_check_link_cfg_err(pf, pi->phy.link_info.link_cfg_err);
 
 	/* Set PHY if there is media, otherwise, turn off PHY */
 	if (pi->phy.link_info.link_info & ICE_AQ_MEDIA_AVAILABLE) {
@@ -11510,6 +11873,7 @@ ice_features_check(struct sk_buff *skb,
 		   struct net_device __always_unused *netdev,
 		   netdev_features_t features)
 {
+	bool gso = skb_is_gso(skb);
 	size_t len;
 
 	/* No point in doing any of this if neither checksum nor GSO are
@@ -11522,24 +11886,32 @@ ice_features_check(struct sk_buff *skb,
 	/* We cannot support GSO if the MSS is going to be less than
 	 * 64 bytes. If it is then we need to drop support for GSO.
 	 */
-	if (skb_is_gso(skb) && (skb_shinfo(skb)->gso_size < 64))
+	if (gso && (skb_shinfo(skb)->gso_size < ICE_TXD_CTX_MIN_MSS))
 		features &= ~NETIF_F_GSO_MASK;
 
-	len = skb_network_header(skb) - skb->data;
+	len = skb_network_offset(skb);
 	if (len > ICE_TXD_MACLEN_MAX || len & 0x1)
 		goto out_rm_features;
 
-	len = skb_transport_header(skb) - skb_network_header(skb);
+	len = skb_network_header_len(skb);
 	if (len > ICE_TXD_IPLEN_MAX || len & 0x1)
 		goto out_rm_features;
 
 	if (skb->encapsulation) {
-		len = skb_inner_network_header(skb) - skb_transport_header(skb);
-		if (len > ICE_TXD_L4LEN_MAX || len & 0x1)
-			goto out_rm_features;
+		/* this must work for VXLAN frames AND IPIP/SIT frames, and in
+		 * the case of IPIP frames, the transport header pointer is
+		 * after the inner header! So check to make sure that this
+		 * is a GRE or UDP_TUNNEL frame before doing that math.
+		 */
+		if (gso && (skb_shinfo(skb)->gso_type &
+			    (SKB_GSO_GRE | SKB_GSO_UDP_TUNNEL))) {
+			len = skb_inner_network_header(skb) -
+			      skb_transport_header(skb);
+			if (len > ICE_TXD_L4LEN_MAX || len & 0x1)
+				goto out_rm_features;
+		}
 
-		len = skb_inner_transport_header(skb) -
-		      skb_inner_network_header(skb);
+		len = skb_inner_network_header_len(skb);
 		if (len > ICE_TXD_IPLEN_MAX || len & 0x1)
 			goto out_rm_features;
 	}
@@ -11563,12 +11935,20 @@ static const struct net_device_ops ice_netdev_safe_mode_ops = {
 #endif
 	.ndo_get_stats64 = ice_get_stats64,
 	.ndo_tx_timeout = ice_tx_timeout,
+#ifdef HAVE_XDP_SUPPORT
+#ifdef HAVE_NDO_BPF
+	.ndo_bpf = ice_xdp_safe_mode,
+#else
+	.ndo_xdp = ice_xdp_safe_mode,
+#endif /* HAVE_NDO_BPF */
+#endif /* HAVE_XDP_SUPPORT */
 };
 
 static const struct net_device_ops ice_netdev_ops = {
 	.ndo_open = ice_open,
 	.ndo_stop = ice_stop,
 	.ndo_start_xmit = ice_start_xmit,
+	.ndo_select_queue = ice_select_queue,
 #ifdef HAVE_NDO_FEATURES_CHECK
 	.ndo_features_check = ice_features_check,
 #endif /* HAVE_NDO_FEATURES_CHECK */
@@ -11594,7 +11974,11 @@ static const struct net_device_ops ice_netdev_ops = {
 	.ndo_set_tx_maxrate = ice_set_tx_maxrate,
 #endif /* HAVE_RHEL7_EXTENDED_NDO_SET_TX_MAXRATE */
 #endif /* HAVE_NDO_SET_TX_MAXRATE */
-	.ndo_do_ioctl = ice_do_ioctl,
+#ifdef HAVE_NDO_ETH_IOCTL
+	.ndo_eth_ioctl = ice_eth_ioctl,
+#else
+	.ndo_do_ioctl = ice_eth_ioctl,
+#endif /* HAVE_NDO_ETH_IOCTL */
 	.ndo_set_vf_spoofchk = ice_set_vf_spoofchk,
 #ifdef HAVE_NDO_SET_VF_TRUST
 	.ndo_set_vf_mac = ice_set_vf_mac,
@@ -11647,7 +12031,9 @@ static const struct net_device_ops ice_netdev_ops = {
 #else
 	.ndo_xdp = ice_xdp,
 #endif /* HAVE_NDO_BPF */
+#ifndef CONFIG_ICE_USE_SKB
 	.ndo_xdp_xmit = ice_xdp_xmit,
+#endif /* CONFIG_ICE_USE_SKB */
 #ifndef NO_NDO_XDP_FLUSH
 	.ndo_xdp_flush = ice_xdp_flush,
 #endif /* !NO_NDO_XDP_FLUSH */
@@ -11683,7 +12069,7 @@ static const struct net_device_ops ice_netdev_ops = {
 #endif
 #endif /* HAVE_GENEVE_RX_OFFLOAD */
 #endif /* HAVE_UDP_ENC_RX_OFFLOAD */
-#ifdef HAVE_NETDEV_SB_DEV
+#ifdef HAVE_NDO_DFWD_OPS
 #ifdef HAVE_RHEL7_NET_DEVICE_OPS_EXT
 	.extended.ndo_dfwd_add_station = ice_fwd_add_macvlan,
 	.extended.ndo_dfwd_del_station = ice_fwd_del_macvlan,
@@ -11691,5 +12077,10 @@ static const struct net_device_ops ice_netdev_ops = {
 	.ndo_dfwd_add_station = ice_fwd_add_macvlan,
 	.ndo_dfwd_del_station = ice_fwd_del_macvlan,
 #endif /* HAVE_RHEL7_NET_DEVICE_OPS_EXT */
-#endif /* HAVE_NETDEV_SB_DEV */
+#endif /* HAVE_NDO_DFWD_OPS */
+#if IS_ENABLED(CONFIG_NET_DEVLINK)
+#ifdef HAVE_NDO_GET_DEVLINK_PORT
+	.ndo_get_devlink_port = ice_get_devlink_port,
+#endif /* HAVE_NDO_GET_DEVLINK_PORT */
+#endif /* CONFIG_NET_DEVLINK */
 };

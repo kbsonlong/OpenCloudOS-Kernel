@@ -6,9 +6,9 @@
 
 struct ice_vf;
 struct ice_pf;
+struct ice_hw;
 
-#define ICE_DCF_VFID0	0
-#define ICE_DCF_VFID1	1
+#define ICE_DCF_VFID	0
 
 /* DCF mode states */
 enum ice_dcf_state {

@@ -6,10 +6,11 @@
 
 #define E810_OUT_PROP_DELAY_NS 1
 
+#define INITIAL_PHC_RECALC_ID 0
 
 #define LOCKED_INCVAL_E822 0x100000000ULL
 
-static const struct ptp_pin_desc ice_e810t_pin_desc[] = {
+static const struct ptp_pin_desc ice_pin_desc_e810t[] = {
 	/* name     idx   func         chan */
 	 { "GNSS",  GNSS, PTP_PF_EXTTS, 0, { 0, } },
 	 { "SMA1",  SMA1, PTP_PF_NONE, 1, { 0, } },
@@ -18,57 +19,929 @@ static const struct ptp_pin_desc ice_e810t_pin_desc[] = {
 	 { "U.FL2", UFL2, PTP_PF_NONE, 2, { 0, } },
 };
 
+#define MAX_DPLL_NAME_LEN 4
+struct ice_dpll_desc {
+	char name[MAX_DPLL_NAME_LEN];
+	u8 index;
+};
+
+static const struct ice_dpll_desc ice_e810t_dplls[] = {
+	/* name  idx */
+	{ "EEC", ICE_CGU_DPLL_SYNCE },
+	{ "PPS", ICE_CGU_DPLL_PTP },
+};
+
+struct dpll_attribute {
+	struct device_attribute attr;
+	u8 dpll_num;
+};
+
+static ssize_t synce_store(struct kobject *kobj,
+			   struct kobj_attribute *attr,
+			   const char *buf, size_t count);
+
+static ssize_t pin_cfg_store(struct device *dev,
+			     struct device_attribute *attr,
+			     const char *buf, size_t len);
+
+static ssize_t pin_cfg_show(struct device *dev,
+			    struct device_attribute *attr,
+			    char *buf);
+
+static ssize_t dpll_1_offset_show(struct device *dev,
+				  struct device_attribute *attr,
+				  char *buf);
+
+static ssize_t dpll_name_show(struct device *dev,
+			      struct device_attribute *attr,
+			      char *buf);
+
+static ssize_t dpll_state_show(struct device *dev,
+			       struct device_attribute *attr,
+			       char *buf);
+
+static ssize_t dpll_ref_pin_show(struct device *dev,
+				 struct device_attribute *attr,
+				 char *buf);
+
+static struct kobj_attribute synce_attribute = __ATTR_WO(synce);
+static DEVICE_ATTR_RW(pin_cfg);
+static DEVICE_ATTR_RO(dpll_1_offset);
+static struct dpll_attribute *dpll_name_attrs;
+static struct dpll_attribute *dpll_state_attrs;
+static struct dpll_attribute *dpll_ref_pin_attrs;
+
+#define DPLL_MAX_INPUT_PIN_PRIO	14
 /**
- * ice_enable_e810t_sma_ctrl
- * @hw: pointer to the hw struct
- * @ena: set true to enable and false to disable
+ * ice_ptp_parse_and_apply_pin_prio - parse and apply pin prio from the buffer
+ * @pf: pointer to a pf structure
+ * @argc: number of arguments to parse
+ * @argv: list of human readable configuration parameters
  *
- * Enables or disable the SMA control logic
+ * Parse pin prio config from the split user buffer and apply it on given pin.
+ * Return 0 on success, negative value otherwise
  */
-static int ice_enable_e810t_sma_ctrl(struct ice_hw *hw, bool ena)
+static int
+ice_ptp_parse_and_apply_pin_prio(struct ice_pf *pf, int argc, char **argv)
 {
-	int err;
-	u8 data;
+	u8 dpll = 0, pin = 0, prio = 0;
+	int i, ret;
 
-	/* Set expander bits as outputs */
-	err = ice_read_e810t_pca9575_reg(hw, ICE_PCA9575_P1_CFG, &data);
-	if (err)
-		return err;
+	for (i = 0; i < argc; i++) {
+		if (!strncmp(argv[i], "prio", sizeof("prio")))
+			ret = kstrtou8(argv[++i], 0, &prio);
+		else if (!strncmp(argv[i], "dpll", sizeof("dpll")))
+			ret = kstrtou8(argv[++i], 0, &dpll);
+		else if (!strncmp(argv[i], "pin", sizeof("pin")))
+			ret = kstrtou8(argv[++i], 0, &pin);
+		else
+			ret = -EINVAL;
 
-	if (ena)
-		data &= (~ICE_E810T_SMA_CTRL_MASK);
-	else
-		data |= ICE_E810T_SMA_CTRL_MASK;
+		if (ret)
+			return ret;
+	}
 
-	return ice_write_e810t_pca9575_reg(hw, ICE_PCA9575_P1_CFG, data);
+	/* priority needs to be in range 0-14 */
+	if (prio > DPLL_MAX_INPUT_PIN_PRIO)
+		return -EINVAL;
+
+	dev_info(ice_pf_to_dev(pf), "%s: dpll: %u, pin:%u, prio:%u\n",
+		 __func__, dpll, pin, prio);
+	return ice_aq_set_cgu_ref_prio(&pf->hw, dpll, pin, prio);
 }
 
 /**
- * ice_get_e810t_sma_config
+ * ice_ptp_parse_and_apply_output_pin_cfg - parse and apply output pin config
+ * @pf: pointer to a pf structure
+ * @argc: number of arguments to parse
+ * @argv: list of human readable configuration parameters
+ *
+ * Parse and apply given configuration items in a split user buffer for the
+ * output pin.
+ * Return 0 on success, negative value otherwise
+ */
+static int
+ice_ptp_parse_and_apply_output_pin_cfg(struct ice_pf *pf, int argc, char **argv)
+{
+	u8 output_idx, flags = 0, old_flags, old_src_sel;
+	u32 freq = 0, old_freq, old_src_freq;
+	struct ice_hw *hw = &pf->hw;
+	bool esync_en_valid = false;
+	bool pin_en_valid = false;
+	bool esync_en = false;
+	bool pin_en = false;
+	s32 phase_delay = 0;
+	int i, ret;
+
+	output_idx = ICE_PTP_PIN_INVALID;
+	for (i = 0; i < argc; i++) {
+		if (!strncmp(argv[i], "pin", sizeof("pin"))) {
+			ret = kstrtou8(argv[++i], 0, &output_idx);
+		} else if (!strncmp(argv[i], "freq", sizeof("freq"))) {
+			ret = kstrtou32(argv[++i], 0, &freq);
+			flags |= ICE_AQC_SET_CGU_OUT_CFG_UPDATE_FREQ;
+		} else if (!strncmp(argv[i], "phase_delay",
+				    sizeof("phase_delay"))) {
+			ret = kstrtos32(argv[++i], 0, &phase_delay);
+			flags |= ICE_AQC_SET_CGU_OUT_CFG_UPDATE_PHASE;
+		} else if (!strncmp(argv[i], "esync", sizeof("esync"))) {
+			ret = kstrtobool(argv[++i], &esync_en);
+			esync_en_valid = true;
+		} else if (!strncmp(argv[i], "enable", sizeof("enable"))) {
+			ret = kstrtobool(argv[++i], &pin_en);
+			pin_en_valid = true;
+		} else {
+			ret = -EINVAL;
+		}
+
+		if (ret)
+			return ret;
+	}
+
+	if (!esync_en_valid || !pin_en_valid) {
+		ret = ice_aq_get_output_pin_cfg(hw, output_idx,
+						&old_flags,
+						&old_src_sel,
+						&old_freq,
+						&old_src_freq);
+		if (ret) {
+			dev_err(ice_pf_to_dev(pf),
+				"Failed to read prev output pin cfg (%u:%s)",
+				ret, ice_aq_str(hw->adminq.sq_last_status));
+			return ret;
+		}
+	}
+
+	if (!esync_en_valid)
+		if (old_flags & ICE_AQC_GET_CGU_OUT_CFG_ESYNC_EN)
+			flags |= ICE_AQC_SET_CGU_OUT_CFG_ESYNC_EN;
+		else
+			flags &= ~ICE_AQC_SET_CGU_OUT_CFG_ESYNC_EN;
+	else
+		if (esync_en)
+			flags |= ICE_AQC_SET_CGU_OUT_CFG_ESYNC_EN;
+		else
+			flags &= ~ICE_AQC_SET_CGU_OUT_CFG_ESYNC_EN;
+
+	if (!pin_en_valid)
+		if (old_flags & ICE_AQC_SET_CGU_OUT_CFG_OUT_EN)
+			flags |= ICE_AQC_SET_CGU_OUT_CFG_OUT_EN;
+		else
+			flags &= ~ICE_AQC_SET_CGU_OUT_CFG_OUT_EN;
+	else
+		if (pin_en)
+			flags |= ICE_AQC_SET_CGU_OUT_CFG_OUT_EN;
+		else
+			flags &= ~ICE_AQC_SET_CGU_OUT_CFG_OUT_EN;
+
+	dev_info(ice_pf_to_dev(pf),
+		 "output pin:%u, enable: %u, freq:%u, phase_delay:%u, esync:%u, flags:%u\n",
+		 output_idx, pin_en, freq, phase_delay, esync_en,
+		 flags);
+	return ice_aq_set_output_pin_cfg(hw, output_idx, flags,
+					 0, freq, phase_delay);
+}
+
+/**
+ * ice_ptp_parse_and_apply_input_pin_cfg - parse and apply input pin config
+ * @pf: pointer to a pf structure
+ * @argc: number of arguments to parse
+ * @argv: list of human readable configuration parameters
+ *
+ * Parse and apply given list of configuration items for the input pin.
+ * Return 0 on success, negative value otherwise
+ */
+static int
+ice_ptp_parse_and_apply_input_pin_cfg(struct ice_pf *pf, int argc, char **argv)
+{
+	struct ice_aqc_get_cgu_input_config old_cfg = {0};
+	u8 flags1 = 0, flags2 = 0, input_idx;
+	struct ice_hw *hw = &pf->hw;
+	bool esync_en_valid = false;
+	bool pin_en_valid = false;
+	bool esync_en = false;
+	bool pin_en = false;
+	s32 phase_delay = 0;
+	u32 freq = 0;
+	int i, ret;
+
+	input_idx = ICE_PTP_PIN_INVALID;
+	for (i = 0; i < argc; i++) {
+		if (!strncmp(argv[i], "pin", sizeof("pin"))) {
+			ret = kstrtou8(argv[++i], 0, &input_idx);
+		} else if (!strncmp(argv[i], "freq", sizeof("freq"))) {
+			ret = kstrtou32(argv[++i], 0, &freq);
+			flags1 |= ICE_AQC_SET_CGU_IN_CFG_FLG1_UPDATE_FREQ;
+		} else if (!strncmp(argv[i], "phase_delay",
+				    sizeof("phase_delay"))) {
+			ret = kstrtos32(argv[++i], 0, &phase_delay);
+			flags1 |= ICE_AQC_SET_CGU_IN_CFG_FLG1_UPDATE_DELAY;
+		} else if (!strncmp(argv[i], "esync", sizeof("esync"))) {
+			ret = kstrtobool(argv[++i], &esync_en);
+			esync_en_valid = true;
+		} else if (!strncmp(argv[i], "enable", sizeof("enable"))) {
+			ret = kstrtobool(argv[++i], &pin_en);
+			pin_en_valid = true;
+		} else {
+			ret = -EINVAL;
+		}
+
+		if (ret)
+			return ret;
+	}
+
+	if (!esync_en_valid || !pin_en_valid) {
+		ret = ice_aq_get_input_pin_cfg(hw, &old_cfg, input_idx);
+		if (ret) {
+			dev_err(ice_pf_to_dev(pf),
+				"Failed to read prev intput pin cfg (%u:%s)",
+				ret, ice_aq_str(hw->adminq.sq_last_status));
+			return ret;
+		}
+	}
+
+	if (flags1 == ICE_AQC_SET_CGU_IN_CFG_FLG1_UPDATE_FREQ &&
+	    !(old_cfg.flags1 & ICE_AQC_GET_CGU_IN_CFG_FLG1_ANYFREQ)) {
+		if (freq != ICE_PTP_PIN_FREQ_1HZ &&
+		    freq != ICE_PTP_PIN_FREQ_10MHZ) {
+			dev_err(ice_pf_to_dev(pf),
+				"Only %i or %i freq supported\n",
+				ICE_PTP_PIN_FREQ_1HZ,
+				ICE_PTP_PIN_FREQ_10MHZ);
+			return -EINVAL;
+		}
+	}
+
+	if (!esync_en_valid)
+		if (old_cfg.flags2 & ICE_AQC_GET_CGU_IN_CFG_FLG2_ESYNC_EN)
+			flags2 |= ICE_AQC_SET_CGU_IN_CFG_FLG2_ESYNC_EN;
+		else
+			flags2 &= ~ICE_AQC_SET_CGU_IN_CFG_FLG2_ESYNC_EN;
+	else
+		if (esync_en)
+			flags2 |= ICE_AQC_SET_CGU_IN_CFG_FLG2_ESYNC_EN;
+		else
+			flags2 &= ~ICE_AQC_SET_CGU_IN_CFG_FLG2_ESYNC_EN;
+
+	if (!pin_en_valid)
+		if (old_cfg.flags2 & ICE_AQC_GET_CGU_IN_CFG_FLG2_INPUT_EN)
+			flags2 |= ICE_AQC_SET_CGU_IN_CFG_FLG2_INPUT_EN;
+		else
+			flags2 &= ~ICE_AQC_SET_CGU_IN_CFG_FLG2_INPUT_EN;
+	else
+		if (pin_en)
+			flags2 |= ICE_AQC_SET_CGU_IN_CFG_FLG2_INPUT_EN;
+		else
+			flags2 &= ~ICE_AQC_SET_CGU_IN_CFG_FLG2_INPUT_EN;
+
+	dev_info(ice_pf_to_dev(pf),
+		 "input pin:%u, enable: %u, freq:%u, phase_delay:%u, esync:%u, flags1:%u, flags2:%u\n",
+		 input_idx, pin_en, freq, phase_delay, esync_en,
+		 flags1, flags2);
+	return ice_aq_set_input_pin_cfg(&pf->hw, input_idx, flags1, flags2,
+					freq, phase_delay);
+}
+
+/**
+ * synce_store - sysfs interface for setting PHY recovered clock pins
+ * @kobj:  sysfs node
+ * @attr:  sysfs node attributes
+ * @buf:   string representing enable and pin number
+ * @count: length of the 'buf' string
+ *
+ * Return number of bytes written on success or negative value on failure.
+ */
+static ssize_t
+synce_store(struct kobject *kobj, struct kobj_attribute *attr,
+	    const char *buf, size_t count)
+{
+	unsigned int ena, phy_pin;
+	int status;
+	const char *pin_name;
+	struct ice_pf *pf;
+	u32 freq = 0;
+	u8 pin, phy;
+	int cnt;
+
+	pf = ice_kobj_to_pf(kobj);
+	if (!pf)
+		return -EPERM;
+
+	cnt = sscanf(buf, "%u %u", &ena, &phy_pin);
+	if (cnt != 2 || phy_pin >= ICE_C827_RCLK_PINS_NUM)
+		return -EINVAL;
+
+	status = ice_aq_set_phy_rec_clk_out(&pf->hw, phy_pin, !!ena, &freq);
+	if (status)
+		return -EIO;
+
+	if (ice_is_e810(&pf->hw)) {
+		status = ice_get_pf_c827_idx(&pf->hw, &phy);
+		if (status)
+			return -EIO;
+
+		pin = E810T_CGU_INPUT_C827(phy, phy_pin);
+		pin_name = ice_zl_pin_idx_to_name_e810t(pin);
+	} else {
+		/* e822-based devices for now have only one phy available
+		 *  (from Rimmon) and only one DPLL RCLK input pin
+		 */
+		pin_name = E822_CGU_RCLK_PIN_NAME;
+	}
+
+	dev_info(ice_hw_to_dev(&pf->hw), "%s recovered clock: pin %s\n",
+		 !!ena ? "Enabled" : "Disabled", pin_name);
+
+	return count;
+}
+
+/**
+ * pin_cfg_store - sysfs interface callback for configuration of pins
+ * @dev:   device that owns the attribute
+ * @attr:  sysfs device attribute
+ * @buf:   string representing configuration
+ * @len:   length of the 'buf' string
+ *
+ * Allows set new configuration of a pin, given in a user buffer.
+ * Return number of bytes written on success or negative value on failure.
+ */
+static ssize_t pin_cfg_store(struct device *dev,
+			     struct device_attribute *attr,
+			     const char *buf, size_t len)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct ice_pf *pf;
+	int argc, ret;
+	char **argv;
+
+	pf = pci_get_drvdata(pdev);
+	if (ice_is_reset_in_progress(pf->state))
+		return -EAGAIN;
+
+	argv = argv_split(GFP_KERNEL, buf, &argc);
+	if (!argv)
+		return -ENOMEM;
+
+	if (argc == ICE_PTP_PIN_PRIO_ARG_CNT) {
+		ret = ice_ptp_parse_and_apply_pin_prio(pf, argc, argv);
+	} else if (argc == ICE_PTP_PIN_CFG_1_ARG_CNT ||
+		   argc == ICE_PTP_PIN_CFG_2_ARG_CNT ||
+		   argc == ICE_PTP_PIN_CFG_3_ARG_CNT ||
+		   argc == ICE_PTP_PIN_CFG_4_ARG_CNT) {
+		if (!strncmp(argv[0], "in", sizeof("in"))) {
+			ret = ice_ptp_parse_and_apply_input_pin_cfg(pf,
+								    argc - 1,
+								    argv + 1);
+		} else if (!strncmp(argv[0], "out", sizeof("out"))) {
+			ret = ice_ptp_parse_and_apply_output_pin_cfg(pf,
+								     argc - 1,
+								     argv + 1);
+		} else {
+			ret = -EINVAL;
+			dev_dbg(ice_pf_to_dev(pf),
+				"%s: wrong pin direction argument:%s\n",
+				__func__, argv[0]);
+		}
+	} else {
+		ret = -EINVAL;
+		dev_dbg(ice_pf_to_dev(pf),
+			"%s: wrong number of arguments:%d\n",
+			__func__, argc);
+	}
+
+	if (!ret)
+		ret = len;
+	argv_free(argv);
+
+	return ret;
+}
+
+/**
+ * ice_ptp_load_output_pin_cfg - load formated output pin config into buffer
+ * @pf: pointer to pf structure
+ * @buf: user buffer to fill with returned data
+ * @offset: added to buf pointer before first time writing to it
+ * @pin_num: number of output pins to be printed
+ *
+ * Acquires configuration of output pins from FW and load it into
+ * provided user buffer.
+ * Returns total number of bytes written to the buffer.
+ * Negative on failure.
+ */
+static int
+ice_ptp_load_output_pin_cfg(struct ice_pf *pf, char *buf, ssize_t offset,
+			    const u8 pin_num)
+{
+	u8 pin, pin_en, esync_en, dpll, flags;
+	struct ice_hw *hw = &pf->hw;
+	int count = offset;
+	u32 freq, src_freq;
+
+	count += scnprintf(buf + count, PAGE_SIZE, "%s\n", "out");
+	count += scnprintf(buf + count, PAGE_SIZE,
+			   "|%4s|%8s|%5s|%11s|%6s|\n",
+			   "pin", "enabled", "dpll", "freq", "esync");
+	for (pin = 0; pin < pin_num; ++pin) {
+		int ret = ice_aq_get_output_pin_cfg(hw, pin, &flags,
+						    &dpll, &freq, &src_freq);
+
+		if (ret) {
+			dev_err(ice_pf_to_dev(pf),
+				"err:%d %s failed to read output pin cfg on pin:%u\n",
+				ret, ice_aq_str(hw->adminq.sq_last_status),
+				pin);
+			return ret;
+		}
+		esync_en = !!(flags & ICE_AQC_GET_CGU_OUT_CFG_ESYNC_EN);
+		pin_en = !!(flags & ICE_AQC_GET_CGU_OUT_CFG_OUT_EN);
+		dpll &= ICE_AQC_GET_CGU_OUT_CFG_DPLL_SRC_SEL;
+		count += scnprintf(buf + count, PAGE_SIZE,
+				   "|%4u|%8u|%5u|%11u|%6u|\n",
+				   pin, pin_en, dpll, freq, esync_en);
+	}
+
+	return count;
+}
+
+/**
+ * ice_ptp_load_input_pin_cfg - load formated input pin config into buffer
+ * @pf: pointer to pf structure
+ * @buf: user buffer to fill with returned data
+ * @offset: added to buf pointer before first time writing to it
+ * @pin_num: number of input pins to be printed
+ *
+ * Acquires configuration of input pins from FW and load it into
+ * provided user buffer.
+ * Returns total number of bytes written to the buffer.
+ * Negative on failure.
+ */
+static int
+ice_ptp_load_input_pin_cfg(struct ice_pf *pf, char *buf,
+			   ssize_t offset, const u8 pin_num)
+{
+	u8 pin, pin_en, esync_en, esync_fail, dpll0_prio, dpll1_prio;
+	struct ice_aqc_get_cgu_input_config in_cfg;
+	struct ice_hw *hw = &pf->hw;
+	const char *pin_state;
+	int count = offset;
+	s32 phase_delay;
+	u32 freq;
+
+	count += scnprintf(buf + count, PAGE_SIZE, "%s\n", "in");
+	count += scnprintf(buf + count, PAGE_SIZE,
+			  "|%4s|%8s|%8s|%11s|%12s|%6s|%11s|%11s|\n",
+			   "pin", "enabled", "state", "freq", "phase_delay",
+			   "esync", "DPLL0 prio", "DPLL1 prio");
+	for (pin = 0; pin < pin_num; ++pin) {
+		int ret;
+
+		memset(&in_cfg, 0, sizeof(in_cfg));
+		ret = ice_aq_get_input_pin_cfg(hw, &in_cfg, pin);
+		if (ret) {
+			dev_err(ice_pf_to_dev(pf),
+				"err:%d %s failed to read input pin cfg on pin:%u\n",
+				ret, ice_aq_str(hw->adminq.sq_last_status),
+				pin);
+			return ret;
+		}
+
+		ret = ice_aq_get_cgu_ref_prio(hw, ICE_CGU_DPLL_SYNCE,
+					      pin, &dpll0_prio);
+		if (ret) {
+			dev_err(ice_pf_to_dev(pf),
+				"err:%d %s failed to read DPLL0 pin prio on pin:%u\n",
+				ret, ice_aq_str(hw->adminq.sq_last_status),
+				pin);
+			return ret;
+		}
+
+		ret = ice_aq_get_cgu_ref_prio(hw, ICE_CGU_DPLL_PTP,
+					      pin, &dpll1_prio);
+		if (ret) {
+			dev_err(ice_pf_to_dev(pf),
+				"err:%d %s failed to read DPLL1 pin prio on pin:%u\n",
+				ret, ice_aq_str(hw->adminq.sq_last_status),
+				pin);
+			return ret;
+		}
+
+		esync_en = !!(in_cfg.flags2 &
+			      ICE_AQC_GET_CGU_IN_CFG_FLG2_ESYNC_EN);
+		esync_fail = !!(in_cfg.status &
+				ICE_AQC_GET_CGU_IN_CFG_STATUS_ESYNC_FAIL);
+		pin_en = !!(in_cfg.flags2 &
+			    ICE_AQC_GET_CGU_IN_CFG_FLG2_INPUT_EN);
+		phase_delay = le32_to_cpu(in_cfg.phase_delay);
+		freq = le32_to_cpu(in_cfg.freq);
+
+		if (in_cfg.status & ICE_CGU_IN_PIN_FAIL_FLAGS)
+			pin_state = ICE_DPLL_PIN_STATE_INVALID;
+		else if (esync_en && esync_fail)
+			pin_state = ICE_DPLL_PIN_STATE_INVALID;
+		else
+			pin_state = ICE_DPLL_PIN_STATE_VALID;
+
+		count += scnprintf(buf + count, PAGE_SIZE,
+				   "|%4u|%8u|%8s|%11u|%12d|%6u|%11u|%11u|\n",
+				   in_cfg.input_idx, pin_en, pin_state, freq,
+				   phase_delay, esync_en, dpll0_prio,
+				   dpll1_prio);
+	}
+
+	return count;
+}
+
+/**
+ * ice_ptp_load_pin_cfg - load formated pin config into user buffer
+ * @pf: pointer to pf structure
+ * @buf: user buffer to fill with returned data
+ * @offset: added to buf pointer before first time writing to it
+ *
+ * Acquires configuration from FW and load it into provided buffer.
+ * Returns total number of bytes written to the buffer
+ */
+static ssize_t
+ice_ptp_load_pin_cfg(struct ice_pf *pf, char *buf, ssize_t offset)
+{
+	struct ice_aqc_get_cgu_abilities abilities;
+	struct ice_hw *hw = &pf->hw;
+	int ret;
+
+	ret = ice_aq_get_cgu_abilities(hw, &abilities);
+	if (ret) {
+		dev_err(ice_pf_to_dev(pf),
+			"err:%d %s failed to read cgu abilities\n",
+			ret, ice_aq_str(hw->adminq.sq_last_status));
+		return ret;
+	}
+
+	ret = ice_ptp_load_input_pin_cfg(pf, buf, offset,
+					 abilities.num_inputs);
+	if (ret < 0)
+		return ret;
+	offset += ret;
+	ret = ice_ptp_load_output_pin_cfg(pf, buf, offset,
+					  abilities.num_outputs);
+	if (ret < 0)
+		return ret;
+	ret += offset;
+
+	return ret;
+}
+
+/**
+ * pin_cfg_show - sysfs interface callback for reading pin_cfg file
+ * @dev: pointer to dev structure
+ * @attr: device attribute pointing sysfs file
+ * @buf: user buffer to fill with returned data
+ *
+ * Collect data and feed the user buffed.
+ * Returns total number of bytes written to the buffer
+ */
+static ssize_t pin_cfg_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct ice_pf *pf;
+
+	pf = pci_get_drvdata(pdev);
+
+	return ice_ptp_load_pin_cfg(pf, buf, 0);
+}
+
+/**
+ * dpll_name_show - sysfs interface callback for reading dpll_name file
+ * @dev: pointer to dev structure
+ * @attr: device attribute pointing sysfs file
+ * @buf: user buffer to fill with returned data
+ *
+ * Collect data and feed the user buffed.
+ * Returns total number of bytes written to the buffer
+ */
+static ssize_t dpll_name_show(struct device __always_unused *dev,
+			      struct device_attribute *attr, char *buf)
+{
+	struct dpll_attribute *dpll_attr;
+	u8 dpll_num;
+
+	dpll_attr = container_of(attr, struct dpll_attribute, attr);
+	dpll_num = dpll_attr->dpll_num;
+
+	if (dpll_num < ICE_CGU_DPLL_MAX)
+		return snprintf(buf, PAGE_SIZE, "%s\n",
+				ice_e810t_dplls[dpll_num].name);
+
+	return -EINVAL;
+}
+
+/**
+ * dpll_state_show - sysfs interface callback for reading dpll_state file
+ * @dev: pointer to dev structure
+ * @attr: device attribute pointing sysfs file
+ * @buf: user buffer to fill with returned data
+ *
+ * Collect data and feed the user buffed.
+ * Returns number of bytes written to the buffer or negative value on error
+ */
+static ssize_t dpll_state_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct dpll_attribute *dpll_attr;
+	enum ice_cgu_state *dpll_state;
+	struct pci_dev *pdev;
+	struct ice_pf *pf;
+	ssize_t cnt;
+
+	pdev = to_pci_dev(dev);
+	pf = pci_get_drvdata(pdev);
+	dpll_attr = container_of(attr, struct dpll_attribute, attr);
+
+	switch (dpll_attr->dpll_num) {
+	case ICE_CGU_DPLL_SYNCE:
+		dpll_state = &pf->synce_dpll_state;
+		break;
+	case ICE_CGU_DPLL_PTP:
+		dpll_state = &pf->ptp_dpll_state;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	cnt = snprintf(buf, PAGE_SIZE, "%d\n", *dpll_state);
+
+	return cnt;
+}
+
+/**
+ * dpll_ref_pin_show - sysfs callback for reading dpll_ref_pin file
+ *
+ * @dev: pointer to dev structure
+ * @attr: device attribute pointing sysfs file
+ * @buf: user buffer to fill with returned data
+ *
+ * Collect data and feed the user buffed.
+ * Returns number of bytes written to the buffer or negative value on error
+ */
+static ssize_t dpll_ref_pin_show(struct device *dev,
+				 struct device_attribute *attr,
+				 char *buf)
+{
+	struct dpll_attribute *dpll_attr;
+	enum ice_cgu_state *dpll_state;
+	struct pci_dev *pdev;
+	struct ice_pf *pf;
+	ssize_t cnt;
+	u8 pin;
+
+	pdev = to_pci_dev(dev);
+	pf = pci_get_drvdata(pdev);
+	dpll_attr = container_of(attr, struct dpll_attribute, attr);
+
+	switch (dpll_attr->dpll_num) {
+	case ICE_CGU_DPLL_SYNCE:
+		dpll_state = &pf->synce_dpll_state;
+		pin = pf->synce_ref_pin;
+		break;
+	case ICE_CGU_DPLL_PTP:
+		dpll_state = &pf->ptp_dpll_state;
+		pin = pf->ptp_ref_pin;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	switch (*dpll_state) {
+	case ICE_CGU_STATE_LOCKED:
+	case ICE_CGU_STATE_LOCKED_HO_ACQ:
+	case ICE_CGU_STATE_HOLDOVER:
+		cnt = snprintf(buf, PAGE_SIZE, "%d\n", pin);
+		break;
+	default:
+		return -EAGAIN;
+	}
+
+	return cnt;
+}
+
+/**
+ * dpll_1_offset_show - sysfs interface callback for reading dpll_1_offset file
+ * @dev: pointer to dev structure
+ * @attr: device attribute pointing sysfs file
+ * @buf: user buffer to fill with returned data
+ *
+ * Returns number of bytes written to the buffer or negative value on error
+ */
+static ssize_t dpll_1_offset_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct pci_dev *pdev;
+	struct ice_pf *pf;
+
+	pdev = to_pci_dev(dev);
+	pf = pci_get_drvdata(pdev);
+
+	return snprintf(buf, PAGE_SIZE, "%lld\n", pf->ptp_dpll_phase_offset);
+}
+
+/**
+ * ice_phy_sysfs_init - initialize sysfs for DPLL
+ * @pf: pointer to pf structure
+ *
+ * Initialize sysfs for handling DPLL in HW.
+ */
+static void ice_phy_sysfs_init(struct ice_pf *pf)
+{
+	struct kobject *phy_kobj;
+
+	phy_kobj = kobject_create_and_add("phy", &pf->pdev->dev.kobj);
+	if (!phy_kobj) {
+		dev_warn(ice_pf_to_dev(pf), "Failed to create PHY kobject\n");
+		return;
+	}
+
+	if (sysfs_create_file(phy_kobj, &synce_attribute.attr)) {
+		dev_warn(ice_pf_to_dev(pf), "Failed to create synce sysfs file\n");
+		kobject_put(phy_kobj);
+		return;
+	}
+
+	pf->ptp.phy_kobj = phy_kobj;
+}
+
+/**
+ * ice_pin_cfg_sysfs_init - initialize sysfs for pin_cfg
+ * @pf: pointer to pf structure
+ *
+ * Initialize sysfs for handling pin configuration in DPLL.
+ */
+static void ice_pin_cfg_sysfs_init(struct ice_pf *pf)
+{
+	if (device_create_file(ice_pf_to_dev(pf), &dev_attr_pin_cfg))
+		dev_warn(ice_pf_to_dev(pf), "Failed to create pin_cfg sysfs file\n");
+}
+
+/**
+ * ice_dpll_1_offset_init - initialize sysfs for dpll_1_offset
+ * @pf: pointer to pf structure
+ *
+ * Initialize sysfs for handling dpll_1_offset in DPLL.
+ */
+static void ice_dpll_1_offset_init(struct ice_pf *pf)
+{
+	if (device_create_file(ice_pf_to_dev(pf), &dev_attr_dpll_1_offset))
+		dev_warn(ice_pf_to_dev(pf),
+			 "Failed to create dpll_1_offset sysfs file\n");
+}
+
+/**
+ * ice_dpll_attrs_init - initialize sysfs for dpll_attribute
+ * @pf: pointer to pf structure
+ * @name_suffix: sysfs file name suffix
+ * @show: pointer to a show operation handler
+ *
+ * Helper function to allocate and initialize sysfs for dpll_attribute array
+ * Returns pointer to dpll_attribute struct on success, ERR_PTR on error
+ */
+static struct dpll_attribute *
+ice_dpll_attrs_init(struct ice_pf *pf, const char *name_suffix,
+		    ssize_t (*show)(struct device *dev,
+				    struct device_attribute *attr, char *buf))
+{
+	struct device *dev = ice_pf_to_dev(pf);
+	struct dpll_attribute *dpll_attr;
+	int err, i = 0;
+	char *name;
+
+	dpll_attr = devm_kcalloc(dev, ICE_CGU_DPLL_MAX, sizeof(*dpll_attr),
+				 GFP_KERNEL);
+
+	if (!dpll_attr) {
+		err = -ENOMEM;
+		goto err;
+	}
+
+	for (i = 0; i < ICE_CGU_DPLL_MAX; ++i) {
+		name = devm_kasprintf(dev, GFP_KERNEL, "dpll_%u_%s", i,
+				      name_suffix);
+		if (!name) {
+			err = -ENOMEM;
+			goto err;
+		}
+
+		dpll_attr[i].attr.attr.name = name;
+		dpll_attr[i].attr.attr.mode = 0444;
+		dpll_attr[i].attr.show = show;
+		dpll_attr[i].dpll_num = i;
+
+		sysfs_bin_attr_init(&dpll_attr[i].attr);
+		err = device_create_file(dev, &dpll_attr[i].attr);
+		if (err) {
+			devm_kfree(dev, name);
+			goto err;
+		}
+	}
+
+	return dpll_attr;
+
+err:
+	while (--i >= 0) {
+		devm_kfree(dev, (char *)dpll_attr[i].attr.attr.name);
+		device_remove_file(dev, &dpll_attr[i].attr);
+	}
+
+	devm_kfree(dev, dpll_attr);
+
+	dev_warn(dev, "Failed to create %s sysfs files\n", name_suffix);
+	return (struct dpll_attribute *)ERR_PTR(err);
+}
+
+/**
+ * ice_ptp_sysfs_init - initialize sysfs for ptp and synce features
+ * @pf: pointer to pf structure
+ *
+ * Initialize sysfs for handling configuration of ptp and synce features.
+ */
+static void ice_ptp_sysfs_init(struct ice_pf *pf)
+{
+	if (ice_is_feature_supported(pf, ICE_F_PHY_RCLK))
+		ice_phy_sysfs_init(pf);
+
+	if (pf->hw.func_caps.ts_func_info.src_tmr_owned &&
+	    ice_is_feature_supported(pf, ICE_F_CGU)) {
+		ice_pin_cfg_sysfs_init(pf);
+		ice_dpll_1_offset_init(pf);
+		dpll_name_attrs = ice_dpll_attrs_init(pf, "name",
+						      dpll_name_show);
+		dpll_state_attrs = ice_dpll_attrs_init(pf, "state",
+						       dpll_state_show);
+		dpll_ref_pin_attrs = ice_dpll_attrs_init(pf, "ref_pin",
+							 dpll_ref_pin_show);
+	}
+}
+
+/**
+ * ice_ptp_sysfs_release - release sysfs resources of ptp and synce features
+ * @pf: pointer to pf structure
+ *
+ * Release sysfs interface resources for handling configuration of
+ * ptp and synce features.
+ */
+static void ice_ptp_sysfs_release(struct ice_pf *pf)
+{
+	if (pf->ptp.phy_kobj) {
+		sysfs_remove_file(pf->ptp.phy_kobj, &synce_attribute.attr);
+		kobject_put(pf->ptp.phy_kobj);
+		pf->ptp.phy_kobj = NULL;
+	}
+
+	if (pf->hw.func_caps.ts_func_info.src_tmr_owned &&
+	    ice_is_feature_supported(pf, ICE_F_CGU)) {
+		struct device *dev = ice_pf_to_dev(pf);
+		int i;
+
+		device_remove_file(dev, &dev_attr_pin_cfg);
+		device_remove_file(dev, &dev_attr_dpll_1_offset);
+
+		for (i = 0; i < ICE_CGU_DPLL_MAX; ++i) {
+			if (!IS_ERR(dpll_name_attrs))
+				device_remove_file(ice_pf_to_dev(pf),
+						   &dpll_name_attrs[i].attr);
+			if (!IS_ERR(dpll_state_attrs))
+				device_remove_file(ice_pf_to_dev(pf),
+						   &dpll_state_attrs[i].attr);
+			if (!IS_ERR(dpll_ref_pin_attrs))
+				device_remove_file(ice_pf_to_dev(pf),
+						   &dpll_ref_pin_attrs[i].attr);
+		}
+	}
+}
+
+/**
+ * ice_get_sma_config_e810t
  * @hw: pointer to the hw struct
- * @ptp_pins:pointer to the ptp_pin_desc struture
+ * @ptp_pins: pointer to the ptp_pin_desc struture
  *
  * Read the configuration of the SMA control logic and put it into the
  * ptp_pin_desc structure
  */
 static int
-ice_get_e810t_sma_config(struct ice_hw *hw, struct ptp_pin_desc *ptp_pins)
+ice_get_sma_config_e810t(struct ice_hw *hw, struct ptp_pin_desc *ptp_pins)
 {
-	enum ice_status status;
 	u8 data, i;
+	int status;
 
 	/* Read initial pin state */
-	status = ice_read_e810t_pca9575_reg(hw, ICE_PCA9575_P1_OUT, &data);
+	status = ice_read_sma_ctrl_e810t(hw, &data);
 	if (status)
-		return ice_status_to_errno(status);
+		return status;
 
 	/* initialize with defaults */
 	for (i = 0; i < NUM_E810T_PTP_PINS; i++) {
 		snprintf(ptp_pins[i].name, sizeof(ptp_pins[i].name),
-			 "%s", ice_e810t_pin_desc[i].name);
-		ptp_pins[i].index = ice_e810t_pin_desc[i].index;
-		ptp_pins[i].func = ice_e810t_pin_desc[i].func;
-		ptp_pins[i].chan = ice_e810t_pin_desc[i].chan;
+			 "%s", ice_pin_desc_e810t[i].name);
+		ptp_pins[i].index = ice_pin_desc_e810t[i].index;
+		ptp_pins[i].func = ice_pin_desc_e810t[i].func;
+		ptp_pins[i].chan = ice_pin_desc_e810t[i].chan;
 	}
 
 	/* Parse SMA1/UFL1 */
@@ -121,7 +994,7 @@ ice_get_e810t_sma_config(struct ice_hw *hw, struct ptp_pin_desc *ptp_pins)
 }
 
 /**
- * ice_ptp_set_e810t_sma_state
+ * ice_ptp_set_sma_state_e810t
  * @hw: pointer to the hw struct
  * @ptp_pins: pointer to the ptp_pin_desc struture
  *
@@ -129,26 +1002,26 @@ ice_get_e810t_sma_config(struct ice_hw *hw, struct ptp_pin_desc *ptp_pins)
  * num_pins parameter
  */
 static int
-ice_ptp_set_e810t_sma_state(struct ice_hw *hw,
+ice_ptp_set_sma_state_e810t(struct ice_hw *hw,
 			    const struct ptp_pin_desc *ptp_pins)
 {
-	enum ice_status status;
+	int status;
 	u8 data;
 
 	/* SMA1 and UFL1 cannot be set to TX at the same time */
 	if (ptp_pins[SMA1].func == PTP_PF_PEROUT &&
 	    ptp_pins[UFL1].func == PTP_PF_PEROUT)
-		return ICE_ERR_PARAM;
+		return -EINVAL;
 
 	/* SMA2 and UFL2 cannot be set to RX at the same time */
 	if (ptp_pins[SMA2].func == PTP_PF_EXTTS &&
 	    ptp_pins[UFL2].func == PTP_PF_EXTTS)
-		return ICE_ERR_PARAM;
+		return -EINVAL;
 
 	/* Read initial pin state value */
-	status = ice_read_e810t_pca9575_reg(hw, ICE_PCA9575_P1_OUT, &data);
+	status = ice_read_sma_ctrl_e810t(hw, &data);
 	if (status)
-		return ice_status_to_errno(status);
+		return status;
 
 	/* Set the right sate based on the desired configuration */
 	data &= ~ICE_E810T_SMA1_CTRL_MASK;
@@ -198,15 +1071,11 @@ ice_ptp_set_e810t_sma_state(struct ice_hw *hw,
 		data |= ICE_E810T_P1_SMA2_DIR_EN;
 	}
 
-	status = ice_write_e810t_pca9575_reg(hw, ICE_PCA9575_P1_OUT, data);
-	if (status)
-		return ice_status_to_errno(status);
-
-	return 0;
+	return ice_write_sma_ctrl_e810t(hw, data);
 }
 
 /**
- * ice_ptp_set_e810t_sma
+ * ice_ptp_set_sma_e810t
  * @info: the driver's PTP info structure
  * @pin: pin index in kernel structure
  * @func: Pin function to be set (PTP_PF_NONE, PTP_PF_EXTTS or PTP_PF_PEROUT)
@@ -214,7 +1083,7 @@ ice_ptp_set_e810t_sma_state(struct ice_hw *hw,
  * Set the configuration of a single SMA pin
  */
 static int
-ice_ptp_set_e810t_sma(struct ptp_clock_info *info, unsigned int pin,
+ice_ptp_set_sma_e810t(struct ptp_clock_info *info, unsigned int pin,
 		      enum ptp_pin_function func)
 {
 	struct ptp_pin_desc ptp_pins[NUM_E810T_PTP_PINS];
@@ -225,7 +1094,7 @@ ice_ptp_set_e810t_sma(struct ptp_clock_info *info, unsigned int pin,
 	if (pin < SMA1 || func > PTP_PF_PEROUT)
 		return -EOPNOTSUPP;
 
-	err = ice_get_e810t_sma_config(hw, ptp_pins);
+	err = ice_get_sma_config_e810t(hw, ptp_pins);
 	if (err)
 		return err;
 
@@ -243,11 +1112,28 @@ ice_ptp_set_e810t_sma(struct ptp_clock_info *info, unsigned int pin,
 	/* Set up new pin function in the temp table */
 	ptp_pins[pin].func = func;
 
-	return ice_ptp_set_e810t_sma_state(hw, ptp_pins);
+	return ice_ptp_set_sma_state_e810t(hw, ptp_pins);
 }
 
 /**
- * ice_e810t_verify_pin
+ * ice_ptp_set_gnss_e810t - Set the configuration of a GNSS pin
+ * @info: The driver's PTP info structure
+ * @func: Assigned function
+ */
+static int
+ice_ptp_set_gnss_e810t(struct ptp_clock_info *info, enum ptp_pin_function func)
+{
+	struct ice_pf *pf = ptp_info_to_pf(info);
+	u8 input_idx, flags2;
+
+	input_idx = ice_pin_desc_e810t[GNSS].index;
+	flags2 = func == PTP_PF_NONE ? 0 : ICE_AQC_SET_CGU_IN_CFG_FLG2_INPUT_EN;
+
+	return ice_aq_set_input_pin_cfg(&pf->hw, input_idx, 0, flags2, 0, 0);
+}
+
+/**
+ * ice_verify_pin_e810t
  * @info: the driver's PTP info structure
  * @pin: Pin index
  * @func: Assigned function
@@ -258,11 +1144,11 @@ ice_ptp_set_e810t_sma(struct ptp_clock_info *info, unsigned int pin,
  * desired functionality
  */
 static int
-ice_e810t_verify_pin(struct ptp_clock_info *info, unsigned int pin,
+ice_verify_pin_e810t(struct ptp_clock_info *info, unsigned int pin,
 		     enum ptp_pin_function func, unsigned int chan)
 {
 	/* Don't allow channel reassignment */
-	if (chan != ice_e810t_pin_desc[pin].chan)
+	if (chan != ice_pin_desc_e810t[pin].chan)
 		return -EOPNOTSUPP;
 
 	/* Check if functions are properly assigned */
@@ -281,10 +1167,11 @@ ice_e810t_verify_pin(struct ptp_clock_info *info, unsigned int pin,
 		return -EOPNOTSUPP;
 	}
 
-	return ice_ptp_set_e810t_sma(info, pin, func);
+	if (pin == GNSS)
+		return ice_ptp_set_gnss_e810t(info, func);
+	else
+		return ice_ptp_set_sma_e810t(info, pin, func);
 }
-
-
 
 /**
  * mul_u128_u64_fac - Multiplies two 64bit factors to the 128b result
@@ -311,7 +1198,6 @@ static inline void mul_u128_u64_fac(u64 a, u64 b, u64 *hi, u64 *lo)
 	      ((a_lo * b_lo) & mask);
 }
 
-
 /**
  * ice_set_tx_tstamp - Enable or disable Tx timestamping
  * @pf: The PF pointer to search in
@@ -321,14 +1207,20 @@ static void ice_set_tx_tstamp(struct ice_pf *pf, bool on)
 {
 	struct ice_vsi *vsi;
 	u32 val;
+	u16 i;
 
 	vsi = ice_get_main_vsi(pf);
 	if (!vsi)
 		return;
 
-	vsi->ptp_tx = on;
+	/* Set the timestamp enable flag for all the Tx rings */
+	ice_for_each_txq(vsi, i) {
+		if (!vsi->tx_rings[i])
+			continue;
+		vsi->tx_rings[i]->ptp_tx = on;
+	}
 
-	/* Enable/disable the TX timestamp interrupt  */
+	/* Configure the Tx timestamp interrupt */
 	val = rd32(&pf->hw, PFINT_OICR_ENA);
 	if (on)
 		val |= PFINT_OICR_TSYN_TX_M;
@@ -336,10 +1228,7 @@ static void ice_set_tx_tstamp(struct ice_pf *pf, bool on)
 		val &= ~PFINT_OICR_TSYN_TX_M;
 	wr32(&pf->hw, PFINT_OICR_ENA, val);
 
-	if (on)
-		pf->ptp.tstamp_config.tx_type = HWTSTAMP_TX_ON;
-	else
-		pf->ptp.tstamp_config.tx_type = HWTSTAMP_TX_OFF;
+	pf->ptp.tstamp_config.tx_type = on ? HWTSTAMP_TX_ON : HWTSTAMP_TX_OFF;
 }
 
 /**
@@ -356,18 +1245,16 @@ static void ice_set_rx_tstamp(struct ice_pf *pf, bool on)
 	if (!vsi)
 		return;
 
+	/* Set the timestamp flag for all the Rx rings */
 	ice_for_each_rxq(vsi, i) {
 		if (!vsi->rx_rings[i])
 			continue;
 		vsi->rx_rings[i]->ptp_rx = on;
 	}
 
-	if (on)
-		pf->ptp.tstamp_config.rx_filter = HWTSTAMP_FILTER_ALL;
-	else
-		pf->ptp.tstamp_config.rx_filter = HWTSTAMP_FILTER_NONE;
+	pf->ptp.tstamp_config.rx_filter = on ? HWTSTAMP_FILTER_ALL :
+					       HWTSTAMP_FILTER_NONE;
 }
-
 
 /**
  * ice_ptp_cfg_timestamp - Configure timestamp for init/deinit
@@ -377,11 +1264,10 @@ static void ice_set_rx_tstamp(struct ice_pf *pf, bool on)
  * This function will configure timestamping during PTP initialization
  * and deinitialization
  */
-static void ice_ptp_cfg_timestamp(struct ice_pf *pf, bool ena)
+void ice_ptp_cfg_timestamp(struct ice_pf *pf, bool ena)
 {
 	ice_set_tx_tstamp(pf, ena);
 	ice_set_rx_tstamp(pf, ena);
-
 }
 
 /**
@@ -402,9 +1288,9 @@ int ice_get_ptp_clock_index(struct ice_pf *pf)
 {
 	enum ice_aqc_driver_params param_idx;
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
 	u8 tmr_idx;
 	u32 value;
+	int err;
 
 	/* Use the ptp_clock structure if we're the main PF */
 	if (pf->ptp.clock)
@@ -416,12 +1302,10 @@ int ice_get_ptp_clock_index(struct ice_pf *pf)
 	else
 		param_idx = ICE_AQC_DRIVER_PARAM_CLK_IDX_TMR1;
 
-	status = ice_aq_get_driver_param(hw, param_idx, &value, NULL);
-	if (status) {
-		dev_err(ice_pf_to_dev(pf),
-			"Failed to read PTP clock index parameter, err %s aq_err %s\n",
-			ice_stat_str(status),
-			ice_aq_str(hw->adminq.sq_last_status));
+	err = ice_aq_get_driver_param(hw, param_idx, &value, NULL);
+	if (err) {
+		dev_err(ice_pf_to_dev(pf), "Failed to read PTP clock index parameter, err %d aq_err %s\n",
+			err, ice_aq_str(hw->adminq.sq_last_status));
 		return -1;
 	}
 
@@ -449,9 +1333,9 @@ static void ice_set_ptp_clock_index(struct ice_pf *pf)
 {
 	enum ice_aqc_driver_params param_idx;
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
 	u8 tmr_idx;
 	u32 value;
+	int err;
 
 	if (!pf->ptp.clock)
 		return;
@@ -469,12 +1353,10 @@ static void ice_set_ptp_clock_index(struct ice_pf *pf)
 	}
 	value |= PTP_SHARED_CLK_IDX_VALID;
 
-	status = ice_aq_set_driver_param(hw, param_idx, value, NULL);
-	if (status) {
-		dev_err(ice_pf_to_dev(pf),
-			"Failed to set PTP clock index parameter, err %s aq_err %s\n",
-			ice_stat_str(status),
-			ice_aq_str(hw->adminq.sq_last_status));
+	err = ice_aq_set_driver_param(hw, param_idx, value, NULL);
+	if (err) {
+		dev_err(ice_pf_to_dev(pf), "Failed to set PTP clock index parameter, err %d aq_err %s\n",
+			err, ice_aq_str(hw->adminq.sq_last_status));
 	}
 }
 
@@ -490,8 +1372,8 @@ static void ice_clear_ptp_clock_index(struct ice_pf *pf)
 {
 	enum ice_aqc_driver_params param_idx;
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
 	u8 tmr_idx;
+	int err;
 
 	/* Do not clear the index if we don't own the timer */
 	if (!hw->func_caps.ts_func_info.src_tmr_owned)
@@ -503,12 +1385,10 @@ static void ice_clear_ptp_clock_index(struct ice_pf *pf)
 	else
 		param_idx = ICE_AQC_DRIVER_PARAM_CLK_IDX_TMR1;
 
-	status = ice_aq_set_driver_param(hw, param_idx, 0, NULL);
-	if (status) {
-		dev_dbg(ice_pf_to_dev(pf),
-			"Failed to clear PTP clock index parameter, err %s aq_err %s\n",
-			ice_stat_str(status),
-			ice_aq_str(hw->adminq.sq_last_status));
+	err = ice_aq_set_driver_param(hw, param_idx, 0, NULL);
+	if (err) {
+		dev_dbg(ice_pf_to_dev(pf), "Failed to clear PTP clock index parameter, err %d aq_err %s\n",
+			err, ice_aq_str(hw->adminq.sq_last_status));
 	}
 }
 
@@ -527,77 +1407,27 @@ ice_ptp_read_src_clk_reg(struct ice_pf *pf, struct ptp_system_timestamp *sts)
 
 	tmr_idx = ice_get_ptp_src_clock_index(hw);
 	/* Read the system timestamp pre PHC read */
-	if (sts)
-		ptp_read_system_prets(sts);
+	ptp_read_system_prets(sts);
 
 	lo = rd32(hw, GLTSYN_TIME_L(tmr_idx));
 
 	/* Read the system timestamp post PHC read */
-	if (sts)
-		ptp_read_system_postts(sts);
+	ptp_read_system_postts(sts);
 
 	hi = rd32(hw, GLTSYN_TIME_H(tmr_idx));
 	lo2 = rd32(hw, GLTSYN_TIME_L(tmr_idx));
 
 	if (lo2 < lo) {
 		/* if TIME_L rolled over read TIME_L again and update
-		 *system timestamps
+		 * system timestamps
 		 */
-		if (sts)
-			ptp_read_system_prets(sts);
+		ptp_read_system_prets(sts);
 		lo = rd32(hw, GLTSYN_TIME_L(tmr_idx));
-		if (sts)
-			ptp_read_system_postts(sts);
+		ptp_read_system_postts(sts);
 		hi = rd32(hw, GLTSYN_TIME_H(tmr_idx));
 	}
 
 	return ((u64)hi << 32) | lo;
-}
-
-
-/**
- * ice_ptp_update_cached_systime - Update the cached system time values
- * @pf: Board specific private structure
- *
- * This function updates the system time values which are cached in the PF
- * structure and the Rx rings.
- *
- * This should be called periodically at least once a second, and whenever the
- * system time has been adjusted.
- */
-static void ice_ptp_update_cached_systime(struct ice_pf *pf)
-{
-	u64 systime;
-	int i;
-
-	/* Read the current system time */
-	systime = ice_ptp_read_src_clk_reg(pf, NULL);
-
-	/* Update the cached system time stored in the PF structure */
-	WRITE_ONCE(pf->ptp.cached_phc_time, systime);
-
-	ice_for_each_vsi(pf, i) {
-		struct ice_vsi *vsi = pf->vsi[i];
-		int j;
-
-		if (!vsi)
-			continue;
-
-#ifdef HAVE_NETDEV_SB_DEV
-		if (vsi->type != ICE_VSI_PF &&
-		    vsi->type != ICE_VSI_OFFLOAD_MACVLAN)
-			continue;
-#else
-		if (vsi->type != ICE_VSI_PF)
-			continue;
-#endif /* HAVE_NETDEV_SB_DEV */
-
-		ice_for_each_rxq(vsi, j) {
-			if (!vsi->rx_rings[j])
-				continue;
-			WRITE_ONCE(vsi->rx_rings[j]->cached_systime, systime);
-		}
-	}
 }
 
 /**
@@ -696,784 +1526,483 @@ static u64 ice_ptp_extend_32b_ts(u64 cached_phc_time, u32 in_tstamp)
 static u64 ice_ptp_extend_40b_ts(struct ice_pf *pf, u64 in_tstamp)
 {
 	const u64 mask = GENMASK_ULL(31, 0);
+	unsigned long discard_time;
+
+	/* Discard the hardware timestamp if the cached PHC time is too old */
+	discard_time = pf->ptp.cached_phc_jiffies + 2 * HZ;
+	if (time_is_before_jiffies(discard_time)) {
+		pf->ptp.tx_hwtstamp_discarded++;
+		return 0;
+	}
+
 	return ice_ptp_extend_32b_ts(pf->ptp.cached_phc_time,
 				     (in_tstamp >> 8) & mask);
 }
 
 /**
- * ice_ptp_get_ts_idx - Find the free Tx index based on current logical port
- * @vsi: lport corresponding VSI
- */
-int ice_ptp_get_ts_idx(struct ice_vsi *vsi)
-{
-	u8 own_idx_start, own_idx_end, lport, qport;
-	int i;
-
-	lport = vsi->port_info->lport;
-	qport = lport % ICE_PORTS_PER_QUAD;
-	/* Check on own idx window */
-	own_idx_start = qport * INDEX_PER_PORT;
-	own_idx_end = own_idx_start + INDEX_PER_PORT;
-
-	for (i = own_idx_start; i < own_idx_end; i++) {
-		if (!test_and_set_bit(i, vsi->ptp_tx_idx))
-			return i;
-	}
-
-	return -1;
-}
-
-/**
- * ice_ptp_rel_all_skb - Free all pending skb waiting for timestamp
- * @pf: The PF private structure
- */
-static void ice_ptp_rel_all_skb(struct ice_pf *pf)
-{
-	struct ice_vsi *vsi;
-	int idx;
-
-	vsi = ice_get_main_vsi(pf);
-	if (!vsi)
-		return;
-	for (idx = 0; idx < INDEX_PER_QUAD; idx++) {
-		if (vsi->ptp_tx_skb[idx]) {
-			dev_kfree_skb_any(vsi->ptp_tx_skb[idx]);
-			vsi->ptp_tx_skb[idx] = NULL;
-		}
-	}
-}
-
-static const u64 txrx_lane_par_clk[NUM_ICE_PTP_LNK_SPD] = {
-	31250000,	/* 1G */
-	257812500,	/* 10G */
-	644531250,	/* 25G */
-	161132812,	/* 25G RS */
-	257812500,	/* 40G */
-	644531250,	/* 50G */
-	644531250,	/* 50G RS */
-	644531250,	/* 100G RS */
-};
-
-static const u64 txrx_lane_pcs_clk[NUM_ICE_PTP_LNK_SPD] = {
-	125000000,	/* 1G */
-	156250000,	/* 10G */
-	390625000,	/* 25G */
-	97656250,	/* 25G RS */
-	156250000,	/* 40G */
-	390625000,	/* 50G */
-	644531250,	/* 50G RS */
-	644531250,	/* 100G RS */
-};
-
-static const u64 txrx_rsgb_par_clk[NUM_ICE_PTP_LNK_SPD] = {
-	0,		/* 1G */
-	0,		/* 10G */
-	0,		/* 25G */
-	322265625,	/* 25G RS */
-	0,		/* 40G */
-	0,		/* 50G */
-	644531250,	/* 50G RS */
-	1289062500,	/* 100G RS */
-};
-
-static const u64 txrx_rsgb_pcs_clk[NUM_ICE_PTP_LNK_SPD] = {
-	0, 0, 0, 97656250, 0, 0, 195312500, 390625000
-};
-
-static const u64 rx_desk_par_pcs_clk[NUM_ICE_PTP_LNK_SPD] = {
-	0,		/* 1G */
-	0,		/* 10G */
-	0,		/* 25G */
-	0,		/* 25G RS */
-	156250000,	/* 40G */
-	19531250,	/* 50G */
-	644531250,	/* 50G RS */
-	644531250,	/* 100G RS */
-};
-
-/**
- * ice_ptp_port_phy_set_parpcs_incval - Set PAR/PCS PHY cycle count
- * @pf: Board private struct
- * @port: Port we are configuring PHY for
+ * ice_ptp_tx_tstamp - Process Tx timestamps for a port
+ * @tx: the PTP Tx timestamp tracker
  *
- * Note that this function is only expected to be called during port up and
- * during a link event.
+ * Process timestamps captured by the PHY associated with this port. To do
+ * this, loop over each index with a waiting skb.
+ *
+ * If a given index has a valid timestamp, perform the following steps:
+ *
+ * 1) check that the timestamp request is not stale
+ * 2) check that a timestamp is ready and available in the PHY memory bank
+ * 3) check and clear the unread bit
+ * 4) read and copy the timestamp out of the PHY register
+ * 5) unlock the index by clearing the associated in_use bit
+ * 6) extend the 40 bit timestamp value to get a 64 bit timestamp value
+ * 7) send this 64 bit timestamp to the stack
+ *
+ * After looping, if we still have waiting SKBs, then return true. This may
+ * cause us effectively poll even when not strictly necessary. We do this
+ * because it's possible a new timestamp was requested around the same time as
+ * the interrupt. In some cases hardware might not interrupt us again when the
+ * timestamp is captured.
+ *
+ * Note that we do not hold the tracking lock while reading the Tx timestamp.
+ * This is because reading the timestamp requires taking a mutex that might
+ * sleep. Instead, the in_use and unread bitmaps are used to prevent a race
+ * between this function and a thread calling ice_ptp_flush_tx_tracker.
+ *
+ * The only place where we set in_use and unread is when a new timestamp is
+ * initiated with a slot index. This is only called in the hard xmit routine
+ * where an SKB has a request flag set. The only places where we clear these
+ * bits are this work function or when flushing the Tx timestamp tracker.
+ * A timestamp index will never be re-used until the in_use bit for that index
+ * is cleared.
+ *
+ * The unread bitmap is used to prevent races between this thread work
+ * function and another thread calling ice_ptp_flush_tx_tracker. Each thread
+ * uses test_and_clear_bit on the unread bitmap to ensure mutual exclusion
+ * for cleaning up that timestamp index. If the unread bit has already been
+ * cleared then this thread knows that another thread is already flushing that
+ * timestamp. This ensures that we do not read the Tx timestamp register
+ * twice, and that we do not pass an invalid timestamp to the stack.
+ *
+ * If a Tx thread starts a new timestamp, we might not begin processing it
+ * right away but we will notice it at the end when we re-queue the task.
+ *
+ * If a Tx thread starts a new timestamp just after this function exits, the
+ * interrupt for that timestamp should re-trigger this function once
+ * a timestamp is ready.
+ *
+ * The complexity of this locking with multiple bits is necessary as it
+ * minimizes the time spent blocking the Tx hot path.
+ *
+ * If a Tx packet has been waiting for more than 2 seconds, it is not possible
+ * to correctly extend the timestamp using the cached PHC time. It is
+ * extremely unlikely that a packet will ever take this long to timestamp. If
+ * we detect a Tx timestamp request that has waited for this long we assume
+ * the packet will never be sent by hardware and discard it without reading
+ * the timestamp register.
  */
-static void ice_ptp_port_phy_set_parpcs_incval(struct ice_pf *pf, int port)
+static bool ice_ptp_tx_tstamp(struct ice_ptp_tx *tx)
 {
-	u64 cur_freq, clk_incval, uix, phy_tus;
-	enum ice_ptp_link_spd link_spd;
-	enum ice_ptp_fec_mode fec_mode;
-	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
-	u32 val;
-
-	cur_freq = ice_e822_pll_freq(pf->ptp.time_ref_freq);
-	clk_incval = ice_ptp_read_src_incval(hw);
-
-	status = ice_phy_get_speed_and_fec_e822(hw, port, &link_spd, &fec_mode);
-	if (status)
-		goto exit;
-
-	/* UIX programming */
-	/* We split a 'divide by 1e11' operation into a 'divide by 256' and a
-	 * 'divide by 390625000' operation to be able to do the calculation
-	 * using fixed-point math.
-	 */
-	if (link_spd == ICE_PTP_LNK_SPD_10G ||
-	    link_spd == ICE_PTP_LNK_SPD_40G) {
-#define LINE_UI_10G_40G 640 /* 6600 UI at 10Gb line rate */
-		uix = (cur_freq * LINE_UI_10G_40G) >> 8;
-		uix *= clk_incval;
-		uix /= 390625000;
-
-		val = TS_LOW_M & uix;
-		status = ice_write_phy_reg_e822(hw, port, P_REG_UIX66_10G_40G_L,
-						val);
-		if (status)
-			goto exit;
-		val = (uix >> 32) & TS_LOW_M;
-		status = ice_write_phy_reg_e822(hw, port, P_REG_UIX66_10G_40G_U,
-						val);
-		if (status)
-			goto exit;
-	} else if (link_spd == ICE_PTP_LNK_SPD_25G ||
-		   link_spd == ICE_PTP_LNK_SPD_100G_RS) {
-#define LINE_UI_25G_100G 256 /* 6600 UI at 25Gb line rate */
-		uix = (cur_freq * LINE_UI_25G_100G) >> 8;
-		uix *= clk_incval;
-		uix /= 390625000;
-
-		val = TS_LOW_M & uix;
-		status = ice_write_phy_reg_e822(hw, port,
-						P_REG_UIX66_25G_100G_L, val);
-		if (status)
-			goto exit;
-		val = (uix >> 32) & TS_LOW_M;
-		status = ice_write_phy_reg_e822(hw, port,
-						P_REG_UIX66_25G_100G_U, val);
-		if (status)
-			goto exit;
-	}
-
-	if (link_spd == ICE_PTP_LNK_SPD_25G_RS) {
-		phy_tus = (cur_freq * clk_incval * 2) /
-			  txrx_rsgb_par_clk[link_spd];
-		val = phy_tus & TS_PHY_LOW_M;
-		ice_write_phy_reg_e822(hw, port, P_REG_DESK_PAR_RX_TUS_L, val);
-		ice_write_phy_reg_e822(hw, port, P_REG_DESK_PAR_TX_TUS_L, val);
-		val = (phy_tus >> 8) & TS_PHY_HIGH_M;
-		ice_write_phy_reg_e822(hw, port, P_REG_DESK_PAR_RX_TUS_U, val);
-		ice_write_phy_reg_e822(hw, port, P_REG_DESK_PAR_TX_TUS_U, val);
-
-		phy_tus = (cur_freq * clk_incval) /
-			  txrx_rsgb_pcs_clk[link_spd];
-		val = phy_tus & TS_PHY_LOW_M;
-		ice_write_phy_reg_e822(hw, port, P_REG_DESK_PCS_RX_TUS_L, val);
-		ice_write_phy_reg_e822(hw, port, P_REG_DESK_PCS_TX_TUS_L, val);
-		val = (phy_tus >> 8) & TS_PHY_HIGH_M;
-		ice_write_phy_reg_e822(hw, port, P_REG_DESK_PCS_RX_TUS_U, val);
-		ice_write_phy_reg_e822(hw, port, P_REG_DESK_PCS_TX_TUS_U, val);
-	} else {
-		phy_tus = (cur_freq * clk_incval) /
-			txrx_lane_par_clk[link_spd];
-		val = phy_tus & TS_PHY_LOW_M;
-		ice_write_phy_reg_e822(hw, port, P_REG_PAR_RX_TUS_L, val);
-		val = (phy_tus >> 8) & TS_PHY_HIGH_M;
-		ice_write_phy_reg_e822(hw, port, P_REG_PAR_RX_TUS_U, val);
-
-		if (link_spd != ICE_PTP_LNK_SPD_50G_RS &&
-		    link_spd != ICE_PTP_LNK_SPD_100G_RS) {
-			val = phy_tus & TS_PHY_LOW_M;
-			ice_write_phy_reg_e822(hw, port,
-					       P_REG_PAR_TX_TUS_L, val);
-			val = (phy_tus >> 8) & TS_PHY_HIGH_M;
-			ice_write_phy_reg_e822(hw, port,
-					       P_REG_PAR_TX_TUS_U, val);
-		} else {
-			phy_tus = (cur_freq * clk_incval * 2) /
-				txrx_rsgb_par_clk[link_spd];
-			val = phy_tus & TS_PHY_LOW_M;
-			ice_write_phy_reg_e822(hw, port,
-					       P_REG_DESK_PAR_RX_TUS_L, val);
-			ice_write_phy_reg_e822(hw, port,
-					       P_REG_DESK_PAR_TX_TUS_L, val);
-			val = (phy_tus >> 8) & TS_PHY_HIGH_M;
-			ice_write_phy_reg_e822(hw, port,
-					       P_REG_DESK_PAR_RX_TUS_U, val);
-			ice_write_phy_reg_e822(hw, port,
-					       P_REG_DESK_PAR_TX_TUS_U, val);
-		}
-
-		phy_tus = (cur_freq * clk_incval) /
-			txrx_lane_pcs_clk[link_spd];
-		val = phy_tus & TS_PHY_LOW_M;
-		ice_write_phy_reg_e822(hw, port, P_REG_PCS_RX_TUS_L, val);
-		val = (phy_tus >> 8) & TS_PHY_HIGH_M;
-		ice_write_phy_reg_e822(hw, port, P_REG_PCS_RX_TUS_U, val);
-
-		if (link_spd != ICE_PTP_LNK_SPD_50G_RS &&
-		    link_spd != ICE_PTP_LNK_SPD_100G_RS) {
-			val = phy_tus & TS_PHY_LOW_M;
-			ice_write_phy_reg_e822(hw, port, P_REG_PCS_TX_TUS_L,
-					       val);
-			val = (phy_tus >> 8) & TS_PHY_HIGH_M;
-			ice_write_phy_reg_e822(hw, port, P_REG_PCS_TX_TUS_U,
-					       val);
-		} else {
-			phy_tus = (cur_freq * clk_incval) /
-				txrx_rsgb_pcs_clk[link_spd];
-			val = phy_tus & TS_PHY_LOW_M;
-			ice_write_phy_reg_e822(hw, port,
-					       P_REG_DESK_PCS_RX_TUS_L, val);
-			ice_write_phy_reg_e822(hw, port,
-					       P_REG_DESK_PCS_TX_TUS_L, val);
-			val = (phy_tus >> 8) & TS_PHY_HIGH_M;
-			ice_write_phy_reg_e822(hw, port,
-					       P_REG_DESK_PCS_RX_TUS_U, val);
-			ice_write_phy_reg_e822(hw, port,
-					       P_REG_DESK_PCS_TX_TUS_U, val);
-		}
-
-		if (link_spd == ICE_PTP_LNK_SPD_40G ||
-		    link_spd == ICE_PTP_LNK_SPD_50G) {
-			phy_tus = (cur_freq * clk_incval) /
-				rx_desk_par_pcs_clk[link_spd];
-			val = phy_tus & TS_PHY_LOW_M;
-			ice_write_phy_reg_e822(hw, port,
-					       P_REG_DESK_PAR_RX_TUS_L, val);
-			ice_write_phy_reg_e822(hw, port,
-					       P_REG_DESK_PCS_RX_TUS_L, val);
-			val = (phy_tus >> 8) & TS_PHY_HIGH_M;
-			ice_write_phy_reg_e822(hw, port,
-					       P_REG_DESK_PAR_RX_TUS_U, val);
-			ice_write_phy_reg_e822(hw, port,
-					       P_REG_DESK_PCS_RX_TUS_U, val);
-		}
-	}
-
-exit:
-	if (status)
-		dev_err(ice_pf_to_dev(pf), "PTP Vernier configuration failed on port %d, status %s\n",
-			port, ice_stat_str(status));
-}
-
-/* Values of tx_offset_delay in units of 1/100th of a nanosecond */
-static const u64 tx_offset_delay[NUM_ICE_PTP_LNK_SPD] = {
-	25140,	/* 1G */
-	6938,	/* 10G */
-	2778,	/* 25G */
-	3928,	/* 25G RS */
-	5666,	/* 40G */
-	2778,	/* 50G */
-	2095,	/* 50G RS */
-	1620,	/* 100G RS */
-};
-
-/**
- * ice_ptp_port_phy_set_tx_offset - Set PHY clock Tx timestamp offset
- * @ptp_port: the PTP port we are configuring the PHY for
- */
-static int ice_ptp_port_phy_set_tx_offset(struct ice_ptp_port *ptp_port)
-{
-	u64 cur_freq, clk_incval, offset;
-	enum ice_ptp_link_spd link_spd;
-	enum ice_status status;
+	struct ice_ptp_port *ptp_port;
+	bool ts_handled = true;
 	struct ice_pf *pf;
 	struct ice_hw *hw;
-	int port;
-	u32 val;
+	u64 tstamp_ready;
+	int err;
+	u8 idx;
 
+	if (!tx->init)
+		return false;
+
+	ptp_port = container_of(tx, struct ice_ptp_port, tx);
 	pf = ptp_port_to_pf(ptp_port);
-	port = ptp_port->port_num;
 	hw = &pf->hw;
 
-	/* Get the PTP HW lock */
-	if (!ice_ptp_lock(hw))
-		return -EBUSY;
+	/* Read the Tx ready status first */
+	err = ice_get_phy_tx_tstamp_ready(hw, tx->block, &tstamp_ready);
+	if (err)
+		return false;
 
-	clk_incval = ice_ptp_read_src_incval(hw);
-	ice_ptp_unlock(hw);
+	for_each_set_bit(idx, tx->in_use, tx->len) {
+		struct skb_shared_hwtstamps shhwtstamps = {};
+		u8 phy_idx = idx + tx->offset;
+		u64 raw_tstamp, tstamp;
+		bool drop_ts = false;
+		struct sk_buff *skb;
+		bool unread;
 
-	cur_freq = ice_e822_pll_freq(pf->ptp.time_ref_freq);
+		/* Drop packets which have waited for more than 2 seconds */
+		if (time_is_before_jiffies(tx->tstamps[idx].start + 2 * HZ)) {
+			drop_ts = true;
 
-	status = ice_phy_get_speed_and_fec_e822(hw, port, &link_spd, NULL);
-	if (status)
-		goto exit;
+			/* Count the number of Tx timestamps that timed out */
+			pf->ptp.tx_hwtstamp_timeouts++;
+		}
 
-	offset = cur_freq * clk_incval;
-	offset /= 10000;
-	offset *= tx_offset_delay[link_spd];
-	offset /= 10000000;
+		/* Only read a timestamp from the PHY if its marked as ready
+		 * by the tstamp_ready register. This avoids unnecessary
+		 * reading of timestamps which are not yet valid. This is
+		 * important as we must read all timestamps which are valid
+		 * and only timestamps which are valid during each interrupt.
+		 * If we do not, the hardware logic for generating a new
+		 * interrupt can get stuck on some devices.
+		 */
+		if (!(tstamp_ready & BIT_ULL(phy_idx))) {
+			if (drop_ts)
+				goto skip_ts_read;
+			else
+				continue;
+		}
 
-	if (link_spd == ICE_PTP_LNK_SPD_1G ||
-	    link_spd == ICE_PTP_LNK_SPD_10G ||
-	    link_spd == ICE_PTP_LNK_SPD_25G ||
-	    link_spd == ICE_PTP_LNK_SPD_25G_RS ||
-	    link_spd == ICE_PTP_LNK_SPD_40G ||
-	    link_spd == ICE_PTP_LNK_SPD_50G) {
-		status = ice_read_phy_reg_e822(hw, port,
-					       P_REG_PAR_PCS_TX_OFFSET_L,
-					       &val);
-		if (status)
-			goto exit;
-		offset += val;
-		status = ice_read_phy_reg_e822(hw, port,
-					       P_REG_PAR_PCS_TX_OFFSET_U,
-					       &val);
-		if (status)
-			goto exit;
-		offset += (u64)val << 32;
+		spin_lock(&tx->lock);
+		unread = test_and_clear_bit(idx, tx->unread);
+		spin_unlock(&tx->lock);
+
+		/* If another thread already initiated a Tx timestamp read,
+		 * just skip this timestamp. That thread will flush the
+		 * timestamp and clear in_use bit.
+		 */
+		if (!unread)
+			continue;
+
+		ice_trace(tx_tstamp_fw_req, tx->tstamps[idx].skb, idx);
+
+		err = ice_read_phy_tstamp(hw, tx->block, phy_idx, &raw_tstamp);
+		if (err)
+			continue;
+
+		ice_trace(tx_tstamp_fw_done, tx->tstamps[idx].skb, idx);
+
+		/* For e810 hardware, the tstamp_ready bitmask does not
+		 * indicate whether a timestamp is ready. Instead, we check to
+		 * make sure the timestamp is different from the previous
+		 * cached value. If it is not, we need to re-read the
+		 * timestamp later until we get a valid value.
+		 */
+		if (!drop_ts && ice_is_e810(hw) &&
+		    raw_tstamp == tx->tstamps[idx].cached_tstamp) {
+			/* Re-set the unread bit to allow reading again */
+			spin_lock(&tx->lock);
+			set_bit(idx, tx->unread);
+			spin_unlock(&tx->lock);
+			continue;
+		}
+
+		/* Discard any timestamp value without the valid bit set */
+		if (!(raw_tstamp & ICE_PTP_TS_VALID))
+			drop_ts = true;
+
+skip_ts_read:
+		spin_lock(&tx->lock);
+		tx->tstamps[idx].cached_tstamp = raw_tstamp;
+		clear_bit(idx, tx->in_use);
+		skb = tx->tstamps[idx].skb;
+		tx->tstamps[idx].skb = NULL;
+		spin_unlock(&tx->lock);
+
+		if (!skb)
+			continue;
+
+		if (drop_ts) {
+			dev_kfree_skb_any(skb);
+			continue;
+		}
+
+		/* Extend the timestamp using cached PHC time */
+		tstamp = ice_ptp_extend_40b_ts(pf, raw_tstamp);
+		if (tstamp) {
+			shhwtstamps.hwtstamp = ns_to_ktime(tstamp);
+			ice_trace(tx_tstamp_complete, skb, idx);
+		}
+
+		skb_tstamp_tx(skb, &shhwtstamps);
+		dev_kfree_skb_any(skb);
 	}
 
-	if (link_spd == ICE_PTP_LNK_SPD_50G_RS ||
-	    link_spd == ICE_PTP_LNK_SPD_100G_RS) {
-		status = ice_read_phy_reg_e822(hw, port, P_REG_PAR_TX_TIME_L,
-					       &val);
-		if (status)
-			goto exit;
-		offset += val;
-		status = ice_read_phy_reg_e822(hw, port, P_REG_PAR_TX_TIME_U,
-					       &val);
-		if (status)
-			goto exit;
-		offset += (u64)val << 32;
-	}
+	/* Check if we still have work to do. If so, re-queue this task to
+	 * poll for remaining timestamps.
+	 */
+	spin_lock(&tx->lock);
+	if (!bitmap_empty(tx->in_use, tx->len))
+		ts_handled = false;
+	spin_unlock(&tx->lock);
 
-	val = (u32)offset;
-	status = ice_write_phy_reg_e822(hw, port, P_REG_TOTAL_TX_OFFSET_L, val);
-	if (status)
-		goto exit;
-	val = (u32)(offset >> 32);
-	status = ice_write_phy_reg_e822(hw, port, P_REG_TOTAL_TX_OFFSET_U, val);
-	if (status)
-		goto exit;
-
-	status = ice_write_phy_reg_e822(hw, port, P_REG_TX_OR, 1);
-	if (status)
-		goto exit;
-
-	atomic_set(&ptp_port->tx_offset_ready, 1);
-exit:
-	if (status)
-		dev_err(ice_pf_to_dev(pf),
-			"PTP tx offset configuration failed on port %d status=%s\n",
-			port, ice_stat_str(status));
-	return ice_status_to_errno(status);
+	return ts_handled;
 }
 
 /**
- * ice_ptp_calc_pmd_adj - Calculate PMD adjustment using integers
- * @cur_freq: PHY clock frequency
- * @clk_incval: Source clock incval
- * @calc_numerator: Value to divide
- * @calc_denominator: Remainder of the division
+ * ice_ptp_alloc_tx_tracker - Initialize tracking for Tx timestamps
+ * @tx: Tx tracking structure to initialize
  *
- * This is the integer math calculation which attempts to avoid overflowing
- * a u64. The division (in this case 1/25.78125e9) is split into two parts 125
- * and the remainder, which is the stored in calc_denominator.
+ * Assumes that the length has already been initialized. Do not call directly,
+ * use the ice_ptp_init_tx_* instead.
  */
-static u64
-ice_ptp_calc_pmd_adj(u64 cur_freq, u64 clk_incval, u64 calc_numerator,
-		     u64 calc_denominator)
+static int
+ice_ptp_alloc_tx_tracker(struct ice_ptp_tx *tx)
 {
-	u64 pmd_adj = calc_numerator;
+	unsigned long *in_use, *unread;
+	struct ice_tx_tstamp *tstamps;
 
-	pmd_adj *= cur_freq;
-	pmd_adj /= 125;
-	pmd_adj *= clk_incval;
-	pmd_adj /= calc_denominator;
-	return pmd_adj;
-}
+	tstamps = kcalloc(tx->len, sizeof(*tstamps), GFP_KERNEL);
+	in_use = bitmap_zalloc(tx->len, GFP_KERNEL);
+	unread = bitmap_zalloc(tx->len, GFP_KERNEL);
 
-/**
- * ice_ptp_get_pmd_adj - Calculate total PMD adjustment
- * @pf: Board private struct
- * @port: Port we are configuring PHY for
- * @cur_freq: PHY clock frequency
- * @link_spd: PHY link speed
- * @clk_incval: source clock incval
- * @mode: FEC mode
- * @pmd_adj: PMD adjustment to be calculated
- */
-static int ice_ptp_get_pmd_adj(struct ice_pf *pf, int port, u64 cur_freq,
-			       enum ice_ptp_link_spd link_spd, u64 clk_incval,
-			       enum ice_ptp_fec_mode mode, u64 *pmd_adj)
-{
-	u64 calc_numerator, calc_denominator;
-	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
-	u32 val;
-	u8 pmd;
+	if (!tstamps || !in_use || !unread) {
+		kfree(tstamps);
+		bitmap_free(in_use);
+		bitmap_free(unread);
 
-	status = ice_read_phy_reg_e822(hw, port, P_REG_PMD_ALIGNMENT, &val);
-	if (status)
-		return -EIO;
-
-	pmd = (u8)val;
-
-	/* RS mode overrides all the other pmd_alignment calculations. */
-	if (link_spd == ICE_PTP_LNK_SPD_25G_RS ||
-	    link_spd == ICE_PTP_LNK_SPD_50G_RS ||
-	    link_spd == ICE_PTP_LNK_SPD_100G_RS) {
-		u64 pmd_cycle_adj = 0;
-		u8 rx_cycle;
-
-		if (link_spd == ICE_PTP_LNK_SPD_50G ||
-		    link_spd == ICE_PTP_LNK_SPD_50G_RS) {
-			ice_read_phy_reg_e822(hw, port, P_REG_RX_80_TO_160_CNT,
-					      &val);
-			rx_cycle = val & P_REG_RX_80_TO_160_CNT_RXCYC_M;
-		} else {
-			ice_read_phy_reg_e822(hw, port, P_REG_RX_40_TO_160_CNT,
-					      &val);
-			rx_cycle = val & P_REG_RX_40_TO_160_CNT_RXCYC_M;
-		}
-		calc_numerator = pmd;
-		if (pmd < 17)
-			calc_numerator += 40;
-		calc_denominator = 206250000;
-
-		*pmd_adj = ice_ptp_calc_pmd_adj(cur_freq, clk_incval,
-						calc_numerator,
-						calc_denominator);
-
-		if (rx_cycle != 0) {
-			if (link_spd == ICE_PTP_LNK_SPD_25G_RS)
-				calc_numerator = 4 - rx_cycle;
-			else if (link_spd == ICE_PTP_LNK_SPD_50G_RS)
-				calc_numerator = rx_cycle;
-			else
-				calc_numerator = 0;
-			calc_numerator *= 40;
-			pmd_cycle_adj = ice_ptp_calc_pmd_adj(cur_freq,
-							     clk_incval,
-							     calc_numerator,
-							     calc_denominator);
-		}
-		*pmd_adj += pmd_cycle_adj;
-	} else {
-		calc_numerator = 0;
-		calc_denominator = 1;
-		if (link_spd == ICE_PTP_LNK_SPD_1G) {
-			if (pmd == 4)
-				calc_numerator = 10;
-			else
-				calc_numerator = (pmd + 6) % 10;
-			calc_denominator = 10000000;
-		} else if (link_spd == ICE_PTP_LNK_SPD_10G ||
-			   link_spd == ICE_PTP_LNK_SPD_40G) {
-			if (pmd != 65 || mode == ICE_PTP_FEC_MODE_CLAUSE74) {
-				calc_numerator = pmd;
-				calc_denominator = 82500000;
-			}
-		} else if (link_spd == ICE_PTP_LNK_SPD_25G) {
-			if (pmd != 65 || mode == ICE_PTP_FEC_MODE_CLAUSE74) {
-				calc_numerator = pmd;
-				calc_denominator = 206250000;
-			}
-		} else if (link_spd == ICE_PTP_LNK_SPD_50G) {
-			if (pmd != 65 || mode == ICE_PTP_FEC_MODE_CLAUSE74) {
-				calc_numerator = pmd * 2;
-				calc_denominator = 206250000;
-			}
-		}
-		*pmd_adj = ice_ptp_calc_pmd_adj(cur_freq, clk_incval,
-						calc_numerator,
-						calc_denominator);
+		return -ENOMEM;
 	}
+
+	tx->tstamps = tstamps;
+	tx->in_use = in_use;
+	tx->unread = unread;
+
+	spin_lock_init(&tx->lock);
+
+	tx->init = 1;
 
 	return 0;
 }
 
-/* Values of rx_offset_delay in units of 1/100th of a nanosecond */
-static const u64 rx_offset_delay[NUM_ICE_PTP_LNK_SPD] = {
-	17372,	/* 1G */
-	6212,	/* 10G */
-	2491,	/* 25G */
-	29535,	/* 25G RS */
-	4244,	/* 40G */
-	2868,	/* 50G */
-	14524,	/* 50G RS */
-	7775,	/* 100G RS */
-};
-
 /**
- * ice_ptp_port_phy_set_rx_offset - Set PHY clock Tx timestamp offset
- * @ptp_port: PTP port we are configuring PHY for
- */
-static int ice_ptp_port_phy_set_rx_offset(struct ice_ptp_port *ptp_port)
-{
-	u64 cur_freq, clk_incval, offset, pmd_adj;
-	enum ice_ptp_link_spd link_spd;
-	enum ice_ptp_fec_mode fec_mode;
-	enum ice_status status;
-	struct ice_pf *pf;
-	struct ice_hw *hw;
-	int err, port;
-	u32 val;
-
-	pf = ptp_port_to_pf(ptp_port);
-	port = ptp_port->port_num;
-	hw = &pf->hw;
-
-	/* Get the PTP HW lock */
-	if (!ice_ptp_lock(hw)) {
-		err = -EBUSY;
-		goto exit;
-	}
-
-	clk_incval = ice_ptp_read_src_incval(hw);
-	ice_ptp_unlock(hw);
-
-	cur_freq = ice_e822_pll_freq(pf->ptp.time_ref_freq);
-
-	status = ice_phy_get_speed_and_fec_e822(hw, port, &link_spd, &fec_mode);
-	if (status) {
-		err = ice_status_to_errno(status);
-		goto exit;
-	}
-
-	offset = cur_freq * clk_incval;
-	offset /= 10000;
-	offset *= rx_offset_delay[link_spd];
-	offset /= 10000000;
-
-	status = ice_read_phy_reg_e822(hw, port, P_REG_PAR_PCS_RX_OFFSET_L,
-				       &val);
-	if (status) {
-		err = ice_status_to_errno(status);
-		goto exit;
-	}
-	offset += val;
-	status = ice_read_phy_reg_e822(hw, port, P_REG_PAR_PCS_RX_OFFSET_U,
-				       &val);
-	if (status) {
-		err = ice_status_to_errno(status);
-		goto exit;
-	}
-	offset += (u64)val << 32;
-
-	if (link_spd == ICE_PTP_LNK_SPD_40G ||
-	    link_spd == ICE_PTP_LNK_SPD_50G ||
-	    link_spd == ICE_PTP_LNK_SPD_50G_RS ||
-	    link_spd == ICE_PTP_LNK_SPD_100G_RS) {
-		status = ice_read_phy_reg_e822(hw, port, P_REG_PAR_RX_TIME_L,
-					       &val);
-		if (status) {
-			err = ice_status_to_errno(status);
-			goto exit;
-		}
-		offset += val;
-		status = ice_read_phy_reg_e822(hw, port, P_REG_PAR_RX_TIME_U,
-					       &val);
-		if (status) {
-			err = ice_status_to_errno(status);
-			goto exit;
-		}
-		offset += (u64)val << 32;
-	}
-
-	err = ice_ptp_get_pmd_adj(pf, port, cur_freq, link_spd, clk_incval,
-				  fec_mode, &pmd_adj);
-	if (err)
-		goto exit;
-
-	if (fec_mode == ICE_PTP_FEC_MODE_RS_FEC)
-		offset += pmd_adj;
-	else
-		offset -= pmd_adj;
-
-	val = (u32)offset;
-	status = ice_write_phy_reg_e822(hw, port, P_REG_TOTAL_RX_OFFSET_L, val);
-	if (status) {
-		err = ice_status_to_errno(status);
-		goto exit;
-	}
-	val = (u32)(offset >> 32);
-	status = ice_write_phy_reg_e822(hw, port, P_REG_TOTAL_RX_OFFSET_U, val);
-	if (status) {
-		err = ice_status_to_errno(status);
-		goto exit;
-	}
-
-	status = ice_write_phy_reg_e822(hw, port, P_REG_RX_OR, 1);
-	if (status) {
-		err = ice_status_to_errno(status);
-		goto exit;
-	}
-
-	atomic_set(&ptp_port->rx_offset_ready, 1);
-exit:
-	if (err)
-		dev_err(ice_pf_to_dev(pf),
-			"PTP rx offset configuration failed on port %d, err=%d\n",
-			port, err);
-	return err;
-}
-
-/**
- * ice_ptp_port_sync_src_timer - Sync PHY timer with source timer
+ * ice_ptp_flush_tx_tracker - Flush any remaining timestamps from the tracker
  * @pf: Board private structure
- * @port: Port for which the PHY start is set
- *
- * Sync PHY timer with source timer after calculating and setting Tx/Rx
- * Vernier offset.
+ * @tx: the tracker to flush
  */
-static enum ice_status ice_ptp_port_sync_src_timer(struct ice_pf *pf, int port)
+static void
+ice_ptp_flush_tx_tracker(struct ice_pf *pf, struct ice_ptp_tx *tx)
 {
-	u64 src_time = 0x0, tx_time, rx_time, temp_adj;
-	struct device *dev = ice_pf_to_dev(pf);
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
-	s64 time_adj;
-	u32 zo, lo;
-	u8 tmr_idx;
+	u64 tstamp_ready;
+	int err;
+	u8 idx;
 
-	/* Get the PTP HW lock */
-	if (!ice_ptp_lock(hw)) {
-		dev_err(dev, "PTP failed to acquire semaphore\n");
-		return ICE_ERR_NOT_READY;
+	err = ice_get_phy_tx_tstamp_ready(hw, tx->block, &tstamp_ready);
+	if (err) {
+		dev_dbg(ice_pf_to_dev(pf), "Failed to get the Tx tstamp ready bitmap for block %u, err %d\n",
+			tx->block, err);
+
+		/* If we fail to read the Tx timestamp ready bitmap just
+		 * skip clearing the PHY timestamps.
+		 */
+		tstamp_ready = 0;
 	}
 
-	/* Program cmd to source timer */
-	ice_ptp_src_cmd(hw, READ_TIME);
+	for_each_set_bit(idx, tx->in_use, tx->len) {
+		u8 phy_idx = idx + tx->offset;
+		struct sk_buff *skb;
+		bool unread;
 
-	/* Program cmd to PHY port */
-	status = ice_ptp_one_port_cmd(hw, port, READ_TIME, true);
-	if (status)
-		goto unlock;
+		spin_lock(&tx->lock);
+		unread = test_and_clear_bit(idx, tx->unread);
+		spin_unlock(&tx->lock);
 
-	/* Issue sync to activate commands */
-	wr32(hw, GLTSYN_CMD_SYNC, SYNC_EXEC_CMD);
+		/* If another thread has already initiated a Tx timestamp
+		 * read, then we do not need to process it here. That thread
+		 * will be responsible for reading the Tx timestamp and
+		 * clearing the in_use bit appropriately.
+		 */
+		if (!unread)
+			continue;
 
-	tmr_idx = ice_get_ptp_src_clock_index(hw);
+		/* In case this timestamp is ready, we need to clear it. */
+		if (!hw->reset_ongoing && (tstamp_ready & BIT_ULL(phy_idx)))
+			ice_clear_phy_tstamp(hw, tx->block, phy_idx);
 
-	/* Read source timer SHTIME_0 and SHTIME_L */
-	zo = rd32(hw, GLTSYN_SHTIME_0(tmr_idx));
-	lo = rd32(hw, GLTSYN_SHTIME_L(tmr_idx));
-	src_time |= (u64)lo;
-	src_time = (src_time << 32) | (u64)zo;
+		spin_lock(&tx->lock);
+		skb = tx->tstamps[idx].skb;
+		tx->tstamps[idx].skb = NULL;
+		clear_bit(idx, tx->in_use);
+		spin_unlock(&tx->lock);
 
-	/* Read Tx and Rx capture from PHY */
-	status = ice_ptp_read_port_capture(hw, port, &tx_time, &rx_time);
-	if (status)
-		goto unlock;
+		/* Count the number of Tx timestamps flushed */
+		pf->ptp.tx_hwtstamp_flushed++;
 
-	if (tx_time != rx_time)
-		dev_info(dev, "Port %d Rx and Tx times do not match\n", port);
-
-	/* Calculate amount to adjust port timer and account for case where
-	 * delta is larger/smaller than S64_MAX/S64_MIN
-	 */
-	if (src_time > tx_time) {
-		temp_adj = src_time - tx_time;
-		if (temp_adj & BIT_ULL(63)) {
-			time_adj = temp_adj >> 1;
-		} else {
-			time_adj = temp_adj;
-			/* Set to zero to indicate adjustment done */
-			temp_adj = 0x0;
-		}
-	} else {
-		temp_adj = tx_time - src_time;
-		if (temp_adj & BIT_ULL(63)) {
-			time_adj = -(temp_adj >> 1);
-		} else {
-			time_adj = -temp_adj;
-			/* Set to zero to indicate adjustment done */
-			temp_adj = 0x0;
-		}
+		/* Free the SKB after we've cleared the bit */
+		dev_kfree_skb_any(skb);
 	}
-
-	status = ice_ptp_prep_port_adj_e822(hw, port, time_adj, true);
-	if (status)
-		goto unlock;
-
-	status = ice_ptp_one_port_cmd(hw, port, ADJ_TIME, true);
-	if (status)
-		goto unlock;
-
-	/* Issue sync to activate commands */
-	wr32(hw, GLTSYN_CMD_SYNC, SYNC_EXEC_CMD);
-
-	/* Do a second adjustment if original was too large/small to fit into
-	 * a S64
-	 */
-	if (temp_adj) {
-		status = ice_ptp_prep_port_adj_e822(hw, port, time_adj, true);
-		if (status)
-			goto unlock;
-
-		status = ice_ptp_one_port_cmd(hw, port, ADJ_TIME, true);
-		if (!status)
-			/* Issue sync to activate commands */
-			wr32(hw, GLTSYN_CMD_SYNC, SYNC_EXEC_CMD);
-	}
-
-	/* This second register read is to flush out the port and source
-	 * command registers. Multiple successive calls to this function
-	 * require this
-	 */
-
-	/* Program cmd to source timer */
-	ice_ptp_src_cmd(hw, READ_TIME);
-
-	/* Program cmd to PHY port */
-	status = ice_ptp_one_port_cmd(hw, port, READ_TIME, true);
-	if (status)
-		goto unlock;
-
-	/* Issue sync to activate commands */
-	wr32(hw, GLTSYN_CMD_SYNC, SYNC_EXEC_CMD);
-
-	/* Read source timer SHTIME_0 and SHTIME_L */
-	zo = rd32(hw, GLTSYN_SHTIME_0(tmr_idx));
-	lo = rd32(hw, GLTSYN_SHTIME_L(tmr_idx));
-	src_time = (u64)lo;
-	src_time = (src_time << 32) | (u64)zo;
-
-	/* Read Tx and Rx capture from PHY */
-	status = ice_ptp_read_port_capture(hw, port, &tx_time, &rx_time);
-
-	if (status)
-		goto unlock;
-	dev_info(dev, "Port %d PTP synced to source 0x%016llX, 0x%016llX\n",
-		 port, src_time, tx_time);
-unlock:
-	ice_ptp_unlock(hw);
-
-	if (status)
-		dev_err(dev, "PTP failed to sync port %d PHY time, status %s\n",
-			port, ice_stat_str(status));
-
-	return status;
 }
 
 /**
- * ice_ptp_read_time - Read the time from the device
+ * ice_ptp_release_tx_tracker - Release allocated memory for Tx tracker
  * @pf: Board private structure
- * @ts: timespec structure to hold the current time value
- * @sts: Optional parameter for holding a pair of system timestamps from
- *       the system clock. Will be ignored if NULL is given.
+ * @tx: Tx tracking structure to release
  *
- * This function reads the source clock registers and stores them in a timespec.
- * However, since the registers are 64 bits of nanoseconds, we must convert the
- * result to a timespec before we can return.
+ * Free memory associated with the Tx timestamp tracker.
  */
-static void ice_ptp_read_time(struct ice_pf *pf, struct timespec64 *ts,
-			      struct ptp_system_timestamp *sts)
+static void
+ice_ptp_release_tx_tracker(struct ice_pf *pf, struct ice_ptp_tx *tx)
 {
-	u64 time_ns;
+	tx->init = 0;
 
-	if (pf->ptp.src_tmr_mode != ICE_SRC_TMR_MODE_NANOSECONDS) {
-		dev_err(ice_pf_to_dev(pf),
-			"PTP Locked mode is not supported!\n");
-		return;
+	ice_ptp_flush_tx_tracker(pf, tx);
+
+	kfree(tx->tstamps);
+	tx->tstamps = NULL;
+
+	bitmap_free(tx->in_use);
+	tx->in_use = NULL;
+
+	bitmap_free(tx->unread);
+	tx->unread = NULL;
+
+	tx->len = 0;
+}
+
+/**
+ * ice_ptp_init_tx_e822 - Initialize tracking for Tx timestamps
+ * @pf: Board private structure
+ * @tx: the Tx tracking structure to initialize
+ * @port: the port this structure tracks
+ *
+ * Initialize the Tx timestamp tracker for this port. For generic MAC devices,
+ * the timestamp block is shared for all ports in the same quad. To avoid
+ * ports using the same timestamp index, logically break the block of
+ * registers into chunks based on the port number.
+ */
+static int
+ice_ptp_init_tx_e822(struct ice_pf *pf, struct ice_ptp_tx *tx, u8 port)
+{
+	tx->block = port / ICE_PORTS_PER_QUAD;
+	tx->offset = (port % ICE_PORTS_PER_QUAD) * INDEX_PER_PORT_E822;
+	tx->len = INDEX_PER_PORT_E822;
+
+	return ice_ptp_alloc_tx_tracker(tx);
+}
+
+/**
+ * ice_ptp_init_tx_e810 - Initialize tracking for Tx timestamps
+ * @pf: Board private structure
+ * @tx: the Tx tracking structure to initialize
+ *
+ * Initialize the Tx timestamp tracker for this PF. For E810 devices, each
+ * port has its own block of timestamps, independent of the other ports.
+ */
+static int
+ice_ptp_init_tx_e810(struct ice_pf *pf, struct ice_ptp_tx *tx)
+{
+	tx->block = pf->hw.port_info->lport;
+	tx->offset = 0;
+	tx->len = INDEX_PER_PORT_E810;
+
+	if (pf->hw.dev_caps.ts_dev_info.ts_ll_read)
+		tx->ll_ena = 1;
+
+	return ice_ptp_alloc_tx_tracker(tx);
+}
+
+/**
+ * ice_ptp_update_cached_phctime - Update the cached PHC time values
+ * @pf: Board specific private structure
+ *
+ * This function updates the system time values which are cached in the PF
+ * structure and the Rx rings.
+ *
+ * This function must be called periodically to ensure that the cached value
+ * is never more than 2 seconds old.
+ *
+ * Note that the cached copy in the PF PTP structure is always updated, even
+ * if we can't update the copy in the Rx rings.
+ *
+ * Return:
+ * * 0 - OK, successfully updated
+ * * -EAGAIN - PF was busy, need to reschedule the update
+ */
+static int ice_ptp_update_cached_phctime(struct ice_pf *pf)
+{
+	struct device *dev = ice_pf_to_dev(pf);
+	unsigned long update_before;
+	u64 systime;
+	int i;
+
+	update_before = pf->ptp.cached_phc_jiffies + 2 * HZ;
+	if (pf->ptp.cached_phc_time &&
+	    time_is_before_jiffies(update_before)) {
+		unsigned long time_taken = jiffies - pf->ptp.cached_phc_jiffies;
+
+		dev_warn(dev, "%u msecs passed between update to cached PHC time\n",
+			 jiffies_to_msecs(time_taken));
+		pf->ptp.late_cached_phc_updates++;
 	}
-	time_ns = ice_ptp_read_src_clk_reg(pf, sts);
 
-	*ts = ns_to_timespec64(time_ns);
+	/* Read the current PHC time */
+	systime = ice_ptp_read_src_clk_reg(pf, NULL);
+
+	/* Update the cached PHC time stored in the PF structure */
+	WRITE_ONCE(pf->ptp.cached_phc_time, systime);
+	WRITE_ONCE(pf->ptp.cached_phc_jiffies, jiffies);
+
+	if (test_and_set_bit(ICE_CFG_BUSY, pf->state))
+		return -EAGAIN;
+
+	ice_for_each_vsi(pf, i) {
+		struct ice_vsi *vsi = pf->vsi[i];
+		int j;
+
+		if (!vsi)
+			continue;
+
+		if (vsi->type != ICE_VSI_PF)
+			continue;
+		if (!vsi->rx_rings)
+			continue;
+
+		ice_for_each_rxq(vsi, j) {
+			if (!vsi->rx_rings[j])
+				continue;
+			WRITE_ONCE(vsi->rx_rings[j]->cached_phctime, systime);
+		}
+	}
+
+	clear_bit(ICE_CFG_BUSY, pf->state);
+
+	return 0;
+}
+
+/**
+ * ice_ptp_reset_cached_phctime - Reset cached PHC time after an update
+ * @pf: Board specific private structure
+ *
+ * This function must be called when the cached PHC time is no longer valid,
+ * such as after a time adjustment. It discards any outstanding Tx timestamps,
+ * and updates the cached PHC time for both the PF and Rx rings. If updating
+ * the PHC time cannot be done immediately, a warning message is logged and
+ * the work item is scheduled.
+ *
+ * These steps are required in order to ensure that we do not accidentally
+ * report a timestamp extended by the wrong PHC cached copy. Note that we
+ * do not directly update the cached timestamp here because it is possible
+ * this might produce an error when ICE_CFG_BUSY is set. If this occurred, we
+ * would have to try again. During that time window, timestamps might be
+ * requested and returned with an invalid extension. Thus, on failure to
+ * immediately update the cached PHC time we would need to zero the value
+ * anyways. For this reason, we just zero the value immediately and queue the
+ * update work item.
+ */
+static void ice_ptp_reset_cached_phctime(struct ice_pf *pf)
+{
+	struct device *dev = ice_pf_to_dev(pf);
+	int err;
+
+	/* Update the cached PHC time immediately if possible, otherwise
+	 * schedule the work item to execute soon.
+	 */
+	err = ice_ptp_update_cached_phctime(pf);
+	if (err) {
+		/* If another thread is updating the Rx rings, we won't
+		 * properly reset them here. This could lead to reporting of
+		 * invalid timestamps, but there isn't much we can do.
+		 */
+		dev_warn(dev, "%s: ICE_CFG_BUSY, unable to immediately update cached PHC time\n",
+			 __func__);
+
+		/* Queue the work item to update the Rx rings when possible */
+		kthread_queue_delayed_work(pf->ptp.kworker, &pf->ptp.work,
+					   msecs_to_jiffies(10));
+	}
+
+	/* Flush any outstanding Tx timestamps */
+	ice_ptp_flush_tx_tracker(pf, &pf->ptp.port.tx);
 }
 
 /**
@@ -1487,21 +2016,16 @@ static int ice_ptp_write_init(struct ice_pf *pf, struct timespec64 *ts)
 {
 	u64 ns = timespec64_to_ns(ts);
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
 	u64 val;
 
 	if (pf->ptp.src_tmr_mode != ICE_SRC_TMR_MODE_NANOSECONDS) {
 		dev_err(ice_pf_to_dev(pf),
 			"PTP Locked mode is not supported!\n");
-		return ICE_ERR_NOT_SUPPORTED;
+		return -EOPNOTSUPP;
 	}
 	val = ns;
 
-	status = ice_ptp_init_time(hw, val);
-	if (status)
-		return ice_status_to_errno(status);
-
-	return 0;
+	return ice_ptp_init_time(hw, val);
 }
 
 /**
@@ -1518,16 +2042,9 @@ static int
 ice_ptp_write_adj(struct ice_pf *pf, s32 adj, bool lock_sbq)
 {
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
 
-
-	status = ice_ptp_adj_clock(hw, adj, lock_sbq);
-	if (status)
-		return ice_status_to_errno(status);
-
-	return 0;
+	return ice_ptp_adj_clock(hw, adj, lock_sbq);
 }
-
 
 /**
  * ice_ptp_get_incval - Get clock increment params
@@ -1538,7 +2055,7 @@ ice_ptp_write_adj(struct ice_pf *pf, s32 adj, bool lock_sbq)
 int ice_ptp_get_incval(struct ice_pf *pf, enum ice_time_ref_freq *time_ref_freq,
 		       enum ice_src_tmr_mode *src_tmr_mode)
 {
-	*time_ref_freq = pf->ptp.time_ref_freq;
+	*time_ref_freq = ice_e822_time_ref(&pf->hw);
 	*src_tmr_mode = pf->ptp.src_tmr_mode;
 
 	return 0;
@@ -1555,12 +2072,13 @@ int ice_ptp_get_incval(struct ice_pf *pf, enum ice_time_ref_freq *time_ref_freq,
  */
 static u64 ice_base_incval(struct ice_pf *pf)
 {
+	struct ice_hw *hw = &pf->hw;
 	u64 incval;
 
-	if (ice_is_e810(&pf->hw))
+	if (ice_is_e810(hw))
 		incval = ICE_PTP_NOMINAL_INCVAL_E810;
-	else if (pf->ptp.time_ref_freq < NUM_ICE_TIME_REF_FREQ)
-		incval = ice_e822_nominal_incval(pf->ptp.time_ref_freq);
+	else if (ice_e822_time_ref(hw) < NUM_ICE_TIME_REF_FREQ)
+		incval = ice_e822_nominal_incval(ice_e822_time_ref(hw));
 	else
 		incval = LOCKED_INCVAL_E822;
 
@@ -1571,19 +2089,6 @@ static u64 ice_base_incval(struct ice_pf *pf)
 }
 
 /**
- * ice_ptp_reset_ts_memory_quad - Reset timestamp memory for one quad
- * @pf: The PF private data structure
- * @quad: The quad (0-4)
- */
-static void ice_ptp_reset_ts_memory_quad(struct ice_pf *pf, int quad)
-{
-	struct ice_hw *hw = &pf->hw;
-
-	ice_write_quad_reg_e822(hw, quad, Q_REG_TS_CTRL, Q_REG_TS_CTRL_M);
-	ice_write_quad_reg_e822(hw, quad, Q_REG_TS_CTRL, ~(u32)Q_REG_TS_CTRL_M);
-}
-
-/**
  * ice_ptp_check_tx_fifo - Check whether Tx FIFO is in an OK state
  * @port: PTP port for which Tx FIFO is checked
  */
@@ -1591,30 +2096,29 @@ static int ice_ptp_check_tx_fifo(struct ice_ptp_port *port)
 {
 	int quad = port->port_num / ICE_PORTS_PER_QUAD;
 	int offs = port->port_num % ICE_PORTS_PER_QUAD;
-	enum ice_status status;
 	struct ice_pf *pf;
 	struct ice_hw *hw;
 	u32 val, phy_sts;
+	int err;
 
 	pf = ptp_port_to_pf(port);
 	hw = &pf->hw;
-
 
 	if (port->tx_fifo_busy_cnt == FIFO_OK)
 		return 0;
 
 	/* need to read FIFO state */
 	if (offs == 0 || offs == 1)
-		status = ice_read_quad_reg_e822(hw, quad, Q_REG_FIFO01_STATUS,
-						&val);
+		err = ice_read_quad_reg_e822(hw, quad, Q_REG_FIFO01_STATUS,
+					     &val);
 	else
-		status = ice_read_quad_reg_e822(hw, quad, Q_REG_FIFO23_STATUS,
-						&val);
+		err = ice_read_quad_reg_e822(hw, quad, Q_REG_FIFO23_STATUS,
+					     &val);
 
-	if (status) {
-		dev_err(ice_pf_to_dev(pf), "PTP failed to check port %d Tx FIFO, status %s\n",
-			port->port_num, ice_stat_str(status));
-		return ice_status_to_errno(status);
+	if (err) {
+		dev_err(ice_pf_to_dev(pf), "PTP failed to check port %d Tx FIFO, status %d\n",
+			port->port_num, err);
+		return err;
 	}
 
 	if (offs & 0x1)
@@ -1636,7 +2140,7 @@ static int ice_ptp_check_tx_fifo(struct ice_ptp_port *port)
 		dev_dbg(ice_pf_to_dev(pf),
 			"Port %d Tx FIFO still not empty; resetting quad %d\n",
 			port->port_num, quad);
-		ice_ptp_reset_ts_memory_quad(pf, quad);
+		ice_ptp_reset_ts_memory_quad_e822(hw, quad);
 		port->tx_fifo_busy_cnt = FIFO_OK;
 		return 0;
 	}
@@ -1657,50 +2161,25 @@ static int ice_ptp_check_tx_offset_valid(struct ice_ptp_port *port)
 	struct ice_pf *pf = ptp_port_to_pf(port);
 	struct device *dev = ice_pf_to_dev(pf);
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
 	u32 val;
 	int err;
 
-	/* Check if the offset is already valid */
-	if (atomic_read(&port->tx_offset_ready))
-		return 0;
-
-	/* Take the bit lock to prevent cross thread interaction */
-	if (atomic_cmpxchg(&port->tx_offset_lock, false, true))
-		return -EBUSY;
-
 	err = ice_ptp_check_tx_fifo(port);
 	if (err)
-		goto out_unlock;
+		return err;
 
-	status = ice_read_phy_reg_e822(hw, port->port_num, P_REG_TX_OV_STATUS,
-				       &val);
-	if (status) {
-		dev_err(dev, "Failed to read TX_OV_STATUS for port %d, status %s\n",
-			port->port_num, ice_stat_str(status));
-		err = -EAGAIN;
-		goto out_unlock;
-	}
-
-	if (!(val & P_REG_TX_OV_STATUS_OV_M)) {
-		err = -EAGAIN;
-		goto out_unlock;
-	}
-
-	err = ice_ptp_port_phy_set_tx_offset(port);
+	err = ice_read_phy_reg_e822(hw, port->port_num, P_REG_TX_OV_STATUS,
+				    &val);
 	if (err) {
-		dev_err(dev, "Failed to set PHY Rx offset for port %d, err %d\n",
+		dev_err(dev, "Failed to read TX_OV_STATUS for port %d, status %d\n",
 			port->port_num, err);
-		goto out_unlock;
+		return -EAGAIN;
 	}
 
-	dev_info(dev, "Port %d Tx calibration complete\n", port->port_num);
+	if (!(val & P_REG_TX_OV_STATUS_OV_M))
+		return -EAGAIN;
 
-
-out_unlock:
-	atomic_set(&port->tx_offset_lock, false);
-
-	return err;
+	return 0;
 }
 
 /**
@@ -1716,45 +2195,21 @@ static int ice_ptp_check_rx_offset_valid(struct ice_ptp_port *port)
 	struct ice_pf *pf = ptp_port_to_pf(port);
 	struct device *dev = ice_pf_to_dev(pf);
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
-	u32 val;
 	int err;
+	u32 val;
 
-	/* Check if the offset is already valid */
-	if (atomic_read(&port->rx_offset_ready))
-		return 0;
-
-	/* Take the bit lock to prevent cross thread interaction */
-	if (atomic_cmpxchg(&port->rx_offset_lock, false, true))
-		return -EBUSY;
-
-	status = ice_read_phy_reg_e822(hw, port->port_num, P_REG_RX_OV_STATUS,
-				       &val);
-	if (status) {
-		dev_err(dev, "Failed to read RX_OV_STATUS for port %d, status %s\n",
-			port->port_num, ice_stat_str(status));
-		err = ice_status_to_errno(status);
-		goto out_unlock;
-	}
-
-	if (!(val & P_REG_RX_OV_STATUS_OV_M)) {
-		err = -EAGAIN;
-		goto out_unlock;
-	}
-
-	err = ice_ptp_port_phy_set_rx_offset(port);
+	err = ice_read_phy_reg_e822(hw, port->port_num, P_REG_RX_OV_STATUS,
+				    &val);
 	if (err) {
-		dev_err(dev, "Failed to set PHY Rx offset for port %d, err %d\n",
+		dev_err(dev, "Failed to read RX_OV_STATUS for port %d, status %d\n",
 			port->port_num, err);
-		goto out_unlock;
+		return err;
 	}
 
-	dev_info(dev, "Port %d Rx calibration complete\n", port->port_num);
+	if (!(val & P_REG_RX_OV_STATUS_OV_M))
+		return -EAGAIN;
 
-out_unlock:
-	atomic_set(&port->rx_offset_lock, false);
-
-	return err;
+	return 0;
 }
 
 /**
@@ -1779,171 +2234,165 @@ static int ice_ptp_check_offset_valid(struct ice_ptp_port *port)
 }
 
 /**
- * ice_ptp_wait_for_offset_valid - Poll offset valid reg until set or timeout
- * @work: Pointer to struct work_struct
+ * ice_ptp_wait_for_offset_valid - Check for valid Tx and Rx offsets
+ * @work: Pointer to the kthread_work structure for this task
+ *
+ * Check whether both the Tx and Rx offsets are valid for enabling the vernier
+ * calibration.
+ *
+ * Once we have valid offsets from hardware, update the total Tx and Rx
+ * offsets, and exit bypass mode. This enables more precise timestamps using
+ * the extra data measured during the vernier calibration process.
  */
-static void ice_ptp_wait_for_offset_valid(struct work_struct *work)
+static void ice_ptp_wait_for_offset_valid(struct kthread_work *work)
 {
 	struct ice_ptp_port *port;
+	struct device *dev;
 	struct ice_pf *pf;
-	int i;
+	struct ice_hw *hw;
+	int err;
 
-	port = container_of(work, struct ice_ptp_port, ov_task);
+	port = container_of(work, struct ice_ptp_port, ov_work.work);
 	pf = ptp_port_to_pf(port);
+	hw = &pf->hw;
+	dev = ice_pf_to_dev(pf);
 
-#define OV_POLL_PERIOD_MS 10
-#define OV_POLL_ATTEMPTS 20
-	for (i = 0; i < OV_POLL_ATTEMPTS; i++) {
-		if (atomic_read(&pf->ptp.phy_reset_lock))
-			return;
+	if (ice_is_reset_in_progress(pf->state))
+		return;
 
-		if (!ice_ptp_check_offset_valid(port))
-			return;
-
-		msleep(OV_POLL_PERIOD_MS);
+	if (ice_ptp_check_offset_valid(port)) {
+		/* Offsets not ready yet, try again later */
+		kthread_queue_delayed_work(pf->ptp.kworker,
+					   &port->ov_work,
+					   msecs_to_jiffies(100));
+		return;
 	}
+
+	/* Offsets are valid, so Vernier mode calculations are started */
+	err = ice_phy_calc_vernier_e822(hw, port->port_num);
+	if (err) {
+		dev_warn(dev, "Failed to prepare Vernier mode for PHY port %u, status %d\n",
+			 port->port_num, err);
+		return;
+	}
+
 }
 
 /**
- * ice_ptp_port_phy_start - Set or clear PHY start for port timestamping
- * @ptp_port: PTP port for which the PHY start is set
- * @phy_start: Value to be set
+ * ice_ptp_port_phy_stop - Stop timestamping for a PHY port
+ * @ptp_port: PTP port to stop
  */
-static int
-ice_ptp_port_phy_start(struct ice_ptp_port *ptp_port, bool phy_start)
+static int ice_ptp_port_phy_stop(struct ice_ptp_port *ptp_port)
 {
 	struct ice_pf *pf = ptp_port_to_pf(ptp_port);
 	u8 port = ptp_port->port_num;
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
-	u32 val;
+	int err;
+
+	if (ice_is_e810(hw))
+		return 0;
 
 	mutex_lock(&ptp_port->ps_lock);
 
-	atomic_set(&ptp_port->tx_offset_ready, 0);
-	atomic_set(&ptp_port->rx_offset_ready, 0);
-	ptp_port->tx_fifo_busy_cnt = 0;
+	kthread_cancel_delayed_work_sync(&ptp_port->ov_work);
 
-	status = ice_write_phy_reg_e822(hw, port, P_REG_TX_OR, 0);
-	if (status)
-		goto out_unlock;
-
-	status = ice_write_phy_reg_e822(hw, port, P_REG_RX_OR, 0);
-	if (status)
-		goto out_unlock;
-
-	status = ice_read_phy_reg_e822(hw, port, P_REG_PS, &val);
-	if (status)
-		goto out_unlock;
-
-	val &= ~P_REG_PS_START_M;
-	status = ice_write_phy_reg_e822(hw, port, P_REG_PS, val);
-	if (status)
-		goto out_unlock;
-
-	val &= ~P_REG_PS_ENA_CLK_M;
-	status = ice_write_phy_reg_e822(hw, port, P_REG_PS, val);
-	if (status)
-		goto out_unlock;
-
-
-	if (phy_start && ptp_port->link_up) {
-		ice_phy_cfg_lane_e822(hw, port);
-		ice_ptp_port_phy_set_parpcs_incval(pf, port);
-
-		status = ice_ptp_write_incval_locked(hw, ice_base_incval(pf));
-		if (status)
-			goto out_unlock;
-
-
-		status = ice_read_phy_reg_e822(hw, port, P_REG_PS, &val);
-		if (status)
-			goto out_unlock;
-
-		val |= P_REG_PS_SFT_RESET_M;
-		status = ice_write_phy_reg_e822(hw, port, P_REG_PS, val);
-		if (status)
-			goto out_unlock;
-
-		val |= P_REG_PS_START_M;
-		status = ice_write_phy_reg_e822(hw, port, P_REG_PS, val);
-		if (status)
-			goto out_unlock;
-
-		val &= ~P_REG_PS_SFT_RESET_M;
-		status = ice_write_phy_reg_e822(hw, port, P_REG_PS, val);
-		if (status)
-			goto out_unlock;
-
-		status = ice_ptp_write_incval_locked(hw, ice_base_incval(pf));
-		if (status)
-			goto out_unlock;
-
-		val |= P_REG_PS_ENA_CLK_M;
-		status = ice_write_phy_reg_e822(hw, port, P_REG_PS, val);
-		if (status)
-			goto out_unlock;
-
-		val |= P_REG_PS_LOAD_OFFSET_M;
-		status = ice_write_phy_reg_e822(hw, port, P_REG_PS, val);
-		if (status)
-			goto out_unlock;
-
-		wr32(&pf->hw, GLTSYN_CMD_SYNC, SYNC_EXEC_CMD);
-		status = ice_ptp_port_sync_src_timer(pf, port);
-		if (status)
-			goto out_unlock;
-
-		queue_work(pf->ptp.ov_wq, &ptp_port->ov_task);
-	}
-
-out_unlock:
-	if (status)
-		dev_err(ice_pf_to_dev(pf), "PTP failed to set PHY port %d %s, status=%s\n",
-			port, phy_start ? "up" : "down", ice_stat_str(status));
+	err = ice_stop_phy_timer_e822(hw, port, true);
+	if (err && err != -EBUSY)
+		dev_err(ice_pf_to_dev(pf), "PTP failed to set PHY port %d down, status=%d\n",
+			port, err);
 
 	mutex_unlock(&ptp_port->ps_lock);
 
-	return ice_status_to_errno(status);
+	return err;
 }
 
 /**
- * ice_ptp_link_change - Set or clear port registers for timestamping
+ * ice_ptp_port_phy_restart - (Re)start and calibrate PHY timestamping
+ * @ptp_port: PTP port for which the PHY start is set
+ *
+ * Start the PHY timestamping block, and initiate Vernier timestamping
+ * calibration. If timestamping cannot be calibrated (such as if link is down)
+ * then disable the timestamping block instead.
+ */
+static int ice_ptp_port_phy_restart(struct ice_ptp_port *ptp_port)
+{
+	struct ice_pf *pf = ptp_port_to_pf(ptp_port);
+	u8 port = ptp_port->port_num;
+	struct ice_hw *hw = &pf->hw;
+	int err;
+
+	if (ice_is_e810(hw))
+		return 0;
+
+	if (!ptp_port->link_up)
+		return ice_ptp_port_phy_stop(ptp_port);
+
+	mutex_lock(&ptp_port->ps_lock);
+
+	/* Start the PHY timer in Vernier mode */
+	kthread_cancel_delayed_work_sync(&ptp_port->ov_work);
+
+	/* temporarily disable Tx timestamps while calibrating PHY offset */
+	ptp_port->tx.calibrating = true;
+	ptp_port->tx_fifo_busy_cnt = 0;
+
+	/* Start the PHY timer in Vernier mode */
+	err = ice_start_phy_timer_e822(hw, port);
+	if (err)
+		goto out_unlock;
+
+	/* Enable Tx timestamps right away */
+	ptp_port->tx.calibrating = false;
+
+	kthread_queue_delayed_work(pf->ptp.kworker, &ptp_port->ov_work, 0);
+
+out_unlock:
+	if (err)
+		dev_err(ice_pf_to_dev(pf), "PTP failed to set PHY port %d up, status=%d\n",
+			port, err);
+
+	mutex_unlock(&ptp_port->ps_lock);
+
+	return err;
+}
+
+/**
+ * ice_ptp_link_change - Reconfigure PTP after link status change
  * @pf: Board private structure
  * @port: Port for which the PHY start is set
  * @linkup: Link is up or down
  */
-int ice_ptp_link_change(struct ice_pf *pf, u8 port, bool linkup)
+void ice_ptp_link_change(struct ice_pf *pf, u8 port, bool linkup)
 {
-	/* If PTP is not supported on this function, nothing to do */
-	if (!test_bit(ICE_FLAG_PTP_ENA, pf->flags))
-		return 0;
+	struct ice_ptp_port *ptp_port;
 
-	if (linkup && !test_bit(ICE_FLAG_PTP, pf->flags)) {
-		dev_err(ice_pf_to_dev(pf), "PTP not ready, failed to prepare port %d\n",
-			port);
-		return -EAGAIN;
-	}
+	if (!test_bit(ICE_FLAG_PTP_SUPPORTED, pf->flags))
+		return;
 
-	if (port >= ICE_NUM_EXTERNAL_PORTS)
-		return -EINVAL;
+	if (WARN_ON_ONCE(port >= ICE_NUM_EXTERNAL_PORTS))
+		return;
 
-	pf->ptp.port.link_up = linkup;
+	ptp_port = &pf->ptp.port;
+	if (WARN_ON_ONCE(ptp_port->port_num != port))
+		return;
 
-	return ice_ptp_port_phy_start(&pf->ptp.port, linkup);
-}
+	/* Update cached link status for this port immediately */
+	ptp_port->link_up = linkup;
 
+	if (!test_bit(ICE_FLAG_PTP, pf->flags))
+		return;
 
-/**
- * ice_ptp_reset_ts_memory - Reset timestamp memory for all quads
- * @pf: The PF private data structure
- */
-static void ice_ptp_reset_ts_memory(struct ice_pf *pf)
-{
-	int quad;
+	/* Upon link up, flush any timestamps which weren't processed before
+	 * link changed
+	 */
+	if (linkup)
+		ice_ptp_flush_tx_tracker(pf, &ptp_port->tx);
 
-	quad = pf->hw.port_info->lport / ICE_PORTS_PER_QUAD;
-	ice_ptp_reset_ts_memory_quad(pf, quad);
+	/* E810 devices do not need to reconfigure the PHY */
+	if (ice_is_e810(&pf->hw))
+		return;
+
+	ice_ptp_port_phy_restart(ptp_port);
 }
 
 /**
@@ -1956,17 +2405,16 @@ static void ice_ptp_reset_ts_memory(struct ice_pf *pf)
  */
 static int ice_ptp_tx_ena_intr(struct ice_pf *pf, bool ena, u32 threshold)
 {
-	enum ice_status status = 0;
 	struct ice_hw *hw = &pf->hw;
+	int err = 0;
 	int quad;
 	u32 val;
 
-	ice_ptp_reset_ts_memory(pf);
-
+	ice_ptp_reset_ts_memory(hw);
 	for (quad = 0; quad < ICE_MAX_QUAD; quad++) {
-		status = ice_read_quad_reg_e822(hw, quad, Q_REG_TX_MEM_GBL_CFG,
-						&val);
-		if (status)
+		err = ice_read_quad_reg_e822(hw, quad, Q_REG_TX_MEM_GBL_CFG,
+					     &val);
+		if (err)
 			break;
 
 		if (ena) {
@@ -1978,45 +2426,25 @@ static int ice_ptp_tx_ena_intr(struct ice_pf *pf, bool ena, u32 threshold)
 			val &= ~Q_REG_TX_MEM_GBL_CFG_INTR_ENA_M;
 		}
 
-		status = ice_write_quad_reg_e822(hw, quad, Q_REG_TX_MEM_GBL_CFG,
-						 val);
-		if (status)
+		err = ice_write_quad_reg_e822(hw, quad, Q_REG_TX_MEM_GBL_CFG,
+					      val);
+		if (err)
 			break;
 	}
 
-	if (status)
-		dev_err(ice_pf_to_dev(pf), "PTP failed in intr ena, status %s\n",
-			ice_stat_str(status));
-	return ice_status_to_errno(status);
+	if (err)
+		dev_err(ice_pf_to_dev(pf), "PTP failed in intr ena, status %d\n",
+			err);
+	return err;
 }
 
 /**
- * ice_ptp_reset_phy_timestamping - Reset PHY timestamp registers values
+ * ice_ptp_reset_phy_timestamping - Reset PHY timestamping block
  * @pf: Board private structure
  */
 static void ice_ptp_reset_phy_timestamping(struct ice_pf *pf)
 {
-	int i;
-
-#define PHY_RESET_TRIES		5
-#define PHY_RESET_SLEEP_MS	5
-
-	for (i = 0; i < PHY_RESET_TRIES; i++) {
-		if (atomic_cmpxchg(&pf->ptp.phy_reset_lock, false, true))
-			goto reset;
-
-		msleep(PHY_RESET_SLEEP_MS);
-	}
-	return;
-
-reset:
-	flush_workqueue(pf->ptp.ov_wq);
-	ice_ptp_port_phy_start(&pf->ptp.port, false);
-	if (pf->ptp.port.link_up)
-		ice_ptp_port_phy_start(&pf->ptp.port, true);
-
-	ice_ptp_reset_ts_memory(pf);
-	atomic_set(&pf->ptp.phy_reset_lock, false);
+	ice_ptp_port_phy_restart(&pf->ptp.port);
 }
 
 /**
@@ -2031,7 +2459,6 @@ ice_ptp_update_incval(struct ice_pf *pf, enum ice_time_ref_freq time_ref_freq,
 {
 	struct device *dev = ice_pf_to_dev(pf);
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
 	struct timespec64 ts;
 	s64 incval;
 	int err;
@@ -2053,27 +2480,26 @@ ice_ptp_update_incval(struct ice_pf *pf, enum ice_time_ref_freq time_ref_freq,
 	if (!ice_ptp_lock(hw))
 		return -EBUSY;
 
-	status = ice_ptp_write_incval(hw, incval);
-	if (status) {
-		dev_err(dev, "PTP failed to update incval, status %s\n",
-			ice_stat_str(status));
-		err = ice_status_to_errno(status);
+	err = ice_ptp_write_incval(hw, incval);
+	if (err) {
+		dev_err(dev, "PTP failed to update incval, status %d\n", err);
 		goto err_unlock;
 	}
 
-	pf->ptp.time_ref_freq = time_ref_freq;
+	ice_set_e822_time_ref(hw, time_ref_freq);
 	pf->ptp.src_tmr_mode = src_tmr_mode;
 
 	ts = ktime_to_timespec64(ktime_get_real());
 	err = ice_ptp_write_init(pf, &ts);
 	if (err) {
-		dev_err(dev, "PTP failed to program time registers, err %d\n",
-			err);
+		ice_dev_err_errno(dev, err,
+				  "PTP failed to program time registers");
 		goto err_unlock;
 	}
 
 	/* unlock PTP semaphore first before resetting PHY timestamping */
 	ice_ptp_unlock(hw);
+	ice_ptp_reset_ts_memory(hw);
 	ice_ptp_reset_phy_timestamping(pf);
 
 	return 0;
@@ -2096,11 +2522,10 @@ err_unlock:
 static int ice_ptp_adjfine(struct ptp_clock_info *info, long scaled_ppm)
 {
 	struct ice_pf *pf = ptp_info_to_pf(info);
-	u64 freq, divisor = 1000000ULL;
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
-	s64 incval, diff;
+	u64 incval, diff;
 	int neg_adj = 0;
+	int err;
 
 	if (pf->ptp.src_tmr_mode == ICE_SRC_TMR_MODE_LOCKED) {
 		dev_err(ice_pf_to_dev(pf),
@@ -2115,26 +2540,17 @@ static int ice_ptp_adjfine(struct ptp_clock_info *info, long scaled_ppm)
 		scaled_ppm = -scaled_ppm;
 	}
 
-	while ((u64)scaled_ppm > div_u64(U64_MAX, incval)) {
-		/* handle overflow by scaling down the scaled_ppm and
-		 * the divisor, losing some precision
-		 */
-		scaled_ppm >>= 2;
-		divisor >>= 2;
-	}
-
-	freq = (incval * (u64)scaled_ppm) >> 16;
-	diff = div_u64(freq, divisor);
-
+	diff = mul_u64_u64_div_u64(incval, (u64)scaled_ppm,
+				   1000000ULL << 16);
 	if (neg_adj)
 		incval -= diff;
 	else
 		incval += diff;
 
-	status = ice_ptp_write_incval_locked(hw, incval);
-	if (status) {
-		dev_err(ice_pf_to_dev(pf), "PTP failed to set incval, status %s\n",
-			ice_stat_str(status));
+	err = ice_ptp_write_incval_locked(hw, incval);
+	if (err) {
+		dev_err(ice_pf_to_dev(pf), "PTP failed to set incval, status %d\n",
+			err);
 		return -EIO;
 	}
 
@@ -2154,8 +2570,8 @@ static int ice_ptp_adjfreq(struct ptp_clock_info *info, s32 ppb)
 {
 	struct ice_pf *pf = ptp_info_to_pf(info);
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
-	s64 incval, freq, diff;
+	int status, neg_adj = 0;
+	u64 incval, diff;
 
 	if (pf->ptp.src_tmr_mode == ICE_SRC_TMR_MODE_LOCKED) {
 		dev_err(ice_pf_to_dev(pf),
@@ -2165,14 +2581,21 @@ static int ice_ptp_adjfreq(struct ptp_clock_info *info, s32 ppb)
 
 	incval = ice_base_incval(pf);
 
-	freq = incval * ppb;
-	diff = div_s64(freq, 1000000000ULL);
-	incval += diff;
+	if (ppb < 0) {
+		neg_adj = 1;
+		ppb = -ppb;
+	}
+
+	diff = mul_u64_u64_div_u64(incval, (u64)ppb, 1000000000ULL);
+	if (neg_adj)
+		incval -= diff;
+	else
+		incval += diff;
 
 	status = ice_ptp_write_incval_locked(hw, incval);
 	if (status) {
-		dev_err(ice_pf_to_dev(pf), "PTP failed to set incval, status %s\n",
-			ice_stat_str(status));
+		dev_err(ice_pf_to_dev(pf), "PTP failed to set incval, status %d\n",
+			status);
 		return -EIO;
 	}
 
@@ -2182,12 +2605,14 @@ static int ice_ptp_adjfreq(struct ptp_clock_info *info, s32 ppb)
 #endif
 /**
  * ice_ptp_extts_work - Workqueue task function
- * @pf: Board private structure
+ * @work: external timestamp work structure
  *
  * Service for PTP external clock event
  */
-static void ice_ptp_extts_work(struct ice_pf *pf)
+static void ice_ptp_extts_work(struct kthread_work *work)
 {
+	struct ice_ptp *ptp = container_of(work, struct ice_ptp, extts_work);
+	struct ice_pf *pf = container_of(ptp, struct ice_pf, ptp);
 	struct ptp_clock_event event;
 	struct ice_hw *hw = &pf->hw;
 	u8 chan, tmr_idx;
@@ -2208,9 +2633,17 @@ static void ice_ptp_extts_work(struct ice_pf *pf)
 			event.type = PTP_CLOCK_EXTTS;
 			event.index = chan;
 
-			/* Fire event */
-			ptp_clock_event(pf->ptp.clock, &event);
 			pf->ptp.ext_ts_irq &= ~(1 << chan);
+
+			/* Fire event if not filtered by CGU state */
+			if (ice_is_feature_supported(pf, ICE_F_CGU) &&
+			    test_bit(ICE_FLAG_DPLL_MONITOR, pf->flags) &&
+			    test_bit(ICE_FLAG_EXTTS_FILTER, pf->flags) &&
+			    pf->ptp_dpll_state != ICE_CGU_STATE_LOCKED &&
+			    pf->ptp_dpll_state != ICE_CGU_STATE_LOCKED_HO_ACQ)
+				continue;
+
+			ptp_clock_event(pf->ptp.clock, &event);
 		}
 	}
 }
@@ -2294,8 +2727,8 @@ ice_ptp_cfg_extts(struct ice_pf *pf, bool ena, unsigned int chan, u32 gpio_pin,
 int ice_ptp_cfg_clkout(struct ice_pf *pf, unsigned int chan,
 		       struct ice_perout_channel *config, bool store)
 {
+	u64 current_time, period, start_time, phase;
 	struct ice_hw *hw = &pf->hw;
-	u64 current_time, period, start_time;
 	u32 func, val, gpio_pin;
 	u8 tmr_idx;
 
@@ -2313,7 +2746,7 @@ int ice_ptp_cfg_clkout(struct ice_pf *pf, unsigned int chan,
 	/* If we're disabling the output, clear out CLKO and TGT and keep
 	 * output level low
 	 */
-	if (!config || !config->ena) {
+	if (!config || !config->ena || !config->period) {
 		wr32(hw, GLTSYN_CLKO(chan, tmr_idx), 0);
 		wr32(hw, GLTSYN_TGT_L(chan, tmr_idx), 0);
 		wr32(hw, GLTSYN_TGT_H(chan, tmr_idx), 0);
@@ -2330,14 +2763,15 @@ int ice_ptp_cfg_clkout(struct ice_pf *pf, unsigned int chan,
 		return 0;
 	}
 	period = config->period;
-	start_time = config->start_time;
-	gpio_pin = config->gpio_pin;
-
 	/* 1. Write clkout with half of required period value */
 	if (period & 0x1) {
 		dev_err(ice_pf_to_dev(pf), "CLK Period must be an even value\n");
 		goto err;
 	}
+
+	start_time = config->start_time;
+	div64_u64_rem(start_time, period, &phase);
+	gpio_pin = config->gpio_pin;
 
 	period >>= 1;
 
@@ -2359,13 +2793,13 @@ int ice_ptp_cfg_clkout(struct ice_pf *pf, unsigned int chan,
 	 * maintaining phase
 	 */
 	if (start_time < current_time)
-		start_time = roundup(current_time + NSEC_PER_MSEC,
-				     NSEC_PER_SEC) + start_time % NSEC_PER_SEC;
+		start_time = div64_u64(current_time + NSEC_PER_SEC - 1,
+				       NSEC_PER_SEC) * NSEC_PER_SEC + phase;
 
 	if (ice_is_e810(hw))
 		start_time -= E810_OUT_PROP_DELAY_NS;
 	else
-		start_time -= ice_e822_pps_delay(pf->ptp.time_ref_freq);
+		start_time -= ice_e822_pps_delay(ice_e822_time_ref(hw));
 
 	/* 2. Write TARGET time */
 	wr32(hw, GLTSYN_TGT_L(chan, tmr_idx), lower_32_bits(start_time));
@@ -2385,13 +2819,48 @@ int ice_ptp_cfg_clkout(struct ice_pf *pf, unsigned int chan,
 	if (store) {
 		memcpy(&pf->ptp.perout_channels[chan], config,
 		       sizeof(struct ice_perout_channel));
-		pf->ptp.perout_channels[chan].start_time %= NSEC_PER_SEC;
+		pf->ptp.perout_channels[chan].start_time = phase;
 	}
 
 	return 0;
 err:
 	dev_err(ice_pf_to_dev(pf), "PTP failed to cfg per_clk\n");
 	return -EFAULT;
+}
+
+/**
+ * ice_ptp_disable_all_clkout - Disable all currently configured outputs
+ * @pf: pointer to the PF structure
+ *
+ * Disable all currently configured clock outputs. This is necessary before
+ * certain changes to the PTP hardware clock. Use ice_ptp_enable_all_clkout to
+ * re-enable the clocks again.
+ */
+static void ice_ptp_disable_all_clkout(struct ice_pf *pf)
+{
+	int i;
+
+	for (i = 0; i < pf->ptp.info.n_per_out; i++)
+		if (pf->ptp.perout_channels[i].ena)
+			ice_ptp_cfg_clkout(pf, i, NULL, false);
+}
+
+/**
+ * ice_ptp_enable_all_clkout - Enable all configured periodic clock outputs
+ * @pf: pointer to the PF structure
+ *
+ * Enable all currently configured clock outputs. Use this after
+ * ice_ptp_disable_all_clkout to reconfigure the output signals according to
+ * their configuration.
+ */
+static void ice_ptp_enable_all_clkout(struct ice_pf *pf)
+{
+	int i;
+
+	for (i = 0; i < pf->ptp.info.n_per_out; i++)
+		if (pf->ptp.perout_channels[i].ena)
+			ice_ptp_cfg_clkout(pf, i, &pf->ptp.perout_channels[i],
+					   false);
 }
 
 /**
@@ -2409,15 +2878,16 @@ ice_ptp_gettimex64(struct ptp_clock_info *info, struct timespec64 *ts,
 		   struct ptp_system_timestamp *sts)
 {
 	struct ice_pf *pf = ptp_info_to_pf(info);
-	struct ice_hw *hw = &pf->hw;
+	u64 time_ns;
 
-	if (!ice_ptp_lock(hw)) {
-		dev_err(ice_pf_to_dev(pf), "PTP failed to get time\n");
-		return -EBUSY;
+	if (pf->ptp.src_tmr_mode != ICE_SRC_TMR_MODE_NANOSECONDS) {
+		dev_err(ice_pf_to_dev(pf),
+			"PTP Locked mode is not supported!\n");
+		return -EIO;
 	}
+	time_ns = ice_ptp_read_src_clk_reg(pf, sts);
 
-	ice_ptp_read_time(pf, ts, sts);
-	ice_ptp_unlock(hw);
+	*ts = ns_to_timespec64(time_ns);
 
 	return 0;
 }
@@ -2458,6 +2928,7 @@ static int ice_ptp_gettime32(struct ptp_clock_info *info, struct timespec *ts)
 
 #endif /* !HAVE_PTP_CLOCK_INFO_GETTIME64 */
 #endif /* !HAVE_PTP_CLOCK_INFO_GETTIMEX64 */
+
 /**
  * ice_ptp_settime64 - Set the time of the clock
  * @info: the driver's PTP info structure
@@ -2472,14 +2943,13 @@ ice_ptp_settime64(struct ptp_clock_info *info, const struct timespec64 *ts)
 	struct ice_pf *pf = ptp_info_to_pf(info);
 	struct timespec64 ts64 = *ts;
 	struct ice_hw *hw = &pf->hw;
-	u8 i;
 	int err;
 
 	/* For Vernier mode, we need to recalibrate after new settime
 	 * Start with disabling timestamp block
 	 */
 	if (pf->ptp.port.link_up)
-		ice_ptp_port_phy_start(&pf->ptp.port, false);
+		ice_ptp_port_phy_stop(&pf->ptp.port);
 
 	if (!ice_ptp_lock(hw)) {
 		err = -EBUSY;
@@ -2487,25 +2957,30 @@ ice_ptp_settime64(struct ptp_clock_info *info, const struct timespec64 *ts)
 	}
 
 	/* Disable periodic outputs */
-	for (i = 0; i < info->n_per_out; i++)
-		if (pf->ptp.perout_channels[i].ena)
-			ice_ptp_cfg_clkout(pf, i, NULL, false);
+	ice_ptp_disable_all_clkout(pf);
 
 	err = ice_ptp_write_init(pf, &ts64);
 	ice_ptp_unlock(hw);
 
 	if (!err)
-		ice_ptp_update_cached_systime(pf);
+		ice_ptp_reset_cached_phctime(pf);
 
 	/* Reenable periodic outputs */
-	for (i = 0; i < info->n_per_out; i++)
-		if (pf->ptp.perout_channels[i].ena)
-			ice_ptp_cfg_clkout(pf, i, &pf->ptp.perout_channels[i],
-					   false);
+	ice_ptp_enable_all_clkout(pf);
 
 	/* Recalibrate and re-enable timestamp block */
 	if (pf->ptp.port.link_up)
-		ice_ptp_port_phy_start(&pf->ptp.port, true);
+		ice_ptp_port_phy_restart(&pf->ptp.port);
+
+	/* Recalibrate and re-enable timestamp block for each PTP port */
+	pf->phc_recalc++;
+	err = ice_aq_set_driver_param(hw, ICE_AQC_DRIVER_PARAM_PHC_RECALC,
+				      pf->phc_recalc, NULL);
+	if (err) {
+		dev_err(ice_pf_to_dev(pf),
+			"Failed to force PHC_RECALC, err %d aq_err %s\n",
+			err, ice_aq_str(hw->adminq.sq_last_status));
+	}
 exit:
 	if (err) {
 		dev_err(ice_pf_to_dev(pf), "PTP failed to set time %d\n", err);
@@ -2541,14 +3016,16 @@ ice_ptp_settime32(struct ptp_clock_info *info, const struct timespec *ts)
 static int ice_ptp_adjtime_nonatomic(struct ptp_clock_info *info, s64 delta)
 {
 	struct timespec64 now, then;
+	int ret;
 
 	then = ns_to_timespec64(delta);
-	ice_ptp_gettimex64(info, &now, NULL);
+	ret = ice_ptp_gettimex64(info, &now, NULL);
+	if (ret)
+		return ret;
 	now = timespec64_add(now, then);
 
 	return ice_ptp_settime64(info, (const struct timespec64 *)&now);
 }
-
 
 /**
  * ice_ptp_adjtime - Adjust the time of the clock by the indicated delta
@@ -2561,7 +3038,6 @@ static int ice_ptp_adjtime(struct ptp_clock_info *info, s64 delta)
 	struct ice_hw *hw = &pf->hw;
 	struct device *dev;
 	int err;
-	u8 i;
 
 	dev = ice_pf_to_dev(pf);
 
@@ -2585,42 +3061,34 @@ static int ice_ptp_adjtime(struct ptp_clock_info *info, s64 delta)
 	}
 
 	/* Disable periodic outputs */
-	for (i = 0; i < info->n_per_out; i++)
-		if (pf->ptp.perout_channels[i].ena)
-			ice_ptp_cfg_clkout(pf, i, NULL, false);
+	ice_ptp_disable_all_clkout(pf);
 
 	err = ice_ptp_write_adj(pf, delta, true);
 
 	/* Reenable periodic outputs */
-	for (i = 0; i < info->n_per_out; i++)
-		if (pf->ptp.perout_channels[i].ena)
-			ice_ptp_cfg_clkout(pf, i, &pf->ptp.perout_channels[i],
-					   false);
+	ice_ptp_enable_all_clkout(pf);
 
 	ice_ptp_unlock(hw);
 
-	/* Check error after restarting periodic outputs and releasing the PTP
-	 * hardware lock.
-	 */
 	if (err) {
-		dev_err(dev, "PTP failed to adjust time, err %d\n", err);
+		ice_dev_err_errno(dev, err, "PTP failed to adjust time");
 		return err;
 	}
 
-	ice_ptp_update_cached_systime(pf);
+	ice_ptp_reset_cached_phctime(pf);
 
 	return 0;
 }
 
 /**
- * ice_ptp_gpio_enable_e822 - Enable/disable ancillary features of PHC
+ * ice_ptp_gpio_enable_generic - Enable/disable ancillary features of PHC
  * @info: the driver's PTP info structure
  * @rq: The requested feature to change
  * @on: Enable/disable flag
  */
 static int
-ice_ptp_gpio_enable_e822(struct ptp_clock_info *info,
-			 struct ptp_clock_request *rq, int on)
+ice_ptp_gpio_enable_generic(struct ptp_clock_info *info,
+			    struct ptp_clock_request *rq, int on)
 {
 	struct ice_pf *pf = ptp_info_to_pf(info);
 	struct ice_perout_channel clk_cfg = {0};
@@ -2667,13 +3135,19 @@ ice_ptp_gpio_enable_e810(struct ptp_clock_info *info,
 	switch (rq->type) {
 	case PTP_CLK_REQ_PEROUT:
 		chan = rq->perout.index;
-		if (ice_is_e810t(&pf->hw)) {
-			if (chan == ice_e810t_pin_desc[SMA1].chan)
+		if (ice_is_feature_supported(pf, ICE_F_SMA_CTRL)) {
+			if (chan == ice_pin_desc_e810t[SMA1].chan)
 				clk_cfg.gpio_pin = GPIO_20;
-			else if (chan == ice_e810t_pin_desc[SMA2].chan)
+			else if (chan == ice_pin_desc_e810t[SMA2].chan)
 				clk_cfg.gpio_pin = GPIO_22;
 			else
 				return -1;
+		} else if (ice_is_feature_supported(pf,
+			   ICE_F_FIXED_TIMING_PINS)) {
+			if (chan == 0)
+				clk_cfg.gpio_pin = GPIO_20;
+			else
+				clk_cfg.gpio_pin = GPIO_22;
 		} else if (chan == PPS_CLK_GEN_CHAN) {
 			clk_cfg.gpio_pin = PPS_PIN_INDEX;
 		} else {
@@ -2690,8 +3164,15 @@ ice_ptp_gpio_enable_e810(struct ptp_clock_info *info,
 		break;
 	case PTP_CLK_REQ_EXTTS:
 		chan = rq->extts.index;
-		if (ice_is_e810t(&pf->hw)) {
+
+		if (ice_is_feature_supported(pf, ICE_F_SMA_CTRL)) {
 			if (chan < 2)
+				gpio_pin = GPIO_21;
+			else
+				gpio_pin = GPIO_23;
+		} else if (ice_is_feature_supported(pf,
+			   ICE_F_FIXED_TIMING_PINS)) {
+			if (chan == 0)
 				gpio_pin = GPIO_21;
 			else
 				gpio_pin = GPIO_23;
@@ -2701,6 +3182,38 @@ ice_ptp_gpio_enable_e810(struct ptp_clock_info *info,
 
 		err = ice_ptp_cfg_extts(pf, !!on, chan, gpio_pin,
 					rq->extts.flags);
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	return err;
+}
+
+/**
+ * ice_ptp_gpio_enable_e823 - Enable/disable ancillary features of PHC
+ * @info: the driver's PTP info structure
+ * @rq: The requested feature to change
+ * @on: Enable/disable flag
+ */
+static int ice_ptp_gpio_enable_e823(struct ptp_clock_info *info,
+				    struct ptp_clock_request *rq, int on)
+{
+	struct ice_pf *pf = ptp_info_to_pf(info);
+	struct ice_perout_channel clk_cfg = {0};
+	int err;
+
+	switch (rq->type) {
+	case PTP_CLK_REQ_PPS:
+		clk_cfg.gpio_pin = PPS_PIN_INDEX;
+		clk_cfg.period = NSEC_PER_SEC;
+		clk_cfg.ena = !!on;
+
+		err = ice_ptp_cfg_clkout(pf, PPS_CLK_GEN_CHAN, &clk_cfg, true);
+		break;
+	case PTP_CLK_REQ_EXTTS:
+		err = ice_ptp_cfg_extts(pf, !!on, rq->extts.index,
+					TIME_SYNC_PIN_INDEX, rq->extts.flags);
 		break;
 	default:
 		return -EOPNOTSUPP;
@@ -2729,11 +3242,21 @@ ice_ptp_get_syncdevicetime(ktime_t *device,
 	u32 hh_lock, hh_art_ctl;
 	int i;
 
-	/* Get the HW lock */
-	hh_lock = rd32(hw, PFHH_SEM + (PFTSYN_SEM_BYTES * hw->pf_id));
+#define MAX_HH_HW_LOCK_TRIES	5
+#define MAX_HH_CTL_LOCK_TRIES	100
+
+	for (i = 0; i < MAX_HH_HW_LOCK_TRIES; i++) {
+		/* Get the HW lock */
+		hh_lock = rd32(hw, PFHH_SEM + (PFTSYN_SEM_BYTES * hw->pf_id));
+		if (hh_lock & PFHH_SEM_BUSY_M) {
+			usleep_range(10000, 15000);
+			continue;
+		}
+		break;
+	}
 	if (hh_lock & PFHH_SEM_BUSY_M) {
 		dev_err(ice_pf_to_dev(pf), "PTP failed to get hh lock\n");
-		return -EFAULT;
+		return -EBUSY;
 	}
 
 	/* Start the ART and device clock sync sequence */
@@ -2741,9 +3264,7 @@ ice_ptp_get_syncdevicetime(ktime_t *device,
 	hh_art_ctl = hh_art_ctl | GLHH_ART_CTL_ACTIVE_M;
 	wr32(hw, GLHH_ART_CTL, hh_art_ctl);
 
-#define MAX_HH_LOCK_TRIES 100
-
-	for (i = 0; i < MAX_HH_LOCK_TRIES; i++) {
+	for (i = 0; i < MAX_HH_CTL_LOCK_TRIES; i++) {
 		/* Wait for sync to complete */
 		hh_art_ctl = rd32(hw, GLHH_ART_CTL);
 		if (hh_art_ctl & GLHH_ART_CTL_ACTIVE_M) {
@@ -2772,14 +3293,14 @@ ice_ptp_get_syncdevicetime(ktime_t *device,
 	hh_lock = hh_lock & ~PFHH_SEM_BUSY_M;
 	wr32(hw, PFHH_SEM + (PFTSYN_SEM_BYTES * hw->pf_id), hh_lock);
 
-	if (i == MAX_HH_LOCK_TRIES)
+	if (i == MAX_HH_CTL_LOCK_TRIES)
 		return -ETIMEDOUT;
 
 	return 0;
 }
 
 /**
- * ice_ptp_getcrosststamp_e822 - Capture a device cross timestamp
+ * ice_ptp_getcrosststamp_generic - Capture a device cross timestamp
  * @info: the driver's PTP info structure
  * @cts: The memory to fill the cross timestamp info
  *
@@ -2794,10 +3315,11 @@ ice_ptp_get_syncdevicetime(ktime_t *device,
  * CPU must have X86_FEATURE_TSC_KNOWN_FREQ.
  */
 static int
-ice_ptp_getcrosststamp_e822(struct ptp_clock_info *info,
-			    struct system_device_crosststamp *cts)
+ice_ptp_getcrosststamp_generic(struct ptp_clock_info *info,
+			       struct system_device_crosststamp *cts)
 {
 	struct ice_pf *pf = ptp_info_to_pf(info);
+
 	return get_device_system_crosststamp(ice_ptp_get_syncdevicetime,
 					     pf, NULL, cts);
 }
@@ -2897,255 +3419,11 @@ int ice_ptp_set_ts_config(struct ice_pf *pf, struct ifreq *ifr)
 	if (err)
 		return err;
 
-	/* Save these settings for future reference */
-	pf->ptp.tstamp_config = config;
+	/* Return the actual configuration set */
+	config = pf->ptp.tstamp_config;
 
 	return copy_to_user(ifr->ifr_data, &config, sizeof(config)) ?
 		-EFAULT : 0;
-}
-
-/**
- * ice_ptp_get_tx_hwtstamp_ver - Returns the Tx timestamp and valid bits
- * @pf: Board specific private structure
- * @tx_idx_req: Bitmap of timestamp indices to read
- * @quad: Quad to read
- * @ts: Timestamps read from PHY
- * @ts_read: On return, if non-NULL: bitmap of read timestamp indices
- *
- * Read the value of the Tx timestamp from the registers and build a
- * bitmap of successfully read indices and count of the number successfully
- * read.
- *
- * There are 3 possible return values,
- * 0 = success
- *
- * -EIO = unable to read a register, this could be to a variety of issues but
- *  should be very rare.  Up to caller how to respond to this (retry, abandon,
- *  etc).  But once this situation occurs, stop reading as we cannot
- *  guarantee what state the PHY or Timestamp Unit is in.
- *
- * -EINVAL = (at least) one of the timestamps that was read did not have the
- *  TS_VALID bit set, and is probably zero.  Be aware that not all of the
- *  timestamps that were read (so the TS_READY bit for this timestamp was
- *  cleared but no valid TS was retrieved) are present.  Expect at least one
- *  ts_read index that should be 1 is zero.
- */
-static int ice_ptp_get_tx_hwtstamp_ver(struct ice_pf *pf, u64 tx_idx_req,
-				       u8 quad, u64 *ts, u64 *ts_read)
-{
-	struct device *dev = ice_pf_to_dev(pf);
-	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
-	unsigned long i;
-	u64 ts_ns;
-
-
-	for_each_set_bit(i, (unsigned long *)&tx_idx_req, INDEX_PER_QUAD) {
-		ts[i] = 0x0;
-
-		status = ice_read_phy_tstamp(hw, quad, i, &ts_ns);
-		if (status) {
-			dev_dbg(dev, "PTP Tx read failed, status %s\n",
-				ice_stat_str(status));
-			return ice_status_to_errno(status);
-		}
-
-		if (ts_read)
-			*ts_read |= BIT(i);
-
-		if (!(ts_ns & ICE_PTP_TS_VALID)) {
-			dev_dbg(dev, "PTP tx invalid\n");
-			continue;
-		}
-
-		ts_ns = ice_ptp_extend_40b_ts(pf, ts_ns);
-		/* Each timestamp will be offset in the array of
-		 * timestamps by the index's value.  So the timestamp
-		 * from index n will be in ts[n] position.
-		 */
-		ts[i] = ts_ns;
-	}
-
-	return 0;
-}
-
-
-/**
- * ice_ptp_get_tx_hwtstamp_ready - Get the Tx timestamp ready bitmap
- * @pf: The PF private data structure
- * @quad: Quad to read (0-4)
- * @ts_ready: Bitmap where each bit set indicates that the corresponding
- *            timestamp register is ready to read
- *
- * Read the PHY timestamp ready registers for a particular bank.
- */
-static void
-ice_ptp_get_tx_hwtstamp_ready(struct ice_pf *pf, u8 quad, u64 *ts_ready)
-{
-	struct device *dev = ice_pf_to_dev(pf);
-	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
-	u64 bitmap;
-	u32 val;
-
-	status = ice_read_quad_reg_e822(hw, quad, Q_REG_TX_MEMORY_STATUS_U,
-					&val);
-	if (status) {
-		dev_dbg(dev, "TX_MEMORY_STATUS_U read failed for quad %u\n",
-			quad);
-		return;
-	}
-
-	bitmap = val;
-
-	status = ice_read_quad_reg_e822(hw, quad, Q_REG_TX_MEMORY_STATUS_L,
-					&val);
-	if (status) {
-		dev_dbg(dev, "TX_MEMORY_STATUS_L read failed for quad %u\n",
-			quad);
-		return;
-	}
-
-	bitmap = (bitmap << 32) | val;
-
-	*ts_ready = bitmap;
-
-}
-
-/**
- * ice_ptp_tx_hwtstamp_vsi - Return the Tx timestamp for a specified VSI
- * @vsi: lport corresponding VSI
- * @idx: Index of timestamp read from QUAD memory
- * @hwtstamp: Timestamps read from PHY
- *
- * Helper function for ice_ptp_tx_hwtstamp.
- */
-static void
-ice_ptp_tx_hwtstamp_vsi(struct ice_vsi *vsi, int idx, u64 hwtstamp)
-{
-	struct skb_shared_hwtstamps shhwtstamps = {};
-	struct sk_buff *skb;
-
-	skb = vsi->ptp_tx_skb[idx];
-	if (!skb)
-		return;
-
-	shhwtstamps.hwtstamp = ns_to_ktime(hwtstamp);
-
-	vsi->ptp_tx_skb[idx] = NULL;
-
-	/* Notify the stack and free the skb after we've unlocked */
-	skb_tstamp_tx(skb, &shhwtstamps);
-	dev_kfree_skb_any(skb);
-	clear_bit(idx, vsi->ptp_tx_idx);
-}
-
-/**
- * ice_ptp_tx_hwtstamp - Return the Tx timestamps
- * @pf: Board private structure
- *
- * Read the tx_memory_status registers for the PHY timestamp block. Determine
- * which entries contain a valid ready timestamp. Read out the timestamp from
- * the table. Convert the 40b timestamp value into the 64b nanosecond value
- * consumed by the stack, and then report it as part of the related skb's
- * shhwtstamps structure.
- *
- * Note that new timestamps might come in while we're reading the timestamp
- * block. However, no interrupts will be triggered until the intr_threshold is
- * crossed again. Thus we read the status registers in a loop until no more
- * timestamps are ready.
- */
-static void ice_ptp_tx_hwtstamp(struct ice_pf *pf)
-{
-	u8 quad, lport, qport;
-	struct ice_vsi *vsi;
-	int msk_shft;
-	u64 rdy_msk;
-
-	vsi = ice_get_main_vsi(pf);
-	if (!vsi)
-		return;
-
-	lport = vsi->port_info->lport;
-	qport = lport % ICE_PORTS_PER_QUAD;
-	quad = lport / ICE_PORTS_PER_QUAD;
-	msk_shft = qport * INDEX_PER_PORT;
-	rdy_msk = GENMASK_ULL(msk_shft + INDEX_PER_PORT - 1, msk_shft);
-
-	while (true) {
-		u64 ready_map = 0, valid_map = 0;
-		u64 hwtstamps[INDEX_PER_QUAD];
-		int i, ret;
-
-		ice_ptp_get_tx_hwtstamp_ready(pf, quad, &ready_map);
-		ready_map &= rdy_msk;
-		if (!ready_map)
-			break;
-
-		ret = ice_ptp_get_tx_hwtstamp_ver(pf, ready_map, quad,
-						  hwtstamps, &valid_map);
-		if (ret == -EIO)
-			break;
-
-		for_each_set_bit(i, (unsigned long *)&valid_map, INDEX_PER_QUAD)
-			if (test_bit(i, vsi->ptp_tx_idx))
-				ice_ptp_tx_hwtstamp_vsi(vsi, i, hwtstamps[i]);
-	}
-}
-
-/**
- * ice_ptp_tx_hwtstamp_ext - Return the Tx timestamp
- * @pf: Board private structure
- *
- * Read the value of the Tx timestamp from the registers, convert it into
- * a value consumable by the stack, and store that result into the shhwtstamps
- * struct before returning it up the stack.
- */
-static void ice_ptp_tx_hwtstamp_ext(struct ice_pf *pf)
-{
-	struct ice_hw *hw = &pf->hw;
-	struct ice_vsi *vsi;
-	u8 lport;
-	int idx;
-
-	vsi = ice_get_main_vsi(pf);
-	if (!vsi || !vsi->ptp_tx)
-		return;
-	lport = hw->port_info->lport;
-
-	/* Don't attempt to timestamp if we don't have an skb */
-	for (idx = 0; idx < INDEX_PER_QUAD; idx++) {
-		struct skb_shared_hwtstamps shhwtstamps = {};
-		enum ice_status status;
-		struct sk_buff *skb;
-		u64 ts_ns;
-
-		skb = vsi->ptp_tx_skb[idx];
-		if (!skb)
-			continue;
-
-		status = ice_read_phy_tstamp(hw, lport, idx, &ts_ns);
-		if (status) {
-			dev_err(ice_pf_to_dev(pf), "PTP tx rd failed, status %s\n",
-				ice_stat_str(status));
-			vsi->ptp_tx_skb[idx] = NULL;
-			dev_kfree_skb_any(skb);
-			clear_bit(idx, vsi->ptp_tx_idx);
-		}
-
-		ts_ns = ice_ptp_extend_40b_ts(pf, ts_ns);
-
-		shhwtstamps.hwtstamp = ns_to_ktime(ts_ns);
-
-		vsi->ptp_tx_skb[idx] = NULL;
-
-		/* Notify the stack and free the skb after
-		 * we've unlocked
-		 */
-		skb_tstamp_tx(skb, &shhwtstamps);
-		dev_kfree_skb_any(skb);
-		clear_bit(idx, vsi->ptp_tx_idx);
-	}
 }
 
 /**
@@ -3157,48 +3435,90 @@ static void ice_ptp_tx_hwtstamp_ext(struct ice_pf *pf)
  * The driver receives a notification in the receive descriptor with timestamp.
  * The timestamp is in ns, so we must convert the result first.
  */
-void ice_ptp_rx_hwtstamp(struct ice_ring *rx_ring,
-			 union ice_32b_rx_flex_desc *rx_desc,
-			 struct sk_buff *skb)
+void
+ice_ptp_rx_hwtstamp(struct ice_ring *rx_ring,
+		    union ice_32b_rx_flex_desc *rx_desc, struct sk_buff *skb)
 {
+	struct skb_shared_hwtstamps *hwtstamps;
+	u64 ts_ns, cached_time;
 	u32 ts_high;
-	u64 ts_ns;
 
-	/* Populate timesync data into skb */
-	if (rx_desc->wb.time_stamp_low & ICE_PTP_TS_VALID) {
-		struct skb_shared_hwtstamps *hwtstamps;
+	if (!(rx_desc->wb.time_stamp_low & ICE_PTP_TS_VALID))
+		return;
 
-		/* Use ice_ptp_extend_32b_ts directly, using the ring-specific
-		 * cached PHC value, rather than accessing the PF. This also
-		 * allows us to simply pass the upper 32bits of nanoseconds
-		 * directly. Calling ice_ptp_extend_40b_ts is unnecessary as
-		 * it would just discard these bits itself.
-		 */
-		ts_high = le32_to_cpu(rx_desc->wb.flex_ts.ts_high);
-		ts_ns = ice_ptp_extend_32b_ts(rx_ring->cached_systime, ts_high);
+	cached_time = READ_ONCE(rx_ring->cached_phctime);
 
-		hwtstamps = skb_hwtstamps(skb);
-		memset(hwtstamps, 0, sizeof(*hwtstamps));
-		hwtstamps->hwtstamp = ns_to_ktime(ts_ns);
-	}
+	/* Do not report a timestamp if we don't have a cached PHC time */
+	if (!cached_time)
+		return;
+
+	/* Use ice_ptp_extend_32b_ts directly, using the ring-specific cached
+	 * PHC value, rather than accessing the PF. This also allows us to
+	 * simply pass the upper 32bits of nanoseconds directly. Calling
+	 * ice_ptp_extend_40b_ts is unnecessary as it would just discard these
+	 * bits itself.
+	 */
+	ts_high = le32_to_cpu(rx_desc->wb.flex_ts.ts_high);
+	ts_ns = ice_ptp_extend_32b_ts(cached_time, ts_high);
+
+	hwtstamps = skb_hwtstamps(skb);
+	memset(hwtstamps, 0, sizeof(*hwtstamps));
+	hwtstamps->hwtstamp = ns_to_ktime(ts_ns);
 }
 
 /**
- * ice_ptp_setup_pins_e810t - Setup PTP pins in sysfs
- * @pf: pointer to the PF instance
- * @info: PTP clock capabilities
+ * ice_ptp_disable_sma_pins_e810t - Disable E810-T SMA pins
+ * @pf: pointer to the PF structure
+ * @info: PTP clock info structure
+ *
+ * Disable the OS access to the SMA pins. Called to clear out the OS
+ * indications of pin support when we fail to setup the E810-T SMA control
+ * register.
  */
 static void
-ice_ptp_setup_pins_e810t(struct ice_pf *pf, struct ptp_clock_info *info)
+ice_ptp_disable_sma_pins_e810t(struct ice_pf *pf, struct ptp_clock_info *info)
 {
-	info->n_per_out = E810T_N_PER_OUT;
+	struct device *dev = ice_pf_to_dev(pf);
 
-	if (!ice_is_feature_supported(pf, ICE_F_PTP_EXTTS))
+	dev_warn(dev, "Failed to configure E810-T SMA pin control\n");
+
+	info->enable = NULL;
+	info->verify = NULL;
+	info->n_pins = 0;
+	info->n_ext_ts = 0;
+	info->n_per_out = 0;
+}
+
+/**
+ * ice_ptp_setup_sma_pins_e810t - Setup the SMA pins
+ * @pf: pointer to the PF structure
+ * @info: PTP clock info structure
+ *
+ * Finish setting up the SMA pins by allocating pin_config, and setting it up
+ * according to the current status of the SMA. On failure, disable all of the
+ * extended SMA pin support.
+ */
+static void
+ice_ptp_setup_sma_pins_e810t(struct ice_pf *pf, struct ptp_clock_info *info)
+{
+	struct device *dev = ice_pf_to_dev(pf);
+	int err;
+
+	/* Allocate memory for kernel pins interface */
+	info->pin_config = devm_kcalloc(dev, info->n_pins,
+					sizeof(*info->pin_config), GFP_KERNEL);
+	if (!info->pin_config) {
+		dev_err(dev, "Failed to allocate pin_config for E810-T SMA pins\n");
+		ice_ptp_disable_sma_pins_e810t(pf, info);
 		return;
+	}
 
-	info->n_ext_ts = E810_N_EXT_TS;
-	info->n_pins = NUM_E810T_PTP_PINS;
-	info->verify = ice_e810t_verify_pin;
+	/* Read current SMA status */
+	err = ice_get_sma_config_e810t(&pf->hw, info->pin_config);
+	if (err) {
+		ice_ptp_disable_sma_pins_e810t(pf, info);
+		return;
+	}
 }
 
 /**
@@ -3209,21 +3529,48 @@ ice_ptp_setup_pins_e810t(struct ice_pf *pf, struct ptp_clock_info *info)
 static void
 ice_ptp_setup_pins_e810(struct ice_pf *pf, struct ptp_clock_info *info)
 {
-	info->n_per_out = E810_N_PER_OUT;
+	info->n_per_out = N_PER_OUT_E810;
 
-	if (!ice_is_feature_supported(pf, ICE_F_PTP_EXTTS))
+	if (ice_is_feature_supported(pf, ICE_F_PTP_EXTTS))
+		info->n_ext_ts = N_EXT_TS_E810;
+
+	if (ice_is_feature_supported(pf, ICE_F_SMA_CTRL)) {
+		info->n_ext_ts = N_EXT_TS_E810;
+		info->n_pins = NUM_E810T_PTP_PINS;
+		info->verify = ice_verify_pin_e810t;
+
+		/* Complete setup of the SMA pins */
+		ice_ptp_setup_sma_pins_e810t(pf, info);
 		return;
+	}
 
-	info->n_ext_ts = E810_N_EXT_TS;
+	if (ice_is_feature_supported(pf, ICE_F_FIXED_TIMING_PINS)) {
+		info->n_ext_ts = N_EXT_TS_NO_SMA_E810T;
+		info->n_per_out = N_PER_OUT_NO_SMA_E810T;
+		return;
+	}
 }
 
 /**
- * ice_ptp_setup_pins_e822 - Setup PTP pins in sysfs
+ * ice_ptp_setup_pins_e823 - Setup PTP pins in sysfs
  * @pf: pointer to the PF instance
  * @info: PTP clock capabilities
  */
 static void
-ice_ptp_setup_pins_e822(struct ice_pf *pf, struct ptp_clock_info *info)
+ice_ptp_setup_pins_e823(struct ice_pf *pf, struct ptp_clock_info *info)
+{
+	info->pps = 1;
+	info->n_per_out = 0;
+	info->n_ext_ts = 1;
+}
+
+/**
+ * ice_ptp_setup_pins_generic - Setup PTP pins in sysfs
+ * @pf: pointer to the PF instance
+ * @info: PTP clock capabilities
+ */
+static void
+ice_ptp_setup_pins_generic(struct ice_pf *pf, struct ptp_clock_info *info)
 {
 	info->pps = 1;
 	info->n_per_out = 1;
@@ -3233,7 +3580,7 @@ ice_ptp_setup_pins_e822(struct ice_pf *pf, struct ptp_clock_info *info)
 }
 
 /**
- * ice_ptp_set_funcs_e822 - Set specialized functions for E822 support
+ * ice_ptp_set_funcs_generic - Set specialized functions for E822 support
  * @pf: Board private structure
  * @info: PTP info to fill
  *
@@ -3243,16 +3590,16 @@ ice_ptp_setup_pins_e822(struct ice_pf *pf, struct ptp_clock_info *info)
  * devices.
  */
 static void
-ice_ptp_set_funcs_e822(struct ice_pf *pf, struct ptp_clock_info *info)
+ice_ptp_set_funcs_generic(struct ice_pf *pf, struct ptp_clock_info *info)
 {
 #ifdef HAVE_PTP_CROSSTIMESTAMP
 	if (boot_cpu_has(X86_FEATURE_ART) &&
 	    boot_cpu_has(X86_FEATURE_TSC_KNOWN_FREQ))
-		info->getcrosststamp = ice_ptp_getcrosststamp_e822;
+		info->getcrosststamp = ice_ptp_getcrosststamp_generic;
 #endif /* HAVE_PTP_CROSSTIMESTAMP */
-	info->enable = ice_ptp_gpio_enable_e822;
+	info->enable = ice_ptp_gpio_enable_generic;
 
-	ice_ptp_setup_pins_e822(pf, info);
+	ice_ptp_setup_pins_generic(pf, info);
 }
 
 /**
@@ -3269,11 +3616,24 @@ static void
 ice_ptp_set_funcs_e810(struct ice_pf *pf, struct ptp_clock_info *info)
 {
 	info->enable = ice_ptp_gpio_enable_e810;
+	ice_ptp_setup_pins_e810(pf, info);
+}
 
-	if (ice_is_e810t(&pf->hw))
-		ice_ptp_setup_pins_e810t(pf, info);
-	else
-		ice_ptp_setup_pins_e810(pf, info);
+/**
+ * ice_ptp_set_funcs_e823 - Set specialized functions for E823 support
+ * @pf: Board private structure
+ * @info: PTP info to fill
+ *
+ * Assign functions to the PTP capabiltiies structure for E823 devices.
+ * Functions which operate across all device families should be set directly
+ * in ice_ptp_set_caps. Only add functions here which are distinct for e823
+ * devices.
+ */
+static void
+ice_ptp_set_funcs_e823(struct ice_pf *pf, struct ptp_clock_info *info)
+{
+	info->enable = ice_ptp_gpio_enable_e823;
+	ice_ptp_setup_pins_e823(pf, info);
 }
 
 /**
@@ -3288,7 +3648,8 @@ static void ice_ptp_set_caps(struct ice_pf *pf)
 	snprintf(info->name, sizeof(info->name) - 1, "%s-%s-clk",
 		 dev_driver_string(dev), dev_name(dev));
 	info->owner = THIS_MODULE;
-	info->max_adj = 999999999;
+
+	info->max_adj = 100000000;
 	info->adjtime = ice_ptp_adjtime;
 #ifdef HAVE_PTP_CLOCK_INFO_ADJFINE
 	info->adjfine = ice_ptp_adjfine;
@@ -3310,8 +3671,10 @@ static void ice_ptp_set_caps(struct ice_pf *pf)
 
 	if (ice_is_e810(&pf->hw))
 		ice_ptp_set_funcs_e810(pf, info);
+	else if (ice_is_e823(&pf->hw))
+		ice_ptp_set_funcs_e823(pf, info);
 	else
-		ice_ptp_set_funcs_e822(pf, info);
+		ice_ptp_set_funcs_generic(pf, info);
 }
 
 /**
@@ -3338,38 +3701,322 @@ static long ice_ptp_create_clock(struct ice_pf *pf)
 	info = &pf->ptp.info;
 	dev = ice_pf_to_dev(pf);
 
-	/* Allocate memory for kernel pins interface */
-	if (info->n_pins) {
-		info->pin_config = devm_kcalloc(dev, info->n_pins,
-						sizeof(*info->pin_config),
-						GFP_KERNEL);
-		if (!info->pin_config) {
-			info->n_pins = 0;
-			return ICE_ERR_NO_MEMORY;
-		}
-	}
-
-	if (ice_is_e810t(&pf->hw)) {
-		/* Enable SMA controller */
-		int err = ice_enable_e810t_sma_ctrl(&pf->hw, true);
-
-		if (err)
-			return err;
-
-		/* Read current SMA status */
-		err = ice_get_e810t_sma_config(&pf->hw, info->pin_config);
-		if (err)
-			return err;
-	}
-
 	/* Attempt to register the clock before enabling the hardware. */
 	clock = ptp_clock_register(info, dev);
-	if (IS_ERR(clock))
+	if (IS_ERR(clock)) {
+		ice_dev_err_errno(dev, PTR_ERR(clock),
+				  "Failed to register PTP clock device");
 		return PTR_ERR(clock);
+	}
 
 	pf->ptp.clock = clock;
 
 	return 0;
+}
+
+/**
+ * ice_ptp_request_ts - Request an available Tx timestamp index
+ * @tx: the PTP Tx timestamp tracker to request from
+ * @skb: the SKB to associate with this timestamp request
+ */
+s8 ice_ptp_request_ts(struct ice_ptp_tx *tx, struct sk_buff *skb)
+{
+	u8 idx;
+
+	/* Check if this tracker is initialized */
+	if (!tx->init || tx->calibrating)
+		return -1;
+
+	spin_lock(&tx->lock);
+	/* Find and set the first available index */
+	idx = find_first_zero_bit(tx->in_use, tx->len);
+	if (idx < tx->len) {
+		/* We got a valid index that no other thread could have set.
+		 * Store a reference to the skb and the start time to allow
+		 * discarding old requests.
+		 */
+		set_bit(idx, tx->in_use);
+		set_bit(idx, tx->unread);
+		tx->tstamps[idx].start = jiffies;
+		tx->tstamps[idx].skb = skb_get(skb);
+		skb_shinfo(skb)->tx_flags |= SKBTX_IN_PROGRESS;
+		ice_trace(tx_tstamp_request, skb, idx);
+	}
+
+	spin_unlock(&tx->lock);
+
+	/* return the appropriate PHY timestamp register index, -1 if no
+	 * indexes were available.
+	 */
+	if (idx >= tx->len)
+		return -1;
+	else
+		return idx + tx->offset;
+}
+
+/**
+ * ice_ptp_process_ts - Process TX timestamps
+ * @pf: Board private structure
+ *
+ * Returns true if timestamp processing is complete.
+ */
+bool ice_ptp_process_ts(struct ice_pf *pf)
+{
+	if (pf->ptp.port.tx.init)
+		return ice_ptp_tx_tstamp(&pf->ptp.port.tx);
+	else
+		return true;
+}
+
+/**
+ * ice_dpll_pin_idx_to_name - Return pin name for a corresponding pin
+ *
+ * @pf: pointer to the PF instance
+ * @pin: pin number to get name for
+ * @pin_name: pointer to pin name buffer
+ *
+ * A wrapper for device-specific pin index to name converters that take care
+ * of mapping pin indices returned by a netlist to real pin names
+ */
+void ice_dpll_pin_idx_to_name(struct ice_pf *pf, u8 pin, char *pin_name)
+{
+	/* if we are on a custom board, print generic descriptions */
+	if (!ice_is_feature_supported(pf, ICE_F_SMA_CTRL)) {
+		snprintf(pin_name, MAX_PIN_NAME, "Pin %i", pin);
+		return;
+	}
+	switch (pf->hw.device_id) {
+	case ICE_DEV_ID_E810C_SFP:
+	/* Skip second PHY recovered clocks as they are not represented
+	 * in the netlist
+	 */
+		if (pin >= ZL_REF2P)
+			pin += 2;
+		fallthrough;
+	case ICE_DEV_ID_E810C_QSFP:
+		snprintf(pin_name, MAX_PIN_NAME, "%s",
+			 ice_zl_pin_idx_to_name_e810t(pin));
+		return;
+	case ICE_DEV_ID_E823L_10G_BASE_T:
+	case ICE_DEV_ID_E823L_1GBE:
+	case ICE_DEV_ID_E823L_BACKPLANE:
+	case ICE_DEV_ID_E823L_QSFP:
+	case ICE_DEV_ID_E823L_SFP:
+	case ICE_DEV_ID_E823C_10G_BASE_T:
+	case ICE_DEV_ID_E823C_BACKPLANE:
+	case ICE_DEV_ID_E823C_QSFP:
+	case ICE_DEV_ID_E823C_SFP:
+	case ICE_DEV_ID_E823C_SGMII:
+		snprintf(pin_name, MAX_PIN_NAME, "%s",
+			 ice_pin_idx_to_name_e823(&pf->hw, pin));
+		return;
+	default:
+		snprintf(pin_name, MAX_PIN_NAME, "Pin %i", pin);
+	}
+}
+
+static void ice_handle_cgu_state(struct ice_pf *pf)
+{
+	enum ice_cgu_state cgu_state;
+	char pin_name[MAX_PIN_NAME];
+
+	cgu_state = ice_get_cgu_state(&pf->hw, ICE_CGU_DPLL_SYNCE,
+				      &pf->synce_ref_pin, NULL,
+				      pf->synce_dpll_state);
+	ice_dpll_pin_idx_to_name(pf, pf->synce_ref_pin, pin_name);
+	if (pf->synce_dpll_state != cgu_state) {
+		pf->synce_dpll_state = cgu_state;
+		dev_warn(ice_pf_to_dev(pf),
+			 "DPLL%i state changed to: %s, pin %s",
+			 ICE_CGU_DPLL_SYNCE,
+			 ice_cgu_state_to_name(pf->synce_dpll_state), pin_name);
+	}
+
+	cgu_state = ice_get_cgu_state(&pf->hw, ICE_CGU_DPLL_PTP,
+				      &pf->ptp_ref_pin,
+				      &pf->ptp_dpll_phase_offset,
+				      pf->ptp_dpll_state);
+	ice_dpll_pin_idx_to_name(pf, pf->ptp_ref_pin, pin_name);
+	if (pf->ptp_dpll_state != cgu_state) {
+		pf->ptp_dpll_state = cgu_state;
+		dev_warn(ice_pf_to_dev(pf),
+			 "DPLL%i state changed to: %s, pin %s",
+			 ICE_CGU_DPLL_PTP,
+			 ice_cgu_state_to_name(pf->ptp_dpll_state), pin_name);
+	}
+}
+
+static void ice_ptp_periodic_work(struct kthread_work *work)
+{
+	struct ice_ptp *ptp = container_of(work, struct ice_ptp, work.work);
+	struct ice_pf *pf = container_of(ptp, struct ice_pf, ptp);
+	struct ice_hw *hw = &pf->hw;
+	u32 phc_recalc;
+	int err;
+
+	if (ice_is_feature_supported(pf, ICE_F_CGU)) {
+		if (test_bit(ICE_FLAG_DPLL_MONITOR, pf->flags) &&
+		    hw->func_caps.ts_func_info.src_tmr_owned) {
+			ice_handle_cgu_state(pf);
+		}
+	}
+
+	if (!test_bit(ICE_FLAG_PTP, pf->flags))
+		return;
+
+	/* Recalibrate PTP ports after setting time */
+	err = ice_aq_get_driver_param(hw, ICE_AQC_DRIVER_PARAM_PHC_RECALC,
+				      &phc_recalc, NULL);
+	if (err) {
+		dev_err(ice_pf_to_dev(pf),
+			"Failed to read PTP PHC recalc ID, err %d aq_err %s\n",
+			err, ice_aq_str(hw->adminq.sq_last_status));
+	} else if (pf->phc_recalc != phc_recalc) {
+		if (pf->ptp.port.link_up)
+			ice_ptp_port_phy_restart(&pf->ptp.port);
+		pf->phc_recalc = phc_recalc;
+	}
+
+	err = ice_ptp_update_cached_phctime(pf);
+
+	/* Run twice a second or reschedule if PHC update failed */
+	kthread_queue_delayed_work(ptp->kworker, &ptp->work,
+				   msecs_to_jiffies(err ? 10 : 500));
+}
+
+/**
+ * ice_ptp_reset - Initialize PTP hardware clock support after reset
+ * @pf: Board private structure
+ */
+void ice_ptp_reset(struct ice_pf *pf)
+{
+	struct ice_ptp *ptp = &pf->ptp;
+	struct ice_hw *hw = &pf->hw;
+	struct timespec64 ts;
+	int err, itr = 1;
+	u64 time_diff;
+
+	if (test_bit(ICE_PFR_REQ, pf->state))
+		goto pfr;
+
+	if (!hw->func_caps.ts_func_info.src_tmr_owned)
+		goto reset_ts;
+
+	err = ice_ptp_init_phc(hw);
+	if (err) {
+		dev_err(ice_pf_to_dev(pf), "Failed to initialize PHC, status %d\n",
+			err);
+		goto err;
+	}
+
+	/* Acquire the global hardware lock */
+	if (!ice_ptp_lock(hw)) {
+		err = -EBUSY;
+		dev_err(ice_pf_to_dev(pf), "Failed to acquire PTP hardware semaphore\n");
+		goto err;
+	}
+
+	/* Write the increment time value to PHY and LAN */
+	err = ice_ptp_write_incval(hw, ice_base_incval(pf));
+	if (err) {
+		dev_err(ice_pf_to_dev(pf), "Failed to write PHC increment value, status %d\n",
+			err);
+		ice_ptp_unlock(hw);
+		goto err;
+	}
+
+	/* Write the initial Time value to PHY and LAN using the cached PHC
+	 * time before the reset and time difference between stopping and
+	 * starting the clock.
+	 */
+	if (ptp->cached_phc_time) {
+		time_diff = ktime_get_real_ns() - ptp->reset_time;
+		ts = ns_to_timespec64(ptp->cached_phc_time + time_diff);
+	} else {
+		ts = ktime_to_timespec64(ktime_get_real());
+	}
+	err = ice_ptp_write_init(pf, &ts);
+	if (err) {
+		ice_dev_err_errno(ice_pf_to_dev(pf), err,
+				  "Failed to write PHC initial time");
+		ice_ptp_unlock(hw);
+		goto err;
+	}
+
+	/* Release the global hardware lock */
+	ice_ptp_unlock(hw);
+
+	if (!ice_is_e810(hw)) {
+		/* Enable quad interrupts */
+		err = ice_ptp_tx_ena_intr(pf, true, itr);
+		if (err) {
+			ice_dev_err_errno(ice_pf_to_dev(pf), err,
+					  "Failed to enable Tx interrupt");
+			goto err;
+		}
+	}
+
+reset_ts:
+	/* Restart the PHY timestamping block */
+	ice_ptp_reset_phy_timestamping(pf);
+
+pfr:
+	/* Init Tx structures */
+	if (ice_is_e810(&pf->hw)) {
+		err = ice_ptp_init_tx_e810(pf, &ptp->port.tx);
+	} else {
+		kthread_init_delayed_work(&ptp->port.ov_work,
+					  ice_ptp_wait_for_offset_valid);
+		err = ice_ptp_init_tx_e822(pf, &ptp->port.tx,
+					   ptp->port.port_num);
+	}
+	if (err)
+		goto err;
+
+	set_bit(ICE_FLAG_PTP, pf->flags);
+
+	/* Start periodic work going */
+	kthread_queue_delayed_work(ptp->kworker, &ptp->work, 0);
+
+	dev_info(ice_pf_to_dev(pf), "PTP reset successful\n");
+	return;
+
+err:
+	ice_dev_err_errno(ice_pf_to_dev(pf), err, "PTP reset failed");
+}
+
+/**
+ * ice_ptp_prepare_for_reset - Prepare PTP for reset
+ * @pf: Board private structure
+ */
+void ice_ptp_prepare_for_reset(struct ice_pf *pf)
+{
+	struct ice_ptp *ptp = &pf->ptp;
+	u8 src_tmr;
+
+	clear_bit(ICE_FLAG_PTP, pf->flags);
+
+	/* Disable timestamping for both Tx and Rx */
+	ice_ptp_cfg_timestamp(pf, false);
+
+	kthread_cancel_delayed_work_sync(&ptp->work);
+	kthread_cancel_work_sync(&ptp->extts_work);
+
+	if (test_bit(ICE_PFR_REQ, pf->state))
+		return;
+
+	ice_ptp_release_tx_tracker(pf, &pf->ptp.port.tx);
+
+	/* Disable periodic outputs */
+	ice_ptp_disable_all_clkout(pf);
+
+	src_tmr = ice_get_ptp_src_clock_index(&pf->hw);
+
+	/* Disable source clock */
+	wr32(&pf->hw, GLTSYN_ENA(src_tmr), (u32)~GLTSYN_ENA_TSYN_ENA_M);
+
+	/* Acquire PHC and system timer to restore after reset */
+	ptp->reset_time = ktime_get_real_ns();
 }
 
 /**
@@ -3384,50 +4031,39 @@ static int ice_ptp_init_owner(struct ice_pf *pf)
 {
 	struct device *dev = ice_pf_to_dev(pf);
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
 	struct timespec64 ts;
 	int err, itr = 1;
-	u8 src_idx;
-	u32 regval;
 
-	if (ice_is_e810(hw))
-		wr32(hw, GLTSYN_SYNC_DLAY, 0);
-
-	/* Clear some HW residue and enable source clock */
-	src_idx = hw->func_caps.ts_func_info.tmr_index_owned;
-
-	/* Enable source clocks */
-	wr32(hw, GLTSYN_ENA(src_idx), GLTSYN_ENA_TSYN_ENA_M);
-
-	if (ice_is_e810(hw)) {
-		/* Enable PHY time sync */
-		status = ice_ptp_init_phy_e810(hw);
-		if (status) {
-			err = ice_status_to_errno(status);
-			goto err_exit;
-		}
+	/* Start recalculations after setting time */
+	pf->phc_recalc = INITIAL_PHC_RECALC_ID;
+	err = ice_aq_set_driver_param(hw, ICE_AQC_DRIVER_PARAM_PHC_RECALC,
+				      INITIAL_PHC_RECALC_ID, NULL);
+	if (err) {
+		dev_dbg(ice_pf_to_dev(pf),
+			"Failed to set initial PTP PHC recalc ID, err %d aq_err %s\n",
+			err, ice_aq_str(hw->adminq.sq_last_status));
+			return err;
+	}
+	err = ice_ptp_init_phc(hw);
+	if (err) {
+		dev_err(dev, "Failed to initialize PHC, status %d\n", err);
+		return err;
 	}
 
-	/* Clear event status indications for auxiliary pins */
-	(void)rd32(hw, GLTSYN_STAT(src_idx));
-
-#define PF_SB_REM_DEV_CTL_PHY0	BIT(2)
-	if (!ice_is_e810(hw)) {
-		regval = rd32(hw, PF_SB_REM_DEV_CTL);
-		regval |= PF_SB_REM_DEV_CTL_PHY0;
-		wr32(hw, PF_SB_REM_DEV_CTL, regval);
-	}
+	pf->ptp.src_tmr_mode = ICE_SRC_TMR_MODE_NANOSECONDS;
 
 	/* Acquire the global hardware lock */
 	if (!ice_ptp_lock(hw)) {
 		err = -EBUSY;
+		dev_err(dev, "Failed to acquire PTP hardware semaphore\n");
 		goto err_exit;
 	}
 
 	/* Write the increment time value to PHY and LAN */
-	status = ice_ptp_write_incval(hw, ice_base_incval(pf));
-	if (status) {
-		err = ice_status_to_errno(status);
+	err = ice_ptp_write_incval(hw, ice_base_incval(pf));
+	if (err) {
+		dev_err(dev, "Failed to write PHC increment value, status %d\n",
+			err);
 		ice_ptp_unlock(hw);
 		goto err_exit;
 	}
@@ -3436,6 +4072,7 @@ static int ice_ptp_init_owner(struct ice_pf *pf)
 	/* Write the initial Time value to PHY and LAN */
 	err = ice_ptp_write_init(pf, &ts);
 	if (err) {
+		ice_dev_err_errno(dev, err, "Failed to write PHC initial time");
 		ice_ptp_unlock(hw);
 		goto err_exit;
 	}
@@ -3444,37 +4081,86 @@ static int ice_ptp_init_owner(struct ice_pf *pf)
 	ice_ptp_unlock(hw);
 
 	if (!ice_is_e810(hw)) {
-		/* Set window length for all the ports */
-		status = ice_ptp_set_vernier_wl(hw);
-		if (status)  {
-			err = ice_status_to_errno(status);
-			goto err_exit;
-		}
-
 		/* Enable quad interrupts */
 		err = ice_ptp_tx_ena_intr(pf, true, itr);
-		if (err)
+		if (err) {
+			ice_dev_err_errno(dev, err,
+					  "Failed to enable Tx interrupt");
 			goto err_exit;
-
-		/* Reset timestamping memory in QUADs */
-		ice_ptp_reset_ts_memory(pf);
+		}
 	}
 
 	/* Ensure we have a clock device */
 	err = ice_ptp_create_clock(pf);
-	if (err)
+	if (err) {
+		ice_dev_err_errno(dev, err,
+				  "Failed to register PTP clock device");
 		goto err_clk;
+	}
 
 	/* Store the PTP clock index for other PFs */
 	ice_set_ptp_clock_index(pf);
+
+	if (ice_is_feature_supported(pf, ICE_F_CGU)) {
+		set_bit(ICE_FLAG_DPLL_MONITOR, pf->flags);
+		pf->synce_dpll_state = ICE_CGU_STATE_UNKNOWN;
+		pf->ptp_dpll_state = ICE_CGU_STATE_UNKNOWN;
+	}
 
 	return 0;
 
 err_clk:
 	pf->ptp.clock = NULL;
 err_exit:
-	dev_err(dev, "PTP failed to register clock, err %d\n", err);
+	return err;
+}
 
+/**
+ * ice_ptp_init_work - Initialize PTP work threads
+ * @pf: Board private structure
+ * @ptp: PF PTP structure
+ */
+static int ice_ptp_init_work(struct ice_pf *pf, struct ice_ptp *ptp)
+{
+	struct kthread_worker *kworker;
+
+	/* Initialize work functions */
+	kthread_init_delayed_work(&ptp->work, ice_ptp_periodic_work);
+	kthread_init_work(&ptp->extts_work, ice_ptp_extts_work);
+
+	/* Allocate a kworker for handling work required for the ports
+	 * connected to the PTP hardware clock.
+	 */
+	kworker = kthread_create_worker(0, "ice-ptp-%s",
+					dev_name(ice_pf_to_dev(pf)));
+	if (IS_ERR(kworker))
+		return PTR_ERR(kworker);
+
+	ptp->kworker = kworker;
+
+	/* Start periodic work going */
+	kthread_queue_delayed_work(ptp->kworker, &ptp->work, 0);
+
+	return 0;
+}
+
+/**
+ * ice_ptp_init_port - Initialize PTP port structure
+ * @pf: Board private structure
+ * @ptp_port: PTP port structure
+ */
+static int ice_ptp_init_port(struct ice_pf *pf, struct ice_ptp_port *ptp_port)
+{
+	int err;
+
+	mutex_init(&ptp_port->ps_lock);
+
+	if (ice_is_e810(&pf->hw))
+		return ice_ptp_init_tx_e810(pf, &ptp_port->tx);
+
+	kthread_init_delayed_work(&ptp_port->ov_work,
+				  ice_ptp_wait_for_offset_valid);
+	err = ice_ptp_init_tx_e822(pf, &ptp_port->tx, ptp_port->port_num);
 	return err;
 }
 
@@ -3482,7 +4168,7 @@ err_exit:
  * ice_ptp_init - Initialize PTP hardware clock support
  * @pf: Board private structure
  *
- * Setup the device for interacting with the PTP hardware clock for all
+ * Set up the device for interacting with the PTP hardware clock for all
  * functions, both the function that owns the clock hardware, and the
  * functions connected to the clock hardware.
  *
@@ -3492,10 +4178,11 @@ err_exit:
  */
 void ice_ptp_init(struct ice_pf *pf)
 {
-	struct device *dev = ice_pf_to_dev(pf);
+	struct ice_ptp *ptp = &pf->ptp;
 	struct ice_hw *hw = &pf->hw;
 	int err;
 
+	ice_ptp_init_phy_cfg(hw);
 
 	/* If this function owns the clock hardware, it must allocate and
 	 * configure the PTP clock device to represent it.
@@ -3503,40 +4190,35 @@ void ice_ptp_init(struct ice_pf *pf)
 	if (hw->func_caps.ts_func_info.src_tmr_owned) {
 		err = ice_ptp_init_owner(pf);
 		if (err)
-			return;
+			goto err;
 	}
 
-	/* Disable timestamping for both Tx and Rx */
-	ice_ptp_cfg_timestamp(pf, false);
+	ptp->port.port_num = hw->pf_id;
+	err = ice_ptp_init_port(pf, &ptp->port);
+	if (err)
+		goto err;
 
-	/* Initialize work structures */
-	mutex_init(&pf->ptp.port.ps_lock);
-	pf->ptp.port.link_up = false;
-	pf->ptp.port.port_num = pf->hw.pf_id;
-	INIT_WORK(&pf->ptp.port.ov_task, ice_ptp_wait_for_offset_valid);
-
-	/* Allocate workqueue for 2nd part of Vernier calibration */
-	pf->ptp.ov_wq = alloc_workqueue("%s_ov", WQ_MEM_RECLAIM, 0,
-					KBUILD_MODNAME);
-	if (!pf->ptp.ov_wq) {
-		err = -ENOMEM;
-		goto err_wq;
-	}
+	/* Start the PHY timestamping block */
+	ice_ptp_reset_phy_timestamping(pf);
 
 	set_bit(ICE_FLAG_PTP, pf->flags);
-	dev_info(dev, "PTP init successful\n");
+	err = ice_ptp_init_work(pf, ptp);
+	if (err)
+		goto err;
 
-	if (hw->func_caps.ts_func_info.src_tmr_owned && !ice_is_e810(hw))
-		ice_cgu_init_state(pf);
+	ice_ptp_sysfs_init(pf);
+
+	dev_info(ice_pf_to_dev(pf), "PTP init successful\n");
 	return;
 
-err_wq:
+err:
 	/* If we registered a PTP clock, release it */
 	if (pf->ptp.clock) {
-		ptp_clock_unregister(pf->ptp.clock);
+		ptp_clock_unregister(ptp->clock);
 		pf->ptp.clock = NULL;
 	}
-	dev_err(dev, "PTP failed %d\n", err);
+	clear_bit(ICE_FLAG_PTP, pf->flags);
+	ice_dev_err_errno(ice_pf_to_dev(pf), err, "PTP init failed");
 }
 
 /**
@@ -3550,7 +4232,6 @@ void ice_ptp_release(struct ice_pf *pf)
 {
 	struct ice_vsi *vsi;
 	char *dev_name;
-	u8 quad, i;
 
 	if (!pf)
 		return;
@@ -3563,36 +4244,28 @@ void ice_ptp_release(struct ice_pf *pf)
 
 	/* Disable timestamping for both Tx and Rx */
 	ice_ptp_cfg_timestamp(pf, false);
-	/* Clear PHY bank residues if any */
-	quad = vsi->port_info->lport / ICE_PORTS_PER_QUAD;
 
-	if (!ice_is_e810(&pf->hw) && !pf->hw.reset_ongoing) {
-		u64 tx_idx = ~((u64)0);
-		u64 ts[INDEX_PER_QUAD];
-
-		ice_ptp_get_tx_hwtstamp_ver(pf, tx_idx, quad, ts, NULL);
-	} else {
-		ice_ptp_tx_hwtstamp_ext(pf);
-	}
-
-	/* Release any pending skb */
-	ice_ptp_rel_all_skb(pf);
+	ice_ptp_release_tx_tracker(pf, &pf->ptp.port.tx);
 
 	clear_bit(ICE_FLAG_PTP, pf->flags);
 
-	pf->ptp.port.link_up = false;
-	if (pf->ptp.ov_wq) {
-		destroy_workqueue(pf->ptp.ov_wq);
-		pf->ptp.ov_wq = NULL;
+	kthread_cancel_delayed_work_sync(&pf->ptp.work);
+
+	ice_ptp_port_phy_stop(&pf->ptp.port);
+	mutex_destroy(&pf->ptp.port.ps_lock);
+
+	if (pf->ptp.kworker) {
+		kthread_destroy_worker(pf->ptp.kworker);
+		pf->ptp.kworker = NULL;
 	}
+
+	ice_ptp_sysfs_release(pf);
 
 	if (!pf->ptp.clock)
 		return;
 
 	/* Disable periodic outputs */
-	for (i = 0; i < pf->ptp.info.n_per_out; i++)
-		if (pf->ptp.perout_channels[i].ena)
-			ice_ptp_cfg_clkout(pf, i, NULL, false);
+	ice_ptp_disable_all_clkout(pf);
 
 	ice_clear_ptp_clock_index(pf);
 	ptp_clock_unregister(pf->ptp.clock);
@@ -3605,44 +4278,4 @@ void ice_ptp_release(struct ice_pf *pf)
 	}
 
 	dev_info(ice_pf_to_dev(pf), "removed Clock from %s\n", dev_name);
-}
-
-/**
- * ice_ptp_set_timestamp_offsets - Calculate timestamp offsets on each port
- * @pf: Board private structure
- *
- * This function calculates timestamp Tx/Rx offset on each port after at least
- * one packet was sent/received by the PHY.
- */
-void ice_ptp_set_timestamp_offsets(struct ice_pf *pf)
-{
-	if (!test_bit(ICE_FLAG_PTP, pf->flags))
-		return;
-
-	if (atomic_read(&pf->ptp.phy_reset_lock))
-		return;
-
-	ice_ptp_check_offset_valid(&pf->ptp.port);
-}
-
-/**
- * ice_clean_ptp_subtask - Handle the service task events
- * @pf: Board private structure
- */
-void ice_clean_ptp_subtask(struct ice_pf *pf)
-{
-	if (!test_bit(ICE_FLAG_PTP, pf->flags))
-		return;
-
-	ice_ptp_update_cached_systime(pf);
-	if (test_and_clear_bit(ICE_PTP_EXT_TS_READY, pf->state))
-		ice_ptp_extts_work(pf);
-	if (test_and_clear_bit(ICE_PTP_TX_TS_READY, pf->state)) {
-		struct ice_hw *hw = &pf->hw;
-
-		if (ice_is_e810(hw))
-			ice_ptp_tx_hwtstamp_ext(pf);
-		else
-			ice_ptp_tx_hwtstamp(pf);
-	}
 }

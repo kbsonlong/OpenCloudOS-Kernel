@@ -3,7 +3,6 @@
 
 /* ACL support for ice */
 
-
 #include "ice.h"
 #include "ice_lib.h"
 #include "ice_flow.h"
@@ -127,7 +126,6 @@ ice_acl_set_ip4_usr_seg(struct ice_flow_seg_info *seg,
 	return 0;
 }
 
-
 /**
  * ice_acl_check_input_set - Checks that a given ACL input set is valid
  * @pf: ice PF structure
@@ -144,7 +142,6 @@ ice_acl_check_input_set(struct ice_pf *pf, struct ethtool_rx_flow_spec *fsp)
 	struct ice_flow_seg_info *seg;
 	enum ice_fltr_ptype fltr_type;
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
 	struct device *dev;
 	int err;
 
@@ -215,12 +212,10 @@ ice_acl_check_input_set(struct ice_pf *pf, struct ethtool_rx_flow_spec *fsp)
 	/* Adding a profile for the given flow specification with no
 	 * actions (NULL) and zero actions 0.
 	 */
-	status = ice_flow_add_prof(hw, ICE_BLK_ACL, ICE_FLOW_RX, fltr_type,
-				   seg, 1, NULL, 0, &prof);
-	if (status) {
-		err = ice_status_to_errno(status);
+	err = ice_flow_add_prof(hw, ICE_BLK_ACL, ICE_FLOW_RX, fltr_type, seg, 1,
+				NULL, 0, &prof);
+	if (err)
 		goto err_exit;
-	}
 
 	hw_prof->fdir_seg[0] = seg;
 	return 0;
@@ -249,7 +244,6 @@ int ice_acl_add_rule_ethtool(struct ice_vsi *vsi, struct ethtool_rxnfc *cmd)
 	struct ice_fd_hw_prof *hw_prof;
 	struct ice_fdir_fltr *input;
 	enum ice_fltr_ptype flow;
-	enum ice_status status;
 	struct device *dev;
 	struct ice_pf *pf;
 	struct ice_hw *hw;
@@ -279,6 +273,13 @@ int ice_acl_add_rule_ethtool(struct ice_vsi *vsi, struct ethtool_rxnfc *cmd)
 	if (ret)
 		goto free_input;
 
+	mutex_lock(&hw->fdir_fltr_lock);
+	if (ice_fdir_is_dup_fltr(hw, input)) {
+		ret = -EINVAL;
+		goto release_lock;
+	}
+	mutex_unlock(&hw->fdir_fltr_lock);
+
 	memset(&acts, 0, sizeof(acts));
 	act_cnt = 1;
 	if (fsp->ring_cookie == RX_CLS_FLOW_DISC) {
@@ -296,12 +297,11 @@ int ice_acl_add_rule_ethtool(struct ice_vsi *vsi, struct ethtool_rxnfc *cmd)
 	flow = ice_ethtool_flow_to_fltr(fsp->flow_type & ~FLOW_EXT);
 	hw_prof = hw->acl_prof[flow];
 
-	status = ice_flow_add_entry(hw, ICE_BLK_ACL, flow, fsp->location,
-				    vsi->idx, ICE_FLOW_PRIO_NORMAL, input, acts,
-				    act_cnt, &entry_h);
-	if (status) {
+	ret = ice_flow_add_entry(hw, ICE_BLK_ACL, flow, fsp->location,
+				 vsi->idx, ICE_FLOW_PRIO_NORMAL, input, acts,
+				 act_cnt, &entry_h);
+	if (ret) {
 		dev_err(dev, "Could not add flow entry %d\n", flow);
-		ret = ice_status_to_errno(status);
 		goto free_input;
 	}
 
@@ -312,12 +312,14 @@ int ice_acl_add_rule_ethtool(struct ice_vsi *vsi, struct ethtool_rxnfc *cmd)
 
 	input->acl_fltr = true;
 	/* input struct is added to the HW filter list */
+	mutex_lock(&hw->fdir_fltr_lock);
 	ice_ntuple_update_list_entry(pf, input, fsp->location);
 
-	return 0;
-
+release_lock:
+	mutex_unlock(&hw->fdir_fltr_lock);
 free_input:
-	devm_kfree(dev, input);
+	if (ret)
+		devm_kfree(dev, input);
 
 	return ret;
 }

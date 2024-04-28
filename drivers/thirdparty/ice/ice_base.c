@@ -4,7 +4,7 @@
 #include "ice_base.h"
 #include "ice_lib.h"
 #include "ice_dcb_lib.h"
-#include "ice_virtchnl_pf.h"
+#include "ice_sriov.h"
 
 /**
  * __ice_vsi_get_qs_contig - Assign a contiguous chunk of queues to VSI
@@ -322,9 +322,10 @@ ice_setup_tx_ctx(struct ice_ring *ring, struct ice_tlan_ctx *tlan_ctx, u16 pf_q)
 		break;
 	case ICE_VSI_VF:
 		/* Firmware expects vmvf_num to be absolute VF ID */
-		tlan_ctx->vmvf_num = hw->func_caps.vf_base_id + vsi->vf_id;
+		tlan_ctx->vmvf_num = hw->func_caps.vf_base_id + vsi->vf->vf_id;
 		tlan_ctx->vmvf_type = ICE_TLAN_CTX_VMVF_TYPE_VF;
 		break;
+	case ICE_VSI_ADI:
 	case ICE_VSI_OFFLOAD_MACVLAN:
 	case ICE_VSI_VMDQ2:
 	case ICE_VSI_SWITCHDEV_CTRL:
@@ -349,6 +350,7 @@ ice_setup_tx_ctx(struct ice_ring *ring, struct ice_tlan_ctx *tlan_ctx, u16 pf_q)
 		break;
 	}
 
+	tlan_ctx->quanta_prof_idx = ring->quanta_prof_id;
 	tlan_ctx->tso_ena = ICE_TX_LEGACY;
 	tlan_ctx->tso_qnum = pf_q;
 
@@ -402,7 +404,7 @@ static int ice_setup_rx_ctx(struct ice_ring *ring)
 	/* Strip the Ethernet CRC bytes before the packet is posted to host
 	 * memory.
 	 */
-	rlan_ctx.crcstrip = ring->rx_crc_strip_dis ? 0 : 1;
+	rlan_ctx.crcstrip = !(ring->flags & ICE_RX_FLAGS_CRC_STRIP_DIS);
 
 	/* L2TSEL flag defines the reported L2 Tags in the receive descriptor
 	 * and it needs to remain 1 for non-DVM capable configurations to not
@@ -412,14 +414,25 @@ static int ice_setup_rx_ctx(struct ice_ring *ring)
 	 * be stripped in L2TAG1 of the Rx descriptor, which is where VFs will
 	 * check for the tag
 	 */
-	if (ice_is_dvm_ena(hw))
-		if (vsi->type == ICE_VSI_VF &&
-		    ice_vf_is_port_vlan_ena(&vsi->back->vf[vsi->vf_id]))
-			rlan_ctx.l2tsel = 1;
-		else
+	if (ice_is_dvm_ena(hw)) {
+		if (vsi->type == ICE_VSI_VF) {
+			struct ice_vf *vf = vsi->vf;
+
+			if (vf && ice_vf_is_port_vlan_ena(vf)) {
+				rlan_ctx.l2tsel = 1;
+			} else if (!vf) {
+				WARN(1, "VF VSI %u has NULL VF pointer",
+				     vsi->vsi_num);
+				rlan_ctx.l2tsel = 0;
+			} else {
+				rlan_ctx.l2tsel = 0;
+			}
+		} else {
 			rlan_ctx.l2tsel = 0;
-	else
+		}
+	} else {
 		rlan_ctx.l2tsel = 1;
+	}
 
 	rlan_ctx.dtype = ICE_RX_DTYPE_NO_SPLIT;
 	rlan_ctx.hsplit_0 = ICE_RLAN_RX_HSPLIT_0_NO_SPLIT;
@@ -454,22 +467,25 @@ static int ice_setup_rx_ctx(struct ice_ring *ring)
 	 * setting to 0x03 to ensure profile is programming if prev context is
 	 * of same priority
 	 */
-	if (vsi->type != ICE_VSI_VF)
-		ice_write_qrxflxp_cntxt(hw, pf_q, rxdid, 0x3, true);
-	else
+	switch (vsi->type) {
+	case ICE_VSI_ADI:
+	case ICE_VSI_VF:
 		ice_write_qrxflxp_cntxt(hw, pf_q, ICE_RXDID_LEGACY_1, 0x3,
 					false);
+		break;
+	default:
+		ice_write_qrxflxp_cntxt(hw, pf_q, rxdid, 0x3, true);
+	}
 
 	/* Absolute queue number out of 2K needs to be passed */
 	err = ice_write_rxq_ctx(hw, &rlan_ctx, pf_q);
 	if (err) {
-		dev_err(ice_pf_to_dev(vsi->back),
-			"Failed to set LAN Rx queue context for absolute Rx queue %d error: %d\n",
+		dev_err(ice_pf_to_dev(vsi->back), "Failed to set LAN Rx queue context for absolute Rx queue %d error: %d\n",
 			pf_q, err);
 		return -EIO;
 	}
 
-	if (vsi->type == ICE_VSI_VF)
+	if (vsi->type == ICE_VSI_VF || vsi->type == ICE_VSI_ADI)
 		return 0;
 
 	/* configure Rx buffer alignment */
@@ -499,6 +515,7 @@ int ice_vsi_cfg_rxq(struct ice_ring *ring)
 
 	ring->rx_buf_len = ring->vsi->rx_buf_len;
 
+#ifdef HAVE_XDP_BUFF_RXQ
 #ifdef HAVE_AF_XDP_ZC_SUPPORT
 	if (ring->vsi->type == ICE_VSI_PF) {
 		if (!xdp_rxq_info_is_reg(&ring->xdp_rxq))
@@ -506,7 +523,7 @@ int ice_vsi_cfg_rxq(struct ice_ring *ring)
 			xdp_rxq_info_reg(&ring->xdp_rxq, ring->netdev,
 					 ring->q_index, ring->q_vector->napi.napi_id);
 
-		ring->xsk_pool = ice_xsk_umem(ring);
+		ring->xsk_pool = ice_xsk_pool(ring);
 		if (ring->xsk_pool) {
 			xdp_rxq_info_unreg_mem_model(&ring->xdp_rxq);
 
@@ -563,11 +580,13 @@ int ice_vsi_cfg_rxq(struct ice_ring *ring)
 			return err;
 	}
 #endif /* HAVE_AF_XDP_ZC_SUPPORT */
+#endif /* HAVE_XDP_BUFF_RXQ */
 
 	err = ice_setup_rx_ctx(ring);
 	if (err) {
-		dev_err(dev, "ice_setup_rx_ctx failed for RxQ %d, err %d\n",
-			ring->q_index, err);
+		ice_dev_err_errno(dev, err,
+				  "ice_setup_rx_ctx failed for RxQ %d",
+				  ring->q_index);
 		return err;
 	}
 
@@ -714,8 +733,9 @@ err_out:
 	while (v_idx--)
 		ice_free_q_vector(vsi, v_idx);
 
-	dev_err(dev, "Failed to allocate %d q_vector for VSI %d, ret=%d\n",
-		vsi->num_q_vectors, vsi->vsi_num, err);
+	ice_dev_err_errno(dev, err,
+			  "Failed to allocate %d q_vector for VSI %d",
+			  vsi->num_q_vectors, vsi->vsi_num);
 	vsi->num_q_vectors = 0;
 	return err;
 }
@@ -754,9 +774,14 @@ void ice_vsi_map_rings_to_vectors(struct ice_vsi *vsi)
 		for (q_id = q_base; q_id < (q_base + tx_rings_per_v); q_id++) {
 			struct ice_ring *tx_ring = vsi->tx_rings[q_id];
 
-			tx_ring->q_vector = q_vector;
-			tx_ring->next = q_vector->tx.ring;
-			q_vector->tx.ring = tx_ring;
+			if (tx_ring) {
+				tx_ring->q_vector = q_vector;
+				tx_ring->next = q_vector->tx.ring;
+				q_vector->tx.ring = tx_ring;
+			} else {
+				dev_err(ice_pf_to_dev(vsi->back), "NULL Tx ring found\n");
+				break;
+			}
 		}
 		tx_rings_rem -= tx_rings_per_v;
 
@@ -771,9 +796,14 @@ void ice_vsi_map_rings_to_vectors(struct ice_vsi *vsi)
 		for (q_id = q_base; q_id < (q_base + rx_rings_per_v); q_id++) {
 			struct ice_ring *rx_ring = vsi->rx_rings[q_id];
 
-			rx_ring->q_vector = q_vector;
-			rx_ring->next = q_vector->rx.ring;
-			q_vector->rx.ring = rx_ring;
+			if (rx_ring) {
+				rx_ring->q_vector = q_vector;
+				rx_ring->next = q_vector->rx.ring;
+				q_vector->rx.ring = rx_ring;
+			} else {
+				dev_err(ice_pf_to_dev(vsi->back), "NULL Rx ring found\n");
+				break;
+			}
 		}
 		rx_rings_rem -= rx_rings_per_v;
 	}
@@ -794,28 +824,28 @@ void ice_vsi_free_q_vectors(struct ice_vsi *vsi)
 /**
  * ice_vsi_cfg_txq - Configure single Tx queue
  * @vsi: the VSI that queue belongs to
- * @ring: Tx ring to be configured
+ * @tx_ring: Tx ring to be configured
  * @qg_buf: queue group buffer
  */
 int
-ice_vsi_cfg_txq(struct ice_vsi *vsi, struct ice_ring *ring,
+ice_vsi_cfg_txq(struct ice_vsi *vsi, struct ice_ring *tx_ring,
 		struct ice_aqc_add_tx_qgrp *qg_buf)
 {
 	u8 buf_len = struct_size(qg_buf, txqs, 1);
 	struct ice_tlan_ctx tlan_ctx = { 0 };
+	struct ice_channel *ch = tx_ring->ch;
 	struct ice_aqc_add_txqs_perq *txq;
-	struct ice_channel *ch = ring->ch;
 	struct ice_pf *pf = vsi->back;
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
+	int status;
 	u16 pf_q;
 	u8 tc;
 
 	/* Configure XPS */
-	ice_cfg_xps_tx_ring(ring);
+	ice_cfg_xps_tx_ring(tx_ring);
 
-	pf_q = ring->reg_idx;
-	ice_setup_tx_ctx(ring, &tlan_ctx, pf_q);
+	pf_q = tx_ring->reg_idx;
+	ice_setup_tx_ctx(tx_ring, &tlan_ctx, pf_q);
 	/* copy context contents into the qg_buf */
 	qg_buf->txqs[0].txq_id = cpu_to_le16(pf_q);
 	ice_set_ctx(hw, (u8 *)&tlan_ctx, qg_buf->txqs[0].txq_ctx,
@@ -824,10 +854,9 @@ ice_vsi_cfg_txq(struct ice_vsi *vsi, struct ice_ring *ring,
 	/* init queue specific tail reg. It is referred as
 	 * transmit comm scheduler queue doorbell.
 	 */
-	ring->tail = hw->hw_addr + QTX_COMM_DBELL(pf_q);
-
+	tx_ring->tail = hw->hw_addr + QTX_COMM_DBELL(pf_q);
 	if (IS_ENABLED(CONFIG_DCB))
-		tc = ring->dcb_tc;
+		tc = tx_ring->dcb_tc;
 	else
 		tc = 0;
 
@@ -835,19 +864,22 @@ ice_vsi_cfg_txq(struct ice_vsi *vsi, struct ice_ring *ring,
 	 * TC into the VSI Tx ring
 	 */
 	if (vsi->type == ICE_VSI_SWITCHDEV_CTRL)
-		ring->q_handle = ice_eswitch_calc_q_handle(ring);
+		tx_ring->q_handle = ice_eswitch_calc_q_handle(tx_ring);
 	else
-		ring->q_handle = ice_calc_q_handle(vsi, ring, tc);
+		tx_ring->q_handle = ice_calc_q_handle(vsi, tx_ring, tc);
 
-	status = (ch ?
-		  ice_ena_vsi_txq(vsi->port_info, ch->ch_vsi->idx, 0,
-				  ring->q_handle, 1, qg_buf, buf_len, NULL) :
-		  ice_ena_vsi_txq(vsi->port_info, vsi->idx, tc,
-				  ring->q_handle, 1, qg_buf, buf_len, NULL));
+	if (ch)
+		status = ice_ena_vsi_txq(vsi->port_info, ch->ch_vsi->idx, 0,
+					 tx_ring->q_handle, 1, qg_buf, buf_len,
+					 NULL);
+	else
+		status = ice_ena_vsi_txq(vsi->port_info, vsi->idx, tc,
+					 tx_ring->q_handle, 1, qg_buf, buf_len,
+					 NULL);
 	if (status) {
-		dev_err(ice_pf_to_dev(pf), "Failed to set LAN Tx queue context, error: %s\n",
-			ice_stat_str(status));
-		return -ENODEV;
+		dev_err(ice_pf_to_dev(pf), "Failed to set LAN Tx queue context, error: %d\n",
+			status);
+		return status;
 	}
 
 	/* Add Tx Queue TEID into the VSI Tx ring from the
@@ -856,7 +888,7 @@ ice_vsi_cfg_txq(struct ice_vsi *vsi, struct ice_ring *ring,
 	 */
 	txq = &qg_buf->txqs[0];
 	if (pf_q == le16_to_cpu(txq->txq_id))
-		ring->txq_teid = le32_to_cpu(txq->q_teid);
+		tx_ring->txq_teid = le32_to_cpu(txq->q_teid);
 
 	return 0;
 }
@@ -971,7 +1003,7 @@ ice_vsi_stop_tx_ring(struct ice_vsi *vsi, enum ice_disq_rst_src rst_src,
 	struct ice_pf *pf = vsi->back;
 	struct ice_q_vector *q_vector;
 	struct ice_hw *hw = &pf->hw;
-	enum ice_status status;
+	int status;
 	u32 val;
 
 	/* clear cause_ena bit for disabled queues */
@@ -994,19 +1026,18 @@ ice_vsi_stop_tx_ring(struct ice_vsi *vsi, enum ice_disq_rst_src rst_src,
 				 &txq_meta->q_id, &txq_meta->q_teid, rst_src,
 				 rel_vmvf_num, NULL);
 
-	/* if the disable queue command was exercised during an
-	 * active reset flow, ICE_ERR_RESET_ONGOING is returned.
-	 * This is not an error as the reset operation disables
-	 * queues at the hardware level anyway.
+	/* If the disable queue command was exercised during an active reset
+	 * flow, -EBUSY is returned. This is not an error as the reset
+	 * operation disables queues at the hardware level anyway.
 	 */
-	if (status == ICE_ERR_RESET_ONGOING) {
+	if (status == -EBUSY) {
 		dev_dbg(ice_pf_to_dev(vsi->back), "Reset in progress. LAN Tx queues already disabled\n");
-	} else if (status == ICE_ERR_DOES_NOT_EXIST) {
+	} else if (status == -ENOENT) {
 		dev_dbg(ice_pf_to_dev(vsi->back), "LAN Tx queues do not exist, nothing to disable\n");
 	} else if (status) {
-		dev_err(ice_pf_to_dev(vsi->back), "Failed to disable LAN Tx queues, error: %s\n",
-			ice_stat_str(status));
-		return -ENODEV;
+		dev_dbg(ice_pf_to_dev(vsi->back), "Failed to disable LAN Tx queues, error: %d\n",
+			status);
+		return status;
 	}
 
 	return 0;

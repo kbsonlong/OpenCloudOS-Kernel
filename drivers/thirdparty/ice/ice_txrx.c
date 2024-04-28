@@ -3,12 +3,14 @@
 
 /* The driver transmit and receive code */
 
-#include <linux/prefetch.h>
 #include <linux/mm.h>
+#include <linux/netdevice.h>
+#include <linux/prefetch.h>
 #include "ice_txrx_lib.h"
 #include "ice_lib.h"
 #include "ice.h"
 #include "ice_dcb_lib.h"
+#include <net/dsfield.h>
 #ifdef HAVE_XDP_SUPPORT
 #ifdef HAVE_AF_XDP_ZC_SUPPORT
 #include "ice_xsk.h"
@@ -23,8 +25,9 @@
 #include "ice_eswitch.h"
 #include <net/busy_poll.h>
 
+#ifndef CONFIG_ICE_USE_SKB
 #define ICE_RX_HDR_SIZE		256
-
+#endif
 
 #define FDIR_DESC_RXDID 0x40
 #define ICE_FDIR_CLEAN_DELAY 10
@@ -119,8 +122,6 @@ ice_prgm_fdir_fltr(struct ice_vsi *vsi, struct ice_fltr_desc *fdir_desc,
 static void
 ice_unmap_and_free_tx_buf(struct ice_ring *ring, struct ice_tx_buf *tx_buf)
 {
-	struct ice_vsi *vsi = ring->vsi;
-
 	if (tx_buf->skb) {
 		if (tx_buf->tx_flags & ICE_TX_FLAGS_DUMMY_PKT)
 			devm_kfree(ring->dev, tx_buf->raw_buf);
@@ -135,11 +136,6 @@ ice_unmap_and_free_tx_buf(struct ice_ring *ring, struct ice_tx_buf *tx_buf)
 					 dma_unmap_addr(tx_buf, dma),
 					 dma_unmap_len(tx_buf, len),
 					 DMA_TO_DEVICE);
-		if (unlikely(tx_buf->tx_flags & ICE_TX_FLAGS_TSYN)) {
-			dev_kfree_skb_any(vsi->ptp_tx_skb[tx_buf->ptp_ts_idx]);
-			vsi->ptp_tx_skb[tx_buf->ptp_ts_idx] = NULL;
-			tx_buf->ptp_ts_idx = -1;
-		}
 	} else if (dma_unmap_len(tx_buf, len)) {
 		dma_unmap_page(ring->dev,
 			       dma_unmap_addr(tx_buf, dma),
@@ -178,9 +174,9 @@ void ice_clean_tx_ring(struct ice_ring *tx_ring)
 		return;
 
 	/* Free all the Tx ring sk_buffs */
-	for (i = 0; i < tx_ring->count; i++)
+	for (i = 0; i < tx_ring->count; i++) {
 		ice_unmap_and_free_tx_buf(tx_ring, &tx_ring->tx_buf[i]);
-
+	}
 #ifdef HAVE_AF_XDP_ZC_SUPPORT
 tx_skip_free:
 #endif /* HAVE_AF_XDP_ZC_SUPPORT */
@@ -216,6 +212,7 @@ void ice_free_tx_ring(struct ice_ring *tx_ring)
 				   tx_ring->desc, tx_ring->dma);
 		tx_ring->desc = NULL;
 	}
+
 }
 
 /**
@@ -234,6 +231,14 @@ static bool ice_clean_tx_irq(struct ice_ring *tx_ring, int napi_budget)
 	struct ice_tx_desc *tx_desc;
 	struct ice_tx_buf *tx_buf;
 
+	/* get the bql data ready */
+#ifdef HAVE_XDP_SUPPORT
+	if (!ice_ring_is_xdp(tx_ring))
+		netdev_txq_bql_complete_prefetchw(txring_txq(tx_ring));
+#else
+	netdev_txq_bql_complete_prefetchw(txring_txq(tx_ring));
+#endif /* HAVE_XDP_SUPPORT */
+
 	tx_buf = &tx_ring->tx_buf[i];
 	tx_desc = ICE_TX_DESC(tx_ring, i);
 	i -= tx_ring->count;
@@ -246,6 +251,9 @@ static bool ice_clean_tx_irq(struct ice_ring *tx_ring, int napi_budget)
 		/* if next_to_watch is not set then there is no work pending */
 		if (!eop_desc)
 			break;
+
+		/* follow the guidelines of other drivers */
+		prefetchw(&tx_buf->skb->users);
 
 		smp_rmb();	/* prevent any other reads prior to eop_desc */
 
@@ -332,8 +340,7 @@ static bool ice_clean_tx_irq(struct ice_ring *tx_ring, int napi_budget)
 		return !!budget;
 #endif /* HAVE_XDP_SUPPORT */
 
-	netdev_tx_completed_queue(txring_txq(tx_ring), total_pkts,
-				  total_bytes);
+	netdev_tx_completed_queue(txring_txq(tx_ring), total_pkts, total_bytes);
 
 #define TX_WAKE_THRESHOLD ((s16)(DESC_NEEDED * 2))
 	if (unlikely(total_pkts && netif_carrier_ok(tx_ring->netdev) &&
@@ -342,11 +349,9 @@ static bool ice_clean_tx_irq(struct ice_ring *tx_ring, int napi_budget)
 		 * sees the new next_to_clean.
 		 */
 		smp_mb();
-		if (__netif_subqueue_stopped(tx_ring->netdev,
-					     tx_ring->q_index) &&
+		if (netif_tx_queue_stopped(txring_txq(tx_ring)) &&
 		    !test_bit(ICE_VSI_DOWN, vsi->state)) {
-			netif_wake_subqueue(tx_ring->netdev,
-					    tx_ring->q_index);
+			netif_tx_wake_queue(txring_txq(tx_ring));
 			++tx_ring->tx_stats.restart_q;
 		}
 	}
@@ -370,7 +375,7 @@ int ice_setup_tx_ring(struct ice_ring *tx_ring)
 	/* warn if we are about to overwrite the pointer */
 	WARN_ON(tx_ring->tx_buf);
 	tx_ring->tx_buf =
-		devm_kzalloc(dev, sizeof(*tx_ring->tx_buf) * tx_ring->count,
+		devm_kcalloc(dev, sizeof(*tx_ring->tx_buf), tx_ring->count,
 			     GFP_KERNEL);
 	if (!tx_ring->tx_buf)
 		return -ENOMEM;
@@ -421,6 +426,17 @@ void ice_clean_rx_ring(struct ice_ring *rx_ring)
 	for (i = 0; i < rx_ring->count; i++) {
 		struct ice_rx_buf *rx_buf = &rx_ring->rx_buf[i];
 
+#ifdef CONFIG_ICE_USE_SKB
+		if (!rx_buf->skb)
+			continue;
+
+		if (rx_buf->dma)
+			dma_unmap_single(dev, rx_buf->dma,
+					 rx_ring->rx_buf_len, DMA_FROM_DEVICE);
+		dev_kfree_skb(rx_buf->skb);
+		rx_buf->dma = 0;
+		rx_buf->skb = NULL;
+#else /* CONFIG_ICE_USE_SKB */
 		if (rx_buf->skb) {
 			dev_kfree_skb(rx_buf->skb);
 			rx_buf->skb = NULL;
@@ -448,6 +464,7 @@ void ice_clean_rx_ring(struct ice_ring *rx_ring)
 
 		rx_buf->page = NULL;
 		rx_buf->page_offset = 0;
+#endif /* CONFIG_ICE_USE_SKB */
 	}
 
 #ifdef HAVE_AF_XDP_ZC_SUPPORT
@@ -506,7 +523,7 @@ int ice_setup_rx_ring(struct ice_ring *rx_ring)
 	/* warn if we are about to overwrite the pointer */
 	WARN_ON(rx_ring->rx_buf);
 	rx_ring->rx_buf =
-		devm_kzalloc(dev, sizeof(*rx_ring->rx_buf) * rx_ring->count,
+		devm_kcalloc(dev, sizeof(*rx_ring->rx_buf), rx_ring->count,
 			     GFP_KERNEL);
 	if (!rx_ring->rx_buf)
 		return -ENOMEM;
@@ -545,6 +562,49 @@ err:
 	return -ENOMEM;
 }
 
+#ifdef CONFIG_ICE_USE_SKB
+static bool
+ice_alloc_mapped_skb(struct ice_ring *rx_ring, struct ice_rx_buf *bi)
+{
+	struct sk_buff *skb = bi->skb;
+	dma_addr_t dma;
+
+	if (unlikely(skb))
+		return true;
+
+	/* must not call __napi_alloc_skb with preemption enabled */
+	preempt_disable();
+
+	skb = __napi_alloc_skb(&rx_ring->q_vector->napi,
+			       rx_ring->rx_buf_len,
+			       GFP_ATOMIC | __GFP_NOWARN);
+	if (unlikely(!skb)) {
+		rx_ring->rx_stats.alloc_buf_failed++;
+		preempt_enable();
+		return false;
+	}
+
+	dma = dma_map_single(rx_ring->dev, skb->data,
+			     rx_ring->rx_buf_len, DMA_FROM_DEVICE);
+
+	/* if mapping failed free memory back to system since
+	 * there isn't much point in holding memory we can't use
+	 */
+	if (dma_mapping_error(rx_ring->dev, dma)) {
+		dev_kfree_skb_any(skb);
+		rx_ring->rx_stats.alloc_buf_failed++;
+		preempt_enable();
+		return false;
+	}
+
+	bi->skb = skb;
+	bi->dma = dma;
+
+	preempt_enable();
+
+	return true;
+}
+#else /* CONFIG_ICE_USE_SKB */
 /**
  * ice_rx_offset - Return expected offset into page to access data
  * @rx_ring: Ring we are requesting offset of
@@ -640,14 +700,16 @@ ice_run_xdp(struct ice_ring *rx_ring, struct xdp_buff *xdp,
 #endif
 		break;
 	default:
-		bpf_warn_invalid_xdp_action(act);
-		/* fallthrough -- not supported action */
+		bpf_warn_invalid_xdp_action(rx_ring->netdev, xdp_prog, act);
+		fallthrough; /* not supported action */
+
 	case XDP_ABORTED:
 		trace_xdp_exception(rx_ring->netdev, xdp_prog, act);
 #ifdef ICE_ADD_PROBES
 		rx_ring->xdp_stats.xdp_unknown++;
 #endif
-		/* fallthrough -- handle aborts by dropping frame */
+		fallthrough; /* handle aborts by dropping frame */
+
 	case XDP_DROP:
 		result = ICE_XDP_CONSUMED;
 #ifdef ICE_ADD_PROBES
@@ -807,6 +869,7 @@ ice_alloc_mapped_page(struct ice_ring *rx_ring, struct ice_rx_buf *bi)
 	return true;
 }
 
+#endif /* CONFIG_ICE_USE_SKB */
 /**
  * ice_alloc_rx_bufs - Replace used receive buffers
  * @rx_ring: ring to place buffers on
@@ -836,6 +899,12 @@ bool ice_alloc_rx_bufs(struct ice_ring *rx_ring, u16 cleaned_count)
 	bi = &rx_ring->rx_buf[ntu];
 
 	do {
+#ifdef CONFIG_ICE_USE_SKB
+		if (!ice_alloc_mapped_skb(rx_ring, bi))
+			break;
+
+		rx_desc->read.pkt_addr = cpu_to_le64(bi->dma);
+#else /* CONFIG_ICE_USE_SKB */
 		/* if we fail here, we have work remaining */
 		if (!ice_alloc_mapped_page(rx_ring, bi))
 			break;
@@ -850,6 +919,7 @@ bool ice_alloc_rx_bufs(struct ice_ring *rx_ring, u16 cleaned_count)
 		 * because each write-back erases this info.
 		 */
 		rx_desc->read.pkt_addr = cpu_to_le64(bi->dma + bi->page_offset);
+#endif /* CONFIG_ICE_USE_SKB */
 		rx_desc++;
 		bi++;
 		ntu++;
@@ -871,6 +941,82 @@ bool ice_alloc_rx_bufs(struct ice_ring *rx_ring, u16 cleaned_count)
 	return !!cleaned_count;
 }
 
+/**
+ * ice_inc_ntc: Advance the next_to_clean index
+ * @rx_ring: Rx ring
+ **/
+static void ice_inc_ntc(struct ice_ring *rx_ring)
+{
+	u16 ntc = rx_ring->next_to_clean + 1;
+
+	ntc = (ntc < rx_ring->count) ? ntc : 0;
+	rx_ring->next_to_clean = ntc;
+	prefetch(ICE_RX_DESC(rx_ring, ntc));
+}
+
+static struct ice_rx_buf *ice_rx_buf(struct ice_ring *rx_ring, u32 idx)
+{
+	return &rx_ring->rx_buf[idx];
+}
+
+#ifdef CONFIG_ICE_USE_SKB
+/**
+ * ice_get_rx_buf - Fetch Rx buffer and synchronize data for use
+ * @rx_ring: rx descriptor ring to transact packets on
+ * @skb: skb to be used
+ * @size: size of buffer to add to skb
+ * @rx_buf_pgcnt: rx_buf page refcount - unused
+ *
+ * This function will pull an Rx buffer from the ring and synchronize it
+ * for use by the CPU.
+ *
+ * ONE-BUFF version
+ */
+static struct ice_rx_buf *
+ice_get_rx_buf(struct ice_ring *rx_ring, struct sk_buff **skb,
+	       const unsigned int size, __always_unused int *rx_buf_pgcnt)
+{
+	struct ice_rx_buf *rx_buf;
+
+	rx_buf = ice_rx_buf(rx_ring, rx_ring->next_to_clean);
+	*skb = rx_buf->skb;
+
+	/* we are reusing so sync this buffer for CPU use */
+	dma_unmap_single(rx_ring->dev, rx_buf->dma,
+			 rx_ring->rx_buf_len, DMA_FROM_DEVICE);
+
+	prefetch(rx_buf->skb->data);
+
+	return rx_buf;
+}
+
+/**
+ * ice_put_rx_buf - Clean up used buffer and either recycle or free
+ * @rx_ring: rx descriptor ring to transact packets on
+ * @rx_buf: rx buffer to pull data from
+ * @rx_buf_pgcnt: Rx buffer page count pre xdp_do_redirect() - unused
+ *
+ * This function will clean up the contents of the rx_buf.  It will
+ * either recycle the buffer or unmap it and free the associated resources.
+ *
+ * ONE-BUFF version
+ */
+static void
+ice_put_rx_buf(struct ice_ring *rx_ring, struct ice_rx_buf *rx_buf,
+	       __always_unused int rx_buf_pgcnt)
+{
+	ice_inc_ntc(rx_ring);
+
+	if (!rx_buf)
+		return;
+
+	/* TODO add skb recycling here? */
+
+	/* clear contents of buffer_info */
+	rx_buf->skb = NULL;
+}
+
+#else /* CONFIG_ICE_USE_SKB */
 /**
  * ice_page_is_reserved - check if reuse is possible
  * @page: page struct to check
@@ -905,13 +1051,15 @@ ice_rx_buf_adjust_pg_offset(struct ice_rx_buf *rx_buf, unsigned int size)
 /**
  * ice_can_reuse_rx_page - Determine if page can be reused for another Rx
  * @rx_buf: buffer containing the page
+ * @rx_buf_pgcnt: rx_buf page refcount pre xdp_do_redirect() call
  *
  * If page is reusable, we have a green light for calling ice_reuse_rx_page,
  * which will assign the current buffer to the buffer that next_to_alloc is
  * pointing to; otherwise, the DMA mapping needs to be destroyed and
  * page freed
  */
-static bool ice_can_reuse_rx_page(struct ice_rx_buf *rx_buf)
+static bool
+ice_can_reuse_rx_page(struct ice_rx_buf *rx_buf, int rx_buf_pgcnt)
 {
 	unsigned int pagecnt_bias = rx_buf->pagecnt_bias;
 	struct page *page = rx_buf->page;
@@ -922,7 +1070,7 @@ static bool ice_can_reuse_rx_page(struct ice_rx_buf *rx_buf)
 
 #if (PAGE_SIZE < 8192)
 	/* if we are only owner of page we can reuse it */
-	if (unlikely((page_count(page) - pagecnt_bias) > 1))
+	if (unlikely((rx_buf_pgcnt - pagecnt_bias) > 1))
 		return false;
 #else
 #define ICE_LAST_OFFSET \
@@ -1014,17 +1162,24 @@ ice_reuse_rx_page(struct ice_ring *rx_ring, struct ice_rx_buf *old_buf)
  * @rx_ring: Rx descriptor ring to transact packets on
  * @skb: skb to be used
  * @size: size of buffer to add to skb
+ * @rx_buf_pgcnt: rx_buf page refcount
  *
  * This function will pull an Rx buffer from the ring and synchronize it
  * for use by the CPU.
  */
 static struct ice_rx_buf *
 ice_get_rx_buf(struct ice_ring *rx_ring, struct sk_buff **skb,
-	       const unsigned int size)
+	       const unsigned int size, int *rx_buf_pgcnt)
 {
 	struct ice_rx_buf *rx_buf;
 
-	rx_buf = &rx_ring->rx_buf[rx_ring->next_to_clean];
+	rx_buf = ice_rx_buf(rx_ring, rx_ring->next_to_clean);
+	*rx_buf_pgcnt =
+#if (PAGE_SIZE < 8192)
+		page_count(rx_buf->page);
+#else
+		0;
+#endif
 	prefetchw(rx_buf->page);
 	*skb = rx_buf->skb;
 
@@ -1164,23 +1319,22 @@ ice_construct_skb(struct ice_ring *rx_ring, struct ice_rx_buf *rx_buf,
  * ice_put_rx_buf - Clean up used buffer and either recycle or free
  * @rx_ring: Rx descriptor ring to transact packets on
  * @rx_buf: Rx buffer to pull data from
+ * @rx_buf_pgcnt: Rx buffer page count pre xdp_do_redirect()
  *
  * This function will update next_to_clean and then clean up the contents
  * of the rx_buf. It will either recycle the buffer or unmap it and free
  * the associated resources.
  */
-static void ice_put_rx_buf(struct ice_ring *rx_ring, struct ice_rx_buf *rx_buf)
+static void
+ice_put_rx_buf(struct ice_ring *rx_ring, struct ice_rx_buf *rx_buf,
+	       int rx_buf_pgcnt)
 {
-	u16 ntc = rx_ring->next_to_clean + 1;
-
-	/* fetch, update, and store next to clean */
-	ntc = (ntc < rx_ring->count) ? ntc : 0;
-	rx_ring->next_to_clean = ntc;
+	ice_inc_ntc(rx_ring);
 
 	if (!rx_buf)
 		return;
 
-	if (ice_can_reuse_rx_page(rx_buf)) {
+	if (ice_can_reuse_rx_page(rx_buf, rx_buf_pgcnt)) {
 		/* hand second half of page back to the ring */
 		ice_reuse_rx_page(rx_ring, rx_buf);
 #ifdef ICE_ADD_PROBES
@@ -1203,6 +1357,8 @@ static void ice_put_rx_buf(struct ice_ring *rx_ring, struct ice_rx_buf *rx_buf)
 	rx_buf->page = NULL;
 	rx_buf->skb = NULL;
 }
+
+#endif /* CONFIG_ICE_USE_SKB */
 
 /**
  * ice_is_non_eop - process handling of non-EOP buffers
@@ -1396,20 +1552,10 @@ ice_rx_queue_override(struct sk_buff *skb, struct ice_ring *rx_ring,
 	if (flags & ICE_RX_FLEXI_FLAGS_ACK)
 		return;
 
-
-	/* proceed only when filter type for channel is of type dest
-	 * port or src+dest port or tunnel
-	 */
-	if (!(ch->fltr_type == ICE_CHNL_FLTR_TYPE_DEST_PORT ||
-	      ch->fltr_type == ICE_CHNL_FLTR_TYPE_SRC_DEST_PORT ||
-	      ch->fltr_type == ICE_CHNL_FLTR_TYPE_TENANT_ID))
-		return;
-
 	/* make sure channel VSI is FD capable and enabled for
 	 * inline flow-director usage
 	 */
-	if (!ice_vsi_fd_ena(ch->ch_vsi) ||
-	    !ice_vsi_inline_fd_ena(ch->ch_vsi))
+	if (!ice_vsi_fd_ena(ch->ch_vsi) || !ch->inline_fd)
 		return;
 
 	/* Detection logic to check if HW table is about to get full,
@@ -1472,12 +1618,15 @@ int ice_clean_rx_irq(struct ice_ring *rx_ring, int budget)
 	unsigned int total_rx_bytes = 0, total_rx_pkts = 0;
 	u16 cleaned_count = ICE_DESC_UNUSED(rx_ring);
 #ifdef HAVE_XDP_SUPPORT
-	unsigned int xdp_res, xdp_xmit = 0;
 	struct bpf_prog *xdp_prog = NULL;
+	unsigned int xdp_xmit = 0;
 #endif /* HAVE_XDP_SUPPORT */
+#ifndef CONFIG_ICE_USE_SKB
 	struct xdp_buff xdp;
+#endif
 	bool failure;
 
+#ifndef CONFIG_ICE_USE_SKB
 #ifdef HAVE_XDP_SUPPORT
 #ifdef HAVE_XDP_BUFF_RXQ
 	xdp.rxq = &rx_ring->xdp_rxq;
@@ -1489,14 +1638,21 @@ int ice_clean_rx_irq(struct ice_ring *rx_ring, int budget)
 	xdp.frame_sz = ice_rx_frame_truesize(rx_ring, 0);
 #endif
 #endif /* HAVE_XDP_BUFF_FRAME_SZ */
+#endif /* !CONFIG_ICE_USE_SKB */
 
 	/* start the loop to process Rx packets bounded by 'budget' */
 	while (likely(total_rx_pkts < (unsigned int)budget)) {
 		union ice_32b_rx_flex_desc *rx_desc;
 		struct ice_rx_buf *rx_buf;
 		struct sk_buff *skb;
+#ifndef CONFIG_ICE_USE_SKB
+#ifdef HAVE_XDP_SUPPORT
+		unsigned int xdp_res;
+#endif /* HAVE_XDP_SUPPORT */
+#endif /* CONFIG_ICE_USE_SKB */
 		unsigned int size;
 		u16 stat_err_bits;
+		int rx_buf_pgcnt;
 		u16 vlan_tag = 0;
 		u16 rx_ptype;
 
@@ -1523,9 +1679,9 @@ int ice_clean_rx_irq(struct ice_ring *rx_ring, int budget)
 			struct ice_vsi *ctrl_vsi = rx_ring->vsi;
 
 			if (rx_desc->wb.rxdid == FDIR_DESC_RXDID &&
-			    ctrl_vsi->vf_id != ICE_INVAL_VFID)
+			    ctrl_vsi->vf)
 				ice_vc_fdir_irq_handler(ctrl_vsi, rx_desc);
-			ice_put_rx_buf(rx_ring, NULL);
+			ice_put_rx_buf(rx_ring, NULL, 0);
 			cleaned_count++;
 			continue;
 		}
@@ -1534,8 +1690,9 @@ int ice_clean_rx_irq(struct ice_ring *rx_ring, int budget)
 			ICE_RX_FLX_DESC_PKT_LEN_M;
 
 		/* retrieve a buffer from the ring */
-		rx_buf = ice_get_rx_buf(rx_ring, &skb, size);
+		rx_buf = ice_get_rx_buf(rx_ring, &skb, size, &rx_buf_pgcnt);
 
+#ifndef CONFIG_ICE_USE_SKB
 		if (!size) {
 			xdp.data = NULL;
 			xdp.data_end = NULL;
@@ -1595,10 +1752,14 @@ int ice_clean_rx_irq(struct ice_ring *rx_ring, int budget)
 		total_rx_pkts++;
 
 		cleaned_count++;
-		ice_put_rx_buf(rx_ring, rx_buf);
+		ice_put_rx_buf(rx_ring, rx_buf, rx_buf_pgcnt);
 		continue;
 #endif /* HAVE_XDP_SUPPORT */
 construct_skb:
+#endif /* !CONFIG_ICE_USE_SKB */
+#ifdef CONFIG_ICE_USE_SKB
+		__skb_put(skb, size);
+#else /* CONFIG_ICE_USE_SKB */
 		if (skb) {
 			ice_add_rx_frag(rx_ring, rx_buf, skb, size);
 		} else if (likely(xdp.data)) {
@@ -1614,8 +1775,9 @@ construct_skb:
 				rx_buf->pagecnt_bias++;
 			break;
 		}
+#endif /* CONFIG_ICE_USE_SKB */
 
-		ice_put_rx_buf(rx_ring, rx_buf);
+		ice_put_rx_buf(rx_ring, rx_buf, rx_buf_pgcnt);
 		cleaned_count++;
 
 		/* skip if it is NOP desc */
@@ -1698,7 +1860,7 @@ static void __ice_update_sample(struct ice_q_vector *q_vector,
 
 	/* if dim settings get stale, like when not updated for 1
 	 * second or longer, force it to start again. This addresses the
-	 * freqent case of an idle queue being switched to by the
+	 * frequent case of an idle queue being switched to by the
 	 * scheduler. The 1,000 here means 1,000 milliseconds.
 	 */
 	if (ktime_ms_delta(sample->time, rc->dim.start_sample.time) >= 1000)
@@ -1769,27 +1931,70 @@ static void ice_enable_interrupt(struct ice_q_vector *q_vector)
 	bool wb_en = q_vector->wb_on_itr;
 	u32 itr_val;
 
-	if (test_bit(ICE_DOWN, vsi->state))
+	if (test_bit(ICE_VSI_DOWN, vsi->state))
 		return;
 
-	/* When exiting WB_ON_ITR, let ITR resume its normal
-	 * interrupts-enabled path.
+	/* trigger an ITR delayed software interrupt when exiting busy poll, to
+	 * make sure to catch any pending cleanups that might have been missed
+	 * due to interrupt state transition. If busy poll or poll isn't
+	 * enabled, then don't update ITR, and just enable the interrupt.
 	 */
-	if (wb_en)
+	if (!wb_en) {
+		itr_val = ice_buildreg_itr(ICE_ITR_NONE, 0);
+	} else {
 		q_vector->wb_on_itr = false;
 
-	itr_val = ice_buildreg_itr(ICE_ITR_NONE, 0);
-	/* trigger an immediate software interrupt when exiting
-	 * busy poll, to make sure to catch any pending cleanups
-	 * that might have been missed due to interrupt state
-	 * transition.
-	 */
-	if (wb_en) {
+		/* do two things here with a single write. Set up the third ITR
+		 * index to be used for software interrupt moderation, and then
+		 * trigger a software interrupt with a rate limit of 20K on
+		 * software interrupts, this will help avoid high interrupt
+		 * loads due to frequently polling and exiting polling.
+		 */
+		itr_val = ice_buildreg_itr(ICE_IDX_ITR2, ICE_ITR_20K);
 		itr_val |= GLINT_DYN_CTL_SWINT_TRIG_M |
-			   GLINT_DYN_CTL_SW_ITR_INDX_M |
+			   ICE_IDX_ITR2 << GLINT_DYN_CTL_SW_ITR_INDX_S |
 			   GLINT_DYN_CTL_SW_ITR_INDX_ENA_M;
 	}
 	wr32(&vsi->back->hw, GLINT_DYN_CTL(q_vector->reg_idx), itr_val);
+}
+
+/**
+ * ice_force_wb - trigger force write-back by setting WB_ON_ITR bit
+ * @hw: ptr to HW
+ * @q_vector: pointer to q_vector
+ *
+ * This function is used to force write-backs by setting WB_ON_ITR bit
+ * in DYN_CTLN register. WB_ON_ITR and INTENA are mutually exclusive bits.
+ * Setting WB_ON_ITR bits means Tx and Rx descriptors are written back based
+ * on ITR expiration irrespective of INTENA setting
+ */
+static void ice_force_wb(struct ice_hw *hw, struct ice_q_vector *q_vector)
+{
+	if (q_vector->num_ring_rx || q_vector->num_ring_tx) {
+#ifdef ADQ_PERF_COUNTERS
+		q_vector->ch_stats.num_wb_on_itr_set++;
+#endif /* ADQ_PERF_COUNTERS */
+		wr32(hw, GLINT_DYN_CTL(q_vector->reg_idx),
+		     ICE_GLINT_DYN_CTL_WB_ON_ITR(0, ICE_RX_ITR));
+	}
+
+	/* needed to avoid triggering WB_ON_ITR again which typically
+	 * happens from ice_set_wb_on_itr function
+	 */
+	q_vector->wb_on_itr = true;
+}
+
+/**
+ * ice_vector_intr_busypoll
+ * @qv: pointer to q_vector
+ *
+ * Returns: true if vector is transitioning from INTERRUPT
+ * to BUSY_POLL based on current and previous state of vector
+ */
+static bool ice_vector_intr_busypoll(struct ice_q_vector *qv)
+{
+	return !(qv->state_flags & ICE_CHNL_PREV_IN_BP) &&
+		(qv->state_flags & ICE_CHNL_IN_BP);
 }
 
 /**
@@ -1852,7 +2057,8 @@ state_update:
 
 #ifdef HAVE_NAPI_STATE_IN_BUSY_POLL
 	/* update current state of vector */
-	if (test_bit(NAPI_STATE_IN_BUSY_POLL, &napi->state))
+	if (test_bit(NAPI_STATE_IN_BUSY_POLL, &napi->state) ||
+	    ice_vector_ind_poller(q_vector))
 		q_vector->state_flags |= ICE_CHNL_IN_BP;
 	else
 		q_vector->state_flags &= ~ICE_CHNL_IN_BP;
@@ -1862,7 +2068,7 @@ state_update:
 skip_state_update:
 	if (q_vector->state_flags & ICE_CHNL_IN_BP) {
 		q_vector->jiffy = jiffies;
-		/* triffer force_wb by setting WB_ON_ITR only when
+		/* trigger force_wb by setting WB_ON_ITR only when
 		 * - vector is transitioning from INTR->BUSY_POLL
 		 * - once_in_bp is false, this is to prevent from doing it
 		 * every time whenever vector state is changing from
@@ -1909,7 +2115,6 @@ ice_handle_chnl_vector(struct ice_q_vector *q_vector, bool unlikely_cb_bp)
 #endif /* ADQ_PERF_COUNTERS */
 	struct ice_vsi *ch_vsi = q_vector->ch->ch_vsi;
 	struct ice_vsi *vsi = q_vector->vsi;
-
 
 	/* caller of this function deteremines next occurrence/execution context
 	 * of napi_poll (means next time whether napi_poll will be invoked from
@@ -1960,10 +2165,27 @@ ice_handle_chnl_vector(struct ice_q_vector *q_vector, bool unlikely_cb_bp)
 		stats->once_bp_false++;
 #endif /* ADQ_PERF_COUNTERS */
 		ice_enable_interrupt(q_vector);
+	} else if (ice_vector_ind_poller(q_vector) &&
+		   !q_vector->last_wd_jiffy) {
+		q_vector->state_flags &= ~ICE_CHNL_IN_BP;
+		q_vector->state_flags &= ~ICE_CHNL_ONCE_IN_BP;
+		ice_irq_dynamic_ena(&vsi->back->hw, vsi, q_vector);
 	}
 }
 
 #ifdef HAVE_NAPI_STATE_IN_BUSY_POLL
+/**
+ * ice_vector_ever_in_busypoll - check entry to busy poll
+ * @qv: pointer to q_vector
+ *
+ * Returns: true if vector state is currently OR previously BUSY_POLL
+ */
+static bool ice_vector_ever_in_busypoll(struct ice_q_vector *qv)
+{
+	return (qv->state_flags & ICE_CHNL_PREV_IN_BP) ||
+	       (qv->state_flags & ICE_CHNL_IN_BP);
+}
+
 /**
  * ice_chnl_vector_bypass_clean_complete
  * @napi: ptr to napi
@@ -2156,12 +2378,14 @@ int ice_napi_poll(struct napi_struct *napi, int budget)
 	 * budget and be more aggressive about cleaning up the Tx descriptors.
 	 */
 	ice_for_each_ring(ring, q_vector->tx) {
+		bool wd;
+
 #ifdef HAVE_AF_XDP_ZC_SUPPORT
-		bool wd = ring->xsk_pool ?
+		wd = ring->xsk_pool ?
 			  ice_clean_tx_irq_zc(ring) :
 			  ice_clean_tx_irq(ring, budget);
 #else
-		bool wd = ice_clean_tx_irq(ring, budget);
+		wd = ice_clean_tx_irq(ring, budget);
 #endif /* HAVE_AF_XDP_ZC_SUPPORT */
 
 #ifdef ICE_ADD_PROBES
@@ -2249,12 +2473,14 @@ int ice_napi_poll(struct napi_struct *napi, int budget)
 	} /* end for ice_for_each_ring */
 
 #ifdef HAVE_NAPI_STATE_IN_BUSY_POLL
-	if (ch_enabled &&
+	if (ch_enabled && !ice_vector_ind_poller(q_vector) &&
 	    (!test_bit(NAPI_STATE_IN_BUSY_POLL, &napi->state))) {
 		if (ice_chnl_vector_bypass_clean_complete(napi, budget,
 							  work_done))
 			goto bypass;
 	}
+	if (ice_vector_ind_poller(q_vector) && work_done)
+		q_vector->last_wd_jiffy = get_jiffies_64();
 
 #endif /* HAVE_NAPI_STATE_IN_BUSY_POLL */
 	/* If work not completed, return budget and polling will return */
@@ -2267,6 +2493,12 @@ int ice_napi_poll(struct napi_struct *napi, int budget)
 		return budget;
 	}
 
+	if (ice_vector_ind_poller(q_vector)) {
+		if (time_is_after_jiffies64(q_vector->last_wd_jiffy +
+					  q_vector->ch->poller_timeout + 1))
+			return budget;
+		q_vector->last_wd_jiffy = 0;
+	}
 bypass:
 	/* reset the counter if code flow reached here because this function
 	 * determined that it is not going to return budget and will
@@ -2364,7 +2596,7 @@ bypass:
  */
 static int __ice_maybe_stop_tx(struct ice_ring *tx_ring, unsigned int size)
 {
-	netif_stop_subqueue(tx_ring->netdev, tx_ring->q_index);
+	netif_tx_stop_queue(txring_txq(tx_ring));
 	/* Memory barrier before checking head and tail */
 	smp_mb();
 
@@ -2372,8 +2604,8 @@ static int __ice_maybe_stop_tx(struct ice_ring *tx_ring, unsigned int size)
 	if (likely(ICE_DESC_UNUSED(tx_ring) < size))
 		return -EBUSY;
 
-	/* A reprieve! - use start_subqueue because it doesn't call schedule */
-	netif_start_subqueue(tx_ring->netdev, tx_ring->q_index);
+	/* A reprieve! - use start_queue because it doesn't call schedule */
+	netif_tx_start_queue(txring_txq(tx_ring));
 	++tx_ring->tx_stats.restart_q;
 	return 0;
 }
@@ -2415,6 +2647,7 @@ ice_tx_map(struct ice_ring *tx_ring, struct ice_tx_buf *first,
 	struct sk_buff *skb;
 	skb_frag_t *frag;
 	dma_addr_t dma;
+	bool kick;
 
 	td_tag = off->td_l2tag1;
 	td_cmd = off->td_cmd;
@@ -2423,7 +2656,6 @@ ice_tx_map(struct ice_ring *tx_ring, struct ice_tx_buf *first,
 
 	data_len = skb->data_len;
 	size = skb_headlen(skb);
-
 
 	tx_desc = ICE_TX_DESC(tx_ring, i);
 
@@ -2497,9 +2729,6 @@ ice_tx_map(struct ice_ring *tx_ring, struct ice_tx_buf *first,
 		tx_buf = &tx_ring->tx_buf[i];
 	}
 
-	/* record bytecount for BQL */
-	netdev_tx_sent_queue(txring_txq(tx_ring), first->bytecount);
-
 	/* record SW timestamp if HW timestamp is not available */
 	skb_tx_timestamp(first->skb);
 
@@ -2527,9 +2756,10 @@ ice_tx_map(struct ice_ring *tx_ring, struct ice_tx_buf *first,
 	ice_maybe_stop_tx(tx_ring, DESC_NEEDED);
 
 	/* notify HW of packet */
-#ifdef HAVE_SKB_XMIT_MORE
-	if (netif_xmit_stopped(txring_txq(tx_ring)) || !netdev_xmit_more()) {
-#endif /* HAVE_SKB_XMIT_MORE */
+	kick = __netdev_tx_sent_queue(txring_txq(tx_ring), first->bytecount,
+				      netdev_xmit_more());
+	if (kick) {
+		/* notify HW of packet */
 		writel_relaxed(i, tx_ring->tail);
 #ifndef SPIN_UNLOCK_IMPLIES_MMIOWB
 
@@ -2538,9 +2768,7 @@ ice_tx_map(struct ice_ring *tx_ring, struct ice_tx_buf *first,
 		 */
 		mmiowb();
 #endif /* SPIN_UNLOCK_IMPLIES_MMIOWB */
-#ifdef HAVE_SKB_XMIT_MORE
 	}
-#endif /* HAVE_SKB_XMIT_MORE */
 
 	return;
 
@@ -2559,7 +2787,6 @@ dma_error:
 	tx_ring->next_to_use = i;
 }
 
-
 /**
  * ice_tx_csum - Enable Tx checksum offloads
  * @first: pointer to the first descriptor
@@ -2570,9 +2797,9 @@ dma_error:
 static
 int ice_tx_csum(struct ice_tx_buf *first, struct ice_tx_offload_params *off)
 {
-#ifdef ICE_ADD_PROBES
+#if defined(ICE_ADD_PROBES)
 	struct ice_ring *tx_ring = off->tx_ring;
-#endif
+#endif /* ICE_ADD_PROBES */
 	u32 l4_len = 0, l3_len = 0, l2_len = 0;
 	struct sk_buff *skb = first->skb;
 	union {
@@ -3208,8 +3435,7 @@ static void ice_chnl_inline_fd(struct ice_ring *tx_ring, struct sk_buff *skb,
 	/* make sure channel VSI is FD capable and enabled for
 	 * inline flow-director usage
 	 */
-	if (!ice_vsi_fd_ena(ch->ch_vsi) ||
-	    !ice_vsi_inline_fd_ena(ch->ch_vsi))
+	if (!ice_vsi_fd_ena(ch->ch_vsi) || !ch->inline_fd)
 		return;
 
 	/* snag network header to get L4 type and address */
@@ -3303,17 +3529,6 @@ static void ice_chnl_inline_fd(struct ice_ring *tx_ring, struct sk_buff *skb,
 	vsi_num = ch->ch_vsi->vsi_num;
 
 	if (th->syn && th->ack) {
-		/* server side connection establishment, hence SYN+ACK.
-		 * proceed only when filter type for channel is of type dest
-		 * port or src+dest port. This is to handle server (target)
-		 * side use case where server side filter is either
-		 * based on dest port or src+dest port
-		 */
-		if (!(ch->fltr_type == ICE_CHNL_FLTR_TYPE_DEST_PORT ||
-		      ch->fltr_type == ICE_CHNL_FLTR_TYPE_SRC_DEST_PORT ||
-		      ch->fltr_type == ICE_CHNL_FLTR_TYPE_TENANT_ID))
-			return;
-
 		if (atomic_dec_if_positive(&qv->inline_fd_cnt) < 0) {
 			/* bailout */
 #ifdef ADQ_PERF_COUNTERS
@@ -3327,19 +3542,6 @@ static void ice_chnl_inline_fd(struct ice_ring *tx_ring, struct sk_buff *skb,
 	} else if (th->syn) {
 #ifdef ADQ_PERF_COUNTERS
 		struct ice_ring *ch_tx_ring;
-#endif /* ADQ_PERF_COUNTERS */
-		/* client side doing active connect, hence SYN.
-		 * proceed only when filter type for channel is of type src
-		 * port or src+dest port. This is to handle client (initiator)
-		 * side, where filter type would be either based on
-		 * src port or src+dest port.
-		 */
-		if (!(ch->fltr_type == ICE_CHNL_FLTR_TYPE_SRC_PORT ||
-		      ch->fltr_type == ICE_CHNL_FLTR_TYPE_TENANT_ID ||
-		      ch->fltr_type == ICE_CHNL_FLTR_TYPE_SRC_DEST_PORT))
-			return;
-
-#ifdef ADQ_PERF_COUNTERS
 		ch_tx_ring = qv->vsi->tx_rings[q_index + ch->base_q];
 		if (ch_tx_ring)
 			ch_tx_ring->ch_q_stats.tx.num_atr_setup++;
@@ -3349,23 +3551,14 @@ static void ice_chnl_inline_fd(struct ice_ring *tx_ring, struct sk_buff *skb,
 		tx_ring->ch_q_stats.tx.num_atr_evict++;
 #endif /* ADQ_PERF_COUNTERS */
 	} else {
-		/* This case is due to skb-mark, no need to check again,
-		 * It is handled previously
-		 */
-
-		/* filter type must be valid, SO_MARK based FD programming
-		 * is agnostic to client/server type connection, hence
-		 * not checking specific type of filter
-		 */
-		if (ch->fltr_type == ICE_CHNL_FLTR_TYPE_INVALID ||
-		    ch->fltr_type == ICE_CHNL_FLTR_TYPE_LAST)
-			return;
 #ifdef ADQ_PERF_COUNTERS
+		{
 		struct ice_ring *ch_tx_ring;
 
 		ch_tx_ring = qv->vsi->tx_rings[q_index + ch->base_q];
 		if (ch_tx_ring)
 			ch_tx_ring->ch_q_stats.tx.num_mark_atr_setup++;
+		}
 #endif /* ADQ_PERF_COUNTERS */
 	}
 
@@ -3377,7 +3570,6 @@ static void ice_chnl_inline_fd(struct ice_ring *tx_ring, struct sk_buff *skb,
 	tx_ring->next_to_use = (i < tx_ring->count) ? i : 0;
 
 	ice_set_dflt_val_fd_desc(&fd_ctx);
-
 
 	/* set report completion to NONE, means flow-director programming
 	 * status won't be informed to SW.
@@ -3400,46 +3592,40 @@ static void ice_chnl_inline_fd(struct ice_ring *tx_ring, struct sk_buff *skb,
 }
 
 /**
- * ice_tsyn - set up the tsyn context descriptor
- * @tx_ring:  ptr to the ring to send
- * @skb:      ptr to the skb we're sending
+ * ice_tstamp - set up context descriptor for hardware timestamp
+ * @tx_ring: pointer to the Tx ring to send buffer on
+ * @skb: pointer to the SKB we're sending
  * @first: Tx buffer
- * @off: Quad Word 1
- * @ptp_idx: ptp index to be filled in
- *
- * Returns NETDEV_TX_BUSY if not index avail, else OK
+ * @off: Tx offload parameters
  */
-static netdev_tx_t
-ice_tsyn(struct ice_ring *tx_ring, struct sk_buff *skb,
-	 struct ice_tx_buf *first,
-	 struct ice_tx_offload_params *off, int *ptp_idx)
+static void
+ice_tstamp(struct ice_ring *tx_ring, struct sk_buff *skb,
+	   struct ice_tx_buf *first, struct ice_tx_offload_params *off)
 {
-	struct ice_vsi *vsi = tx_ring->vsi;
-	int idx;
+	s8 idx;
 
-	if (!vsi->ptp_tx)
-		return NETDEV_TX_BUSY;
+	/* only timestamp the outbound packet if the user has requested it */
+	if (likely(!(skb_shinfo(skb)->tx_flags & SKBTX_HW_TSTAMP)))
+		return;
+
+	if (!tx_ring->ptp_tx)
+		return;
 
 	/* Tx timestamps cannot be sampled when doing TSO */
 	if (first->tx_flags & ICE_TX_FLAGS_TSO)
-		return NETDEV_TX_BUSY;
+		return;
 
-	idx = ice_ptp_get_ts_idx(vsi);
-	if (idx >= 0) {
-		skb_shinfo(skb)->tx_flags |= SKBTX_IN_PROGRESS;
-		vsi->ptp_tx_skb[idx] = skb_get(skb);
-		*ptp_idx = idx;
-	} else {
-		vsi->tx_hwtstamp_skipped++;
-		return NETDEV_TX_BUSY;
+	/* Grab an open timestamp slot */
+	idx = ice_ptp_request_ts(tx_ring->tx_tstamps, skb);
+	if (idx < 0) {
+		tx_ring->vsi->back->ptp.tx_hwtstamp_skipped++;
+		return;
 	}
 
 	off->cd_qw1 |= (u64)(ICE_TX_DESC_DTYPE_CTX |
 			     (ICE_TX_CTX_DESC_TSYN << ICE_TXD_CTX_QW1_CMD_S) |
 			     ((u64)idx << ICE_TXD_CTX_QW1_TSO_LEN_S));
 	first->tx_flags |= ICE_TX_FLAGS_TSYN;
-
-	return NETDEV_TX_OK;
 }
 
 /**
@@ -3457,9 +3643,7 @@ ice_xmit_frame_ring(struct sk_buff *skb, struct ice_ring *tx_ring)
 	struct ice_tx_buf *first;
 	struct ethhdr *eth;
 	unsigned int count;
-	bool tsyn = true;
 	int tso, csum;
-	int idx = -1;
 
 	ice_trace(xmit_frame_ring, tx_ring, skb);
 
@@ -3482,6 +3666,9 @@ ice_xmit_frame_ring(struct sk_buff *skb, struct ice_ring *tx_ring)
 		tx_ring->tx_stats.tx_busy++;
 		return NETDEV_TX_BUSY;
 	}
+
+	/* prefetch for bql data which is infrequently used */
+	netdev_txq_bql_enqueue_prefetchw(txring_txq(tx_ring));
 
 	offload.tx_ring = tx_ring;
 
@@ -3523,17 +3710,8 @@ ice_xmit_frame_ring(struct sk_buff *skb, struct ice_ring *tx_ring)
 					ICE_TX_CTX_DESC_SWTCH_UPLINK <<
 					ICE_TXD_CTX_QW1_CMD_S);
 
-	/* only timestamp the outbound packet if the user has requested it */
-#ifdef SKB_SHARED_TX_IS_UNION
-	if (likely(!(skb_tx(skb)->hardware)))
-#else
-	if (likely(!(skb_shinfo(skb)->tx_flags & SKBTX_HW_TSTAMP)))
-#endif /* SKB_SHARED_TX_IS_UNION */
-		tsyn = false;
+	ice_tstamp(tx_ring, skb, first, &offload);
 
-	if (tsyn &&
-	    ice_tsyn(tx_ring, skb, first, &offload, &idx) == NETDEV_TX_BUSY)
-		goto out_ptp_drop;
 #if IS_ENABLED(CONFIG_NET_DEVLINK)
 	if (ice_is_switchdev_running(vsi->back))
 		ice_eswitch_set_target_vsi(skb, &offload);
@@ -3554,11 +3732,8 @@ ice_xmit_frame_ring(struct sk_buff *skb, struct ice_ring *tx_ring)
 		cdesc->qw1 = cpu_to_le64(offload.cd_qw1);
 	}
 
-
 	if (ice_ring_ch_enabled(tx_ring))
 		ice_chnl_inline_fd(tx_ring, skb, first->tx_flags);
-
-	first->ptp_ts_idx = idx;
 
 	ice_tx_map(tx_ring, first, &offload);
 	return NETDEV_TX_OK;
@@ -3567,8 +3742,6 @@ out_drop:
 	ice_trace(xmit_frame_ring_drop, tx_ring, skb);
 	dev_kfree_skb_any(skb);
 	return NETDEV_TX_OK;
-out_ptp_drop:
-	return NETDEV_TX_BUSY;
 }
 
 /**
@@ -3593,6 +3766,70 @@ netdev_tx_t ice_start_xmit(struct sk_buff *skb, struct net_device *netdev)
 		return NETDEV_TX_OK;
 
 	return ice_xmit_frame_ring(skb, tx_ring);
+}
+
+/**
+ * ice_get_dscp_up - return the UP/TC value for a SKB
+ * @dcbcfg: DCB config that contains DSCP to UP/TC mapping
+ * @skb: SKB to query for info to determine UP/TC
+ *
+ * This function is to only be called when the PF is in L3 DSCP PFC mode
+ */
+static u8 ice_get_dscp_up(struct ice_dcbx_cfg *dcbcfg, struct sk_buff *skb)
+{
+	u8 dscp = 0;
+
+	if (skb->protocol == htons(ETH_P_IP))
+		dscp = ipv4_get_dsfield(ip_hdr(skb)) >> 2;
+	else if (skb->protocol == htons(ETH_P_IPV6))
+		dscp = ipv6_get_dsfield(ipv6_hdr(skb)) >> 2;
+
+	return dcbcfg->dscp_map[dscp];
+}
+
+#ifndef HAVE_NDO_SELECT_QUEUE_SB_DEV
+#if defined(HAVE_NDO_SELECT_QUEUE_ACCEL) || defined(HAVE_NDO_SELECT_QUEUE_ACCEL_FALLBACK)
+#ifndef HAVE_NDO_SELECT_QUEUE_FALLBACK_REMOVED
+u16
+ice_select_queue(struct net_device *netdev, struct sk_buff *skb,
+		 void __always_unused *accel_priv,
+		 select_queue_fallback_t fallback)
+#else /* HAVE_NDO_SELECT_QUEUE_FALLBACK_REMOVED */
+u16
+ice_select_queue(struct net_device *netdev, struct sk_buff *skb,
+		 void __always_unused *accel_priv);
+#endif /* HAVE_NDO_SELECT_QUEUE_FALLBACK_REMOVED */
+#else /* HAVE_NDO_SELECT_QUEUE_ACCEL || HAVE_NDO_SELECT_QUEUE_ACCEL_FALLBACK */
+u16 ice_select_queue(struct net_device *netdev, struct sk_buff *skb)
+#endif /*HAVE_NDO_SELECT_QUEUE_ACCEL || HAVE_NDO_SELECT_QUEUE_ACCEL_FALLBACK */
+#else /* HAVE_NDO_SELECT_QUEUE_SB_DEV */
+#ifdef HAVE_NDO_SELECT_QUEUE_FALLBACK_REMOVED
+u16
+ice_select_queue(struct net_device *netdev, struct sk_buff *skb,
+		 struct net_device *sb_dev)
+#else /* HAVE_NDO_SELECT_QUEUE_FALLBACK_REMOVED */
+u16
+ice_select_queue(struct net_device *netdev, struct sk_buff *skb,
+		 struct net_device *sb_dev,  select_queue_fallback_t fallback)
+#endif /* HAVE_NDO_SELECT_QUEUE_FALLBACK_REMOVED */
+#endif /* HAVE_NDO_SELECT_QUEUE_SB_DEV */
+{
+	struct ice_pf *pf = ice_netdev_to_pf(netdev);
+	struct ice_dcbx_cfg *dcbcfg;
+
+	dcbcfg = &pf->hw.port_info->qos_cfg.local_dcbx_cfg;
+	if (dcbcfg->pfc_mode == ICE_QOS_MODE_DSCP)
+		skb->priority = ice_get_dscp_up(dcbcfg, skb);
+
+#if defined(HAVE_NDO_SELECT_QUEUE_FALLBACK_REMOVED)
+	return netdev_pick_tx(netdev, skb, sb_dev);
+#elif defined(HAVE_NDO_SELECT_QUEUE_SB_DEV)
+	return fallback(netdev, skb, sb_dev);
+#elif defined(HAVE_NDO_SELECT_QUEUE_ACCEL_FALLBACK)
+	return fallback(netdev, skb);
+#else
+	return __netdev_pick_tx(netdev, skb);
+#endif
 }
 
 /**
