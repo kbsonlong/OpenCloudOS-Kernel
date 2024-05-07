@@ -7507,6 +7507,9 @@ void batch_shrink_page_cache(gfp_t mask)
 
 void shrink_page_cache(gfp_t mask, struct page *page)
 {
+	if (lru_gen_enabled())
+		return;
+
 #ifdef CONFIG_MEM_QOS
 	if (sysctl_vm_memory_qos && vm_pagecache_limit_global) {
 		if (0 == vm_pagecache_limit_async)
@@ -7525,7 +7528,7 @@ void shrink_page_cache(gfp_t mask, struct page *page)
 #ifdef CONFIG_MEM_QOS
 long shrink_page_cache_memcg(gfp_t mask, struct mem_cgroup *memcg, unsigned long nr_pages)
 {
-	if (!vm_pagecache_limit_global)
+	if (!vm_pagecache_limit_global && !lru_gen_enabled())
 		return  __shrink_page_cache(mask, memcg, nr_pages);
 	else
 		return -EINVAL;
