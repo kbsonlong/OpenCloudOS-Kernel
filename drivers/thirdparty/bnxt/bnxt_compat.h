@@ -487,7 +487,6 @@ enum compat_ethtool_reset_flags { ETH_RESET_CRASHDUMP = 1 << 9 };
 #define bnxt_set_coalesce(dev, coal, kernel_coal, extack)	\
 	bnxt_set_coalesce(dev, coal)
 
-#define ETHTOOL_COALESCE_USE_CQE	0
 #endif
 
 #ifndef HAVE_ETHTOOL_GET_RING_EXT
