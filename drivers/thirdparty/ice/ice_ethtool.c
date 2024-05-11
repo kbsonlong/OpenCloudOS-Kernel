@@ -5451,7 +5451,9 @@ __ice_get_coalesce(struct net_device *netdev, struct ethtool_coalesce *ec,
 }
 
 static int
-ice_get_coalesce(struct net_device *netdev, struct ethtool_coalesce *ec)
+ice_get_coalesce(struct net_device *netdev, struct ethtool_coalesce *ec,
+		struct kernel_ethtool_coalesce *kernel_coal,
+		struct netlink_ext_ack *extack)
 {
 	return __ice_get_coalesce(netdev, ec, -1);
 }
@@ -5704,7 +5706,9 @@ set_complete:
 }
 
 static int
-ice_set_coalesce(struct net_device *netdev, struct ethtool_coalesce *ec)
+ice_set_coalesce(struct net_device *netdev, struct ethtool_coalesce *ec,
+		struct kernel_ethtool_coalesce *kernel_coal,
+		struct netlink_ext_ack *extack)
 {
 	return __ice_set_coalesce(netdev, ec, -1);
 }
