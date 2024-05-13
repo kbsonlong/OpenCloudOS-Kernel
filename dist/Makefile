@@ -15,7 +15,6 @@ $(error Can't detect Makefile, aborting)
 endif
 
 ### Downstream marker, update this when forking to another downstream
-KDIST = tlinux4
 
 ### Vendor mark
 VENDOR = tencent
