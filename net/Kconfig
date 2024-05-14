@@ -281,12 +281,6 @@ config CGROUP_NET_CLASSID
 	  Cgroup subsystem for use as general purpose socket classid marker that is
 	  being used in cls_cgroup and for netfilter matching.
 
-config NET_QOS
-	bool "Net QoS based on net classid cgroup"
-	depends on CGROUP_NET_CLASSID && IPV6 && NET_CLS_CGROUP
-	default n
-
-
 config NET_RX_BUSY_POLL
 	bool
 	default y
