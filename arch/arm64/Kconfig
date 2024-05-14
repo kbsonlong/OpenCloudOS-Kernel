@@ -760,6 +760,7 @@ config HISILICON_ERRATUM_162100125
 
 config HISILICON_ERRATUM_162102203
 	bool "Hisilicon erratum 162102203"
+	depends on EFI && ACPI
 	default n
 	help
 	  On HIP09, SMS_ATN bit may be cleared by hardware before it is driven
