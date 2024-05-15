@@ -774,7 +774,11 @@ static struct cgroup *psi_task_cgroup(struct task_struct *task, unsigned int sub
 			return task_cgroup(task, memory_cgrp_subsys.id);
 		case TSK_RUNNING:
 			return task_cgroup(task, cpu_cgrp_subsys.id);
-		default:  /* won't reach here */
+		case PSI_ITER_MASK:
+			/* Raced with dfl enable */
+			return task_dfl_cgroup(task);
+		default:
+			/* won't reach here */
 			WARN_ONCE(1, "Unexpected PSI task cgroup v1 iteration flag 0x%x!", sub_flag);
 			return NULL;
 	}
