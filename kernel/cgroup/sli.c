@@ -828,6 +828,7 @@ static int sli_parse_parameter(char *buf, int len, struct sli_event_control *sec
 {
 	int i, min_len, ret = 0;
 	u64 value;
+	unsigned int max_period;
 
 	switch (index) {
 	case 0:
@@ -890,6 +891,11 @@ static int sli_parse_parameter(char *buf, int len, struct sli_event_control *sec
 		if (ret)
 			return ret;
 
+		max_period = jiffies_to_usecs(MAX_JIFFY_OFFSET);
+		if (value > max_period) {
+			pr_err("period:%llu too large, limit max:%u\n", value, max_period);
+			return -EINVAL;
+		}
 		sec->period = usecs_to_jiffies(value);
 		break;
 	case 4:
