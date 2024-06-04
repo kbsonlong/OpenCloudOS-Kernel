@@ -1,3 +1,14 @@
+* Tue Jun  4 2024 Jianping Liu <frankjpliu@tencent.com> - 5.4.119-20.0009.32
+- netfilter: nf_tables: reject QUEUE/DROP verdict parameters
+- PCI/MSI: Set device flag indicating only 32-bit MSI support
+- PCI/MSI: Move MSI/MSI-X init to msi.c
+- update can driver for phytium D2000 Soc
+- Merge CVE-2021-3760 bugfix patch, and the source of the patch is as follows: 	1b1499a nfc: nci: fix the UAF of rf_conn_info object
+- powerpc: export arch_trigger_cpumask_backtrace
+- support wangxun 10GbE Nic Merge pull request !142
+- config: add txgbe mod default option
+- net: wangxun: txgbe: support wangxun 10GbE driver
+
 * Tue Jul 25 2023 Alex Shi <alexsshi@tencent.com> - 5.4.119-20.0009.29
 
 - * This version includes support, Phytium D1000/D2000 drivers; And fixed
