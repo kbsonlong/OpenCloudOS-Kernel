@@ -7,7 +7,7 @@ struct ldst_filter {
 
 static int ldst_default(struct ldst_filter *f, u32 insn, struct pt_regs *regs)
 {
-	pr_alert("instruction :%x(%s) is not implemented.\n", insn, f->name);
+	pr_debug("instruction :%x(%s) is not implemented.\n", insn, f->name);
 	return 1;
 }
 
@@ -95,7 +95,7 @@ static int align_ldst_imm_new(u32 insn, struct pt_regs *regs)
 
 	if (!postindex)
 		address += offset;
-	printk("{%s] addr:%llx, offset:%llx\n", __func__, address, offset);
+	pr_debug("{%s] addr:%llx, offset:%llx\n", __func__, address, offset);
 
 	if (is_store) {
 		data = pt_regs_read_reg(regs, t);

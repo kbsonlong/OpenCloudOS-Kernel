@@ -1545,10 +1545,8 @@ static int fixup_alignment(unsigned long addr, unsigned int esr,
 	}
 	if (!res) {
 		instruction_pointer_set(regs, instruction_pointer(regs) + 4);
-	} else {
-		pr_err("cannot handle insn:%x, type:%d\n", insn, type);
-		dump_stack();
 	}
+
 	return res;
 }
 #endif
