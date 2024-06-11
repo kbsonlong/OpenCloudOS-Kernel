@@ -517,6 +517,7 @@ config IMS_MSI_ARRAY
 	help
 	  Support for IMS Interrupt Message Store MSI controller
 	  with IMS slot storage in a slot array in device memory
+
 config PHYTIUM_IXIC
 	bool "Phytium SoC PCI Legacy Interrupt Controller"
 	depends on ARCH_PHYTIUM
