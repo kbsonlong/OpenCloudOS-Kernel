@@ -1,221 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2013 - 2018 Intel Corporation. */
+/* Copyright (c) 2013, Intel Corporation. */
 
 /* ethtool support for iavf */
 #include "iavf.h"
 
+#ifdef SIOCETHTOOL
 #include <linux/uaccess.h>
 
-/* ethtool statistics helpers */
+#ifndef ETH_GSTRING_LEN
+#define ETH_GSTRING_LEN 32
+#endif
 
-/**
- * struct iavf_stats - definition for an ethtool statistic
- * @stat_string: statistic name to display in ethtool -S output
- * @sizeof_stat: the sizeof() the stat, must be no greater than sizeof(u64)
- * @stat_offset: offsetof() the stat from a base pointer
- *
- * This structure defines a statistic to be added to the ethtool stats buffer.
- * It defines a statistic as offset from a common base pointer. Stats should
- * be defined in constant arrays using the IAVF_STAT macro, with every element
- * of the array using the same _type for calculating the sizeof_stat and
- * stat_offset.
- *
- * The @sizeof_stat is expected to be sizeof(u8), sizeof(u16), sizeof(u32) or
- * sizeof(u64). Other sizes are not expected and will produce a WARN_ONCE from
- * the iavf_add_ethtool_stat() helper function.
- *
- * The @stat_string is interpreted as a format string, allowing formatted
- * values to be inserted while looping over multiple structures for a given
- * statistics array. Thus, every statistic string in an array should have the
- * same type and number of format specifiers, to be formatted by variadic
- * arguments to the iavf_add_stat_string() helper function.
- **/
-struct iavf_stats {
-	char stat_string[ETH_GSTRING_LEN];
-	int sizeof_stat;
-	int stat_offset;
-};
+#ifdef ETHTOOL_OPS_COMPAT
+#include "kcompat_ethtool.c"
+#endif
 
-/* Helper macro to define an iavf_stat structure with proper size and type.
- * Use this when defining constant statistics arrays. Note that @_type expects
- * only a type name and is used multiple times.
- */
-#define IAVF_STAT(_type, _name, _stat) { \
-	.stat_string = _name, \
-	.sizeof_stat = FIELD_SIZEOF(_type, _stat), \
-	.stat_offset = offsetof(_type, _stat) \
-}
-
-/* Helper macro for defining some statistics related to queues */
-#define IAVF_QUEUE_STAT(_name, _stat) \
-	IAVF_STAT(struct iavf_ring, _name, _stat)
-
-/* Stats associated with a Tx or Rx ring */
-static const struct iavf_stats iavf_gstrings_queue_stats[] = {
-	IAVF_QUEUE_STAT("%s-%u.packets", stats.packets),
-	IAVF_QUEUE_STAT("%s-%u.bytes", stats.bytes),
-};
-
-/**
- * iavf_add_one_ethtool_stat - copy the stat into the supplied buffer
- * @data: location to store the stat value
- * @pointer: basis for where to copy from
- * @stat: the stat definition
- *
- * Copies the stat data defined by the pointer and stat structure pair into
- * the memory supplied as data. Used to implement iavf_add_ethtool_stats and
- * iavf_add_queue_stats. If the pointer is null, data will be zero'd.
- */
-static void
-iavf_add_one_ethtool_stat(u64 *data, void *pointer,
-			  const struct iavf_stats *stat)
-{
-	char *p;
-
-	if (!pointer) {
-		/* ensure that the ethtool data buffer is zero'd for any stats
-		 * which don't have a valid pointer.
-		 */
-		*data = 0;
-		return;
-	}
-
-	p = (char *)pointer + stat->stat_offset;
-	switch (stat->sizeof_stat) {
-	case sizeof(u64):
-		*data = *((u64 *)p);
-		break;
-	case sizeof(u32):
-		*data = *((u32 *)p);
-		break;
-	case sizeof(u16):
-		*data = *((u16 *)p);
-		break;
-	case sizeof(u8):
-		*data = *((u8 *)p);
-		break;
-	default:
-		WARN_ONCE(1, "unexpected stat size for %s",
-			  stat->stat_string);
-		*data = 0;
-	}
-}
-
-/**
- * __iavf_add_ethtool_stats - copy stats into the ethtool supplied buffer
- * @data: ethtool stats buffer
- * @pointer: location to copy stats from
- * @stats: array of stats to copy
- * @size: the size of the stats definition
- *
- * Copy the stats defined by the stats array using the pointer as a base into
- * the data buffer supplied by ethtool. Updates the data pointer to point to
- * the next empty location for successive calls to __iavf_add_ethtool_stats.
- * If pointer is null, set the data values to zero and update the pointer to
- * skip these stats.
- **/
-static void
-__iavf_add_ethtool_stats(u64 **data, void *pointer,
-			 const struct iavf_stats stats[],
-			 const unsigned int size)
-{
-	unsigned int i;
-
-	for (i = 0; i < size; i++)
-		iavf_add_one_ethtool_stat((*data)++, pointer, &stats[i]);
-}
-
-/**
- * iavf_add_ethtool_stats - copy stats into ethtool supplied buffer
- * @data: ethtool stats buffer
- * @pointer: location where stats are stored
- * @stats: static const array of stat definitions
- *
- * Macro to ease the use of __iavf_add_ethtool_stats by taking a static
- * constant stats array and passing the ARRAY_SIZE(). This avoids typos by
- * ensuring that we pass the size associated with the given stats array.
- *
- * The parameter @stats is evaluated twice, so parameters with side effects
- * should be avoided.
- **/
-#define iavf_add_ethtool_stats(data, pointer, stats) \
-	__iavf_add_ethtool_stats(data, pointer, stats, ARRAY_SIZE(stats))
-
-/**
- * iavf_add_queue_stats - copy queue statistics into supplied buffer
- * @data: ethtool stats buffer
- * @ring: the ring to copy
- *
- * Queue statistics must be copied while protected by
- * u64_stats_fetch_begin_irq, so we can't directly use iavf_add_ethtool_stats.
- * Assumes that queue stats are defined in iavf_gstrings_queue_stats. If the
- * ring pointer is null, zero out the queue stat values and update the data
- * pointer. Otherwise safely copy the stats from the ring into the supplied
- * buffer and update the data pointer when finished.
- *
- * This function expects to be called while under rcu_read_lock().
- **/
-static void
-iavf_add_queue_stats(u64 **data, struct iavf_ring *ring)
-{
-	const unsigned int size = ARRAY_SIZE(iavf_gstrings_queue_stats);
-	const struct iavf_stats *stats = iavf_gstrings_queue_stats;
-	unsigned int start;
-	unsigned int i;
-
-	/* To avoid invalid statistics values, ensure that we keep retrying
-	 * the copy until we get a consistent value according to
-	 * u64_stats_fetch_retry_irq. But first, make sure our ring is
-	 * non-null before attempting to access its syncp.
-	 */
-	do {
-		start = !ring ? 0 : u64_stats_fetch_begin_irq(&ring->syncp);
-		for (i = 0; i < size; i++)
-			iavf_add_one_ethtool_stat(&(*data)[i], ring, &stats[i]);
-	} while (ring && u64_stats_fetch_retry_irq(&ring->syncp, start));
-
-	/* Once we successfully copy the stats in, update the data pointer */
-	*data += size;
-}
-
-/**
- * __iavf_add_stat_strings - copy stat strings into ethtool buffer
- * @p: ethtool supplied buffer
- * @stats: stat definitions array
- * @size: size of the stats array
- *
- * Format and copy the strings described by stats into the buffer pointed at
- * by p.
- **/
-static void __iavf_add_stat_strings(u8 **p, const struct iavf_stats stats[],
-				    const unsigned int size, ...)
-{
-	unsigned int i;
-
-	for (i = 0; i < size; i++) {
-		va_list args;
-
-		va_start(args, size);
-		vsnprintf(*p, ETH_GSTRING_LEN, stats[i].stat_string, args);
-		*p += ETH_GSTRING_LEN;
-		va_end(args);
-	}
-}
-
-/**
- * iavf_add_stat_strings - copy stat strings into ethtool buffer
- * @p: ethtool supplied buffer
- * @stats: stat definitions array
- *
- * Format and copy the strings described by the const static stats value into
- * the buffer pointed at by p.
- *
- * The parameter @stats is evaluated twice, so parameters with side effects
- * should be avoided. Additionally, stats must be an array such that
- * ARRAY_SIZE can be called on it.
- **/
-#define iavf_add_stat_strings(p, stats, ...) \
-	__iavf_add_stat_strings(p, stats, ARRAY_SIZE(stats), ## __VA_ARGS__)
+#include "iavf_ethtool_stats.h"
 
 #define VF_STAT(_name, _stat) \
 	IAVF_STAT(struct iavf_adapter, _name, _stat)
@@ -233,12 +33,31 @@ static const struct iavf_stats iavf_gstrings_stats[] = {
 	VF_STAT("tx_broadcast", current_stats.tx_broadcast),
 	VF_STAT("tx_discards", current_stats.tx_discards),
 	VF_STAT("tx_errors", current_stats.tx_errors),
+#ifdef IAVF_ADD_PROBES
+	VF_STAT("tx_tcp_segments", tcp_segs),
+	VF_STAT("tx_udp_segments", udp_segs),
+	VF_STAT("tx_tcp_cso", tx_tcp_cso),
+	VF_STAT("tx_udp_cso", tx_udp_cso),
+	VF_STAT("tx_sctp_cso", tx_sctp_cso),
+	VF_STAT("tx_ip4_cso", tx_ip4_cso),
+	VF_STAT("tx_vlano", tx_vlano),
+	VF_STAT("rx_tcp_cso", rx_tcp_cso),
+	VF_STAT("rx_udp_cso", rx_udp_cso),
+	VF_STAT("rx_sctp_cso", rx_sctp_cso),
+	VF_STAT("rx_ip4_cso", rx_ip4_cso),
+	VF_STAT("rx_vlano", rx_vlano),
+	VF_STAT("rx_tcp_cso_error", rx_tcp_cso_err),
+	VF_STAT("rx_udp_cso_error", rx_udp_cso_err),
+	VF_STAT("rx_sctp_cso_error", rx_sctp_cso_err),
+	VF_STAT("rx_ip4_cso_error", rx_ip4_cso_err),
+#endif
 };
 
 #define IAVF_STATS_LEN	ARRAY_SIZE(iavf_gstrings_stats)
 
 #define IAVF_QUEUE_STATS_LEN	ARRAY_SIZE(iavf_gstrings_queue_stats)
 
+#ifdef HAVE_SWIOTLB_SKIP_CPU_SYNC
 /* For now we have one and only one private flag and it is only defined
  * when we have support for the SKIP_CPU_SYNC DMA attribute.  Instead
  * of leaving all this code sitting around empty we will strip it unless
@@ -261,6 +80,7 @@ static const struct iavf_priv_flags iavf_gstrings_priv_flags[] = {
 };
 
 #define IAVF_PRIV_FLAGS_STR_LEN ARRAY_SIZE(iavf_gstrings_priv_flags)
+#endif /* HAVE_SWIOTLB_SKIP_CPU_SYNC */
 
 /**
  * iavf_get_link_ksettings - Get Link Speed and Duplex settings
@@ -276,14 +96,27 @@ static int iavf_get_link_ksettings(struct net_device *netdev,
 	struct iavf_adapter *adapter = netdev_priv(netdev);
 
 	ethtool_link_ksettings_zero_link_mode(cmd, supported);
+	ethtool_link_ksettings_zero_link_mode(cmd, advertising);
+
 	cmd->base.autoneg = AUTONEG_DISABLE;
 	cmd->base.port = PORT_NONE;
 	/* Set speed and duplex */
+#ifdef VIRTCHNL_VF_CAP_ADV_LINK_SPEED
+	if (ADV_LINK_SUPPORT(adapter)) {
+		if (SUPPORTED_SPEED(adapter->link_speed_mbps))
+			cmd->base.speed = adapter->link_speed_mbps;
+		else
+			cmd->base.speed = SPEED_UNKNOWN;
+
+		goto set_duplex;
+	}
+
+#endif /* VIRTCHNL_VF_CAP_ADV_LINK_SPEED */
 	switch (adapter->link_speed) {
-	case IAVF_LINK_SPEED_40GB:
+	case VIRTCHNL_LINK_SPEED_40GB:
 		cmd->base.speed = SPEED_40000;
 		break;
-	case IAVF_LINK_SPEED_25GB:
+	case VIRTCHNL_LINK_SPEED_25GB:
 #ifdef SPEED_25000
 		cmd->base.speed = SPEED_25000;
 #else
@@ -291,25 +124,52 @@ static int iavf_get_link_ksettings(struct net_device *netdev,
 			    "Speed is 25G, display not supported by this version of ethtool.\n");
 #endif
 		break;
-	case IAVF_LINK_SPEED_20GB:
+	case VIRTCHNL_LINK_SPEED_20GB:
 		cmd->base.speed = SPEED_20000;
 		break;
-	case IAVF_LINK_SPEED_10GB:
+	case VIRTCHNL_LINK_SPEED_10GB:
 		cmd->base.speed = SPEED_10000;
 		break;
-	case IAVF_LINK_SPEED_1GB:
+	case VIRTCHNL_LINK_SPEED_1GB:
 		cmd->base.speed = SPEED_1000;
 		break;
-	case IAVF_LINK_SPEED_100MB:
+	case VIRTCHNL_LINK_SPEED_100MB:
 		cmd->base.speed = SPEED_100;
 		break;
 	default:
+		cmd->base.speed = SPEED_UNKNOWN;
 		break;
 	}
+
+#ifdef VIRTCHNL_VF_CAP_ADV_LINK_SPEED
+set_duplex:
+#endif /* VIRTCHNL_VF_CAP_ADV_LINK_SPEED */
 	cmd->base.duplex = DUPLEX_FULL;
 
 	return 0;
 }
+
+#ifndef ETHTOOL_GLINKSETTINGS
+/**
+ * iavf_get_settings - Get Link Speed and Duplex settings
+ * @netdev: network interface device structure
+ * @ecmd: ethtool command
+ *
+ * Reports speed/duplex settings based on media type.  Since we've backported
+ * the new API constructs to use in the old API, this ends up just being
+ * a wrapper to iavf_get_link_ksettings.
+ **/
+static int iavf_get_settings(struct net_device *netdev,
+			       struct ethtool_cmd *ecmd)
+{
+	struct ethtool_link_ksettings ks;
+
+	iavf_get_link_ksettings(netdev, &ks);
+	_kc_ethtool_ksettings_to_cmd(&ks, ecmd);
+	ecmd->transceiver = XCVR_EXTERNAL;
+	return 0;
+}
+#endif /* !ETHTOOL_GLINKSETTINGS */
 
 /**
  * iavf_get_sset_count - Get length of string set
@@ -323,8 +183,10 @@ static int iavf_get_sset_count(struct net_device *netdev, int sset)
 	if (sset == ETH_SS_STATS)
 		return IAVF_STATS_LEN +
 			(IAVF_QUEUE_STATS_LEN * 2 * IAVF_MAX_REQ_QUEUES);
+#ifdef HAVE_SWIOTLB_SKIP_CPU_SYNC
 	else if (sset == ETH_SS_PRIV_FLAGS)
 		return IAVF_PRIV_FLAGS_STR_LEN;
+#endif
 	else
 		return -EINVAL;
 }
@@ -362,6 +224,7 @@ static void iavf_get_ethtool_stats(struct net_device *netdev,
 	rcu_read_unlock();
 }
 
+#ifdef HAVE_SWIOTLB_SKIP_CPU_SYNC
 /**
  * iavf_get_priv_flag_strings - Get private flag strings
  * @netdev: network interface device structure
@@ -379,6 +242,7 @@ static void iavf_get_priv_flag_strings(struct net_device *netdev, u8 *data)
 		data += ETH_GSTRING_LEN;
 	}
 }
+#endif
 
 /**
  * iavf_get_stat_strings - Get stat strings
@@ -418,14 +282,17 @@ static void iavf_get_strings(struct net_device *netdev, u32 sset, u8 *data)
 	case ETH_SS_STATS:
 		iavf_get_stat_strings(netdev, data);
 		break;
+#ifdef HAVE_SWIOTLB_SKIP_CPU_SYNC
 	case ETH_SS_PRIV_FLAGS:
 		iavf_get_priv_flag_strings(netdev, data);
 		break;
+#endif
 	default:
 		break;
 	}
 }
 
+#ifdef HAVE_SWIOTLB_SKIP_CPU_SYNC
 /**
  * iavf_get_priv_flags - report device private flags
  * @netdev: network interface device structure
@@ -508,15 +375,112 @@ static int iavf_set_priv_flags(struct net_device *netdev, u32 flags)
 
 	/* issue a reset to force legacy-rx change to take effect */
 	if (changed_flags & IAVF_FLAG_LEGACY_RX) {
-		if (netif_running(netdev)) {
-			adapter->flags |= IAVF_FLAG_RESET_NEEDED;
-			queue_work(iavf_wq, &adapter->reset_task);
-		}
+		if (netif_running(netdev))
+			iavf_schedule_reset(adapter);
 	}
 
 	return 0;
 }
+#endif /* HAVE_SWIOTLB_SKIP_CPU_SYNC */
+#ifndef HAVE_NDO_SET_FEATURES
+/**
+ * iavf_get_rx_csum - Get RX checksum settings
+ * @netdev: network interface device structure
+ *
+ * Returns true or false depending upon RX checksum enabled.
+ **/
+static u32 iavf_get_rx_csum(struct net_device *netdev)
+{
+	struct iavf_adapter *adapter = netdev_priv(netdev);
 
+	return adapter->flags & IAVF_FLAG_RX_CSUM_ENABLED;
+}
+
+/**
+ * iavf_set_rx_csum - Set RX checksum settings
+ * @netdev: network interface device structure
+ * @data: RX checksum setting (boolean)
+ *
+ **/
+static int iavf_set_rx_csum(struct net_device *netdev, u32 data)
+{
+	struct iavf_adapter *adapter = netdev_priv(netdev);
+
+	if (data)
+		adapter->flags |= IAVF_FLAG_RX_CSUM_ENABLED;
+	else
+		adapter->flags &= ~IAVF_FLAG_RX_CSUM_ENABLED;
+
+	return 0;
+}
+
+/**
+ * iavf_get_tx_csum - Get TX checksum settings
+ * @netdev: network interface device structure
+ *
+ * Returns true or false depending upon TX checksum enabled.
+ **/
+static u32 iavf_get_tx_csum(struct net_device *netdev)
+{
+	return (netdev->features & NETIF_F_IP_CSUM) != 0;
+}
+
+/**
+ * iavf_set_tx_csum - Set TX checksum settings
+ * @netdev: network interface device structure
+ * @data: TX checksum setting (boolean)
+ *
+ **/
+static int iavf_set_tx_csum(struct net_device *netdev, u32 data)
+{
+	if (data)
+		netdev->features |= (NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM);
+	else
+		netdev->features &= ~(NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM);
+
+	return 0;
+}
+
+/**
+ * iavf_set_tso - Set TX segmentation offload settings
+ * @netdev: network interface device structure
+ * @data: TSO setting (boolean)
+ *
+ **/
+static int iavf_set_tso(struct net_device *netdev, u32 data)
+{
+	if (data) {
+		netdev->features |= NETIF_F_TSO;
+		netdev->features |= NETIF_F_TSO6;
+	} else {
+		netif_tx_stop_all_queues(netdev);
+		netdev->features &= ~NETIF_F_TSO;
+		netdev->features &= ~NETIF_F_TSO6;
+#ifndef HAVE_NETDEV_VLAN_FEATURES
+		/* disable TSO on all VLANs if they're present */
+		if (adapter->vsi.vlgrp) {
+			struct iavf_adapter *adapter = netdev_priv(netdev);
+			struct vlan_group *vlgrp = adapter->vsi.vlgrp;
+			struct net_device *v_netdev;
+			int i;
+
+			for (i = 0; i < VLAN_GROUP_ARRAY_LEN; i++) {
+				v_netdev = vlan_group_get_device(vlgrp, i);
+				if (v_netdev) {
+					v_netdev->features &= ~NETIF_F_TSO;
+					v_netdev->features &= ~NETIF_F_TSO6;
+					vlan_group_set_device(vlgrp, i,
+							      v_netdev);
+				}
+			}
+		}
+#endif
+		netif_tx_start_all_queues(netdev);
+	}
+	return 0;
+}
+
+#endif /* HAVE_NDO_SET_FEATURES */
 /**
  * iavf_get_msglevel - Get debug message level
  * @netdev: network interface device structure
@@ -563,7 +527,9 @@ static void iavf_get_drvinfo(struct net_device *netdev,
 	strlcpy(drvinfo->version, iavf_driver_version, 32);
 	strlcpy(drvinfo->fw_version, "N/A", 4);
 	strlcpy(drvinfo->bus_info, pci_name(adapter->pdev), 32);
+#ifdef HAVE_SWIOTLB_SKIP_CPU_SYNC
 	drvinfo->n_priv_flags = IAVF_PRIV_FLAGS_STR_LEN;
+#endif
 }
 
 /**
@@ -620,10 +586,8 @@ static int iavf_set_ringparam(struct net_device *netdev,
 	adapter->tx_desc_count = new_tx_count;
 	adapter->rx_desc_count = new_rx_count;
 
-	if (netif_running(netdev)) {
-		adapter->flags |= IAVF_FLAG_RESET_NEEDED;
-		queue_work(iavf_wq, &adapter->reset_task);
-	}
+	if (netif_running(netdev))
+		iavf_schedule_reset(adapter);
 
 	return 0;
 }
@@ -687,6 +651,7 @@ static int iavf_get_coalesce(struct net_device *netdev,
 	return __iavf_get_coalesce(netdev, ec, -1);
 }
 
+#ifdef ETHTOOL_PERQUEUE
 /**
  * iavf_get_per_queue_coalesce - get coalesce values for specific queue
  * @netdev: netdev to read
@@ -700,6 +665,7 @@ static int iavf_get_per_queue_coalesce(struct net_device *netdev, u32 queue,
 {
 	return __iavf_get_coalesce(netdev, ec, queue);
 }
+#endif /* ETHTOOL_PERQUEUE */
 
 /**
  * iavf_set_itr_per_queue - set ITR values for specific queue
@@ -709,12 +675,31 @@ static int iavf_get_per_queue_coalesce(struct net_device *netdev, u32 queue,
  *
  * Change the ITR settings for a specific queue.
  **/
-static void iavf_set_itr_per_queue(struct iavf_adapter *adapter,
-				   struct ethtool_coalesce *ec, int queue)
+static int iavf_set_itr_per_queue(struct iavf_adapter *adapter,
+				  struct ethtool_coalesce *ec, int queue)
 {
 	struct iavf_ring *rx_ring = &adapter->rx_rings[queue];
 	struct iavf_ring *tx_ring = &adapter->tx_rings[queue];
 	struct iavf_q_vector *q_vector;
+	u16 itr_setting;
+
+	itr_setting = rx_ring->itr_setting & ~IAVF_ITR_DYNAMIC;
+
+	if (ec->rx_coalesce_usecs != itr_setting &&
+	    ec->use_adaptive_rx_coalesce) {
+		netif_info(adapter, drv, adapter->netdev,
+			   "Rx interrupt throttling cannot be changed if adaptive-rx is enabled\n");
+		return -EINVAL;
+	}
+
+	itr_setting = tx_ring->itr_setting & ~IAVF_ITR_DYNAMIC;
+
+	if (ec->tx_coalesce_usecs != itr_setting &&
+	    ec->use_adaptive_tx_coalesce) {
+		netif_info(adapter, drv, adapter->netdev,
+			   "Tx interrupt throttling cannot be changed if adaptive-tx is enabled\n");
+		return -EINVAL;
+	}
 
 	rx_ring->itr_setting = ITR_REG_ALIGN(ec->rx_coalesce_usecs);
 	tx_ring->itr_setting = ITR_REG_ALIGN(ec->tx_coalesce_usecs);
@@ -737,6 +722,7 @@ static void iavf_set_itr_per_queue(struct iavf_adapter *adapter,
 	 * the Tx and Rx ITR values based on the values we have entered
 	 * into the q_vector, no need to write the values now.
 	 */
+	return 0;
 }
 
 /**
@@ -764,7 +750,9 @@ static int __iavf_set_coalesce(struct net_device *netdev,
 		   (ec->rx_coalesce_usecs > IAVF_MAX_ITR)) {
 		netif_info(adapter, drv, netdev, "Invalid value, rx-usecs range is 0-8160\n");
 		return -EINVAL;
-	} else if (ec->tx_coalesce_usecs == 0) {
+	}
+
+	if (ec->tx_coalesce_usecs == 0) {
 		if (ec->use_adaptive_tx_coalesce)
 			netif_info(adapter, drv, netdev, "tx-usecs=0, need to disable adaptive-tx for a complete disable\n");
 	} else if ((ec->tx_coalesce_usecs < IAVF_MIN_ITR) ||
@@ -778,9 +766,11 @@ static int __iavf_set_coalesce(struct net_device *netdev,
 	 */
 	if (queue < 0) {
 		for (i = 0; i < adapter->num_active_queues; i++)
-			iavf_set_itr_per_queue(adapter, ec, i);
+			if (iavf_set_itr_per_queue(adapter, ec, i))
+				return -EINVAL;
 	} else if (queue < adapter->num_active_queues) {
-		iavf_set_itr_per_queue(adapter, ec, queue);
+		if (iavf_set_itr_per_queue(adapter, ec, queue))
+			return -EINVAL;
 	} else {
 		netif_info(adapter, drv, netdev, "Invalid queue value, queue range is 0 - %d\n",
 			   adapter->num_active_queues - 1);
@@ -803,6 +793,7 @@ static int iavf_set_coalesce(struct net_device *netdev,
 	return __iavf_set_coalesce(netdev, ec, -1);
 }
 
+#ifdef ETHTOOL_PERQUEUE
 /**
  * iavf_set_per_queue_coalesce - set specific queue's coalesce settings
  * @netdev: the netdev to change
@@ -816,7 +807,9 @@ static int iavf_set_per_queue_coalesce(struct net_device *netdev, u32 queue,
 {
 	return __iavf_set_coalesce(netdev, ec, queue);
 }
+#endif /* ETHTOOL_PERQUEUE */
 
+#ifdef ETHTOOL_GRXRINGS
 /**
  * iavf_get_rxnfc - command to get RX flow classification rules
  * @netdev: network interface device structure
@@ -825,8 +818,13 @@ static int iavf_set_per_queue_coalesce(struct net_device *netdev, u32 queue,
  *
  * Returns Success if the command is supported.
  **/
-static int iavf_get_rxnfc(struct net_device *netdev, struct ethtool_rxnfc *cmd,
+static int iavf_get_rxnfc(struct net_device *netdev,
+			  struct ethtool_rxnfc *cmd,
+#ifdef HAVE_ETHTOOL_GET_RXNFC_VOID_RULE_LOCS
+			  void *rule_locs)
+#else
 			  u32 *rule_locs)
+#endif
 {
 	struct iavf_adapter *adapter = netdev_priv(netdev);
 	int ret = -EOPNOTSUPP;
@@ -846,6 +844,8 @@ static int iavf_get_rxnfc(struct net_device *netdev, struct ethtool_rxnfc *cmd,
 
 	return ret;
 }
+#endif /* ETHTOOL_GRXRINGS */
+#ifdef ETHTOOL_GCHANNELS
 /**
  * iavf_get_channels: get the number of channels supported by the device
  * @netdev: network interface device structure
@@ -860,7 +860,7 @@ static void iavf_get_channels(struct net_device *netdev,
 	struct iavf_adapter *adapter = netdev_priv(netdev);
 
 	/* Report maximum channels */
-	ch->max_combined = IAVF_MAX_REQ_QUEUES;
+	ch->max_combined = adapter->vsi_res->num_queue_pairs;
 
 	ch->max_other = NONQ_VECS;
 	ch->other_count = NONQ_VECS;
@@ -881,34 +881,37 @@ static int iavf_set_channels(struct net_device *netdev,
 			     struct ethtool_channels *ch)
 {
 	struct iavf_adapter *adapter = netdev_priv(netdev);
-	int num_req = ch->combined_count;
+	u32 num_req = ch->combined_count;
 
-	if (num_req != adapter->num_active_queues &&
-	    !(adapter->vf_res->vf_cap_flags &
-	      VIRTCHNL_VF_OFFLOAD_REQ_QUEUES)) {
-		dev_info(&adapter->pdev->dev, "PF is not capable of queue negotiation.\n");
-		return -EINVAL;
-	}
-
+#ifdef __TC_MQPRIO_MODE_MAX
 	if ((adapter->vf_res->vf_cap_flags & VIRTCHNL_VF_OFFLOAD_ADQ) &&
 	    adapter->num_tc) {
-		dev_info(&adapter->pdev->dev, "Cannot set channels since ADq is enabled.\n");
+		dev_info(&adapter->pdev->dev, "Cannot set channels since ADQ is enabled.\n");
 		return -EINVAL;
 	}
+#endif /* __TC_MQPRIO_MODE_MAX */
 
 	/* All of these should have already been checked by ethtool before this
 	 * even gets to us, but just to be sure.
 	 */
-	if (num_req <= 0 || num_req > IAVF_MAX_REQ_QUEUES)
+	if (num_req == 0 || num_req > adapter->vsi_res->num_queue_pairs)
 		return -EINVAL;
+
+	if (num_req == adapter->num_active_queues)
+		return 0;
 
 	if (ch->rx_count || ch->tx_count || ch->other_count != NONQ_VECS)
 		return -EINVAL;
 
 	adapter->num_req_queues = num_req;
-	return iavf_request_queues(adapter, num_req);
+	adapter->flags |= IAVF_FLAG_REINIT_ITR_NEEDED;
+	iavf_schedule_reset(adapter);
+	return 0;
 }
 
+#endif /* ETHTOOL_GCHANNELS */
+
+#if defined(ETHTOOL_GRSSH) && defined(ETHTOOL_SRSSH)
 /**
  * iavf_get_rxfh_key_size - get the RSS hash key size
  * @netdev: network interface device structure
@@ -944,22 +947,29 @@ static u32 iavf_get_rxfh_indir_size(struct net_device *netdev)
  *
  * Reads the indirection table directly from the hardware. Always returns 0.
  **/
+#ifdef HAVE_RXFH_HASHFUNC
 static int iavf_get_rxfh(struct net_device *netdev, u32 *indir, u8 *key,
 			 u8 *hfunc)
+#else
+static int iavf_get_rxfh(struct net_device *netdev, u32 *indir, u8 *key)
+#endif
 {
 	struct iavf_adapter *adapter = netdev_priv(netdev);
 	u16 i;
 
+#ifdef HAVE_RXFH_HASHFUNC
 	if (hfunc)
 		*hfunc = ETH_RSS_HASH_TOP;
-	if (!indir)
-		return 0;
 
-	memcpy(key, adapter->rss_key, adapter->rss_key_size);
+#endif
 
-	/* Each 32 bits pointed by 'indir' is stored with a lut entry */
-	for (i = 0; i < adapter->rss_lut_size; i++)
-		indir[i] = (u32)adapter->rss_lut[i];
+	if (key)
+		memcpy(key, adapter->rss_key, adapter->rss_key_size);
+
+	if (indir)
+		/* Each 32 bits pointed by 'indir' is stored with a lut entry */
+		for (i = 0; i < adapter->rss_lut_size; i++)
+			indir[i] = (u32)adapter->rss_lut[i];
 
 	return 0;
 }
@@ -974,21 +984,38 @@ static int iavf_get_rxfh(struct net_device *netdev, u32 *indir, u8 *key,
  * Returns -EINVAL if the table specifies an inavlid queue id, otherwise
  * returns 0 after programming the table.
  **/
+#ifdef HAVE_RXFH_HASHFUNC
 static int iavf_set_rxfh(struct net_device *netdev, const u32 *indir,
-			 const u8 *key, const u8 hfunc)
+			   const u8 *key, const u8 hfunc)
+#else
+#ifdef HAVE_RXFH_NONCONST
+static int iavf_set_rxfh(struct net_device *netdev, u32 *indir, u8 *key)
+#else
+static int iavf_set_rxfh(struct net_device *netdev, const u32 *indir,
+			   const u8 *key)
+#endif /* HAVE_RXFH_NONCONST */
+#endif /* HAVE_RXFH_HASHFUNC */
 {
 	struct iavf_adapter *adapter = netdev_priv(netdev);
 	u16 i;
 
-	/* We do not allow change in unsupported parameters */
-	if (key ||
-	    (hfunc != ETH_RSS_HASH_NO_CHANGE && hfunc != ETH_RSS_HASH_TOP))
+#ifdef HAVE_RXFH_HASHFUNC
+	if (hfunc != ETH_RSS_HASH_NO_CHANGE && hfunc != ETH_RSS_HASH_TOP)
 		return -EOPNOTSUPP;
+
+#endif
 	if (!indir)
 		return 0;
 
-	if (key)
+	/* Verify user input. */
+	for (i = 0; i < adapter->rss_lut_size; i++) {
+		if (indir[i] >= adapter->num_active_queues)
+			return -EINVAL;
+	}
+
+	if (key) {
 		memcpy(adapter->rss_key, key, adapter->rss_key_size);
+	}
 
 	/* Each 32 bits pointed by 'indir' is stored with a lut entry */
 	for (i = 0; i < adapter->rss_lut_size; i++)
@@ -996,32 +1023,73 @@ static int iavf_set_rxfh(struct net_device *netdev, const u32 *indir,
 
 	return iavf_config_rss(adapter);
 }
+#endif /* ETHTOOL_GRSSH && ETHTOOL_SRSSH */
 
 static const struct ethtool_ops iavf_ethtool_ops = {
 	.get_drvinfo		= iavf_get_drvinfo,
 	.get_link		= ethtool_op_get_link,
 	.get_ringparam		= iavf_get_ringparam,
 	.set_ringparam		= iavf_set_ringparam,
+#ifndef HAVE_NDO_SET_FEATURES
+	.get_rx_csum		= iavf_get_rx_csum,
+	.set_rx_csum		= iavf_set_rx_csum,
+	.get_tx_csum		= iavf_get_tx_csum,
+	.set_tx_csum		= iavf_set_tx_csum,
+	.get_sg			= ethtool_op_get_sg,
+	.set_sg			= ethtool_op_set_sg,
+	.get_tso		= ethtool_op_get_tso,
+	.set_tso		= iavf_set_tso,
+#endif /* HAVE_NDO_SET_FEATURES */
 	.get_strings		= iavf_get_strings,
 	.get_ethtool_stats	= iavf_get_ethtool_stats,
 	.get_sset_count		= iavf_get_sset_count,
+#ifdef HAVE_SWIOTLB_SKIP_CPU_SYNC
 	.get_priv_flags		= iavf_get_priv_flags,
 	.set_priv_flags		= iavf_set_priv_flags,
+#endif
 	.get_msglevel		= iavf_get_msglevel,
 	.set_msglevel		= iavf_set_msglevel,
 	.get_coalesce		= iavf_get_coalesce,
 	.set_coalesce		= iavf_set_coalesce,
+#ifdef ETHTOOL_PERQUEUE
 	.get_per_queue_coalesce = iavf_get_per_queue_coalesce,
 	.set_per_queue_coalesce = iavf_set_per_queue_coalesce,
+#endif
+#ifdef ETHTOOL_GRXRINGS
 	.get_rxnfc		= iavf_get_rxnfc,
+#endif
+#ifndef HAVE_RHEL6_ETHTOOL_OPS_EXT_STRUCT
+#if defined(ETHTOOL_GRSSH) && defined(ETHTOOL_SRSSH)
+	.get_rxfh_key_size	= iavf_get_rxfh_key_size,
 	.get_rxfh_indir_size	= iavf_get_rxfh_indir_size,
 	.get_rxfh		= iavf_get_rxfh,
 	.set_rxfh		= iavf_set_rxfh,
+#endif /* ETHTOOL_GRSSH && ETHTOOL_SRSSH */
+#ifdef ETHTOOL_GCHANNELS
 	.get_channels		= iavf_get_channels,
 	.set_channels		= iavf_set_channels,
-	.get_rxfh_key_size	= iavf_get_rxfh_key_size,
+#endif
+#endif /* HAVE_RHEL6_ETHTOOL_OPS_EXT_STRUCT */
+#ifdef ETHTOOL_GLINKSETTINGS
 	.get_link_ksettings	= iavf_get_link_ksettings,
+#else
+	.get_settings		= iavf_get_settings,
+#endif /* ETHTOOL_GLINKSETTINGS */
 };
+
+#ifdef HAVE_RHEL6_ETHTOOL_OPS_EXT_STRUCT
+static const struct ethtool_ops_ext iavf_ethtool_ops_ext = {
+	.size			= sizeof(struct ethtool_ops_ext),
+	.get_channels		= iavf_get_channels,
+	.set_channels		= iavf_set_channels,
+#if defined(ETHTOOL_GRSSH) && defined(ETHTOOL_SRSSH)
+	.get_rxfh_key_size	= iavf_get_rxfh_key_size,
+	.get_rxfh_indir_size	= iavf_get_rxfh_indir_size,
+	.get_rxfh		= iavf_get_rxfh,
+	.set_rxfh		= iavf_set_rxfh,
+#endif /* ETHTOOL_GRSSH && ETHTOOL_SRSSH */
+};
+#endif /* HAVE_RHEL6_ETHTOOL_OPS_EXT_STRUCT */
 
 /**
  * iavf_set_ethtool_ops - Initialize ethtool ops struct
@@ -1033,4 +1101,9 @@ static const struct ethtool_ops iavf_ethtool_ops = {
 void iavf_set_ethtool_ops(struct net_device *netdev)
 {
 	netdev->ethtool_ops = &iavf_ethtool_ops;
+#ifdef HAVE_RHEL6_ETHTOOL_OPS_EXT_STRUCT
+	set_ethtool_ops_ext(netdev, &iavf_ethtool_ops_ext);
+#endif
 }
+
+#endif /* SIOCETHTOOL */

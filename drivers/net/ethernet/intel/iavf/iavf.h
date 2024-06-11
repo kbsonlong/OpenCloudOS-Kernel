@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright(c) 2013 - 2018 Intel Corporation. */
+/* Copyright (c) 2013, Intel Corporation. */
 
 #ifndef _IAVF_H_
 #define _IAVF_H_
@@ -28,15 +28,24 @@
 #include <linux/etherdevice.h>
 #include <linux/socket.h>
 #include <linux/jiffies.h>
+#include <net/ipv6.h>
 #include <net/ip6_checksum.h>
-#include <net/pkt_cls.h>
 #include <net/udp.h>
+#ifdef HAVE_SCTP
+#include <linux/sctp.h>
+#endif
+#ifdef __TC_MQPRIO_MODE_MAX
+#include <net/pkt_cls.h>
 #include <net/tc_act/tc_gact.h>
 #include <net/tc_act/tc_mirred.h>
+#endif /* __TC_MQPRIO_MODE_MAX */
+
+#include "kcompat.h"
 
 #include "iavf_type.h"
-#include <linux/avf/virtchnl.h>
+#include "virtchnl.h"
 #include "iavf_txrx.h"
+#include <linux/bitmap.h>
 
 #define DEFAULT_DEBUG_LEVEL_SHIFT 3
 #define PFX "iavf: "
@@ -52,14 +61,20 @@ enum iavf_vsi_state_t {
 struct iavf_vsi {
 	struct iavf_adapter *back;
 	struct net_device *netdev;
+#ifdef HAVE_VLAN_RX_REGISTER
+	struct vlan_group *vlgrp;
+#else
 	unsigned long active_vlans[BITS_TO_LONGS(VLAN_N_VID)];
+#endif
+	/* dummy pointer - VF plans to add this functionality in the future */
+	struct iavf_ring **xdp_rings;
 	u16 seid;
 	u16 id;
 	DECLARE_BITMAP(state, __IAVF_VSI_STATE_SIZE__);
 	int base_vector;
 	u16 work_limit;
 	u16 qs_handle;
-	void *priv;     /* client driver data reference. */
+	void *priv;	/* client driver data reference. */
 };
 
 /* How many Rx Buffers do we bundle into one write to the hardware ? */
@@ -81,7 +96,7 @@ struct iavf_vsi {
 #define IAVF_TX_DESC(R, i) (&(((struct iavf_tx_desc *)((R)->desc))[i]))
 #define IAVF_TX_CTXTDESC(R, i) \
 	(&(((struct iavf_tx_context_desc *)((R)->desc))[i]))
-#define IAVF_MAX_REQ_QUEUES 4
+#define IAVF_MAX_REQ_QUEUES 16
 
 #define IAVF_HKEY_ARRAY_SIZE ((IAVF_VFQF_HKEY_MAX_INDEX + 1) * 4)
 #define IAVF_HLUT_ARRAY_SIZE ((IAVF_VFQF_HLUT_MAX_INDEX + 1) * 4)
@@ -103,8 +118,10 @@ struct iavf_q_vector {
 	u16 reg_idx;		/* register index of the interrupt */
 	char name[IFNAMSIZ + 15];
 	bool arm_wb_state;
+#ifdef HAVE_IRQ_AFFINITY_NOTIFY
 	cpumask_t affinity_mask;
 	struct irq_affinity_notify affinity_notify;
+#endif
 };
 
 /* Helper macros to switch between ints/sec and what the register uses.
@@ -130,6 +147,7 @@ struct iavf_q_vector {
 struct iavf_mac_filter {
 	struct list_head list;
 	u8 macaddr[ETH_ALEN];
+	bool is_new_mac;	/* filter is new, wait for PF decision */
 	bool remove;		/* filter needs to be removed */
 	bool add;		/* filter needs to be added */
 };
@@ -141,7 +159,6 @@ struct iavf_vlan_filter {
 	bool add;		/* filter needs to be added */
 };
 
-#define IAVF_MAX_TRAFFIC_CLASS	4
 /* State of traffic class creation */
 enum iavf_tc_state_t {
 	__IAVF_TC_INVALID, /* no traffic class, default state */
@@ -150,7 +167,7 @@ enum iavf_tc_state_t {
 
 /* channel info */
 struct iavf_channel_config {
-	struct virtchnl_channel_info ch_info[IAVF_MAX_TRAFFIC_CLASS];
+	struct virtchnl_channel_info ch_info[VIRTCHNL_MAX_ADQ_V2_CHANNELS];
 	enum iavf_tc_state_t state;
 	u8 total_qps;
 };
@@ -170,13 +187,14 @@ enum iavf_state_t {
 	__IAVF_INIT_VERSION_CHECK,	/* aq msg sent, awaiting reply */
 	__IAVF_INIT_GET_RESOURCES,	/* aq msg sent, awaiting reply */
 	__IAVF_INIT_SW,		/* got resources, setting up structs */
+	__IAVF_INIT_FAILED,		/* init failed, restarting procedure */
 	__IAVF_RESETTING,		/* in reset */
 	__IAVF_COMM_FAILED,		/* communication with PF failed */
 	/* Below here, watchdog is running */
 	__IAVF_DOWN,			/* ready, can be opened */
 	__IAVF_DOWN_PENDING,		/* descending, waiting for watchdog */
 	__IAVF_TESTING,		/* in ethtool self-test */
-	__IAVF_RUNNING,		/* opened, working */
+	__IAVF_RUNNING		/* opened, working */
 };
 
 enum iavf_critical_section_t {
@@ -217,10 +235,9 @@ struct iavf_cloud_filter {
 
 /* board specific private data structure */
 struct iavf_adapter {
-	struct work_struct reset_task;
 	struct work_struct adminq_task;
+	struct delayed_work watchdog_task;
 	struct delayed_work client_task;
-	struct delayed_work init_task;
 	wait_queue_head_t down_waitqueue;
 	struct iavf_q_vector *q_vectors;
 	struct list_head vlan_filter_list;
@@ -250,8 +267,8 @@ struct iavf_adapter {
 	u32 flags;
 #define IAVF_FLAG_RX_CSUM_ENABLED		BIT(0)
 #define IAVF_FLAG_PF_COMMS_FAILED		BIT(3)
-#define IAVF_FLAG_RESET_PENDING		BIT(4)
-#define IAVF_FLAG_RESET_NEEDED		BIT(5)
+#define IAVF_FLAG_RESET_PENDING			BIT(4)
+#define IAVF_FLAG_RESET_NEEDED			BIT(5)
 #define IAVF_FLAG_WB_ON_ITR_CAPABLE		BIT(6)
 #define IAVF_FLAG_SERVICE_CLIENT_REQUESTED	BIT(9)
 #define IAVF_FLAG_CLIENT_NEEDS_OPEN		BIT(10)
@@ -261,7 +278,9 @@ struct iavf_adapter {
 #define IAVF_FLAG_ALLMULTI_ON			BIT(14)
 #define IAVF_FLAG_LEGACY_RX			BIT(15)
 #define IAVF_FLAG_REINIT_ITR_NEEDED		BIT(16)
-#define IAVF_FLAG_QUEUES_DISABLED		BIT(17)
+#define IAVF_FLAG_QUEUES_ENABLED		BIT(17)
+#define IAVF_FLAG_QUEUES_DISABLED		BIT(18)
+#define IAVF_FLAG_REINIT_MSIX_NEEDED		BIT(20)
 /* duplicates for common code */
 #define IAVF_FLAG_DCB_ENABLED			0
 	/* flags for admin queue service task */
@@ -287,7 +306,7 @@ struct iavf_adapter {
 #define IAVF_FLAG_AQ_REQUEST_ALLMULTI		BIT(17)
 #define IAVF_FLAG_AQ_RELEASE_ALLMULTI		BIT(18)
 #define IAVF_FLAG_AQ_ENABLE_VLAN_STRIPPING	BIT(19)
-#define IAVF_FLAG_AQ_DISABLE_VLAN_STRIPPING	BIT(20)
+#define IAVF_FLAG_AQ_DISABLE_VLAN_STRIPPING   BIT(20)
 #define IAVF_FLAG_AQ_ENABLE_CHANNELS		BIT(21)
 #define IAVF_FLAG_AQ_DISABLE_CHANNELS		BIT(22)
 #define IAVF_FLAG_AQ_ADD_CLOUD_FILTER		BIT(23)
@@ -296,22 +315,33 @@ struct iavf_adapter {
 	/* OS defined structs */
 	struct net_device *netdev;
 	struct pci_dev *pdev;
+	struct net_device_stats net_stats;
 
 	struct iavf_hw hw; /* defined in iavf_type.h */
 
 	enum iavf_state_t state;
+	enum iavf_state_t last_state;
 	unsigned long crit_section;
 
-	struct delayed_work watchdog_task;
 	bool netdev_registered;
 	bool link_up;
 	enum virtchnl_link_speed link_speed;
+#ifdef VIRTCHNL_VF_CAP_ADV_LINK_SPEED
+	/* This is only populated if the VIRTCHNL_VF_CAP_ADV_LINK_SPEED is set
+	 * in vf_res->vf_cap_flags. Use ADV_LINK_SUPPORT macro to determine if
+	 * this field is valid. This field should be used going forward and the
+	 * enum virtchnl_link_speed above should be considered the legacy way of
+	 * storing/communicating link speeds.
+	 */
+	u32 link_speed_mbps;
+#endif /* VIRTCHNL_VF_CAP_ADV_LINK_SPEED */
+
 	enum virtchnl_ops current_op;
 #define CLIENT_ALLOWED(_a) ((_a)->vf_res ? \
 			    (_a)->vf_res->vf_cap_flags & \
 				VIRTCHNL_VF_OFFLOAD_IWARP : \
 			    0)
-#define CLIENT_ENABLED(_a) ((_a)->cinst)
+#define CLIENT_ENABLED(_a) ((_a)->cinst != NULL)
 /* RSS by the PF should be preferred over RSS via other methods. */
 #define RSS_PF(_a) ((_a)->vf_res->vf_cap_flags & \
 		    VIRTCHNL_VF_OFFLOAD_RSS_PF)
@@ -322,6 +352,20 @@ struct iavf_adapter {
 			VIRTCHNL_VF_OFFLOAD_RSS_PF)))
 #define VLAN_ALLOWED(_a) ((_a)->vf_res->vf_cap_flags & \
 			  VIRTCHNL_VF_OFFLOAD_VLAN)
+#ifdef VIRTCHNL_VF_CAP_ADV_LINK_SPEED
+#define ADV_LINK_SUPPORT(_a) ((_a)->vf_res->vf_cap_flags & \
+			      VIRTCHNL_VF_CAP_ADV_LINK_SPEED)
+#ifdef SPEED_25000
+#define ALL_SPEEDS (SPEED_100000 | SPEED_50000 | SPEED_25000 | SPEED_10000 | \
+		    SPEED_5000 | SPEED_2500 | SPEED_1000 | SPEED_100 | SPEED_10)
+#else
+#define ALL_SPEEDS (SPEED_100000 | SPEED_50000 | SPEED_10000 | SPEED_5000 | \
+		    SPEED_2500 | SPEED_1000 | SPEED_100 | SPEED_10)
+#endif
+#define SUPPORTED_SPEED(_s) ((_s) & ALL_SPEEDS)
+#endif /* VIRTCHNL_VF_CAP_ADV_LINK_SPEED */
+#define ADQ_V2_ALLOWED(_a) ((_a)->vf_res->vf_cap_flags & \
+			  VIRTCHNL_VF_OFFLOAD_ADQ_V2)
 	struct virtchnl_vf_resource *vf_res; /* incl. all VSIs */
 	struct virtchnl_vsi_resource *vsi_res; /* our LAN VSI */
 	struct virtchnl_version_info pf_version;
@@ -344,8 +388,28 @@ struct iavf_adapter {
 	/* lock to protect access to the cloud filter list */
 	spinlock_t cloud_filter_list_lock;
 	u16 num_cloud_filters;
+#ifdef IAVF_ADD_PROBES
+	u64 tcp_segs;
+	u64 udp_segs;
+	u64 tx_tcp_cso;
+	u64 tx_udp_cso;
+	u64 tx_sctp_cso;
+	u64 tx_ip4_cso;
+	u64 tx_vlano;
+	u64 rx_tcp_cso;
+	u64 rx_udp_cso;
+	u64 rx_sctp_cso;
+	u64 rx_ip4_cso;
+	u64 rx_vlano;
+	u64 rx_tcp_cso_err;
+	u64 hw_csum_rx_vxlan;
+	u64 hw_csum_rx_geneve;
+	u64 hw_csum_rx_outer;
+	u64 rx_udp_cso_err;
+	u64 rx_sctp_cso_err;
+	u64 rx_ip4_cso_err;
+#endif
 };
-
 
 /* Ethtool Private Flags */
 
@@ -359,6 +423,27 @@ struct iavf_device {
 extern char iavf_driver_name[];
 extern const char iavf_driver_version[];
 extern struct workqueue_struct *iavf_wq;
+
+static inline void iavf_change_state(struct iavf_adapter *adapter,
+				       enum iavf_state_t state)
+{
+	if (adapter->state != state) {
+		adapter->last_state = adapter->state;
+		adapter->state = state;
+	}
+}
+
+/**
+ * iavf_is_reset - Check if reset has been triggered
+ * @hw: pointer to iavf_hw
+ *
+ * Return true if reset has been already triggered, false otherwise
+ *
+ **/
+static inline bool iavf_is_reset(struct iavf_hw *hw)
+{
+	return !(rd32(hw, IAVF_VF_ARQLEN1) & IAVF_VF_ARQLEN1_ARQENABLE_MASK);
+}
 
 int iavf_up(struct iavf_adapter *adapter);
 void iavf_down(struct iavf_adapter *adapter);
@@ -393,7 +478,7 @@ void iavf_add_vlans(struct iavf_adapter *adapter);
 void iavf_del_vlans(struct iavf_adapter *adapter);
 void iavf_set_promiscuous(struct iavf_adapter *adapter, int flags);
 void iavf_request_stats(struct iavf_adapter *adapter);
-void iavf_request_reset(struct iavf_adapter *adapter);
+int iavf_request_reset(struct iavf_adapter *adapter);
 void iavf_get_hena(struct iavf_adapter *adapter);
 void iavf_set_hena(struct iavf_adapter *adapter);
 void iavf_set_rss_key(struct iavf_adapter *adapter);
@@ -404,6 +489,10 @@ void iavf_virtchnl_completion(struct iavf_adapter *adapter,
 			      enum virtchnl_ops v_opcode,
 			      enum iavf_status v_retval, u8 *msg, u16 msglen);
 int iavf_config_rss(struct iavf_adapter *adapter);
+void iavf_enable_channels(struct iavf_adapter *adapter);
+void iavf_disable_channels(struct iavf_adapter *adapter);
+void iavf_add_cloud_filter(struct iavf_adapter *adapter);
+void iavf_del_cloud_filter(struct iavf_adapter *adapter);
 int iavf_lan_add_device(struct iavf_adapter *adapter);
 int iavf_lan_del_device(struct iavf_adapter *adapter);
 void iavf_client_subtask(struct iavf_adapter *adapter);
@@ -411,8 +500,10 @@ void iavf_notify_client_message(struct iavf_vsi *vsi, u8 *msg, u16 len);
 void iavf_notify_client_l2_params(struct iavf_vsi *vsi);
 void iavf_notify_client_open(struct iavf_vsi *vsi);
 void iavf_notify_client_close(struct iavf_vsi *vsi, bool reset);
-void iavf_enable_channels(struct iavf_adapter *adapter);
-void iavf_disable_channels(struct iavf_adapter *adapter);
-void iavf_add_cloud_filter(struct iavf_adapter *adapter);
-void iavf_del_cloud_filter(struct iavf_adapter *adapter);
+#ifdef CONFIG_DEBUG_FS
+void iavf_dbg_vf_init(struct iavf_adapter *adapter);
+void iavf_dbg_vf_exit(struct iavf_adapter *adapter);
+void iavf_dbg_init(void);
+void iavf_dbg_exit(void);
+#endif /* CONFIG_DEBUG_FS*/
 #endif /* _IAVF_H_ */

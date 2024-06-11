@@ -285,6 +285,7 @@ static const struct dmi_system_id pciprobe_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_PRODUCT_NAME, "PowerEdge R900"),
 		},
 	},
+#if 0
 	{
 		.callback = find_sort_method,
 		.ident = "Dell System",
@@ -292,6 +293,7 @@ static const struct dmi_system_id pciprobe_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "Dell Inc"),
 		},
 	},
+#endif
 	{
 		.callback = set_bf_sort,
 		.ident = "HP ProLiant BL20p G3",

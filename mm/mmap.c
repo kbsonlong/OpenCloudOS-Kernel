@@ -90,12 +90,6 @@ static void unmap_region(struct mm_struct *mm,
  * MAP_PRIVATE	r: (no) no	r: (yes) yes	r: (no) yes	r: (no) yes
  *		w: (no) no	w: (no) no	w: (copy) copy	w: (no) no
  *		x: (no) no	x: (no) yes	x: (no) yes	x: (yes) yes
- *
- * On arm64, PROT_EXEC has the following behaviour for both MAP_SHARED and
- * MAP_PRIVATE:
- *								r: (no) no
- *								w: (no) no
- *								x: (yes) yes
  */
 pgprot_t protection_map[16] __ro_after_init = {
 	__P000, __P001, __P010, __P011, __P100, __P101, __P110, __P111,
@@ -200,8 +194,6 @@ SYSCALL_DEFINE1(brk, unsigned long, brk)
 	bool populate;
 	bool downgraded = false;
 	LIST_HEAD(uf);
-
-	brk = untagged_addr(brk);
 
 	if (down_write_killable(&mm->mmap_sem))
 		return -EINTR;
@@ -1435,7 +1427,13 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
 		return -EOVERFLOW;
 
 	/* Too many mappings? */
+#ifdef CONFIG_PID_NS
+	if (mm->map_count > (max_map_count_isolated ?
+		task_active_pid_ns(current)->max_map_count :
+		sysctl_max_map_count))
+#else
 	if (mm->map_count > sysctl_max_map_count)
+#endif
 		return -ENOMEM;
 
 	/* Obtain the address to map to. we verify (or select) it and ensure
@@ -1588,8 +1586,6 @@ unsigned long ksys_mmap_pgoff(unsigned long addr, unsigned long len,
 {
 	struct file *file = NULL;
 	unsigned long retval;
-
-	addr = untagged_addr(addr);
 
 	if (!(flags & MAP_ANONYMOUS)) {
 		audit_mmap_fd(fd, flags);
@@ -2730,7 +2726,13 @@ int __split_vma(struct mm_struct *mm, struct vm_area_struct *vma,
 int split_vma(struct mm_struct *mm, struct vm_area_struct *vma,
 	      unsigned long addr, int new_below)
 {
+#ifdef CONFIG_PID_NS
+	if (mm->map_count >= (max_map_count_isolated ?
+		task_active_pid_ns(current)->max_map_count :
+		sysctl_max_map_count))
+#else
 	if (mm->map_count >= sysctl_max_map_count)
+#endif
 		return -ENOMEM;
 
 	return __split_vma(mm, vma, addr, new_below);
@@ -2788,7 +2790,14 @@ int __do_munmap(struct mm_struct *mm, unsigned long start, size_t len,
 		 * not exceed its limit; but let map_count go just above
 		 * its limit temporarily, to help free resources as expected.
 		 */
+#ifdef CONFIG_PID_NS
+		if (end < vma->vm_end && mm->map_count >=
+			(max_map_count_isolated ?
+			task_active_pid_ns(current)->max_map_count :
+			sysctl_max_map_count))
+#else
 		if (end < vma->vm_end && mm->map_count >= sysctl_max_map_count)
+#endif
 			return -ENOMEM;
 
 		error = __split_vma(mm, vma, start, 0);
@@ -3033,7 +3042,13 @@ static int do_brk_flags(unsigned long addr, unsigned long len, unsigned long fla
 	if (!may_expand_vm(mm, flags, len >> PAGE_SHIFT))
 		return -ENOMEM;
 
+#ifdef CONFIG_PID_NS
+	if (mm->map_count > (max_map_count_isolated ?
+		task_active_pid_ns(current)->max_map_count :
+		sysctl_max_map_count))
+#else
 	if (mm->map_count > sysctl_max_map_count)
+#endif
 		return -ENOMEM;
 
 	if (security_vm_enough_memory_mm(mm, len >> PAGE_SHIFT))

@@ -213,6 +213,8 @@ struct netns_ipv4 {
 	int sysctl_fib_multipath_hash_policy;
 #endif
 
+	int sysctl_tcp_max_orphans;
+
 	struct fib_notifier_ops	*notifier_ops;
 	unsigned int	fib_seq;	/* protected by rtnl_mutex */
 
@@ -221,5 +223,6 @@ struct netns_ipv4 {
 
 	atomic_t	rt_genid;
 	siphash_key_t	ip_id_key;
+	int sysctl_tcp_wan_timestamps;
 };
 #endif

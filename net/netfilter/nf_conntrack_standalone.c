@@ -29,6 +29,7 @@ MODULE_PARM_DESC(enable_hooks, "Always enable conntrack hooks");
 module_param(enable_hooks, bool, 0000);
 
 unsigned int nf_conntrack_net_id __read_mostly;
+int sysctl_nf_ct_proc_sched __read_mostly = 1;
 
 #ifdef CONFIG_NF_CONNTRACK_PROCFS
 void
@@ -140,8 +141,11 @@ static struct hlist_nulls_node *ct_get_idx(struct seq_file *seq, loff_t pos)
 	struct hlist_nulls_node *head = ct_get_first(seq);
 
 	if (head)
-		while (pos && (head = ct_get_next(seq, head)))
+		while (pos && (head = ct_get_next(seq, head))) {
 			pos--;
+			if (sysctl_nf_ct_proc_sched)
+				cond_resched_rcu();
+		}
 	return pos ? NULL : head;
 }
 
@@ -411,7 +415,7 @@ static void *ct_cpu_seq_next(struct seq_file *seq, void *v, loff_t *pos)
 		*pos = cpu + 1;
 		return per_cpu_ptr(net->ct.stat, cpu);
 	}
-
+	(*pos)++;
 	return NULL;
 }
 
@@ -593,6 +597,7 @@ enum nf_ct_sysctl_index {
 	NF_SYSCTL_CT_PROTO_TIMEOUT_GRE,
 	NF_SYSCTL_CT_PROTO_TIMEOUT_GRE_STREAM,
 #endif
+	NF_SYSCTL_CT_PROTO_PROC_SCHED,
 
 	__NF_SYSCTL_CT_LAST_SYSCTL,
 };
@@ -920,6 +925,13 @@ static struct ctl_table nf_ct_sysctl_table[] = {
 		.proc_handler   = proc_dointvec_jiffies,
 	},
 #endif
+	[NF_SYSCTL_CT_PROTO_PROC_SCHED] = {
+		.procname	= "nf_conntrack_proc_sched",
+		.data		= &sysctl_nf_ct_proc_sched,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec,
+	},
 	{}
 };
 

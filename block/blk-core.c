@@ -70,6 +70,55 @@ struct kmem_cache *blk_requestq_cachep;
  */
 static struct workqueue_struct *kblockd_workqueue;
 
+static void blkcg_stat_acct(struct blkcg *blkcg, struct request *req, int new_io)
+{
+	struct hd_struct *part = req->part;
+	int rw = rq_data_dir(req), cpu;
+
+	if (!new_io) {
+		cpu = part_stat_lock();
+		blkcg_part_stat_inc(blkcg, cpu, part, merges[rw]);
+		part_stat_unlock();
+	}
+}
+
+static void blkcg_account_io_completion(struct request *req, struct bio *bio,
+					unsigned int bytes)
+{
+	if (blk_do_io_stat(req)) {
+		const int rw = bio_data_dir(bio);
+		struct blkcg * blkcg = bio_blkcg(bio);
+		struct hd_struct *part;
+		int cpu;
+
+		cpu = part_stat_lock();
+		part = req->part;
+		blkcg_part_stat_add(blkcg, cpu, part, sectors[rw], bytes >> 9);
+		part_stat_unlock();
+	}
+}
+
+static void blkcg_account_io_done(struct request *req, struct bio *bio)
+{
+	/*
+	 * Account IO completion.  flush_rq isn't accounted as a
+	 * normal IO on queueing nor completion.  Accounting the
+	 * containing request is enough.
+	 */
+	if (blk_do_io_stat(req) && !(req->cmd_flags & RQF_FLUSH_SEQ)) {
+		unsigned long duration = ktime_get_ns() - req->start_time_ns;
+		const int rw = rq_data_dir(req);
+		struct hd_struct *part = req->part;
+		struct blkcg *blkcg = bio_blkcg(bio);
+		int cpu;
+
+		cpu = part_stat_lock();
+		blkcg_part_stat_inc(blkcg, cpu, part, ios[rw]);
+		blkcg_part_stat_add(blkcg, cpu, part, nsecs[rw], duration);
+		part_stat_unlock();
+	}
+}
+
 /**
  * blk_queue_flag_set - atomically set a queue flag
  * @flag: flag to be set
@@ -639,6 +688,7 @@ bool bio_attempt_front_merge(struct request *req, struct bio *bio,
 	req->__data_len += bio->bi_iter.bi_size;
 
 	blk_account_io_start(req, false);
+	blkcg_stat_acct(bio_blkcg(bio), req, 0);
 	return true;
 }
 
@@ -661,6 +711,7 @@ bool bio_attempt_discard_merge(struct request_queue *q, struct request *req,
 	req->nr_phys_segments = segments + 1;
 
 	blk_account_io_start(req, false);
+	blkcg_stat_acct(bio_blkcg(bio), req, 0);
 	return true;
 no_merge:
 	req_set_nomerge(q, req);
@@ -886,11 +937,14 @@ generic_make_request_checks(struct bio *bio)
 	}
 
 	/*
-	 * For a REQ_NOWAIT based request, return -EOPNOTSUPP
-	 * if queue is not a request based queue.
+	 * Non-mq queues do not honor REQ_NOWAIT, so complete a bio
+	 * with BLK_STS_AGAIN status in order to catch -EAGAIN and
+	 * to give a chance to the caller to repeat request gracefully.
 	 */
-	if ((bio->bi_opf & REQ_NOWAIT) && !queue_is_mq(q))
-		goto not_supported;
+	if ((bio->bi_opf & REQ_NOWAIT) && !queue_is_mq(q)) {
+		status = BLK_STS_AGAIN;
+		goto end_io;
+	}
 
 	if (should_fail_bio(bio))
 		goto end_io;
@@ -958,6 +1012,9 @@ generic_make_request_checks(struct bio *bio)
 	 * layer knows how to live with it.
 	 */
 	create_io_context(GFP_ATOMIC, q->node);
+
+	/* attach cgroup */
+	bio_associate_blkg(bio);
 
 	if (!blkcg_bio_issue_check(q, bio))
 		return false;
@@ -1453,6 +1510,10 @@ bool blk_update_request(struct request *req, blk_status_t error,
 	while (req->bio) {
 		struct bio *bio = req->bio;
 		unsigned bio_bytes = min(bio->bi_iter.bi_size, nr_bytes);
+
+		blkcg_account_io_completion(req, bio, bio_bytes);
+		if (req->bio == req->biotail)
+			blkcg_account_io_done(req, bio);
 
 		if (bio_bytes == bio->bi_iter.bi_size)
 			req->bio = bio->bi_next;

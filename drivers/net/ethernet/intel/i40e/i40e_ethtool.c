@@ -1,230 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2013 - 2018 Intel Corporation. */
+/* Copyright(c) 2013 - 2020 Intel Corporation. */
 
 /* ethtool support for i40e */
 
 #include "i40e.h"
 #include "i40e_diag.h"
-#include "i40e_txrx_common.h"
 
-/* ethtool statistics helpers */
+#ifdef SIOCETHTOOL
+#ifndef ETH_GSTRING_LEN
+#define ETH_GSTRING_LEN 32
 
-/**
- * struct i40e_stats - definition for an ethtool statistic
- * @stat_string: statistic name to display in ethtool -S output
- * @sizeof_stat: the sizeof() the stat, must be no greater than sizeof(u64)
- * @stat_offset: offsetof() the stat from a base pointer
- *
- * This structure defines a statistic to be added to the ethtool stats buffer.
- * It defines a statistic as offset from a common base pointer. Stats should
- * be defined in constant arrays using the I40E_STAT macro, with every element
- * of the array using the same _type for calculating the sizeof_stat and
- * stat_offset.
- *
- * The @sizeof_stat is expected to be sizeof(u8), sizeof(u16), sizeof(u32) or
- * sizeof(u64). Other sizes are not expected and will produce a WARN_ONCE from
- * the i40e_add_ethtool_stat() helper function.
- *
- * The @stat_string is interpreted as a format string, allowing formatted
- * values to be inserted while looping over multiple structures for a given
- * statistics array. Thus, every statistic string in an array should have the
- * same type and number of format specifiers, to be formatted by variadic
- * arguments to the i40e_add_stat_string() helper function.
- **/
-struct i40e_stats {
-	char stat_string[ETH_GSTRING_LEN];
-	int sizeof_stat;
-	int stat_offset;
-};
+#endif
+#ifdef ETHTOOL_GSTATS
 
-/* Helper macro to define an i40e_stat structure with proper size and type.
- * Use this when defining constant statistics arrays. Note that @_type expects
- * only a type name and is used multiple times.
- */
-#define I40E_STAT(_type, _name, _stat) { \
-	.stat_string = _name, \
-	.sizeof_stat = FIELD_SIZEOF(_type, _stat), \
-	.stat_offset = offsetof(_type, _stat) \
-}
-
-/* Helper macro for defining some statistics directly copied from the netdev
- * stats structure.
- */
-#define I40E_NETDEV_STAT(_net_stat) \
-	I40E_STAT(struct rtnl_link_stats64, #_net_stat, _net_stat)
-
-/* Helper macro for defining some statistics related to queues */
-#define I40E_QUEUE_STAT(_name, _stat) \
-	I40E_STAT(struct i40e_ring, _name, _stat)
-
-/* Stats associated with a Tx or Rx ring */
-static const struct i40e_stats i40e_gstrings_queue_stats[] = {
-	I40E_QUEUE_STAT("%s-%u.packets", stats.packets),
-	I40E_QUEUE_STAT("%s-%u.bytes", stats.bytes),
-};
-
-/**
- * i40e_add_one_ethtool_stat - copy the stat into the supplied buffer
- * @data: location to store the stat value
- * @pointer: basis for where to copy from
- * @stat: the stat definition
- *
- * Copies the stat data defined by the pointer and stat structure pair into
- * the memory supplied as data. Used to implement i40e_add_ethtool_stats and
- * i40e_add_queue_stats. If the pointer is null, data will be zero'd.
- */
-static void
-i40e_add_one_ethtool_stat(u64 *data, void *pointer,
-			  const struct i40e_stats *stat)
-{
-	char *p;
-
-	if (!pointer) {
-		/* ensure that the ethtool data buffer is zero'd for any stats
-		 * which don't have a valid pointer.
-		 */
-		*data = 0;
-		return;
-	}
-
-	p = (char *)pointer + stat->stat_offset;
-	switch (stat->sizeof_stat) {
-	case sizeof(u64):
-		*data = *((u64 *)p);
-		break;
-	case sizeof(u32):
-		*data = *((u32 *)p);
-		break;
-	case sizeof(u16):
-		*data = *((u16 *)p);
-		break;
-	case sizeof(u8):
-		*data = *((u8 *)p);
-		break;
-	default:
-		WARN_ONCE(1, "unexpected stat size for %s",
-			  stat->stat_string);
-		*data = 0;
-	}
-}
-
-/**
- * __i40e_add_ethtool_stats - copy stats into the ethtool supplied buffer
- * @data: ethtool stats buffer
- * @pointer: location to copy stats from
- * @stats: array of stats to copy
- * @size: the size of the stats definition
- *
- * Copy the stats defined by the stats array using the pointer as a base into
- * the data buffer supplied by ethtool. Updates the data pointer to point to
- * the next empty location for successive calls to __i40e_add_ethtool_stats.
- * If pointer is null, set the data values to zero and update the pointer to
- * skip these stats.
- **/
-static void
-__i40e_add_ethtool_stats(u64 **data, void *pointer,
-			 const struct i40e_stats stats[],
-			 const unsigned int size)
-{
-	unsigned int i;
-
-	for (i = 0; i < size; i++)
-		i40e_add_one_ethtool_stat((*data)++, pointer, &stats[i]);
-}
-
-/**
- * i40e_add_ethtool_stats - copy stats into ethtool supplied buffer
- * @data: ethtool stats buffer
- * @pointer: location where stats are stored
- * @stats: static const array of stat definitions
- *
- * Macro to ease the use of __i40e_add_ethtool_stats by taking a static
- * constant stats array and passing the ARRAY_SIZE(). This avoids typos by
- * ensuring that we pass the size associated with the given stats array.
- *
- * The parameter @stats is evaluated twice, so parameters with side effects
- * should be avoided.
- **/
-#define i40e_add_ethtool_stats(data, pointer, stats) \
-	__i40e_add_ethtool_stats(data, pointer, stats, ARRAY_SIZE(stats))
-
-/**
- * i40e_add_queue_stats - copy queue statistics into supplied buffer
- * @data: ethtool stats buffer
- * @ring: the ring to copy
- *
- * Queue statistics must be copied while protected by
- * u64_stats_fetch_begin_irq, so we can't directly use i40e_add_ethtool_stats.
- * Assumes that queue stats are defined in i40e_gstrings_queue_stats. If the
- * ring pointer is null, zero out the queue stat values and update the data
- * pointer. Otherwise safely copy the stats from the ring into the supplied
- * buffer and update the data pointer when finished.
- *
- * This function expects to be called while under rcu_read_lock().
- **/
-static void
-i40e_add_queue_stats(u64 **data, struct i40e_ring *ring)
-{
-	const unsigned int size = ARRAY_SIZE(i40e_gstrings_queue_stats);
-	const struct i40e_stats *stats = i40e_gstrings_queue_stats;
-	unsigned int start;
-	unsigned int i;
-
-	/* To avoid invalid statistics values, ensure that we keep retrying
-	 * the copy until we get a consistent value according to
-	 * u64_stats_fetch_retry_irq. But first, make sure our ring is
-	 * non-null before attempting to access its syncp.
-	 */
-	do {
-		start = !ring ? 0 : u64_stats_fetch_begin_irq(&ring->syncp);
-		for (i = 0; i < size; i++) {
-			i40e_add_one_ethtool_stat(&(*data)[i], ring,
-						  &stats[i]);
-		}
-	} while (ring && u64_stats_fetch_retry_irq(&ring->syncp, start));
-
-	/* Once we successfully copy the stats in, update the data pointer */
-	*data += size;
-}
-
-/**
- * __i40e_add_stat_strings - copy stat strings into ethtool buffer
- * @p: ethtool supplied buffer
- * @stats: stat definitions array
- * @size: size of the stats array
- *
- * Format and copy the strings described by stats into the buffer pointed at
- * by p.
- **/
-static void __i40e_add_stat_strings(u8 **p, const struct i40e_stats stats[],
-				    const unsigned int size, ...)
-{
-	unsigned int i;
-
-	for (i = 0; i < size; i++) {
-		va_list args;
-
-		va_start(args, size);
-		vsnprintf(*p, ETH_GSTRING_LEN, stats[i].stat_string, args);
-		*p += ETH_GSTRING_LEN;
-		va_end(args);
-	}
-}
-
-/**
- * 40e_add_stat_strings - copy stat strings into ethtool buffer
- * @p: ethtool supplied buffer
- * @stats: stat definitions array
- *
- * Format and copy the strings described by the const static stats value into
- * the buffer pointed at by p.
- *
- * The parameter @stats is evaluated twice, so parameters with side effects
- * should be avoided. Additionally, stats must be an array such that
- * ARRAY_SIZE can be called on it.
- **/
-#define i40e_add_stat_strings(p, stats, ...) \
-	__i40e_add_stat_strings(p, stats, ARRAY_SIZE(stats), ## __VA_ARGS__)
+#include "i40e_ethtool_stats.h"
 
 #define I40E_PF_STAT(_name, _stat) \
 	I40E_STAT(struct i40e_pf, _name, _stat)
@@ -341,21 +130,41 @@ static const struct i40e_stats i40e_gstrings_stats[] = {
 	I40E_PF_STAT("port.rx_jabber", stats.rx_jabber),
 	I40E_PF_STAT("port.VF_admin_queue_requests", vf_aq_requests),
 	I40E_PF_STAT("port.arq_overflows", arq_overflows),
+#ifdef HAVE_PTP_1588_CLOCK
 	I40E_PF_STAT("port.tx_hwtstamp_timeouts", tx_hwtstamp_timeouts),
 	I40E_PF_STAT("port.rx_hwtstamp_cleared", rx_hwtstamp_cleared),
 	I40E_PF_STAT("port.tx_hwtstamp_skipped", tx_hwtstamp_skipped),
+#endif /* HAVE_PTP_1588_CLOCK */
 	I40E_PF_STAT("port.fdir_flush_cnt", fd_flush_cnt),
 	I40E_PF_STAT("port.fdir_atr_match", stats.fd_atr_match),
 	I40E_PF_STAT("port.fdir_atr_tunnel_match", stats.fd_atr_tunnel_match),
 	I40E_PF_STAT("port.fdir_atr_status", stats.fd_atr_status),
 	I40E_PF_STAT("port.fdir_sb_match", stats.fd_sb_match),
 	I40E_PF_STAT("port.fdir_sb_status", stats.fd_sb_status),
+#ifdef I40E_ADD_PROBES
+	I40E_PF_STAT("port.tx_tcp_segments", tcp_segs),
+	I40E_PF_STAT("port.tx_tcp_cso", tx_tcp_cso),
+	I40E_PF_STAT("port.tx_udp_cso", tx_udp_cso),
+	I40E_PF_STAT("port.tx_sctp_cso", tx_sctp_cso),
+	I40E_PF_STAT("port.tx_ip4_cso", tx_ip4_cso),
+	I40E_PF_STAT("port.rx_tcp_cso", rx_tcp_cso),
+	I40E_PF_STAT("port.rx_udp_cso", rx_udp_cso),
+	I40E_PF_STAT("port.rx_sctp_cso", rx_sctp_cso),
+	I40E_PF_STAT("port.rx_ip4_cso", rx_ip4_cso),
+	I40E_PF_STAT("port.rx_csum_offload_outer", hw_csum_rx_outer),
+	I40E_PF_STAT("port.rx_tcp_cso_error", rx_tcp_cso_err),
+	I40E_PF_STAT("port.rx_udp_cso_error", rx_udp_cso_err),
+	I40E_PF_STAT("port.rx_sctp_cso_error", rx_sctp_cso_err),
+	I40E_PF_STAT("port.rx_ip4_cso_error", rx_ip4_cso_err),
+#endif
 
 	/* LPI stats */
 	I40E_PF_STAT("port.tx_lpi_status", stats.tx_lpi_status),
 	I40E_PF_STAT("port.rx_lpi_status", stats.rx_lpi_status),
 	I40E_PF_STAT("port.tx_lpi_count", stats.tx_lpi_count),
 	I40E_PF_STAT("port.rx_lpi_count", stats.rx_lpi_count),
+	I40E_PF_STAT("port.tx_lpi_duration", stats.tx_lpi_duration),
+	I40E_PF_STAT("port.rx_lpi_duration", stats.rx_lpi_duration),
 };
 
 struct i40e_pfc_stats {
@@ -389,6 +198,7 @@ static const struct i40e_stats i40e_gstrings_pfc_stats[] = {
 
 #define I40E_GLOBAL_STATS_LEN	ARRAY_SIZE(i40e_gstrings_stats)
 
+/* Length (number) of PF core stats only (i.e. without queues / extra stats): */
 #define I40E_PF_STATS_LEN	(I40E_GLOBAL_STATS_LEN + \
 				 I40E_PFC_STATS_LEN + \
 				 I40E_VEB_STATS_LEN + \
@@ -396,7 +206,53 @@ static const struct i40e_stats i40e_gstrings_pfc_stats[] = {
 
 /* Length of stats for a single queue */
 #define I40E_QUEUE_STATS_LEN	ARRAY_SIZE(i40e_gstrings_queue_stats)
+#ifdef HAVE_XDP_SUPPORT
+#define I40E_QUEUE_STATS_XDP_LEN ARRAY_SIZE(i40e_gstrings_rx_queue_xdp_stats)
+#endif
 
+#ifndef I40E_PF_EXTRA_STATS_OFF
+
+#define I40E_STATS_NAME_VFID_EXTRA "vf___."
+#define I40E_STATS_NAME_VFID_EXTRA_LEN (sizeof(I40E_STATS_NAME_VFID_EXTRA) - 1)
+
+static struct i40e_stats i40e_gstrings_eth_stats_extra[] = {
+	I40E_VSI_STAT(I40E_STATS_NAME_VFID_EXTRA
+		      "rx_bytes", eth_stats.rx_bytes),
+	I40E_VSI_STAT(I40E_STATS_NAME_VFID_EXTRA
+		      "rx_unicast", eth_stats.rx_unicast),
+	I40E_VSI_STAT(I40E_STATS_NAME_VFID_EXTRA
+		      "rx_multicast", eth_stats.rx_multicast),
+	I40E_VSI_STAT(I40E_STATS_NAME_VFID_EXTRA
+		      "rx_broadcast", eth_stats.rx_broadcast),
+	I40E_VSI_STAT(I40E_STATS_NAME_VFID_EXTRA
+		      "rx_discards", eth_stats.rx_discards),
+	I40E_VSI_STAT(I40E_STATS_NAME_VFID_EXTRA
+		      "rx_unknown_protocol", eth_stats.rx_unknown_protocol),
+	I40E_VSI_STAT(I40E_STATS_NAME_VFID_EXTRA
+		      "tx_bytes", eth_stats.tx_bytes),
+	I40E_VSI_STAT(I40E_STATS_NAME_VFID_EXTRA
+		      "tx_unicast", eth_stats.tx_unicast),
+	I40E_VSI_STAT(I40E_STATS_NAME_VFID_EXTRA
+		      "tx_multicast", eth_stats.tx_multicast),
+	I40E_VSI_STAT(I40E_STATS_NAME_VFID_EXTRA
+		      "tx_broadcast", eth_stats.tx_broadcast),
+	I40E_VSI_STAT(I40E_STATS_NAME_VFID_EXTRA
+		      "tx_discards", eth_stats.tx_discards),
+	I40E_VSI_STAT(I40E_STATS_NAME_VFID_EXTRA
+		      "tx_errors", eth_stats.tx_errors),
+};
+
+#define I40E_STATS_EXTRA_COUNT	128  /* as for now only I40E_MAX_VF_COUNT */
+/* Following length value does not include the length values for queues stats */
+#define I40E_STATS_EXTRA_LEN	ARRAY_SIZE(i40e_gstrings_eth_stats_extra)
+/* Length (number) of PF extra stats only (i.e. without core stats / queues): */
+#define I40E_PF_STATS_EXTRA_LEN (I40E_STATS_EXTRA_COUNT * I40E_STATS_EXTRA_LEN)
+/* Length (number) of enhanced/all PF stats (i.e. core with extra stats): */
+#define I40E_PF_STATS_ENHANCE_LEN (I40E_PF_STATS_LEN + I40E_PF_STATS_EXTRA_LEN)
+
+#endif /* !I40E_PF_EXTRA_STATS_OFF */
+#endif /* ETHTOOL_GSTATS */
+#ifdef ETHTOOL_TEST
 enum i40e_ethtool_test_id {
 	I40E_ETH_TEST_REG = 0,
 	I40E_ETH_TEST_EEPROM,
@@ -413,6 +269,9 @@ static const char i40e_gstrings_test[][ETH_GSTRING_LEN] = {
 
 #define I40E_TEST_LEN (sizeof(i40e_gstrings_test) / ETH_GSTRING_LEN)
 
+#endif /* ETHTOOL_TEST */
+
+#ifdef HAVE_ETHTOOL_GET_SSET_COUNT
 struct i40e_priv_flags {
 	char flag_string[ETH_GSTRING_LEN];
 	u64 flag;
@@ -428,13 +287,16 @@ struct i40e_priv_flags {
 static const struct i40e_priv_flags i40e_gstrings_priv_flags[] = {
 	/* NOTE: MFP setting cannot be changed */
 	I40E_PRIV_FLAG("MFP", I40E_FLAG_MFP_ENABLED, 1),
+	I40E_PRIV_FLAG("total-port-shutdown", I40E_FLAG_TOTAL_PORT_SHUTDOWN, 1),
 	I40E_PRIV_FLAG("LinkPolling", I40E_FLAG_LINK_POLLING_ENABLED, 0),
 	I40E_PRIV_FLAG("flow-director-atr", I40E_FLAG_FD_ATR_ENABLED, 0),
 	I40E_PRIV_FLAG("veb-stats", I40E_FLAG_VEB_STATS_ENABLED, 0),
 	I40E_PRIV_FLAG("hw-atr-eviction", I40E_FLAG_HW_ATR_EVICT_ENABLED, 0),
 	I40E_PRIV_FLAG("link-down-on-close",
 		       I40E_FLAG_LINK_DOWN_ON_CLOSE_ENABLED, 0),
+#ifdef HAVE_SWIOTLB_SKIP_CPU_SYNC
 	I40E_PRIV_FLAG("legacy-rx", I40E_FLAG_LEGACY_RX, 0),
+#endif
 	I40E_PRIV_FLAG("disable-source-pruning",
 		       I40E_FLAG_SOURCE_PRUNING_DISABLED, 0),
 	I40E_PRIV_FLAG("disable-fw-lldp", I40E_FLAG_DISABLE_FW_LLDP, 0),
@@ -452,6 +314,7 @@ static const struct i40e_priv_flags i40e_gl_gstrings_priv_flags[] = {
 
 #define I40E_GL_PRIV_FLAGS_STR_LEN ARRAY_SIZE(i40e_gl_gstrings_priv_flags)
 
+#endif /* HAVE_ETHTOOL_GET_SSET_COUNT */
 /**
  * i40e_partition_setting_complaint - generic complaint for MFP restriction
  * @pf: the PF struct
@@ -508,6 +371,7 @@ static void i40e_phy_type_to_ethtool(struct i40e_pf *pf,
 			ethtool_link_ksettings_add_link_mode(ks, advertising,
 							     10000baseT_Full);
 	}
+#ifdef HAVE_ETHTOOL_NEW_2500MB_BITS
 	if (phy_types & I40E_CAP_PHY_TYPE_2_5GBASE_T) {
 		ethtool_link_ksettings_add_link_mode(ks, supported,
 						     2500baseT_Full);
@@ -515,6 +379,8 @@ static void i40e_phy_type_to_ethtool(struct i40e_pf *pf,
 			ethtool_link_ksettings_add_link_mode(ks, advertising,
 							     2500baseT_Full);
 	}
+#endif /* HAVE_ETHTOOL_NEW_2500MB_BITS */
+#ifdef HAVE_ETHTOOL_5G_BITS
 	if (phy_types & I40E_CAP_PHY_TYPE_5GBASE_T) {
 		ethtool_link_ksettings_add_link_mode(ks, supported,
 						     5000baseT_Full);
@@ -522,6 +388,7 @@ static void i40e_phy_type_to_ethtool(struct i40e_pf *pf,
 			ethtool_link_ksettings_add_link_mode(ks, advertising,
 							     5000baseT_Full);
 	}
+#endif /* HAVE_ETHTOOL_5G_BITS */
 	if (phy_types & I40E_CAP_PHY_TYPE_XLAUI ||
 	    phy_types & I40E_CAP_PHY_TYPE_XLPPI ||
 	    phy_types & I40E_CAP_PHY_TYPE_40GBASE_AOC)
@@ -597,6 +464,7 @@ static void i40e_phy_type_to_ethtool(struct i40e_pf *pf,
 			ethtool_link_ksettings_add_link_mode(ks, advertising,
 							     1000baseKX_Full);
 	}
+#ifdef HAVE_ETHTOOL_25G_BITS
 	/* need to add 25G PHY types */
 	if (phy_types & I40E_CAP_PHY_TYPE_25GBASE_KR) {
 		ethtool_link_ksettings_add_link_mode(ks, supported,
@@ -628,6 +496,7 @@ static void i40e_phy_type_to_ethtool(struct i40e_pf *pf,
 			ethtool_link_ksettings_add_link_mode(ks, advertising,
 							     25000baseCR_Full);
 	}
+#ifdef ETHTOOL_GFECPARAM
 	if (phy_types & I40E_CAP_PHY_TYPE_25GBASE_KR ||
 	    phy_types & I40E_CAP_PHY_TYPE_25GBASE_CR ||
 	    phy_types & I40E_CAP_PHY_TYPE_25GBASE_SR ||
@@ -646,6 +515,9 @@ static void i40e_phy_type_to_ethtool(struct i40e_pf *pf,
 							     FEC_BASER);
 		}
 	}
+#endif /* ETHTOOL_GFECPARAM */
+#endif /* HAVE_ETHTOOL_25G_BITS */
+#ifdef HAVE_ETHTOOL_NEW_10G_BITS
 	/* need to add new 10G PHY types */
 	if (phy_types & I40E_CAP_PHY_TYPE_10GBASE_CR1 ||
 	    phy_types & I40E_CAP_PHY_TYPE_10GBASE_CR1_CU) {
@@ -678,6 +550,28 @@ static void i40e_phy_type_to_ethtool(struct i40e_pf *pf,
 			ethtool_link_ksettings_add_link_mode(ks, advertising,
 							     1000baseX_Full);
 	}
+#else
+	/* need to keep backward compatibility with older kernels */
+	if (phy_types & I40E_CAP_PHY_TYPE_10GBASE_CR1 ||
+	    phy_types & I40E_CAP_PHY_TYPE_10GBASE_CR1_CU ||
+	    phy_types & I40E_CAP_PHY_TYPE_10GBASE_SR ||
+	    phy_types & I40E_CAP_PHY_TYPE_10GBASE_LR) {
+		ethtool_link_ksettings_add_link_mode(ks, supported,
+						     10000baseT_Full);
+		if (hw_link_info->requested_speeds & I40E_LINK_SPEED_10GB)
+			ethtool_link_ksettings_add_link_mode(ks, advertising,
+							     10000baseT_Full);
+	}
+	if (phy_types & I40E_CAP_PHY_TYPE_1000BASE_SX ||
+	    phy_types & I40E_CAP_PHY_TYPE_1000BASE_LX ||
+	    phy_types & I40E_CAP_PHY_TYPE_1000BASE_T_OPTICAL) {
+		ethtool_link_ksettings_add_link_mode(ks, supported,
+						     1000baseT_Full);
+		if (hw_link_info->requested_speeds & I40E_LINK_SPEED_1GB)
+			ethtool_link_ksettings_add_link_mode(ks, advertising,
+							     1000baseT_Full);
+	}
+#endif /* HAVE_ETHTOOL_NEW_10G_BITS */
 	/* Autoneg PHY types */
 	if (phy_types & I40E_CAP_PHY_TYPE_SGMII ||
 	    phy_types & I40E_CAP_PHY_TYPE_40GBASE_KR4 ||
@@ -710,9 +604,10 @@ static void i40e_phy_type_to_ethtool(struct i40e_pf *pf,
 	}
 }
 
+#ifdef ETHTOOL_GFECPARAM
 /**
  * i40e_get_settings_link_up_fec - Get the FEC mode encoding from mask
- * @req_fec_info: mask request FEC info
+ * @req_fec_info: mask request fec info
  * @ks: ethtool ksettings to fill in
  **/
 static void i40e_get_settings_link_up_fec(u8 req_fec_info,
@@ -722,7 +617,14 @@ static void i40e_get_settings_link_up_fec(u8 req_fec_info,
 	ethtool_link_ksettings_add_link_mode(ks, supported, FEC_RS);
 	ethtool_link_ksettings_add_link_mode(ks, supported, FEC_BASER);
 
-	if (I40E_AQ_SET_FEC_REQUEST_RS & req_fec_info) {
+	if ((I40E_AQ_SET_FEC_REQUEST_RS & req_fec_info) &&
+	    (I40E_AQ_SET_FEC_REQUEST_KR & req_fec_info)) {
+		ethtool_link_ksettings_add_link_mode(ks, advertising,
+						     FEC_NONE);
+		ethtool_link_ksettings_add_link_mode(ks, advertising,
+						     FEC_BASER);
+		ethtool_link_ksettings_add_link_mode(ks, advertising, FEC_RS);
+	} else if (I40E_AQ_SET_FEC_REQUEST_RS & req_fec_info) {
 		ethtool_link_ksettings_add_link_mode(ks, advertising, FEC_RS);
 	} else if (I40E_AQ_SET_FEC_REQUEST_KR & req_fec_info) {
 		ethtool_link_ksettings_add_link_mode(ks, advertising,
@@ -730,17 +632,12 @@ static void i40e_get_settings_link_up_fec(u8 req_fec_info,
 	} else {
 		ethtool_link_ksettings_add_link_mode(ks, advertising,
 						     FEC_NONE);
-		if (I40E_AQ_SET_FEC_AUTO & req_fec_info) {
-			ethtool_link_ksettings_add_link_mode(ks, advertising,
-							     FEC_RS);
-			ethtool_link_ksettings_add_link_mode(ks, advertising,
-							     FEC_BASER);
-		}
 	}
 }
+#endif /* ETHTOOL_GFECPARAM */
 
 /**
- * i40e_get_settings_link_up - Get the Link settings for when link is up
+ * i40e_get_settings_link_up - Get Link settings for when link is up
  * @hw: hw structure
  * @ks: ethtool ksettings to fill in
  * @netdev: network interface device structure
@@ -794,11 +691,16 @@ static void i40e_get_settings_link_up(struct i40e_hw *hw,
 	case I40E_PHY_TYPE_1000BASE_LX:
 		ethtool_link_ksettings_add_link_mode(ks, supported, Autoneg);
 		ethtool_link_ksettings_add_link_mode(ks, advertising, Autoneg);
+#ifdef HAVE_ETHTOOL_25G_BITS
 		ethtool_link_ksettings_add_link_mode(ks, supported,
 						     25000baseSR_Full);
 		ethtool_link_ksettings_add_link_mode(ks, advertising,
 						     25000baseSR_Full);
+#ifdef ETHTOOL_GFECPARAM
 		i40e_get_settings_link_up_fec(hw_link_info->req_fec_info, ks);
+#endif /* ETHTOOL_GFECPARAM */
+#endif /* HAVE_ETHTOOL_25G_BITS */
+#ifdef HAVE_ETHTOOL_NEW_10G_BITS
 		ethtool_link_ksettings_add_link_mode(ks, supported,
 						     10000baseSR_Full);
 		ethtool_link_ksettings_add_link_mode(ks, advertising,
@@ -811,6 +713,7 @@ static void i40e_get_settings_link_up(struct i40e_hw *hw,
 						     1000baseX_Full);
 		ethtool_link_ksettings_add_link_mode(ks, advertising,
 						     1000baseX_Full);
+#endif /* HAVE_ETHTOOL_NEW_10G_BITS */
 		ethtool_link_ksettings_add_link_mode(ks, supported,
 						     10000baseT_Full);
 		if (hw_link_info->module_type[2] &
@@ -836,10 +739,14 @@ static void i40e_get_settings_link_up(struct i40e_hw *hw,
 		ethtool_link_ksettings_add_link_mode(ks, supported, Autoneg);
 		ethtool_link_ksettings_add_link_mode(ks, supported,
 						     10000baseT_Full);
+#ifdef HAVE_ETHTOOL_5G_BITS
 		ethtool_link_ksettings_add_link_mode(ks, supported,
 						     5000baseT_Full);
+#endif /* HAVE_ETHTOOL_5G_BITS */
+#ifdef HAVE_ETHTOOL_NEW_2500MB_BITS
 		ethtool_link_ksettings_add_link_mode(ks, supported,
 						     2500baseT_Full);
+#endif /* HAVE_ETHTOOL_NEW_2500MB_BITS */
 		ethtool_link_ksettings_add_link_mode(ks, supported,
 						     1000baseT_Full);
 		ethtool_link_ksettings_add_link_mode(ks, supported,
@@ -848,12 +755,16 @@ static void i40e_get_settings_link_up(struct i40e_hw *hw,
 		if (hw_link_info->requested_speeds & I40E_LINK_SPEED_10GB)
 			ethtool_link_ksettings_add_link_mode(ks, advertising,
 							     10000baseT_Full);
+#ifdef HAVE_ETHTOOL_5G_BITS
 		if (hw_link_info->requested_speeds & I40E_LINK_SPEED_5GB)
 			ethtool_link_ksettings_add_link_mode(ks, advertising,
 							     5000baseT_Full);
+#endif /* HAVE_ETHTOOL_5G_BITS */
+#ifdef HAVE_ETHTOOL_NEW_2500MB_BITS
 		if (hw_link_info->requested_speeds & I40E_LINK_SPEED_2_5GB)
 			ethtool_link_ksettings_add_link_mode(ks, advertising,
 							     2500baseT_Full);
+#endif /* HAVE_ETHTOOL_NEW_2500MB_BITS */
 		if (hw_link_info->requested_speeds & I40E_LINK_SPEED_1GB)
 			ethtool_link_ksettings_add_link_mode(ks, advertising,
 							     1000baseT_Full);
@@ -913,8 +824,10 @@ static void i40e_get_settings_link_up(struct i40e_hw *hw,
 	case I40E_PHY_TYPE_1000BASE_KX:
 		ethtool_link_ksettings_add_link_mode(ks, supported,
 						     40000baseKR4_Full);
+#ifdef HAVE_ETHTOOL_25G_BITS
 		ethtool_link_ksettings_add_link_mode(ks, supported,
 						     25000baseKR_Full);
+#endif /* HAVE_ETHTOOL_25G_BITS */
 		ethtool_link_ksettings_add_link_mode(ks, supported,
 						     20000baseKR2_Full);
 		ethtool_link_ksettings_add_link_mode(ks, supported,
@@ -926,9 +839,13 @@ static void i40e_get_settings_link_up(struct i40e_hw *hw,
 		ethtool_link_ksettings_add_link_mode(ks, supported, Autoneg);
 		ethtool_link_ksettings_add_link_mode(ks, advertising,
 						     40000baseKR4_Full);
+#ifdef HAVE_ETHTOOL_25G_BITS
 		ethtool_link_ksettings_add_link_mode(ks, advertising,
 						     25000baseKR_Full);
+#ifdef ETHTOOL_GFECPARAM
 		i40e_get_settings_link_up_fec(hw_link_info->req_fec_info, ks);
+#endif /* ETHTOOL_GFECPARAM */
+#endif /* HAVE_ETHTOOL_25G_BITS */
 		ethtool_link_ksettings_add_link_mode(ks, advertising,
 						     20000baseKR2_Full);
 		ethtool_link_ksettings_add_link_mode(ks, advertising,
@@ -942,27 +859,37 @@ static void i40e_get_settings_link_up(struct i40e_hw *hw,
 	case I40E_PHY_TYPE_25GBASE_CR:
 		ethtool_link_ksettings_add_link_mode(ks, supported, Autoneg);
 		ethtool_link_ksettings_add_link_mode(ks, advertising, Autoneg);
+#ifdef HAVE_ETHTOOL_25G_BITS
 		ethtool_link_ksettings_add_link_mode(ks, supported,
 						     25000baseCR_Full);
 		ethtool_link_ksettings_add_link_mode(ks, advertising,
 						     25000baseCR_Full);
+#ifdef ETHTOOL_GFECPARAM
 		i40e_get_settings_link_up_fec(hw_link_info->req_fec_info, ks);
+#endif /* ETHTOOL_GFECPARAM */
 
+#endif /* HAVE_ETHTOOL_25G_BITS */
 		break;
 	case I40E_PHY_TYPE_25GBASE_AOC:
 	case I40E_PHY_TYPE_25GBASE_ACC:
 		ethtool_link_ksettings_add_link_mode(ks, supported, Autoneg);
 		ethtool_link_ksettings_add_link_mode(ks, advertising, Autoneg);
+#ifdef HAVE_ETHTOOL_25G_BITS
 		ethtool_link_ksettings_add_link_mode(ks, supported,
 						     25000baseCR_Full);
 		ethtool_link_ksettings_add_link_mode(ks, advertising,
 						     25000baseCR_Full);
+#ifdef ETHTOOL_GFECPARAM
 		i40e_get_settings_link_up_fec(hw_link_info->req_fec_info, ks);
+#endif /* ETHTOOL_GFECPARAM */
 
+#endif /* HAVE_ETHTOOL_25G_BITS */
+#ifdef HAVE_ETHTOOL_NEW_10G_BITS
 		ethtool_link_ksettings_add_link_mode(ks, supported,
 						     10000baseCR_Full);
 		ethtool_link_ksettings_add_link_mode(ks, advertising,
 						     10000baseCR_Full);
+#endif /* HAVE_ETHTOOL_NEW_10G_BITS */
 		break;
 	default:
 		/* if we got here and link is up something bad is afoot */
@@ -1013,7 +940,7 @@ static void i40e_get_settings_link_up(struct i40e_hw *hw,
 }
 
 /**
- * i40e_get_settings_link_down - Get the Link settings for when link is down
+ * i40e_get_settings_link_down - Get the Link settings when link is down
  * @hw: hw structure
  * @ks: ethtool ksettings to fill in
  * @pf: pointer to physical function struct
@@ -1028,7 +955,6 @@ static void i40e_get_settings_link_down(struct i40e_hw *hw,
 	 * supported phy types to figure out what info to display
 	 */
 	i40e_phy_type_to_ethtool(pf, ks);
-
 	/* With no link speed and duplex are unknown */
 	ks->base.speed = SPEED_UNKNOWN;
 	ks->base.duplex = DUPLEX_UNKNOWN;
@@ -1060,7 +986,7 @@ static int i40e_get_link_ksettings(struct net_device *netdev,
 
 	/* Now set the settings that don't rely on link being up/down */
 	/* Set autoneg settings */
-	ks->base.autoneg = ((hw_link_info->an_info & I40E_AQ_AN_COMPLETED) ?
+	ks->base.autoneg = (hw_link_info->an_info & I40E_AQ_AN_COMPLETED ?
 			    AUTONEG_ENABLE : AUTONEG_DISABLE);
 
 	/* Set media type settings */
@@ -1117,10 +1043,10 @@ static int i40e_get_link_ksettings(struct net_device *netdev,
 						     Asym_Pause);
 		break;
 	}
-
 	return 0;
 }
 
+#ifdef ETHTOOL_GLINKSETTINGS
 /**
  * i40e_set_link_ksettings - Set Speed and Duplex
  * @netdev: network interface device structure
@@ -1184,7 +1110,7 @@ static int i40e_set_link_ksettings(struct net_device *netdev,
 	i40e_get_link_ksettings(netdev, &safe_ks);
 
 	/* Get link modes supported by hardware and check against modes
-	 * requested by the user.  Return an error if unsupported mode was set.
+	 * requested by user.  Return an error if unsupported mode was set.
 	 */
 	if (!bitmap_subset(copy_ks.link_modes.advertising,
 			   safe_ks.link_modes.supported,
@@ -1227,9 +1153,8 @@ static int i40e_set_link_ksettings(struct net_device *netdev,
 		/* If autoneg was not already enabled */
 		if (!(hw->phy.link_info.an_info & I40E_AQ_AN_COMPLETED)) {
 			/* If autoneg is not supported, return error */
-			if (!ethtool_link_ksettings_test_link_mode(&safe_ks,
-								   supported,
-								   Autoneg)) {
+			if (!ethtool_link_ksettings_test_link_mode(
+				      &safe_ks, supported, Autoneg)) {
 				netdev_info(netdev, "Autoneg not supported on this phy\n");
 				err = -EINVAL;
 				goto done;
@@ -1245,9 +1170,8 @@ static int i40e_set_link_ksettings(struct net_device *netdev,
 			/* If autoneg is supported 10GBASE_T is the only PHY
 			 * that can disable it, so otherwise return error
 			 */
-			if (ethtool_link_ksettings_test_link_mode(&safe_ks,
-								  supported,
-								  Autoneg) &&
+			if (ethtool_link_ksettings_test_link_mode(
+				     &safe_ks, supported, Autoneg) &&
 			    hw->phy.link_info.phy_type !=
 			    I40E_PHY_TYPE_10GBASE_T) {
 				netdev_info(netdev, "Autoneg cannot be disabled on this phy\n");
@@ -1266,8 +1190,10 @@ static int i40e_set_link_ksettings(struct net_device *netdev,
 		config.link_speed |= I40E_LINK_SPEED_100MB;
 	if (ethtool_link_ksettings_test_link_mode(ks, advertising,
 						  1000baseT_Full) ||
+#ifdef HAVE_ETHTOOL_NEW_10G_BITS
 	    ethtool_link_ksettings_test_link_mode(ks, advertising,
 						  1000baseX_Full) ||
+#endif
 	    ethtool_link_ksettings_test_link_mode(ks, advertising,
 						  1000baseKX_Full))
 		config.link_speed |= I40E_LINK_SPEED_1GB;
@@ -1277,22 +1203,31 @@ static int i40e_set_link_ksettings(struct net_device *netdev,
 						  10000baseKX4_Full) ||
 	    ethtool_link_ksettings_test_link_mode(ks, advertising,
 						  10000baseKR_Full) ||
+#ifdef HAVE_ETHTOOL_NEW_10G_BITS
 	    ethtool_link_ksettings_test_link_mode(ks, advertising,
 						  10000baseCR_Full) ||
 	    ethtool_link_ksettings_test_link_mode(ks, advertising,
 						  10000baseSR_Full) ||
 	    ethtool_link_ksettings_test_link_mode(ks, advertising,
 						  10000baseLR_Full))
+#else
+	    0)
+#endif /* HAVE_ETHTOOL_NEW_10G_BITS */
 		config.link_speed |= I40E_LINK_SPEED_10GB;
+#ifdef HAVE_ETHTOOL_NEW_2500MB_BITS
 	if (ethtool_link_ksettings_test_link_mode(ks, advertising,
 						  2500baseT_Full))
 		config.link_speed |= I40E_LINK_SPEED_2_5GB;
+#endif /* HAVE_ETHTOOL_NEW_2500MB_BITS */
+#ifdef HAVE_ETHTOOL_5G_BITS
 	if (ethtool_link_ksettings_test_link_mode(ks, advertising,
 						  5000baseT_Full))
 		config.link_speed |= I40E_LINK_SPEED_5GB;
+#endif /* HAVE_ETHTOOL_5G_BITS */
 	if (ethtool_link_ksettings_test_link_mode(ks, advertising,
 						  20000baseKR2_Full))
 		config.link_speed |= I40E_LINK_SPEED_20GB;
+#ifdef HAVE_ETHTOOL_25G_BITS
 	if (ethtool_link_ksettings_test_link_mode(ks, advertising,
 						  25000baseCR_Full) ||
 	    ethtool_link_ksettings_test_link_mode(ks, advertising,
@@ -1300,6 +1235,7 @@ static int i40e_set_link_ksettings(struct net_device *netdev,
 	    ethtool_link_ksettings_test_link_mode(ks, advertising,
 						  25000baseSR_Full))
 		config.link_speed |= I40E_LINK_SPEED_25GB;
+#endif /* HAVE_ETHTOOL_25G_BITS */
 	if (ethtool_link_ksettings_test_link_mode(ks, advertising,
 						  40000baseKR4_Full) ||
 	    ethtool_link_ksettings_test_link_mode(ks, advertising,
@@ -1316,7 +1252,7 @@ static int i40e_set_link_ksettings(struct net_device *netdev,
 	 */
 	if (!config.link_speed)
 		config.link_speed = abilities.link_speed;
-	if (autoneg_changed || abilities.link_speed != config.link_speed) {
+	if (autoneg_changed || (abilities.link_speed != config.link_speed)) {
 		/* copy over the rest of the abilities */
 		config.phy_type = abilities.phy_type;
 		config.phy_type_ext = abilities.phy_type_ext;
@@ -1368,6 +1304,251 @@ done:
 	return err;
 }
 
+#else /* ETHTOOL_GLINKSETTINGS */
+/**
+ * i40e_get_settings - Get Link Speed and Duplex settings
+ * @netdev: network interface device structure
+ * @ecmd: ethtool command
+ *
+ * Reports speed/duplex settings based on media_type.  Since we've backported
+ * the new API constructs to use in the old API, this ends up just being a
+ * wrapper to i40e_get_link_ksettings.
+ **/
+static int i40e_get_settings(struct net_device *netdev,
+			     struct ethtool_cmd *ecmd)
+{
+	struct ethtool_link_ksettings ks;
+
+	i40e_get_link_ksettings(netdev, &ks);
+	_kc_ethtool_ksettings_to_cmd(&ks, ecmd);
+	ecmd->transceiver = XCVR_EXTERNAL;
+	return 0;
+}
+
+/**
+ * i40e_set_settings - Set Speed and Duplex
+ * @netdev: network interface device structure
+ * @ecmd: ethtool command
+ *
+ * Set speed/duplex per media_types advertised/forced
+ **/
+static int i40e_set_settings(struct net_device *netdev,
+			     struct ethtool_cmd *ecmd)
+{
+	struct i40e_netdev_priv *np = netdev_priv(netdev);
+	struct i40e_aq_get_phy_abilities_resp abilities;
+	struct i40e_aq_set_phy_config config;
+	struct i40e_pf *pf = np->vsi->back;
+	struct i40e_vsi *vsi = np->vsi;
+	struct i40e_hw *hw = &pf->hw;
+	struct ethtool_cmd safe_ecmd;
+	i40e_status status = 0;
+	bool change = false;
+	int timeout = 50;
+	int err = 0;
+	u8 autoneg;
+	u32 advertise;
+	u32 old_ethtool_advertising = 0;
+
+	/* Changing port settings is not supported if this isn't the
+	 * port's controlling PF
+	 */
+	if (hw->partition_id != 1) {
+		i40e_partition_setting_complaint(pf);
+		return -EOPNOTSUPP;
+	}
+
+	if (vsi != pf->vsi[pf->lan_vsi])
+		return -EOPNOTSUPP;
+
+	if (hw->phy.media_type != I40E_MEDIA_TYPE_BASET &&
+	    hw->phy.media_type != I40E_MEDIA_TYPE_FIBER &&
+	    hw->phy.media_type != I40E_MEDIA_TYPE_BACKPLANE &&
+	    hw->phy.media_type != I40E_MEDIA_TYPE_DA &&
+	    hw->phy.link_info.link_info & I40E_AQ_LINK_UP)
+		return -EOPNOTSUPP;
+
+	if (hw->device_id == I40E_DEV_ID_KX_B ||
+	    hw->device_id == I40E_DEV_ID_KX_C ||
+	    hw->device_id == I40E_DEV_ID_20G_KR2 ||
+	    hw->device_id == I40E_DEV_ID_20G_KR2_A) {
+		netdev_info(netdev, "Changing settings is not supported on backplane.\n");
+		return -EOPNOTSUPP;
+	}
+
+	/* get our own copy of the bits to check against */
+	memset(&safe_ecmd, 0, sizeof(struct ethtool_cmd));
+	i40e_get_settings(netdev, &safe_ecmd);
+
+	/* save autoneg and speed out of ecmd */
+	autoneg = ecmd->autoneg;
+	advertise = ecmd->advertising;
+
+	/* set autoneg and speed back to what they currently are */
+	ecmd->autoneg = safe_ecmd.autoneg;
+	ecmd->advertising = safe_ecmd.advertising;
+
+	/* Due to a bug in ethtool versions < 3.6 this check is necessary */
+	old_ethtool_advertising = ecmd->supported &
+				  (ADVERTISED_10baseT_Half |
+				   ADVERTISED_10baseT_Full |
+				   ADVERTISED_100baseT_Half |
+				   ADVERTISED_100baseT_Full |
+				   ADVERTISED_1000baseT_Half |
+				   ADVERTISED_1000baseT_Full |
+				   ADVERTISED_2500baseX_Full |
+				   ADVERTISED_10000baseT_Full);
+	old_ethtool_advertising |= (old_ethtool_advertising |
+				   ADVERTISED_20000baseMLD2_Full |
+				   ADVERTISED_20000baseKR2_Full);
+
+	if (advertise == old_ethtool_advertising)
+		netdev_info(netdev, "If you are not setting advertising to %x then you may have an old version of ethtool. Please update.\n",
+			    advertise);
+	ecmd->cmd = safe_ecmd.cmd;
+	/* If ecmd and safe_ecmd are not the same now, then they are
+	 * trying to set something that we do not support
+	 */
+	if (memcmp(ecmd, &safe_ecmd, sizeof(struct ethtool_cmd)))
+		return -EOPNOTSUPP;
+
+	while (test_and_set_bit(__I40E_CONFIG_BUSY, pf->state)) {
+		timeout--;
+		if (!timeout)
+			return -EBUSY;
+		usleep_range(1000, 2000);
+	}
+
+	/* Get the current phy config */
+	status = i40e_aq_get_phy_capabilities(hw, false, false, &abilities,
+					      NULL);
+	if (status) {
+		err = -EAGAIN;
+		goto done;
+	}
+
+	/* Copy abilities to config in case autoneg is not
+	 * set below
+	 */
+	memset(&config, 0, sizeof(struct i40e_aq_set_phy_config));
+	config.abilities = abilities.abilities;
+
+	/* Check autoneg */
+	if (autoneg == AUTONEG_ENABLE) {
+		/* If autoneg was not already enabled */
+		if (!(hw->phy.link_info.an_info & I40E_AQ_AN_COMPLETED)) {
+			/* If autoneg is not supported, return error */
+			if (!(safe_ecmd.supported & SUPPORTED_Autoneg)) {
+				netdev_info(netdev, "Autoneg not supported on this phy\n");
+				err = -EINVAL;
+				goto done;
+			}
+			/* Autoneg is allowed to change */
+			config.abilities = abilities.abilities |
+					   I40E_AQ_PHY_ENABLE_AN;
+			change = true;
+		}
+	} else {
+		/* If autoneg is currently enabled */
+		if (hw->phy.link_info.an_info & I40E_AQ_AN_COMPLETED) {
+			/* If autoneg is supported 10GBASE_T is the only phy
+			 * that can disable it, so otherwise return error
+			 */
+			if (safe_ecmd.supported & SUPPORTED_Autoneg &&
+			    hw->phy.link_info.phy_type !=
+			    I40E_PHY_TYPE_10GBASE_T) {
+				netdev_info(netdev, "Autoneg cannot be disabled on this phy\n");
+				err = -EINVAL;
+				goto done;
+			}
+			/* Autoneg is allowed to change */
+			config.abilities = abilities.abilities &
+					   ~I40E_AQ_PHY_ENABLE_AN;
+			change = true;
+		}
+	}
+
+	if (advertise & ~safe_ecmd.supported) {
+		err = -EINVAL;
+		goto done;
+	}
+
+	if (advertise & ADVERTISED_100baseT_Full)
+		config.link_speed |= I40E_LINK_SPEED_100MB;
+	if (advertise & ADVERTISED_1000baseT_Full ||
+	    advertise & ADVERTISED_1000baseKX_Full)
+		config.link_speed |= I40E_LINK_SPEED_1GB;
+	if (advertise & ADVERTISED_10000baseT_Full ||
+	    advertise & ADVERTISED_10000baseKX4_Full ||
+	    advertise & ADVERTISED_10000baseKR_Full)
+		config.link_speed |= I40E_LINK_SPEED_10GB;
+	if (advertise & ADVERTISED_20000baseKR2_Full)
+		config.link_speed |= I40E_LINK_SPEED_20GB;
+	if (advertise & ADVERTISED_40000baseKR4_Full ||
+	    advertise & ADVERTISED_40000baseCR4_Full ||
+	    advertise & ADVERTISED_40000baseSR4_Full ||
+	    advertise & ADVERTISED_40000baseLR4_Full)
+		config.link_speed |= I40E_LINK_SPEED_40GB;
+
+	/* If speed didn't get set, set it to what it currently is.
+	 * This is needed because if advertise is 0 (as it is when autoneg
+	 * is disabled) then speed won't get set.
+	 */
+	if (!config.link_speed)
+		config.link_speed = abilities.link_speed;
+
+	if (change || abilities.link_speed != config.link_speed) {
+		/* copy over the rest of the abilities */
+		config.phy_type = abilities.phy_type;
+		config.phy_type_ext = abilities.phy_type_ext;
+		config.eee_capability = abilities.eee_capability;
+		config.eeer = abilities.eeer_val;
+		config.low_power_ctrl = abilities.d3_lpan;
+		config.fec_config = abilities.fec_cfg_curr_mod_ext_info &
+				    I40E_AQ_PHY_FEC_CONFIG_MASK;
+
+		/* save the requested speeds */
+		hw->phy.link_info.requested_speeds = config.link_speed;
+		/* set link and auto negotiation so changes take effect */
+		config.abilities |= I40E_AQ_PHY_ENABLE_ATOMIC_LINK;
+		/* If link is up put link down */
+		if (hw->phy.link_info.link_info & I40E_AQ_LINK_UP) {
+			/* Tell the OS link is going down, the link will go
+			 * back up when fw says it is ready asynchronously
+			 */
+			i40e_print_link_message(vsi, false);
+			netif_carrier_off(netdev);
+			netif_tx_stop_all_queues(netdev);
+		}
+
+		/* make the aq call */
+		status = i40e_aq_set_phy_config(hw, &config, NULL);
+		if (status) {
+			netdev_info(netdev, "Set phy config failed, err %s aq_err %s\n",
+				    i40e_stat_str(hw, status),
+				    i40e_aq_str(hw, hw->aq.asq_last_status));
+			err = -EAGAIN;
+			goto done;
+		}
+
+		status = i40e_update_link_info(hw);
+		if (status)
+			netdev_dbg(netdev, "Updating link info failed with err %s aq_err %s\n",
+				   i40e_stat_str(hw, status),
+				   i40e_aq_str(hw, hw->aq.asq_last_status));
+
+	} else {
+		netdev_info(netdev, "Nothing changed, exiting without setting anything.\n");
+	}
+
+done:
+	clear_bit(__I40E_CONFIG_BUSY, pf->state);
+
+	return err;
+}
+
+#endif /* ETHTOOL_GLINKSETTINGS */
+
 static int i40e_set_fec_cfg(struct net_device *netdev, u8 fec_cfg)
 {
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
@@ -1375,7 +1556,7 @@ static int i40e_set_fec_cfg(struct net_device *netdev, u8 fec_cfg)
 	struct i40e_pf *pf = np->vsi->back;
 	struct i40e_hw *hw = &pf->hw;
 	i40e_status status = 0;
-	u32 flags = 0;
+	u64 flags = 0;
 	int err = 0;
 
 	flags = READ_ONCE(pf->flags);
@@ -1428,6 +1609,7 @@ done:
 	return err;
 }
 
+#ifdef ETHTOOL_GFECPARAM
 static int i40e_get_fec_param(struct net_device *netdev,
 			      struct ethtool_fecparam *fecparam)
 {
@@ -1437,6 +1619,7 @@ static int i40e_get_fec_param(struct net_device *netdev,
 	struct i40e_hw *hw = &pf->hw;
 	i40e_status status = 0;
 	int err = 0;
+	u8 fec_cfg;
 
 	/* Get the current phy config */
 	memset(&abilities, 0, sizeof(abilities));
@@ -1448,18 +1631,16 @@ static int i40e_get_fec_param(struct net_device *netdev,
 	}
 
 	fecparam->fec = 0;
-	if (abilities.fec_cfg_curr_mod_ext_info & I40E_AQ_SET_FEC_AUTO)
+	fec_cfg = abilities.fec_cfg_curr_mod_ext_info;
+	if (fec_cfg & I40E_AQ_SET_FEC_AUTO)
 		fecparam->fec |= ETHTOOL_FEC_AUTO;
-	if ((abilities.fec_cfg_curr_mod_ext_info &
-	     I40E_AQ_SET_FEC_REQUEST_RS) ||
-	    (abilities.fec_cfg_curr_mod_ext_info &
-	     I40E_AQ_SET_FEC_ABILITY_RS))
+	else if (fec_cfg & (I40E_AQ_SET_FEC_REQUEST_RS |
+		 I40E_AQ_SET_FEC_ABILITY_RS))
 		fecparam->fec |= ETHTOOL_FEC_RS;
-	if ((abilities.fec_cfg_curr_mod_ext_info &
-	     I40E_AQ_SET_FEC_REQUEST_KR) ||
-	    (abilities.fec_cfg_curr_mod_ext_info & I40E_AQ_SET_FEC_ABILITY_KR))
+	else if (fec_cfg & (I40E_AQ_SET_FEC_REQUEST_KR |
+		 I40E_AQ_SET_FEC_ABILITY_KR))
 		fecparam->fec |= ETHTOOL_FEC_BASER;
-	if (abilities.fec_cfg_curr_mod_ext_info == 0)
+	if (fec_cfg == 0)
 		fecparam->fec |= ETHTOOL_FEC_OFF;
 
 	if (hw->phy.link_info.fec_info & I40E_AQ_CONFIG_FEC_KR_ENA)
@@ -1515,6 +1696,7 @@ static int i40e_set_fec_param(struct net_device *netdev,
 done:
 	return err;
 }
+#endif /* ETHTOOL_GFECPARAM */
 
 static int i40e_nway_reset(struct net_device *netdev)
 {
@@ -1549,12 +1731,9 @@ static void i40e_get_pauseparam(struct net_device *netdev,
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
 	struct i40e_pf *pf = np->vsi->back;
 	struct i40e_hw *hw = &pf->hw;
-	struct i40e_link_status *hw_link_info = &hw->phy.link_info;
 	struct i40e_dcbx_config *dcbx_cfg = &hw->local_dcbx_config;
 
-	pause->autoneg =
-		((hw_link_info->an_info & I40E_AQ_AN_COMPLETED) ?
-		  AUTONEG_ENABLE : AUTONEG_DISABLE);
+	pause->autoneg = hw->phy.link_info.an_info & I40E_AQ_AN_COMPLETED;
 
 	/* PFC enabled so report LFC as off */
 	if (dcbx_cfg->pfc.pfcenable) {
@@ -1618,7 +1797,7 @@ static int i40e_set_pauseparam(struct net_device *netdev,
 
 	if (dcbx_cfg->pfc.pfcenable) {
 		netdev_info(netdev,
-			    "Priority flow control enabled. Cannot set link flow control.\n");
+			 "Priority flow control enabled. Cannot set link flow control.\n");
 		return -EOPNOTSUPP;
 	}
 
@@ -1672,14 +1851,133 @@ static int i40e_set_pauseparam(struct net_device *netdev,
 	return err;
 }
 
+#ifndef HAVE_NDO_SET_FEATURES
+static u32 i40e_get_rx_csum(struct net_device *netdev)
+{
+	struct i40e_netdev_priv *np = netdev_priv(netdev);
+	struct i40e_pf *pf = np->vsi->back;
+
+	return pf->flags & I40E_FLAG_RX_CSUM_ENABLED;
+}
+
+static int i40e_set_rx_csum(struct net_device *netdev, u32 data)
+{
+	struct i40e_netdev_priv *np = netdev_priv(netdev);
+	struct i40e_pf *pf = np->vsi->back;
+
+	if (data)
+		pf->flags |= I40E_FLAG_RX_CSUM_ENABLED;
+	else
+		pf->flags &= ~I40E_FLAG_RX_CSUM_ENABLED;
+
+	return 0;
+}
+
+static u32 i40e_get_tx_csum(struct net_device *netdev)
+{
+	return (netdev->features & NETIF_F_IP_CSUM) != 0;
+}
+
+static int i40e_set_tx_csum(struct net_device *netdev, u32 data)
+{
+	if (data) {
+#ifdef NETIF_F_IPV6_CSUM
+		netdev->features |= NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM;
+#else
+		netdev->features |= NETIF_F_IP_CSUM;
+#endif
+		netdev->features |= NETIF_F_SCTP_CRC;
+	} else {
+#ifdef NETIF_F_IPV6_CSUM
+		netdev->features &= ~(NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM |
+				      NETIF_F_SCTP_CRC);
+#else
+		netdev->features &= ~(NETIF_F_IP_CSUM | NETIF_F_SCTP_CRC);
+#endif
+	}
+
+	return 0;
+}
+
+static int i40e_set_tso(struct net_device *netdev, u32 data)
+{
+	if (data) {
+#ifndef HAVE_NDO_FEATURES_CHECK
+		if (netdev->mtu >= 576) {
+			netdev->features |= NETIF_F_TSO;
+			netdev->features |= NETIF_F_TSO6;
+		} else {
+			netdev_info(netdev, "MTU setting is too low to enable TSO\n");
+		}
+#else
+		netdev->features |= NETIF_F_TSO;
+		netdev->features |= NETIF_F_TSO6;
+#endif
+	} else {
+#ifndef HAVE_NETDEV_VLAN_FEATURES
+		struct i40e_netdev_priv *np = netdev_priv(netdev);
+		/* disable TSO on all VLANs if they're present */
+		if (np->vsi->vlgrp) {
+			int i;
+			struct net_device *v_netdev;
+
+			for (i = 0; i < VLAN_GROUP_ARRAY_LEN; i++) {
+				v_netdev =
+				       vlan_group_get_device(np->vsi->vlgrp, i);
+				if (v_netdev) {
+					v_netdev->features &= ~NETIF_F_TSO;
+					v_netdev->features &= ~NETIF_F_TSO6;
+					vlan_group_set_device(np->vsi->vlgrp, i,
+							      v_netdev);
+				}
+			}
+		}
+#endif /* HAVE_NETDEV_VLAN_FEATURES */
+		netdev->features &= ~NETIF_F_TSO;
+		netdev->features &= ~NETIF_F_TSO6;
+	}
+
+	return 0;
+}
+#ifdef ETHTOOL_GFLAGS
+static int i40e_set_flags(struct net_device *netdev, u32 data)
+{
+#ifdef ETHTOOL_GRXRINGS
+	struct i40e_netdev_priv *np = netdev_priv(netdev);
+	struct i40e_pf *pf = np->vsi->back;
+#endif
+	u32 supported_flags = 0;
+	bool need_reset = false;
+	int rc;
+
+#ifdef NETIF_F_RXHASH
+	supported_flags |= ETH_FLAG_RXHASH;
+
+#endif
+#ifdef ETHTOOL_GRXRINGS
+	if (!(pf->flags & I40E_FLAG_MFP_ENABLED))
+		supported_flags |= ETH_FLAG_NTUPLE;
+#endif
+	rc = ethtool_op_set_flags(netdev, data, supported_flags);
+	if (rc)
+		return rc;
+
+	/* if state changes we need to update pf->flags and maybe reset */
+#ifdef ETHTOOL_GRXRINGS
+	need_reset = i40e_set_ntuple(pf, netdev->features);
+#endif /* ETHTOOL_GRXRINGS */
+	if (need_reset)
+		i40e_do_reset(pf, BIT(__I40E_PF_RESET_REQUESTED), true);
+
+	return 0;
+}
+#endif /* ETHTOOL_GFLAGS */
+
+#endif /* HAVE_NDO_SET_FEATURES */
 static u32 i40e_get_msglevel(struct net_device *netdev)
 {
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
 	struct i40e_pf *pf = np->vsi->back;
-	u32 debug_mask = pf->hw.debug_mask;
-
-	if (debug_mask)
-		netdev_info(netdev, "i40e debug_mask: 0x%08X\n", debug_mask);
 
 	return pf->msg_enable;
 }
@@ -1691,8 +1989,7 @@ static void i40e_set_msglevel(struct net_device *netdev, u32 data)
 
 	if (I40E_DEBUG_USER & data)
 		pf->hw.debug_mask = data;
-	else
-		pf->msg_enable = data;
+	pf->msg_enable = data;
 }
 
 static int i40e_get_regs_len(struct net_device *netdev)
@@ -1899,9 +2196,11 @@ static void i40e_get_drvinfo(struct net_device *netdev,
 		sizeof(drvinfo->fw_version));
 	strlcpy(drvinfo->bus_info, pci_name(pf->pdev),
 		sizeof(drvinfo->bus_info));
+#ifdef HAVE_ETHTOOL_GET_SSET_COUNT
 	drvinfo->n_priv_flags = I40E_PRIV_FLAGS_STR_LEN;
 	if (pf->hw.pf_id == 0)
 		drvinfo->n_priv_flags += I40E_GL_PRIV_FLAGS_STR_LEN;
+#endif
 }
 
 static void i40e_get_ringparam(struct net_device *netdev,
@@ -1967,13 +2266,6 @@ static int i40e_set_ringparam(struct net_device *netdev,
 	    (new_rx_count == vsi->rx_rings[0]->count))
 		return 0;
 
-	/* If there is a AF_XDP UMEM attached to any of Rx rings,
-	 * disallow changing the number of descriptors -- regardless
-	 * if the netdev is running or not.
-	 */
-	if (i40e_xsk_any_rx_ring_enabled(vsi))
-		return -EBUSY;
-
 	while (test_and_set_bit(__I40E_CONFIG_BUSY, pf->state)) {
 		timeout--;
 		if (!timeout)
@@ -2004,7 +2296,7 @@ static int i40e_set_ringparam(struct net_device *netdev,
 			       (i40e_enabled_xdp_vsi(vsi) ? 2 : 1);
 	if (new_tx_count != vsi->tx_rings[0]->count) {
 		netdev_info(netdev,
-			    "Changing Tx descriptor count from %d to %d.\n",
+			    "Changing Tx descriptor count from %d to %d\n",
 			    vsi->tx_rings[0]->count, new_tx_count);
 		tx_rings = kcalloc(tx_alloc_queue_pairs,
 				   sizeof(struct i40e_ring), GFP_KERNEL);
@@ -2016,7 +2308,7 @@ static int i40e_set_ringparam(struct net_device *netdev,
 		for (i = 0; i < tx_alloc_queue_pairs; i++) {
 			if (!i40e_active_tx_ring_index(vsi, i))
 				continue;
-
+			/* clone ring and setup updated count */
 			tx_rings[i] = *vsi->tx_rings[i];
 			tx_rings[i].count = new_tx_count;
 			/* the desc and bi pointers will be reallocated in the
@@ -2063,8 +2355,11 @@ static int i40e_set_ringparam(struct net_device *netdev,
 			 */
 			rx_rings[i].desc = NULL;
 			rx_rings[i].rx_bi = NULL;
+#ifdef HAVE_XDP_BUFF_RXQ
 			/* Clear cloned XDP RX-queue info before setup call */
-			memset(&rx_rings[i].xdp_rxq, 0, sizeof(rx_rings[i].xdp_rxq));
+			memset(&rx_rings[i].xdp_rxq, 0,
+			       sizeof(rx_rings[i].xdp_rxq));
+#endif
 			/* this is to allow wr32 to have something to write to
 			 * during early allocation of Rx buffers
 			 */
@@ -2188,11 +2483,27 @@ static int i40e_get_stats_count(struct net_device *netdev)
 	 * works because the num_tx_queues is set at device creation and never
 	 * changes.
 	 */
-	stats_len += I40E_QUEUE_STATS_LEN * 2 * netdev->num_tx_queues;
+#ifndef I40E_PF_EXTRA_STATS_OFF
+	/* The same applies to additional stats showing here the network usage
+	 * counters for VFs. In order to handle it in a safe way, we also
+	 * report here, similarly as in the queues case described above,
+	 * the maximum possible, fixed number of these extra stats items.
+	 */
+#endif /* !I40E_PF_EXTRA_STATS_OFF */
+	stats_len += I40E_QUEUE_STATS_LEN * 2 * netdev->real_num_tx_queues;
+#ifdef HAVE_XDP_SUPPORT
+	stats_len += I40E_QUEUE_STATS_XDP_LEN * netdev->real_num_tx_queues;
+#endif
 
+#ifndef I40E_PF_EXTRA_STATS_OFF
+	if (vsi == pf->vsi[pf->lan_vsi] && pf->hw.partition_id == 1)
+		stats_len += I40E_PF_STATS_EXTRA_LEN;
+
+#endif /* !I40E_PF_EXTRA_STATS_OFF */
 	return stats_len;
 }
 
+#ifdef HAVE_ETHTOOL_GET_SSET_COUNT
 static int i40e_get_sset_count(struct net_device *netdev, int sset)
 {
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
@@ -2211,6 +2522,7 @@ static int i40e_get_sset_count(struct net_device *netdev, int sset)
 		return -EOPNOTSUPP;
 	}
 }
+#endif /* HAVE_ETHTOOL_GET_SSET_COUNT */
 
 /**
  * i40e_get_pfc_stats - copy HW PFC statistics to formatted structure
@@ -2258,6 +2570,12 @@ static void i40e_get_ethtool_stats(struct net_device *netdev,
 	struct i40e_vsi *vsi = np->vsi;
 	struct i40e_pf *pf = vsi->back;
 	struct i40e_veb *veb = NULL;
+#ifndef I40E_PF_EXTRA_STATS_OFF
+	unsigned int vsi_idx;
+	unsigned int vf_idx;
+	unsigned int vf_id;
+	bool is_vf_valid;
+#endif /* !I40E_PF_EXTRA_STATS_OFF */
 	unsigned int i;
 	bool veb_stats;
 	u64 *p = data;
@@ -2270,9 +2588,12 @@ static void i40e_get_ethtool_stats(struct net_device *netdev,
 	i40e_add_ethtool_stats(&data, vsi, i40e_gstrings_misc_stats);
 
 	rcu_read_lock();
-	for (i = 0; i < netdev->num_tx_queues; i++) {
+	for (i = 0; i < netdev->real_num_tx_queues; i++) {
 		i40e_add_queue_stats(&data, READ_ONCE(vsi->tx_rings[i]));
 		i40e_add_queue_stats(&data, READ_ONCE(vsi->rx_rings[i]));
+#ifdef HAVE_XDP_SUPPORT
+		i40e_add_rx_queue_xdp_stats(&data, READ_ONCE(vsi->rx_rings[i]));
+#endif
 	}
 	rcu_read_unlock();
 
@@ -2307,11 +2628,94 @@ static void i40e_get_ethtool_stats(struct net_device *netdev,
 		i40e_add_ethtool_stats(&data, &pfc, i40e_gstrings_pfc_stats);
 	}
 
+#ifndef I40E_PF_EXTRA_STATS_OFF
+	/* As for now, we only process the SRIOV type VSIs (as extra stats to
+	 * PF core stats) which are correlated with VF LAN VSI (hence below,
+	 * in this for-loop instruction block, only VF's LAN VSIs are currently
+	 * processed).
+	 */
+	for (vf_id = 0; vf_id < pf->num_alloc_vfs; vf_id++) {
+		is_vf_valid = true;
+		for (vf_idx = 0; vf_idx < pf->num_alloc_vfs; vf_idx++)
+			if (pf->vf[vf_idx].vf_id == vf_id)
+				break;
+		if (vf_idx >= pf->num_alloc_vfs) {
+			dev_info(&pf->pdev->dev,
+				 "In the PF's array, there is no VF instance with VF_ID identifier %d or it is not set/initialized correctly yet\n",
+				 vf_id);
+			is_vf_valid = false;
+			goto check_vf;
+		}
+		vsi_idx = pf->vf[vf_idx].lan_vsi_idx;
+
+		vsi = pf->vsi[vsi_idx];
+		if (!vsi) {
+			/* It means empty field in the PF VSI array... */
+			dev_info(&pf->pdev->dev,
+				 "No LAN VSI instance referenced by VF %d or it is not set/initialized correctly yet\n",
+				 vf_id);
+			is_vf_valid = false;
+			goto check_vf;
+		}
+		if (vsi->vf_id != vf_id) {
+			dev_info(&pf->pdev->dev,
+				 "In the PF's array, there is incorrectly set/initialized LAN VSI or reference to it from VF %d is not set/initialized correctly yet\n",
+				 vf_id);
+			is_vf_valid = false;
+			goto check_vf;
+		}
+		if (vsi->vf_id != pf->vf[vf_idx].vf_id ||
+		    !i40e_find_vsi_from_id(pf, pf->vf[vsi->vf_id].lan_vsi_id)) {
+			/* Disjointed identifiers or broken references VF-VSI */
+			dev_warn(&pf->pdev->dev,
+				 "SRIOV LAN VSI (index %d in PF VSI array) with invalid VF Identifier %d (referenced by VF %d, ordered as %d in VF array)\n",
+				 vsi_idx, pf->vsi[vsi_idx]->vf_id,
+				 pf->vf[vf_idx].vf_id, vf_idx);
+			is_vf_valid = false;
+		}
+check_vf:
+		if (!is_vf_valid) {
+			i40e_add_ethtool_stats(&data, NULL,
+					       i40e_gstrings_eth_stats_extra);
+		} else {
+			i40e_update_eth_stats(vsi);
+			i40e_add_ethtool_stats(&data, vsi,
+					       i40e_gstrings_eth_stats_extra);
+		}
+	}
+	for (; vf_id < I40E_STATS_EXTRA_COUNT; vf_id++)
+		i40e_add_ethtool_stats(&data, NULL,
+				       i40e_gstrings_eth_stats_extra);
+
+#endif /* !I40E_PF_EXTRA_STATS_OFF */
 check_data_pointer:
 	WARN_ONCE(data - p != i40e_get_stats_count(netdev),
 		  "ethtool stats count mismatch!");
 }
 
+#ifndef I40E_PF_EXTRA_STATS_OFF
+/**
+ * i40e_update_vfid_in_stats - print VF num to stats names
+ * @stats_extra: array of stats structs with stats name strings
+ * @strings_num: number of stats name strings in array above (length)
+ * @vf_id: VF number to update stats name strings with
+ *
+ * Helper function to i40e_get_stat_strings() in case of extra stats.
+ **/
+static inline void
+i40e_update_vfid_in_stats(struct i40e_stats stats_extra[],
+			  int strings_num, int vf_id)
+{
+	int i;
+
+	for (i = 0; i < strings_num; i++) {
+		snprintf(stats_extra[i].stat_string,
+			 I40E_STATS_NAME_VFID_EXTRA_LEN, "vf%03d", vf_id);
+		stats_extra[i].stat_string[I40E_STATS_NAME_VFID_EXTRA_LEN -
+								       1] = '.';
+	}
+}
+#endif /* !I40E_PF_EXTRA_STATS_OFF */
 /**
  * i40e_get_stat_strings - copy stat strings into supplied buffer
  * @netdev: the netdev to collect strings for
@@ -2334,11 +2738,15 @@ static void i40e_get_stat_strings(struct net_device *netdev, u8 *data)
 
 	i40e_add_stat_strings(&data, i40e_gstrings_misc_stats);
 
-	for (i = 0; i < netdev->num_tx_queues; i++) {
+	for (i = 0; i < netdev->real_num_tx_queues; i++) {
 		i40e_add_stat_strings(&data, i40e_gstrings_queue_stats,
 				      "tx", i);
 		i40e_add_stat_strings(&data, i40e_gstrings_queue_stats,
 				      "rx", i);
+#ifdef HAVE_XDP_SUPPORT
+		i40e_add_stat_strings(&data, i40e_gstrings_rx_queue_xdp_stats,
+				      "rx", i);
+#endif
 	}
 
 	if (vsi != pf->vsi[pf->lan_vsi] || pf->hw.partition_id != 1)
@@ -2354,11 +2762,21 @@ static void i40e_get_stat_strings(struct net_device *netdev, u8 *data)
 	for (i = 0; i < I40E_MAX_USER_PRIORITY; i++)
 		i40e_add_stat_strings(&data, i40e_gstrings_pfc_stats, i);
 
+#ifndef I40E_PF_EXTRA_STATS_OFF
+	for (i = 0; i < I40E_STATS_EXTRA_COUNT; i++) {
+		i40e_update_vfid_in_stats
+			(i40e_gstrings_eth_stats_extra,
+			 ARRAY_SIZE(i40e_gstrings_eth_stats_extra), i);
+		i40e_add_stat_strings(&data, i40e_gstrings_eth_stats_extra);
+	}
+
+#endif /* !I40E_PF_EXTRA_STATS_OFF */
 check_data_pointer:
 	WARN_ONCE(data - p != i40e_get_stats_count(netdev) * ETH_GSTRING_LEN,
 		  "stat strings count mismatch!");
 }
 
+#ifdef HAVE_ETHTOOL_GET_SSET_COUNT
 static void i40e_get_priv_flag_strings(struct net_device *netdev, u8 *data)
 {
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
@@ -2380,6 +2798,7 @@ static void i40e_get_priv_flag_strings(struct net_device *netdev, u8 *data)
 		p += ETH_GSTRING_LEN;
 	}
 }
+#endif
 
 static void i40e_get_strings(struct net_device *netdev, u32 stringset,
 			     u8 *data)
@@ -2392,17 +2811,21 @@ static void i40e_get_strings(struct net_device *netdev, u32 stringset,
 	case ETH_SS_STATS:
 		i40e_get_stat_strings(netdev, data);
 		break;
+#ifdef HAVE_ETHTOOL_GET_SSET_COUNT
 	case ETH_SS_PRIV_FLAGS:
 		i40e_get_priv_flag_strings(netdev, data);
 		break;
+#endif
 	default:
 		break;
 	}
 }
 
+#ifdef HAVE_ETHTOOL_GET_TS_INFO
 static int i40e_get_ts_info(struct net_device *dev,
 			    struct ethtool_ts_info *info)
 {
+#ifdef HAVE_PTP_1588_CLOCK
 	struct i40e_pf *pf = i40e_netdev_to_pf(dev);
 
 	/* only report HW timestamping if PTP is enabled */
@@ -2439,8 +2862,12 @@ static int i40e_get_ts_info(struct net_device *dev,
 				    BIT(HWTSTAMP_FILTER_PTP_V2_L4_DELAY_REQ);
 
 	return 0;
+#else /* HAVE_PTP_1588_CLOCK */
+	return ethtool_op_get_ts_info(dev, info);
+#endif /* HAVE_PTP_1588_CLOCK */
 }
 
+#endif /* HAVE_ETHTOOL_GET_TS_INFO */
 static u64 i40e_link_test(struct net_device *netdev, u64 *data)
 {
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
@@ -2450,7 +2877,7 @@ static u64 i40e_link_test(struct net_device *netdev, u64 *data)
 
 	netif_info(pf, hw, netdev, "link test\n");
 	status = i40e_get_link_status(&pf->hw, &link_up);
-	if (status) {
+	if (status != I40E_SUCCESS) {
 		netif_err(pf, drv, netdev, "link query timed out, please retry test\n");
 		*data = 1;
 		return *data;
@@ -2508,6 +2935,13 @@ static u64 i40e_intr_test(struct net_device *netdev, u64 *data)
 	return *data;
 }
 
+#ifndef HAVE_ETHTOOL_GET_SSET_COUNT
+static int i40e_diag_test_count(struct net_device *netdev)
+{
+	return I40E_TEST_LEN;
+}
+
+#endif /* HAVE_ETHTOOL_GET_SSET_COUNT */
 static inline bool i40e_active_vfs(struct i40e_pf *pf)
 {
 	struct i40e_vf *vfs = pf->vf;
@@ -2644,7 +3078,7 @@ static int i40e_set_wol(struct net_device *netdev, struct ethtool_wolinfo *wol)
 		return -EOPNOTSUPP;
 
 	/* only magic packet is supported */
-	if (wol->wolopts & ~WAKE_MAGIC)
+	if (wol->wolopts && (wol->wolopts != WAKE_MAGIC))
 		return -EOPNOTSUPP;
 
 	/* is this a new value? */
@@ -2656,11 +3090,12 @@ static int i40e_set_wol(struct net_device *netdev, struct ethtool_wolinfo *wol)
 	return 0;
 }
 
+#ifdef HAVE_ETHTOOL_SET_PHYS_ID
 static int i40e_set_phys_id(struct net_device *netdev,
 			    enum ethtool_phys_id_state state)
 {
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
-	i40e_status ret = 0;
+	i40e_status ret = I40E_SUCCESS;
 	struct i40e_pf *pf = np->vsi->back;
 	struct i40e_hw *hw = &pf->hw;
 	int blink_freq = 2;
@@ -2705,11 +3140,58 @@ static int i40e_set_phys_id(struct net_device *netdev,
 	default:
 		break;
 	}
+		if (ret)
+			return -ENOENT;
+		else
+			return 0;
+}
+#else /* HAVE_ETHTOOL_SET_PHYS_ID */
+static int i40e_phys_id(struct net_device *netdev, u32 data)
+{
+	struct i40e_netdev_priv *np = netdev_priv(netdev);
+	struct i40e_pf *pf = np->vsi->back;
+	struct i40e_hw *hw = &pf->hw;
+	i40e_status ret = I40E_SUCCESS;
+	u16 temp_status;
+	int i;
+
+	if (!(pf->hw_features & I40E_HW_PHY_CONTROLS_LEDS)) {
+		pf->led_status = i40e_led_get(hw);
+	} else {
+		ret = i40e_led_get_phy(hw, &temp_status,
+				       &pf->phy_led_val);
+		pf->led_status = temp_status;
+	}
+
+	if (!data || data > 300)
+		data = 300;
+
+	/* 10GBaseT PHY controls led's through PHY, not MAC */
+	for (i = 0; i < (data * 1000); i += 400) {
+		if (!(pf->hw_features & I40E_HW_PHY_CONTROLS_LEDS))
+			i40e_led_set(hw, 0xF, false);
+		else
+			ret = i40e_led_set_phy(hw, true, pf->led_status, 0);
+		msleep_interruptible(200);
+		if (!(pf->hw_features & I40E_HW_PHY_CONTROLS_LEDS))
+			i40e_led_set(hw, 0x0, false);
+		else
+			ret = i40e_led_set_phy(hw, false, pf->led_status, 0);
+		msleep_interruptible(200);
+	}
+	if (!(pf->hw_features & I40E_HW_PHY_CONTROLS_LEDS))
+		i40e_led_set(hw, pf->led_status, false);
+	else
+		ret = i40e_led_set_phy(hw, false, pf->led_status,
+				       (pf->led_status |
+				       I40E_PHY_LED_MODE_ORIG));
+
 	if (ret)
 		return -ENOENT;
 	else
 		return 0;
 }
+#endif /* HAVE_ETHTOOL_SET_PHYS_ID */
 
 /* NOTE: i40e hardware uses a conversion factor of 2 for Interrupt
  * Throttle Rate (ITR) ie. ITR(1) = 2us ITR(10) = 20 us, and also
@@ -2784,6 +3266,7 @@ static int i40e_get_coalesce(struct net_device *netdev,
 	return __i40e_get_coalesce(netdev, ec, -1);
 }
 
+#ifdef ETHTOOL_PERQUEUE
 /**
  * i40e_get_per_queue_coalesce - gets coalesce settings for particular queue
  * @netdev: netdev structure
@@ -2798,6 +3281,7 @@ static int i40e_get_per_queue_coalesce(struct net_device *netdev, u32 queue,
 	return __i40e_get_coalesce(netdev, ec, queue);
 }
 
+#endif /* ETHTOOL_PERQUEUE */
 /**
  * i40e_set_itr_per_queue - set ITR values for specific queue
  * @vsi: the VSI to set values for
@@ -2848,6 +3332,52 @@ static void i40e_set_itr_per_queue(struct i40e_vsi *vsi,
 }
 
 /**
+ * i40e_is_coalesce_param_invalid - check for unsupported coalesce parameters
+ * @netdev: pointer to the netdev associated with this query
+ * @ec: ethtool structure to fill with driver's coalesce settings
+ *
+ * Print netdev info if driver doesn't support one of the parameters
+ * and return error. When any parameters will be implemented, remove only
+ * this parameter from param array.
+ */
+static
+int i40e_is_coalesce_param_invalid(struct net_device *netdev,
+				   struct ethtool_coalesce *ec)
+{
+	struct i40e_ethtool_not_used {
+		u32 value;
+		const char *name;
+	} param[] = {
+		{ec->stats_block_coalesce_usecs, "stats-block-usecs"},
+		{ec->rate_sample_interval, "sample-interval"},
+		{ec->pkt_rate_low, "pkt-rate-low"},
+		{ec->pkt_rate_high, "pkt-rate-high"},
+		{ec->rx_max_coalesced_frames, "rx-frames"},
+		{ec->rx_coalesce_usecs_irq, "rx-usecs-irq"},
+		{ec->tx_max_coalesced_frames, "tx-frames"},
+		{ec->tx_coalesce_usecs_irq, "tx-usecs-irq"},
+		{ec->rx_coalesce_usecs_low, "rx-usecs-low"},
+		{ec->rx_max_coalesced_frames_low, "rx-frames-low"},
+		{ec->tx_coalesce_usecs_low, "tx-usecs-low"},
+		{ec->tx_max_coalesced_frames_low, "tx-frames-low"},
+		{ec->rx_max_coalesced_frames_high, "rx-frames-high"},
+		{ec->tx_max_coalesced_frames_high, "tx-frames-high"}
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(param); i++) {
+		if (param[i].value) {
+			netdev_info(netdev,
+				    "Setting %s not supported\n",
+				    param[i].name);
+			return -EOPNOTSUPP;
+		}
+	}
+
+	return 0;
+}
+
+/**
  * __i40e_set_coalesce - set coalesce settings for particular queue
  * @netdev: the netdev to change
  * @ec: ethtool coalesce settings
@@ -2864,6 +3394,9 @@ static int __i40e_set_coalesce(struct net_device *netdev,
 	struct i40e_vsi *vsi = np->vsi;
 	struct i40e_pf *pf = vsi->back;
 	int i;
+
+	if (i40e_is_coalesce_param_invalid(netdev, ec))
+		return -EOPNOTSUPP;
 
 	if (ec->tx_max_coalesced_frames_irq || ec->rx_max_coalesced_frames_irq)
 		vsi->work_limit = ec->tx_max_coalesced_frames_irq;
@@ -2956,6 +3489,20 @@ static int i40e_set_coalesce(struct net_device *netdev,
 	return __i40e_set_coalesce(netdev, ec, -1);
 }
 
+#ifdef ETHTOOL_SRXNTUPLE
+/* We need to keep this around for kernels 2.6.33 - 2.6.39 in order to avoid
+ * a null pointer dereference as it was assumend if the NETIF_F_NTUPLE flag
+ * was defined that this function was present.
+ */
+static int i40e_set_rx_ntuple(struct net_device *dev,
+			      struct ethtool_rx_ntuple *cmd)
+{
+	return -EOPNOTSUPP;
+}
+
+#endif /* ETHTOOL_SRXNTUPLE */
+
+#ifdef ETHTOOL_PERQUEUE
 /**
  * i40e_set_per_queue_coalesce - set specific queue's coalesce settings
  * @netdev: the netdev to change
@@ -2969,7 +3516,9 @@ static int i40e_set_per_queue_coalesce(struct net_device *netdev, u32 queue,
 {
 	return __i40e_set_coalesce(netdev, ec, queue);
 }
+#endif /* ETHTOOL_PERQUEUE */
 
+#ifdef ETHTOOL_GRXRINGS
 /**
  * i40e_get_rss_hash_opts - Get RSS hash Input Set for each flow type
  * @pf: pointer to the physical function struct
@@ -3102,18 +3651,69 @@ static int i40e_parse_rx_flow_user_data(struct ethtool_rx_flow_spec *fsp,
 	value = be64_to_cpu(*((__be64 *)fsp->h_ext.data));
 	mask = be64_to_cpu(*((__be64 *)fsp->m_ext.data));
 
-#define I40E_USERDEF_FLEX_WORD		GENMASK_ULL(15, 0)
-#define I40E_USERDEF_FLEX_OFFSET	GENMASK_ULL(31, 16)
+#define I40E_USERDEF_CLOUD_FILTER	BIT_ULL(63)
+
+#define I40E_USERDEF_CLOUD_RESERVED	GENMASK_ULL(62, 32)
+#define I40E_USERDEF_TUNNEL_TYPE	GENMASK_ULL(31, 24)
+#define I40E_USERDEF_TENANT_ID		GENMASK_ULL(23, 0)
+
+#define I40E_USERDEF_RESERVED		GENMASK_ULL(62, 32)
 #define I40E_USERDEF_FLEX_FILTER	GENMASK_ULL(31, 0)
 
-	valid = i40e_check_mask(mask, I40E_USERDEF_FLEX_FILTER);
-	if (valid < 0) {
-		return -EINVAL;
-	} else if (valid) {
-		data->flex_word = value & I40E_USERDEF_FLEX_WORD;
-		data->flex_offset =
-			(value & I40E_USERDEF_FLEX_OFFSET) >> 16;
-		data->flex_filter = true;
+#define I40E_USERDEF_FLEX_OFFSET	GENMASK_ULL(31, 16)
+#define I40E_USERDEF_FLEX_WORD		GENMASK_ULL(15, 0)
+
+	if ((mask & I40E_USERDEF_CLOUD_FILTER) &&
+	    (value & I40E_USERDEF_CLOUD_FILTER))
+		data->cloud_filter = true;
+
+	if (data->cloud_filter) {
+		/* Make sure that the reserved bits are not set */
+		valid = i40e_check_mask(mask, I40E_USERDEF_CLOUD_RESERVED);
+		if (valid < 0) {
+			return -EINVAL;
+		} else if (valid) {
+			if ((value & I40E_USERDEF_CLOUD_RESERVED) != 0)
+				return -EINVAL;
+		}
+
+		/* These fields are only valid if this is a cloud filter */
+		valid = i40e_check_mask(mask, I40E_USERDEF_TENANT_ID);
+		if (valid < 0) {
+			return -EINVAL;
+		} else if (valid) {
+			data->tenant_id = value & I40E_USERDEF_TENANT_ID;
+			data->tenant_id_valid = true;
+		}
+
+		valid = i40e_check_mask(mask, I40E_USERDEF_TUNNEL_TYPE);
+		if (valid < 0) {
+			return -EINVAL;
+		} else if (valid) {
+			data->tunnel_type =
+				(value & I40E_USERDEF_TUNNEL_TYPE) >> 24;
+			data->tunnel_type_valid = true;
+		}
+	} else {
+		/* Make sure that the reserved bits are not set */
+		valid = i40e_check_mask(mask, I40E_USERDEF_RESERVED);
+		if (valid < 0) {
+			return -EINVAL;
+		} else if (valid) {
+			if ((value & I40E_USERDEF_RESERVED) != 0)
+				return -EINVAL;
+		}
+
+		/* These fields are only valid if this isn't a cloud filter */
+		valid = i40e_check_mask(mask, I40E_USERDEF_FLEX_FILTER);
+		if (valid < 0) {
+			return -EINVAL;
+		} else if (valid) {
+			data->flex_word = value & I40E_USERDEF_FLEX_WORD;
+			data->flex_offset =
+				(value & I40E_USERDEF_FLEX_OFFSET) >> 16;
+			data->flex_filter = true;
+		}
 	}
 
 	return 0;
@@ -3132,10 +3732,25 @@ static void i40e_fill_rx_flow_user_data(struct ethtool_rx_flow_spec *fsp,
 {
 	u64 value = 0, mask = 0;
 
-	if (data->flex_filter) {
-		value |= data->flex_word;
-		value |= (u64)data->flex_offset << 16;
-		mask |= I40E_USERDEF_FLEX_FILTER;
+	if (data->cloud_filter) {
+		value |= I40E_USERDEF_CLOUD_FILTER;
+		mask |= I40E_USERDEF_CLOUD_FILTER;
+
+		if (data->tenant_id_valid) {
+			value |= data->tenant_id;
+			mask |= I40E_USERDEF_TENANT_ID;
+		}
+
+		if (data->tunnel_type_valid) {
+			value |= (u64)data->tunnel_type << 24;
+			mask |= I40E_USERDEF_TUNNEL_TYPE;
+		}
+	} else {
+		if (data->flex_filter) {
+			value |= data->flex_word;
+			value |= (u64)data->flex_offset << 16;
+			mask |= I40E_USERDEF_FLEX_FILTER;
+		}
 	}
 
 	if (value || mask)
@@ -3146,7 +3761,7 @@ static void i40e_fill_rx_flow_user_data(struct ethtool_rx_flow_spec *fsp,
 }
 
 /**
- * i40e_get_ethtool_fdir_all - Populates the rule count of a command
+ * i40e_get_rx_filter_ids - Populates the rule count of a command
  * @pf: Pointer to the physical function struct
  * @cmd: The command to get or set Rx flow classification rules
  * @rule_locs: Array of used rule locations
@@ -3156,23 +3771,34 @@ static void i40e_fill_rx_flow_user_data(struct ethtool_rx_flow_spec *fsp,
  *
  * Returns 0 on success or -EMSGSIZE if entry not found
  **/
-static int i40e_get_ethtool_fdir_all(struct i40e_pf *pf,
-				     struct ethtool_rxnfc *cmd,
-				     u32 *rule_locs)
+static int i40e_get_rx_filter_ids(struct i40e_pf *pf,
+				  struct ethtool_rxnfc *cmd,
+				  u32 *rule_locs)
 {
-	struct i40e_fdir_filter *rule;
+	struct i40e_fdir_filter *f_rule;
+	struct i40e_cloud_filter *c_rule;
 	struct hlist_node *node2;
-	int cnt = 0;
+	unsigned int cnt = 0;
 
 	/* report total rule count */
 	cmd->data = i40e_get_fd_cnt_all(pf);
 
-	hlist_for_each_entry_safe(rule, node2,
+	hlist_for_each_entry_safe(f_rule, node2,
 				  &pf->fdir_filter_list, fdir_node) {
 		if (cnt == cmd->rule_cnt)
 			return -EMSGSIZE;
 
-		rule_locs[cnt] = rule->fd_id;
+		rule_locs[cnt] = f_rule->fd_id;
+		cnt++;
+	}
+
+	/* find the cloud filter rule ids */
+	hlist_for_each_entry_safe(c_rule, node2,
+				  &pf->cloud_filter_list, cloud_node) {
+		if (cnt == cmd->rule_cnt)
+			return -EMSGSIZE;
+
+		rule_locs[cnt] = c_rule->id;
 		cnt++;
 	}
 
@@ -3297,6 +3923,100 @@ no_input_set:
 	return 0;
 }
 
+#define VXLAN_PORT	8472
+
+/**
+ * i40e_get_cloud_filter_entry - get a cloud filter by loc
+ * @pf: pointer to the physical function struct
+ * @cmd: The command to get or set Rx flow classification rules
+ *
+ * get cloud filter by loc.
+ * Returns 0 if success.
+ **/
+static int i40e_get_cloud_filter_entry(struct i40e_pf *pf,
+				       struct ethtool_rxnfc *cmd)
+{
+	struct ethtool_rx_flow_spec *fsp =
+			(struct ethtool_rx_flow_spec *)&cmd->fs;
+	static const u8 mac_broadcast[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+	struct i40e_cloud_filter *rule, *filter = NULL;
+	struct i40e_rx_flow_userdef userdef = {0};
+	struct hlist_node *node2;
+
+	hlist_for_each_entry_safe(rule, node2,
+				  &pf->cloud_filter_list, cloud_node) {
+		/* filter found */
+		if (rule->id == fsp->location)
+			filter = rule;
+
+		/* bail out if we've passed the likely location in the list */
+		if (rule->id >= fsp->location)
+			break;
+
+	}
+	if (!filter) {
+		dev_info(&pf->pdev->dev, "No cloud filter with loc %d\n",
+			fsp->location);
+		return -ENOENT;
+	}
+
+	userdef.cloud_filter = true;
+
+	fsp->ring_cookie = filter->queue_id;
+	if (filter->seid != pf->vsi[pf->lan_vsi]->seid) {
+		struct i40e_vsi *vsi;
+
+		vsi = i40e_find_vsi_from_seid(pf, filter->seid);
+		if (vsi && vsi->type == I40E_VSI_SRIOV) {
+			/* VFs are zero-indexed by the driver, but ethtool
+			 * expects them to be one-indexed, so add one here
+			 */
+			u64 ring_vf = vsi->vf_id + 1;
+
+			ring_vf <<= ETHTOOL_RX_FLOW_SPEC_RING_VF_OFF;
+			fsp->ring_cookie |= ring_vf;
+		}
+	}
+
+	ether_addr_copy(fsp->h_u.ether_spec.h_dest, filter->outer_mac);
+	ether_addr_copy(fsp->h_u.ether_spec.h_source, filter->inner_mac);
+
+	if (filter->flags & I40E_CLOUD_FIELD_OMAC)
+		ether_addr_copy(fsp->m_u.ether_spec.h_dest, mac_broadcast);
+	if (filter->flags & I40E_CLOUD_FIELD_IMAC)
+		ether_addr_copy(fsp->m_u.ether_spec.h_source, mac_broadcast);
+	if (filter->flags & I40E_CLOUD_FIELD_IVLAN)
+		fsp->h_ext.vlan_tci = filter->inner_vlan;
+	if (filter->flags & I40E_CLOUD_FIELD_TEN_ID) {
+		userdef.tenant_id_valid = true;
+		userdef.tenant_id = filter->tenant_id;
+	}
+	if (filter->tunnel_type != I40E_CLOUD_TNL_TYPE_NONE) {
+		userdef.tunnel_type_valid = true;
+		userdef.tunnel_type = filter->tunnel_type;
+	}
+
+	if (filter->flags & I40E_CLOUD_FIELD_IIP) {
+		if (i40e_is_l4mode_enabled())  {
+			fsp->flow_type = UDP_V4_FLOW;
+			fsp->h_u.udp_ip4_spec.pdst = filter->dst_port;
+		} else {
+			fsp->flow_type = IP_USER_FLOW;
+		}
+
+		fsp->h_u.usr_ip4_spec.ip4dst = filter->inner_ip[0];
+		fsp->h_u.usr_ip4_spec.ip_ver = ETH_RX_NFC_IP4;
+	} else {
+		fsp->flow_type = ETHER_FLOW;
+	}
+
+	i40e_fill_rx_flow_user_data(fsp, &userdef);
+
+	fsp->flow_type |= FLOW_EXT;
+
+	return 0;
+}
+
 /**
  * i40e_get_rxnfc - command to get RX flow classification rules
  * @netdev: network interface device structure
@@ -3306,7 +4026,11 @@ no_input_set:
  * Returns Success if the command is supported.
  **/
 static int i40e_get_rxnfc(struct net_device *netdev, struct ethtool_rxnfc *cmd,
+#ifdef HAVE_ETHTOOL_GET_RXNFC_VOID_RULE_LOCS
+			  void *rule_locs)
+#else
 			  u32 *rule_locs)
+#endif
 {
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
 	struct i40e_vsi *vsi = np->vsi;
@@ -3323,15 +4047,23 @@ static int i40e_get_rxnfc(struct net_device *netdev, struct ethtool_rxnfc *cmd,
 		break;
 	case ETHTOOL_GRXCLSRLCNT:
 		cmd->rule_cnt = pf->fdir_pf_active_filters;
+		cmd->rule_cnt += pf->num_cloud_filters;
 		/* report total rule count */
 		cmd->data = i40e_get_fd_cnt_all(pf);
 		ret = 0;
 		break;
 	case ETHTOOL_GRXCLSRULE:
 		ret = i40e_get_ethtool_fdir_entry(pf, cmd);
+		/* if no such fdir filter then try the cloud list */
+		if (ret)
+			ret = i40e_get_cloud_filter_entry(pf, cmd);
 		break;
 	case ETHTOOL_GRXCLSRLALL:
-		ret = i40e_get_ethtool_fdir_all(pf, cmd, rule_locs);
+#ifdef HAVE_ETHTOOL_GET_RXNFC_VOID_RULE_LOCS
+		ret = i40e_get_rx_filter_ids(pf, cmd, (u32 *)rule_locs);
+#else
+		ret = i40e_get_rx_filter_ids(pf, cmd, rule_locs);
+#endif
 		break;
 	default:
 		break;
@@ -3498,11 +4230,324 @@ static int i40e_set_rss_hash_opt(struct i40e_pf *pf, struct ethtool_rxnfc *nfc)
 }
 
 /**
+ * i40e_cloud_filter_mask2flags- Convert cloud filter details to filter type
+ * @pf: pointer to the physical function struct
+ * @fsp: RX flow classification rules
+ * @userdef: pointer to userdef field data
+ * @flags: Resultant combination of all the fields to decide the tuple
+ *
+ * The general trick in setting these flags is that if the mask field for
+ * a value is non-zero, then the field itself was set to something, so we
+ * use this to tell us what has been selected.
+ *
+ * Returns 0 if a valid filter type was identified.
+ **/
+static int i40e_cloud_filter_mask2flags(struct i40e_pf *pf,
+					struct ethtool_rx_flow_spec *fsp,
+					struct i40e_rx_flow_userdef *userdef,
+					u8 *flags)
+{
+	u8 i = 0;
+
+	*flags = 0;
+
+	switch (fsp->flow_type & ~FLOW_EXT) {
+	case ETHER_FLOW:
+		/* use is_broadcast and is_zero to check for all 0xf or 0 */
+		if (is_broadcast_ether_addr(fsp->m_u.ether_spec.h_dest)) {
+			i |= I40E_CLOUD_FIELD_OMAC;
+		} else if (is_zero_ether_addr(fsp->m_u.ether_spec.h_dest)) {
+			i &= ~I40E_CLOUD_FIELD_OMAC;
+		} else {
+			dev_info(&pf->pdev->dev, "Bad ether dest mask %pM\n",
+				 fsp->m_u.ether_spec.h_dest);
+			return I40E_ERR_CONFIG;
+		}
+
+		if (is_broadcast_ether_addr(fsp->m_u.ether_spec.h_source)) {
+			i |= I40E_CLOUD_FIELD_IMAC;
+		} else if (is_zero_ether_addr(fsp->m_u.ether_spec.h_source)) {
+			i &= ~I40E_CLOUD_FIELD_IMAC;
+		} else {
+			dev_info(&pf->pdev->dev, "Bad ether source mask %pM\n",
+				 fsp->m_u.ether_spec.h_source);
+			return I40E_ERR_CONFIG;
+		}
+		break;
+
+	case IP_USER_FLOW:
+		if (pf->hw.mac.type == I40E_MAC_X722) {
+			dev_info(&pf->pdev->dev, "Failed to set filter. Destination IP filters are not supported for this device.\n");
+			return I40E_ERR_CONFIG;
+		}
+		if (fsp->m_u.usr_ip4_spec.ip4dst == cpu_to_be32(0xffffffff)) {
+			i |= I40E_CLOUD_FIELD_IIP;
+		} else if (!fsp->m_u.usr_ip4_spec.ip4dst) {
+			i &= ~I40E_CLOUD_FIELD_IIP;
+		} else {
+			dev_info(&pf->pdev->dev, "Bad ip dst mask 0x%08x\n",
+				 be32_to_cpu(fsp->m_u.usr_ip4_spec.ip4dst));
+			return I40E_ERR_CONFIG;
+		}
+		break;
+
+	case UDP_V4_FLOW:
+		if (fsp->m_u.udp_ip4_spec.pdst == cpu_to_be16(0xffff)) {
+			i |= I40E_CLOUD_FIELD_IIP;
+		} else {
+			dev_info(&pf->pdev->dev, "Bad UDP dst mask 0x%04x\n",
+				 be32_to_cpu(fsp->m_u.udp_ip4_spec.pdst));
+			return I40E_ERR_CONFIG;
+		}
+		break;
+
+	default:
+		return I40E_ERR_CONFIG;
+	}
+
+	switch (be16_to_cpu(fsp->m_ext.vlan_tci)) {
+	case 0xffff:
+		if (fsp->h_ext.vlan_tci & cpu_to_be16(~0x7fff)) {
+			dev_info(&pf->pdev->dev, "Bad vlan %u\n",
+				 be16_to_cpu(fsp->h_ext.vlan_tci));
+			return I40E_ERR_CONFIG;
+		}
+		i |= I40E_CLOUD_FIELD_IVLAN;
+		break;
+	case 0:
+		i &= ~I40E_CLOUD_FIELD_IVLAN;
+		break;
+	default:
+		dev_info(&pf->pdev->dev, "Bad vlan mask %u\n",
+			 be16_to_cpu(fsp->m_ext.vlan_tci));
+		return I40E_ERR_CONFIG;
+	}
+
+	/* We already know that we're a cloud filter, so we don't need to
+	 * re-check that.
+	 */
+	if (userdef->tenant_id_valid) {
+		if (userdef->tenant_id == 0)
+			i &= ~I40E_CLOUD_FIELD_TEN_ID;
+		else
+			i |= I40E_CLOUD_FIELD_TEN_ID;
+	}
+
+	/* Make sure the flags produce a valid type */
+	if (i40e_get_cloud_filter_type(i, NULL)) {
+		dev_info(&pf->pdev->dev, "Invalid mask config, flags = %d\n",
+			 i);
+		return I40E_ERR_CONFIG;
+	}
+
+	*flags = i;
+	return I40E_SUCCESS;
+}
+
+/* i40e_add_cloud_filter_ethtool needs i40e_del_fdir_ethtool() */
+static int i40e_del_fdir_entry(struct i40e_vsi *vsi,
+			       struct ethtool_rxnfc *cmd);
+
+/**
+ * i40e_add_cloud_filter_ethtool - Add cloud filter
+ * @vsi: pointer to the VSI structure
+ * @cmd: The command to get or set Rx flow classification rules
+ * @userdef: pointer to userdef field data
+ *
+ * Add cloud filter for a specific flow spec.
+ * Returns 0 if the filter were successfully added.
+ **/
+static int i40e_add_cloud_filter_ethtool(struct i40e_vsi *vsi,
+					 struct ethtool_rxnfc *cmd,
+					 struct i40e_rx_flow_userdef *userdef)
+{
+	struct i40e_cloud_filter *rule, *parent, *filter = NULL;
+	struct ethtool_rx_flow_spec *fsp;
+	u16 dest_seid = 0, q_index = 0;
+	struct i40e_pf *pf = vsi->back;
+	struct hlist_node *node2;
+	u32 ring, vf;
+	u8 flags = 0;
+	int ret;
+
+	if (!(pf->flags & I40E_FLAG_FD_SB_ENABLED))
+		return -EOPNOTSUPP;
+
+	if (pf->flags & I40E_FLAG_MFP_ENABLED)
+		return -EOPNOTSUPP;
+
+	if (test_bit(__I40E_RESET_RECOVERY_PENDING, pf->state) ||
+	    test_bit(__I40E_RESET_INTR_RECEIVED, pf->state))
+		return -EBUSY;
+
+	fsp = (struct ethtool_rx_flow_spec *)&cmd->fs;
+
+	/* The ring_cookie is a mask of queue index and VF id we wish to
+	 * target. This is the same for regular flow director filters.
+	 */
+	if (fsp->ring_cookie == RX_CLS_FLOW_DISC) {
+		dev_warn(&pf->pdev->dev, "Cloud filters do not support the drop action.\n");
+		return -EOPNOTSUPP;
+	}
+
+	ring = ethtool_get_flow_spec_ring(fsp->ring_cookie);
+	vf = ethtool_get_flow_spec_ring_vf(fsp->ring_cookie);
+
+	if (!vf) {
+		if (ring >= vsi->num_queue_pairs)
+			return -EINVAL;
+		dest_seid = vsi->seid;
+	} else {
+		/* VFs are zero-indexed, so we subtract one here */
+		vf--;
+
+		if (vf >= pf->num_alloc_vfs)
+			return -EINVAL;
+		if (!i40e_is_l4mode_enabled() &&
+		    ring >= pf->vf[vf].num_queue_pairs)
+			return -EINVAL;
+		dest_seid = pf->vsi[pf->vf[vf].lan_vsi_idx]->seid;
+	}
+	q_index = ring;
+
+	ret = i40e_cloud_filter_mask2flags(pf, fsp, userdef, &flags);
+	if (ret)
+		return -EINVAL;
+
+	/* if filter exists with same id, delete the old one */
+	parent = NULL;
+	hlist_for_each_entry_safe(rule, node2,
+				  &pf->cloud_filter_list, cloud_node) {
+		/* filter exists with the id */
+		if (rule->id == fsp->location)
+			filter = rule;
+
+		/* bail out if we've passed the likely location in the list */
+		if (rule->id >= fsp->location)
+			break;
+
+		/* track where we left off */
+		parent = rule;
+	}
+	if (filter && (filter->id == fsp->location)) {
+		/* found it in the cloud list, so remove it */
+		ret = i40e_add_del_cloud_filter_ex(pf, filter, false);
+		if (ret && pf->hw.aq.asq_last_status != I40E_AQ_RC_ENOENT)
+			return ret;
+		hlist_del(&filter->cloud_node);
+		kfree(filter);
+		pf->num_cloud_filters--;
+	} else {
+		/* not in the cloud list, so check the PF's fdir list */
+		(void)i40e_del_fdir_entry(pf->vsi[pf->lan_vsi], cmd);
+	}
+
+	filter = kzalloc(sizeof(*filter), GFP_KERNEL);
+	if (!filter)
+		return -ENOMEM;
+
+	switch (fsp->flow_type & ~FLOW_EXT) {
+	case ETHER_FLOW:
+		ether_addr_copy(filter->outer_mac,
+				fsp->h_u.ether_spec.h_dest);
+		ether_addr_copy(filter->inner_mac,
+				fsp->h_u.ether_spec.h_source);
+		break;
+
+	case IP_USER_FLOW:
+		if (flags & I40E_CLOUD_FIELD_TEN_ID) {
+			dev_info(&pf->pdev->dev, "Tenant id not allowed for ip filter\n");
+			kfree(filter);
+			return I40E_ERR_CONFIG;
+		}
+		filter->inner_ip[0] = fsp->h_u.usr_ip4_spec.ip4dst;
+		break;
+
+	case UDP_V4_FLOW:
+		filter->dst_port = fsp->h_u.udp_ip4_spec.pdst;
+		break;
+
+	default:
+		dev_info(&pf->pdev->dev, "unknown flow type 0x%x\n",
+			 (fsp->flow_type & ~FLOW_EXT));
+		kfree(filter);
+		return I40E_ERR_CONFIG;
+	}
+
+	if (userdef->tenant_id_valid)
+		filter->tenant_id = userdef->tenant_id;
+	else
+		filter->tenant_id = 0;
+	if (userdef->tunnel_type_valid)
+		filter->tunnel_type = userdef->tunnel_type;
+	else
+		filter->tunnel_type = I40E_CLOUD_TNL_TYPE_NONE;
+
+	filter->id = fsp->location;
+	filter->seid = dest_seid;
+	filter->queue_id = q_index;
+	filter->flags = flags;
+	filter->inner_vlan = fsp->h_ext.vlan_tci;
+
+	ret = i40e_add_del_cloud_filter_ex(pf, filter, true);
+	if (ret) {
+		kfree(filter);
+		return ret;
+	}
+
+	/* add filter to the ordered list */
+	INIT_HLIST_NODE(&filter->cloud_node);
+	if (parent)
+		hlist_add_behind(&filter->cloud_node, &parent->cloud_node);
+	else
+		hlist_add_head(&filter->cloud_node, &pf->cloud_filter_list);
+	pf->num_cloud_filters++;
+
+	return 0;
+}
+
+/**
+ * i40e_del_cloud_filter_ethtool - del vxlan filter
+ * @pf: pointer to the physical function struct
+ * @cmd: RX flow classification rules
+ *
+ * Delete vxlan filter for a specific flow spec.
+ * Returns 0 if the filter was successfully deleted.
+ **/
+static int i40e_del_cloud_filter_ethtool(struct i40e_pf *pf,
+					 struct ethtool_rxnfc *cmd)
+{
+	struct i40e_cloud_filter *rule, *filter = NULL;
+	struct ethtool_rx_flow_spec *fsp;
+	struct hlist_node *node2;
+
+	fsp = (struct ethtool_rx_flow_spec *)&cmd->fs;
+	hlist_for_each_entry_safe(rule, node2,
+				  &pf->cloud_filter_list, cloud_node) {
+		/* filter found */
+		if (rule->id == fsp->location)
+			filter = rule;
+
+		/* bail out if we've passed the likely location in the list */
+		if (rule->id >= fsp->location)
+			break;
+	}
+	if (!filter)
+		return -ENOENT;
+
+	/* remove filter from the list even if failed to remove from device */
+	(void)i40e_add_del_cloud_filter_ex(pf, filter, false);
+	hlist_del(&filter->cloud_node);
+	kfree(filter);
+	pf->num_cloud_filters--;
+
+	return 0;
+}
+/**
  * i40e_update_ethtool_fdir_entry - Updates the fdir filter entry
  * @vsi: Pointer to the targeted VSI
  * @input: The filter to update or NULL to indicate deletion
  * @sw_idx: Software index to the filter
- * @cmd: The command to get or set Rx flow classification rules
  *
  * This function updates (or deletes) a Flow Director entry from
  * the hlist of the corresponding PF
@@ -3511,38 +4556,38 @@ static int i40e_set_rss_hash_opt(struct i40e_pf *pf, struct ethtool_rxnfc *nfc)
  **/
 static int i40e_update_ethtool_fdir_entry(struct i40e_vsi *vsi,
 					  struct i40e_fdir_filter *input,
-					  u16 sw_idx,
-					  struct ethtool_rxnfc *cmd)
+					  u16 sw_idx)
 {
 	struct i40e_fdir_filter *rule, *parent;
 	struct i40e_pf *pf = vsi->back;
 	struct hlist_node *node2;
-	int err = -EINVAL;
+	int err = -ENOENT;
 
 	parent = NULL;
 	rule = NULL;
 
 	hlist_for_each_entry_safe(rule, node2,
 				  &pf->fdir_filter_list, fdir_node) {
-		/* hash found, or no matching entry */
+		/* rule id found, or passed its spot in the list */
 		if (rule->fd_id >= sw_idx)
 			break;
 		parent = rule;
 	}
 
-	/* if there is an old rule occupying our place remove it */
+	/* is there is an old rule occupying our target filter slot? */
 	if (rule && (rule->fd_id == sw_idx)) {
 		/* Remove this rule, since we're either deleting it, or
 		 * replacing it.
 		 */
 		err = i40e_add_del_fdir(vsi, rule, false);
 		hlist_del(&rule->fdir_node);
-		kfree(rule);
 		pf->fdir_pf_active_filters--;
+
+		kfree(rule);
 	}
 
 	/* If we weren't given an input, this is a delete, so just return the
-	 * error code indicating if there was an entry at the requested slot
+	 * error code indicating if there was an entry at the requested slot.
 	 */
 	if (!input)
 		return err;
@@ -3550,12 +4595,11 @@ static int i40e_update_ethtool_fdir_entry(struct i40e_vsi *vsi,
 	/* Otherwise, install the new rule as requested */
 	INIT_HLIST_NODE(&input->fdir_node);
 
-	/* add filter to the list */
+	/* add filter to the ordered list */
 	if (parent)
 		hlist_add_behind(&input->fdir_node, &parent->fdir_node);
 	else
-		hlist_add_head(&input->fdir_node,
-			       &pf->fdir_filter_list);
+		hlist_add_head(&input->fdir_node, &pf->fdir_filter_list);
 
 	/* update counts */
 	pf->fdir_pf_active_filters++;
@@ -3651,7 +4695,7 @@ static int i40e_del_fdir_entry(struct i40e_vsi *vsi,
 	if (test_bit(__I40E_FD_FLUSH_REQUESTED, pf->state))
 		return -EBUSY;
 
-	ret = i40e_update_ethtool_fdir_entry(vsi, NULL, fsp->location, cmd);
+	ret = i40e_update_ethtool_fdir_entry(vsi, NULL, fsp->location);
 
 	i40e_prune_flex_pit_list(pf);
 
@@ -4360,7 +5404,7 @@ static int i40e_check_fdir_input_set(struct i40e_vsi *vsi,
 static bool i40e_match_fdir_filter(struct i40e_fdir_filter *a,
 				   struct i40e_fdir_filter *b)
 {
-	/* The filters do not much if any of these criteria differ. */
+	/* The filters do not match if any of these criteria differ. */
 	if (a->dst_ip != b->dst_ip ||
 	    a->src_ip != b->src_ip ||
 	    a->dst_port != b->dst_port ||
@@ -4470,6 +5514,9 @@ static int i40e_add_fdir_ethtool(struct i40e_vsi *vsi,
 	if (i40e_parse_rx_flow_user_data(fsp, &userdef))
 		return -EINVAL;
 
+	if (userdef.cloud_filter)
+		return i40e_add_cloud_filter_ethtool(vsi, cmd, &userdef);
+
 	/* Extended MAC field is not supported */
 	if (fsp->flow_type & FLOW_MAC_EXT)
 		return -EINVAL;
@@ -4511,7 +5558,6 @@ static int i40e_add_fdir_ethtool(struct i40e_vsi *vsi,
 	}
 
 	input = kzalloc(sizeof(*input), GFP_KERNEL);
-
 	if (!input)
 		return -ENOMEM;
 
@@ -4521,8 +5567,6 @@ static int i40e_add_fdir_ethtool(struct i40e_vsi *vsi,
 	input->dest_ctl = dest_ctl;
 	input->fd_status = I40E_FILTER_PROGRAM_DESC_FD_STATUS_FD_ID;
 	input->cnt_index  = I40E_FD_SB_STAT_IDX(pf->hw.pf_id);
-	input->dst_ip = fsp->h_u.tcp_ip4_spec.ip4src;
-	input->src_ip = fsp->h_u.tcp_ip4_spec.ip4dst;
 	input->flow_type = fsp->flow_type & ~FLOW_EXT;
 	input->ip4_proto = fsp->h_u.usr_ip4_spec.proto;
 
@@ -4545,14 +5589,18 @@ static int i40e_add_fdir_ethtool(struct i40e_vsi *vsi,
 	if (ret)
 		goto free_filter_memory;
 
-	/* Add the input filter to the fdir_input_list, possibly replacing
+	/* Add the input filter to the fdir_filter_list, possibly replacing
 	 * a previous filter. Do not free the input structure after adding it
-	 * to the list as this would cause a use-after-free bug.
+	 * to the list as this would cause a use after free bug.
 	 */
-	i40e_update_ethtool_fdir_entry(vsi, input, fsp->location, NULL);
+	i40e_update_ethtool_fdir_entry(vsi, input, fsp->location);
+
+	(void)i40e_del_cloud_filter_ethtool(pf, cmd);
 	ret = i40e_add_del_fdir(vsi, input, true);
+
 	if (ret)
 		goto remove_sw_rule;
+
 	return 0;
 
 remove_sw_rule:
@@ -4581,12 +5629,17 @@ static int i40e_set_rxnfc(struct net_device *netdev, struct ethtool_rxnfc *cmd)
 	case ETHTOOL_SRXFH:
 		ret = i40e_set_rss_hash_opt(pf, cmd);
 		break;
+
 	case ETHTOOL_SRXCLSRLINS:
 		ret = i40e_add_fdir_ethtool(vsi, cmd);
 		break;
+
 	case ETHTOOL_SRXCLSRLDEL:
 		ret = i40e_del_fdir_entry(vsi, cmd);
+		if (ret == -ENOENT)
+			ret = i40e_del_cloud_filter_ethtool(pf, cmd);
 		break;
+
 	default:
 		break;
 	}
@@ -4594,6 +5647,8 @@ static int i40e_set_rxnfc(struct net_device *netdev, struct ethtool_rxnfc *cmd)
 	return ret;
 }
 
+#endif /* ETHTOOL_GRXRINGS */
+#ifdef ETHTOOL_SCHANNELS
 /**
  * i40e_max_channels - get Max number of combined channels supported
  * @vsi: vsi pointer
@@ -4708,6 +5763,9 @@ static int i40e_set_channels(struct net_device *dev,
 		return -EINVAL;
 }
 
+#endif /* ETHTOOL_SCHANNELS */
+
+#if defined(ETHTOOL_GRSSH) && defined(ETHTOOL_SRSSH)
 /**
  * i40e_get_rxfh_key_size - get the RSS hash key size
  * @netdev: network interface device structure
@@ -4740,8 +5798,12 @@ static u32 i40e_get_rxfh_indir_size(struct net_device *netdev)
  * Reads the indirection table directly from the hardware. Returns 0 on
  * success.
  **/
+#ifdef HAVE_RXFH_HASHFUNC
 static int i40e_get_rxfh(struct net_device *netdev, u32 *indir, u8 *key,
 			 u8 *hfunc)
+#else
+static int i40e_get_rxfh(struct net_device *netdev, u32 *indir, u8 *key)
+#endif
 {
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
 	struct i40e_vsi *vsi = np->vsi;
@@ -4749,9 +5811,11 @@ static int i40e_get_rxfh(struct net_device *netdev, u32 *indir, u8 *key,
 	int ret;
 	u16 i;
 
+#ifdef HAVE_RXFH_HASHFUNC
 	if (hfunc)
 		*hfunc = ETH_RSS_HASH_TOP;
 
+#endif
 	if (!indir)
 		return 0;
 
@@ -4781,8 +5845,17 @@ out:
  * Returns -EINVAL if the table specifies an invalid queue id, otherwise
  * returns 0 after programming the table.
  **/
+#ifdef HAVE_RXFH_HASHFUNC
 static int i40e_set_rxfh(struct net_device *netdev, const u32 *indir,
 			 const u8 *key, const u8 hfunc)
+#else
+#ifdef HAVE_RXFH_NONCONST
+static int i40e_set_rxfh(struct net_device *netdev, u32 *indir, u8 *key)
+#else
+static int i40e_set_rxfh(struct net_device *netdev, const u32 *indir,
+			 const u8 *key)
+#endif /* HAVE_RXFH_NONCONST */
+#endif /* HAVE_RXFH_HASHFUNC */
 {
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
 	struct i40e_vsi *vsi = np->vsi;
@@ -4790,8 +5863,18 @@ static int i40e_set_rxfh(struct net_device *netdev, const u32 *indir,
 	u8 *seed = NULL;
 	u16 i;
 
+#ifdef HAVE_RXFH_HASHFUNC
 	if (hfunc != ETH_RSS_HASH_NO_CHANGE && hfunc != ETH_RSS_HASH_TOP)
 		return -EOPNOTSUPP;
+#endif
+
+	/* Verify user input. */
+	if (indir) {
+		for (i = 0; i < I40E_HLUT_ARRAY_SIZE; i++) {
+			if (indir[i] >= vsi->rss_size)
+				return -EINVAL;
+		}
+	}
 
 	if (key) {
 		if (!vsi->rss_hkey_user) {
@@ -4820,7 +5903,9 @@ static int i40e_set_rxfh(struct net_device *netdev, const u32 *indir,
 	return i40e_config_rss(vsi, seed, vsi->rss_lut_user,
 			       I40E_HLUT_ARRAY_SIZE);
 }
+#endif /* ETHTOOL_GRSSH && ETHTOOL_SRSSH */
 
+#ifdef HAVE_ETHTOOL_GET_SSET_COUNT
 /**
  * i40e_get_priv_flags - report device private flags
  * @dev: network interface device structure
@@ -5006,6 +6091,13 @@ flags_complete:
 			dev_warn(&pf->pdev->dev, "Cannot change FEC config\n");
 	}
 
+	if ((changed_flags & I40E_FLAG_LINK_DOWN_ON_CLOSE_ENABLED) &&
+	    (orig_flags & I40E_FLAG_TOTAL_PORT_SHUTDOWN)) {
+		dev_err(&pf->pdev->dev,
+			"Setting link-down-on-close not supported on this port\n");
+		return -EOPNOTSUPP;
+	}
+
 	if ((changed_flags & new_flags &
 	     I40E_FLAG_LINK_DOWN_ON_CLOSE_ENABLED) &&
 	    (new_flags & I40E_FLAG_MFP_ENABLED))
@@ -5032,7 +6124,7 @@ flags_complete:
 			dcbcfg->pfc.pfccap = I40E_MAX_TRAFFIC_CLASS;
 		} else {
 			status = i40e_aq_start_lldp(&pf->hw, false, NULL);
-			if (status) {
+			if (status != I40E_SUCCESS) {
 				adq_err = pf->hw.aq.asq_last_status;
 				switch (adq_err) {
 				case I40E_AQ_RC_EEXIST:
@@ -5043,7 +6135,7 @@ flags_complete:
 				case I40E_AQ_RC_EPERM:
 					dev_warn(&pf->pdev->dev,
 						 "Device configuration forbids SW from starting the LLDP agent.\n");
-					return -EINVAL;
+					return (-EINVAL);
 				default:
 					dev_warn(&pf->pdev->dev,
 						 "Starting FW LLDP agent failed: error: %s, %s\n",
@@ -5051,7 +6143,7 @@ flags_complete:
 							       status),
 						 i40e_aq_str(&pf->hw,
 							     adq_err));
-					return -EINVAL;
+					return (-EINVAL);
 				}
 			}
 		}
@@ -5072,6 +6164,9 @@ flags_complete:
 
 	return 0;
 }
+#endif /* HAVE_ETHTOOL_GET_SSET_COUNT */
+
+#ifdef ETHTOOL_GMODULEINFO
 
 /**
  * i40e_get_module_info - get (Q)SFP+ module type info
@@ -5081,6 +6176,7 @@ flags_complete:
 static int i40e_get_module_info(struct net_device *netdev,
 				struct ethtool_modinfo *modinfo)
 {
+	i40e_status status;
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
 	struct i40e_vsi *vsi = np->vsi;
 	struct i40e_pf *pf = vsi->back;
@@ -5088,8 +6184,7 @@ static int i40e_get_module_info(struct net_device *netdev,
 	u32 sff8472_comp = 0;
 	u32 sff8472_swap = 0;
 	u32 sff8636_rev = 0;
-	i40e_status status;
-	u32 type = 0;
+	u8 type;
 
 	/* Check if firmware supports reading module EEPROM. */
 	if (!(hw->flags & I40E_HW_FLAG_AQ_PHY_ACCESS_CAPABLE)) {
@@ -5112,7 +6207,7 @@ static int i40e_get_module_info(struct net_device *netdev,
 	case I40E_MODULE_TYPE_SFP:
 		status = i40e_aq_get_phy_register(hw,
 				I40E_AQ_PHY_REG_ACCESS_EXTERNAL_MODULE,
-				I40E_I2C_EEPROM_DEV_ADDR,
+				I40E_I2C_EEPROM_DEV_ADDR, true,
 				I40E_MODULE_SFF_8472_COMP,
 				&sff8472_comp, NULL);
 		if (status)
@@ -5120,7 +6215,7 @@ static int i40e_get_module_info(struct net_device *netdev,
 
 		status = i40e_aq_get_phy_register(hw,
 				I40E_AQ_PHY_REG_ACCESS_EXTERNAL_MODULE,
-				I40E_I2C_EEPROM_DEV_ADDR,
+				I40E_I2C_EEPROM_DEV_ADDR, true,
 				I40E_MODULE_SFF_8472_SWAP,
 				&sff8472_swap, NULL);
 		if (status)
@@ -5133,26 +6228,21 @@ static int i40e_get_module_info(struct net_device *netdev,
 			netdev_warn(vsi->netdev, "Module address swap to access page 0xA2 is not supported.\n");
 			modinfo->type = ETH_MODULE_SFF_8079;
 			modinfo->eeprom_len = ETH_MODULE_SFF_8079_LEN;
-		} else if (sff8472_comp == 0x00) {
+		} else if (sff8472_comp &&
+			   (sff8472_swap & I40E_MODULE_SFF_DIAG_CAPAB)) {
+			modinfo->type = ETH_MODULE_SFF_8472;
+			modinfo->eeprom_len = ETH_MODULE_SFF_8472_LEN;
+		} else {
 			/* Module is not SFF-8472 compliant */
 			modinfo->type = ETH_MODULE_SFF_8079;
 			modinfo->eeprom_len = ETH_MODULE_SFF_8079_LEN;
-		} else if (!(sff8472_swap & I40E_MODULE_SFF_DDM_IMPLEMENTED)) {
-			/* Module is SFF-8472 compliant but doesn't implement
-			 * Digital Diagnostic Monitoring (DDM).
-			 */
-			modinfo->type = ETH_MODULE_SFF_8079;
-			modinfo->eeprom_len = ETH_MODULE_SFF_8079_LEN;
-		} else {
-			modinfo->type = ETH_MODULE_SFF_8472;
-			modinfo->eeprom_len = ETH_MODULE_SFF_8472_LEN;
 		}
 		break;
 	case I40E_MODULE_TYPE_QSFP_PLUS:
 		/* Read from memory page 0. */
 		status = i40e_aq_get_phy_register(hw,
 				I40E_AQ_PHY_REG_ACCESS_EXTERNAL_MODULE,
-				0,
+				0, true,
 				I40E_MODULE_REVISION_ADDR,
 				&sff8636_rev, NULL);
 		if (status)
@@ -5188,12 +6278,12 @@ static int i40e_get_module_eeprom(struct net_device *netdev,
 				  struct ethtool_eeprom *ee,
 				  u8 *data)
 {
+	i40e_status status;
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
 	struct i40e_vsi *vsi = np->vsi;
 	struct i40e_pf *pf = vsi->back;
 	struct i40e_hw *hw = &pf->hw;
 	bool is_sfp = false;
-	i40e_status status;
 	u32 value = 0;
 	int i;
 
@@ -5223,31 +6313,159 @@ static int i40e_get_module_eeprom(struct net_device *netdev,
 
 		status = i40e_aq_get_phy_register(hw,
 				I40E_AQ_PHY_REG_ACCESS_EXTERNAL_MODULE,
-				addr, offset, &value, NULL);
+				addr, true, offset, &value, NULL);
 		if (status)
 			return -EIO;
 		data[i] = value;
 	}
 	return 0;
 }
+#endif /* ETHTOOL_GMODULEINFO */
 
+#ifdef ETHTOOL_GEEE
 static int i40e_get_eee(struct net_device *netdev, struct ethtool_eee *edata)
 {
-	return -EOPNOTSUPP;
+	struct i40e_netdev_priv *np = netdev_priv(netdev);
+	struct i40e_aq_get_phy_abilities_resp phy_cfg;
+	i40e_status status = 0;
+	struct i40e_vsi *vsi = np->vsi;
+	struct i40e_pf *pf = vsi->back;
+	struct i40e_hw *hw = &pf->hw;
+
+	/* Get initial PHY capabilities */
+	status = i40e_aq_get_phy_capabilities(hw, false, true, &phy_cfg, NULL);
+	if (status)
+		return -EAGAIN;
+
+	/* Check whether NIC configuration is compatible with Energy Efficient
+	 * Ethernet (EEE) mode.
+	 */
+	if (phy_cfg.eee_capability == 0)
+		return -EOPNOTSUPP;
+
+	edata->supported = SUPPORTED_Autoneg;
+	edata->lp_advertised = edata->supported;
+
+	/* Get current configuration */
+	status = i40e_aq_get_phy_capabilities(hw, false, false, &phy_cfg, NULL);
+	if (status)
+		return -EAGAIN;
+
+	edata->advertised = phy_cfg.eee_capability ? SUPPORTED_Autoneg : 0U;
+	edata->eee_enabled = !!edata->advertised;
+	edata->tx_lpi_enabled = pf->stats.tx_lpi_status;
+
+	edata->eee_active = pf->stats.tx_lpi_status && pf->stats.rx_lpi_status;
+
+	return 0;
+}
+#endif /* ETHTOOL_GEEE */
+
+#ifdef ETHTOOL_SEEE
+static int i40e_is_eee_param_supported(struct net_device *netdev,
+				       struct ethtool_eee *edata)
+{
+	struct i40e_netdev_priv *np = netdev_priv(netdev);
+	struct i40e_vsi *vsi = np->vsi;
+	struct i40e_pf *pf = vsi->back;
+	struct i40e_ethtool_not_used {
+		u32 value;
+		const char *name;
+	} param[] = {
+		{edata->advertised & ~SUPPORTED_Autoneg, "advertise"},
+		{edata->tx_lpi_timer, "tx-timer"},
+		{edata->tx_lpi_enabled != pf->stats.tx_lpi_status, "tx-lpi"}
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(param); i++) {
+		if (param[i].value) {
+			netdev_info(netdev,
+				    "EEE setting %s not supported\n",
+				    param[i].name);
+			return -EOPNOTSUPP;
+		}
+	}
+
+	return 0;
 }
 
 static int i40e_set_eee(struct net_device *netdev, struct ethtool_eee *edata)
 {
-	return -EOPNOTSUPP;
+	struct i40e_netdev_priv *np = netdev_priv(netdev);
+	struct i40e_aq_get_phy_abilities_resp abilities;
+	i40e_status status = I40E_SUCCESS;
+	struct i40e_aq_set_phy_config config;
+	struct i40e_vsi *vsi = np->vsi;
+	struct i40e_pf *pf = vsi->back;
+	struct i40e_hw *hw = &pf->hw;
+	__le16 eee_capability;
+
+	/* Deny parameters we don't support */
+	if (i40e_is_eee_param_supported(netdev, edata))
+		return -EOPNOTSUPP;
+
+	/* Get initial PHY capabilities */
+	status = i40e_aq_get_phy_capabilities(hw, false, true, &abilities,
+					      NULL);
+	if (status)
+		return -EAGAIN;
+
+	/* Check whether NIC configuration is compatible with Energy Efficient
+	 * Ethernet (EEE) mode.
+	 */
+	if (abilities.eee_capability == 0)
+		return -EOPNOTSUPP;
+
+	/* Cache initial EEE capability */
+	eee_capability = abilities.eee_capability;
+
+	/* Get current PHY configuration */
+	status = i40e_aq_get_phy_capabilities(hw, false, false, &abilities,
+					      NULL);
+	if (status)
+		return -EAGAIN;
+
+	/* Cache current PHY configuration */
+	config.phy_type = abilities.phy_type;
+	config.link_speed = abilities.link_speed;
+	config.abilities = abilities.abilities |
+			   I40E_AQ_PHY_ENABLE_ATOMIC_LINK;
+	config.eeer = abilities.eeer_val;
+	config.low_power_ctrl = abilities.d3_lpan;
+	config.fec_config = abilities.fec_cfg_curr_mod_ext_info &
+			    I40E_AQ_PHY_FEC_CONFIG_MASK;
+
+	/* Set desired EEE state */
+	if (edata->eee_enabled) {
+		config.eee_capability = eee_capability;
+		config.eeer |= I40E_PRTPM_EEER_TX_LPI_EN_MASK;
+	} else {
+		config.eee_capability = 0;
+		config.eeer &= ~I40E_PRTPM_EEER_TX_LPI_EN_MASK;
+	}
+
+	/* Apply modified PHY configuration */
+	status = i40e_aq_set_phy_config(hw, &config, NULL);
+	if (status)
+		return -EAGAIN;
+
+	return 0;
 }
+#endif /* ETHTOOL_SEEE */
 
 static const struct ethtool_ops i40e_ethtool_recovery_mode_ops = {
+	.get_drvinfo		= i40e_get_drvinfo,
 	.set_eeprom		= i40e_set_eeprom,
 	.get_eeprom_len		= i40e_get_eeprom_len,
 	.get_eeprom		= i40e_get_eeprom,
 };
 
 static const struct ethtool_ops i40e_ethtool_ops = {
+#ifndef ETHTOOL_GLINKSETTINGS
+	.get_settings		= i40e_get_settings,
+	.set_settings		= i40e_set_settings,
+#endif
 	.get_drvinfo		= i40e_get_drvinfo,
 	.get_regs_len		= i40e_get_regs_len,
 	.get_regs		= i40e_get_regs,
@@ -5264,35 +6482,117 @@ static const struct ethtool_ops i40e_ethtool_ops = {
 	.set_pauseparam		= i40e_set_pauseparam,
 	.get_msglevel		= i40e_get_msglevel,
 	.set_msglevel		= i40e_set_msglevel,
+#ifndef HAVE_NDO_SET_FEATURES
+	.get_rx_csum		= i40e_get_rx_csum,
+	.set_rx_csum		= i40e_set_rx_csum,
+	.get_tx_csum		= i40e_get_tx_csum,
+	.set_tx_csum		= i40e_set_tx_csum,
+	.get_sg			= ethtool_op_get_sg,
+	.set_sg			= ethtool_op_set_sg,
+	.get_tso		= ethtool_op_get_tso,
+	.set_tso		= i40e_set_tso,
+#ifdef ETHTOOL_GFLAGS
+	.get_flags		= ethtool_op_get_flags,
+	.set_flags		= i40e_set_flags,
+#endif
+#endif /* HAVE_NDO_SET_FEATURES */
+#ifdef ETHTOOL_GRXRINGS
 	.get_rxnfc		= i40e_get_rxnfc,
 	.set_rxnfc		= i40e_set_rxnfc,
+#ifdef ETHTOOL_SRXNTUPLE
+	.set_rx_ntuple		= i40e_set_rx_ntuple,
+#endif
+#endif
+#ifndef HAVE_ETHTOOL_GET_SSET_COUNT
+	.self_test_count	= i40e_diag_test_count,
+#endif /* HAVE_ETHTOOL_GET_SSET_COUNT */
 	.self_test		= i40e_diag_test,
 	.get_strings		= i40e_get_strings,
+#ifndef HAVE_RHEL6_ETHTOOL_OPS_EXT_STRUCT
+#ifdef ETHTOOL_GEEE
 	.get_eee		= i40e_get_eee,
+#endif /* ETHTOOL_GEEE */
+#ifdef ETHTOOL_SEEE
 	.set_eee		= i40e_set_eee,
+#endif /* ETHTOOL_SEEE */
+#ifdef HAVE_ETHTOOL_SET_PHYS_ID
 	.set_phys_id		= i40e_set_phys_id,
+#else
+	.phys_id		= i40e_phys_id,
+#endif /* HAVE_ETHTOOL_SET_PHYS_ID */
+#endif /* HAVE_RHEL6_ETHTOOL_OPS_EXT_STRUCT */
+#ifndef HAVE_ETHTOOL_GET_SSET_COUNT
+	.get_stats_count	= i40e_get_stats_count,
+#else /* HAVE_ETHTOOL_GET_SSET_COUNT */
 	.get_sset_count		= i40e_get_sset_count,
+	.get_priv_flags		= i40e_get_priv_flags,
+	.set_priv_flags		= i40e_set_priv_flags,
+#endif /* HAVE_ETHTOOL_GET_SSET_COUNT */
 	.get_ethtool_stats	= i40e_get_ethtool_stats,
+#ifdef HAVE_ETHTOOL_GET_PERM_ADDR
+	.get_perm_addr		= ethtool_op_get_perm_addr,
+#endif
 	.get_coalesce		= i40e_get_coalesce,
 	.set_coalesce		= i40e_set_coalesce,
+#ifndef HAVE_RHEL6_ETHTOOL_OPS_EXT_STRUCT
+#if defined(ETHTOOL_GRSSH) && defined(ETHTOOL_SRSSH)
 	.get_rxfh_key_size	= i40e_get_rxfh_key_size,
 	.get_rxfh_indir_size	= i40e_get_rxfh_indir_size,
 	.get_rxfh		= i40e_get_rxfh,
 	.set_rxfh		= i40e_set_rxfh,
+#endif /* ETHTOOL_GRSSH && ETHTOOL_SRSSH */
+#ifdef ETHTOOL_SCHANNELS
 	.get_channels		= i40e_get_channels,
 	.set_channels		= i40e_set_channels,
+#endif
+#ifdef ETHTOOL_GMODULEINFO
 	.get_module_info	= i40e_get_module_info,
 	.get_module_eeprom	= i40e_get_module_eeprom,
+#endif
+#ifdef HAVE_ETHTOOL_GET_TS_INFO
 	.get_ts_info		= i40e_get_ts_info,
-	.get_priv_flags		= i40e_get_priv_flags,
-	.set_priv_flags		= i40e_set_priv_flags,
+#endif /* HAVE_ETHTOOL_GET_TS_INFO */
+#ifdef ETHTOOL_PERQUEUE
 	.get_per_queue_coalesce	= i40e_get_per_queue_coalesce,
 	.set_per_queue_coalesce	= i40e_set_per_queue_coalesce,
-	.get_link_ksettings	= i40e_get_link_ksettings,
-	.set_link_ksettings	= i40e_set_link_ksettings,
+#endif /* ETHTOOL_PERQUEUE */
+#endif /* HAVE_RHEL6_ETHTOOL_OPS_EXT_STRUCT */
+#ifdef ETHTOOL_GLINKSETTINGS
+	.get_link_ksettings = i40e_get_link_ksettings,
+	.set_link_ksettings = i40e_set_link_ksettings,
+#endif /* ETHTOOL_GLINKSETTINGS */
+#ifdef ETHTOOL_GFECPARAM
 	.get_fecparam = i40e_get_fec_param,
 	.set_fecparam = i40e_set_fec_param,
+#endif /* ETHTOOL_GFECPARAM */
+#ifdef HAVE_DDP_PROFILE_UPLOAD_SUPPORT
 	.flash_device = i40e_ddp_flash,
+#endif /* DDP_PROFILE_UPLOAD_SUPPORT */
+};
+
+#ifdef HAVE_RHEL6_ETHTOOL_OPS_EXT_STRUCT
+static const struct ethtool_ops_ext i40e_ethtool_ops_ext = {
+	.size			= sizeof(struct ethtool_ops_ext),
+	.get_ts_info		= i40e_get_ts_info,
+	.set_phys_id		= i40e_set_phys_id,
+	.get_channels		= i40e_get_channels,
+	.set_channels		= i40e_set_channels,
+#if defined(ETHTOOL_GRSSH) && defined(ETHTOOL_SRSSH)
+	.get_rxfh_key_size	= i40e_get_rxfh_key_size,
+	.get_rxfh_indir_size	= i40e_get_rxfh_indir_size,
+	.get_rxfh		= i40e_get_rxfh,
+	.set_rxfh		= i40e_set_rxfh,
+#endif /* ETHTOOL_GRSSH && ETHTOOL_SRSSH */
+#ifdef ETHTOOL_GEEE
+	.get_eee		= i40e_get_eee,
+#endif /* ETHTOOL_GEEE */
+#ifdef ETHTOOL_SEEE
+	.set_eee		= i40e_set_eee,
+#endif /* ETHTOOL_SEEE */
+#ifdef ETHTOOL_GMODULEINFO
+	.get_module_info	= i40e_get_module_info,
+	.get_module_eeprom	= i40e_get_module_eeprom,
+#endif
 };
 
 void i40e_set_ethtool_ops(struct net_device *netdev)
@@ -5300,8 +6600,23 @@ void i40e_set_ethtool_ops(struct net_device *netdev)
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
 	struct i40e_pf		*pf = np->vsi->back;
 
-	if (!test_bit(__I40E_RECOVERY_MODE, pf->state))
-		netdev->ethtool_ops = &i40e_ethtool_ops;
-	else
+	if (test_bit(__I40E_RECOVERY_MODE, pf->state)) {
 		netdev->ethtool_ops = &i40e_ethtool_recovery_mode_ops;
+	} else {
+		netdev->ethtool_ops = &i40e_ethtool_ops;
+		set_ethtool_ops_ext(netdev, &i40e_ethtool_ops_ext);
+	}
 }
+#else
+void i40e_set_ethtool_ops(struct net_device *netdev)
+{
+	struct i40e_netdev_priv *np = netdev_priv(netdev);
+	struct i40e_pf		*pf = np->vsi->back;
+
+	if (test_bit(__I40E_RECOVERY_MODE, pf->state))
+		netdev->ethtool_ops = &i40e_ethtool_recovery_mode_ops;
+	else
+		netdev->ethtool_ops = &i40e_ethtool_ops;
+}
+#endif /* HAVE_RHEL6_ETHTOOL_OPS_EXT_STRUCT */
+#endif /* SIOCETHTOOL */

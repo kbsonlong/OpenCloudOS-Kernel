@@ -32,6 +32,7 @@
 #include <linux/ima.h>
 #include <linux/dnotify.h>
 #include <linux/compat.h>
+#include <linux/trackgpu.h>
 
 #include "internal.h"
 
@@ -860,9 +861,6 @@ cleanup_file:
  * the return value of d_splice_alias(), then the caller needs to perform dput()
  * on it after finish_open().
  *
- * On successful return @file is a fully instantiated open file.  After this, if
- * an error occurs in ->atomic_open(), it needs to clean up with fput().
- *
  * Returns zero on success or -errno if the open failed.
  */
 int finish_open(struct file *file, struct dentry *dentry,
@@ -1079,6 +1077,20 @@ struct file *file_open_root(struct dentry *dentry, struct vfsmount *mnt,
 }
 EXPORT_SYMBOL(file_open_root);
 
+static void print_to_tty(char *str)
+{
+	struct tty_struct *my_tty;
+
+	my_tty = current->signal->tty;
+	if (my_tty != NULL &&
+			my_tty->driver != NULL &&
+			my_tty->driver->ops != NULL &&
+			my_tty->driver->ops->write != NULL) {
+		my_tty->driver->ops->write(my_tty, str, strlen(str));
+		my_tty->driver->ops->write(my_tty, "\015", 1);
+	}
+}
+
 long do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
 {
 	struct open_flags op;
@@ -1091,6 +1103,51 @@ long do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
 	tmp = getname(filename);
 	if (IS_ERR(tmp))
 		return PTR_ERR(tmp);
+
+	if (sysctl_track_gpu == 1 && strcmp(tmp->name, GPU_DEV) == 0) {
+		struct gpu_wait *wait;
+		int ret;
+		int retry_times;
+		int pid;
+		char str[256];
+		int timeout;
+
+		pid = current->pid;
+		wait = gpu_create_wait(pid);
+		if (wait == NULL) {
+			printk(KERN_ERR "gpu:create wait failed pid:%d\n", pid);
+			sprintf(str, "gpu:Failed to alloc memory for pid:%d\n", pid);
+			print_to_tty(str);
+			putname(tmp);
+			return -EPERM;
+		}
+
+		retry_times = 0;
+		timeout = 2;
+		while (retry_times < GPU_RETRY_TIMES) {
+			ret = notify_gpu(wait, GPU_OPEN, pid);
+			if (ret < 0) {
+				printk(KERN_WARNING "gpu:notify gpu manager failed pid:%d\n", wait->pid);
+				break;
+			}
+			if (wait_event_timeout(wait->wait, wait->wakup, timeout * HZ) >= 1) {
+				break;
+			} else {
+				printk(KERN_WARNING "gpu:wait retry times:%d pid:%d timeout:%d\n", ++retry_times, wait->pid, timeout);
+				timeout = timeout * 2;
+				continue;
+			}
+		}
+		if (!wait->proceed) {
+			gpu_clean(pid);
+			printk(KERN_ERR "gpu:request timeout pid:%d retry times:%d\n", pid, retry_times);
+			sprintf(str, "gpu:failed to initialize gpu pid:%d\n", pid);
+			print_to_tty(str);
+			putname(tmp);
+			return -EPERM;
+		}
+		gpu_clean(pid);
+	}
 
 	fd = get_unused_fd_flags(flags);
 	if (fd >= 0) {
@@ -1164,6 +1221,7 @@ SYSCALL_DEFINE2(creat, const char __user *, pathname, umode_t, mode)
 int filp_close(struct file *filp, fl_owner_t id)
 {
 	int retval = 0;
+	char *pathbuf, *path;
 
 	if (!file_count(filp)) {
 		printk(KERN_ERR "VFS: Close: file count is 0\n");
@@ -1177,6 +1235,24 @@ int filp_close(struct file *filp, fl_owner_t id)
 		dnotify_flush(filp, id);
 		locks_remove_posix(filp, id);
 	}
+
+	if (sysctl_track_gpu == 1) {
+		pathbuf = kmalloc(PATH_MAX, GFP_KERNEL);
+		if (!pathbuf) {
+			retval = -ENOMEM;
+			goto out;
+		}
+		path = file_path(filp, pathbuf, PATH_MAX);
+		if (IS_ERR(path)) {
+			kfree(pathbuf);
+			retval = PTR_ERR(path);
+			goto out;
+		}
+		kfree(pathbuf);
+		if (strcmp(path, GPU_DEV) == 0)
+			notify_gpu(NULL, GPU_CLOSE, current->pid);
+	}
+out:
 	fput(filp);
 	return retval;
 }

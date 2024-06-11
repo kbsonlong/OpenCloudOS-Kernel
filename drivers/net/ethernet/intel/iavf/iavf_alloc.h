@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright(c) 2013 - 2018 Intel Corporation. */
+/* Copyright (c) 2013, Intel Corporation. */
 
 #ifndef _IAVF_ALLOC_H_
 #define _IAVF_ALLOC_H_
@@ -27,7 +27,8 @@ enum iavf_status iavf_allocate_dma_mem(struct iavf_hw *hw,
 enum iavf_status iavf_free_dma_mem(struct iavf_hw *hw,
 				   struct iavf_dma_mem *mem);
 enum iavf_status iavf_allocate_virt_mem(struct iavf_hw *hw,
-					struct iavf_virt_mem *mem, u32 size);
+				        struct iavf_virt_mem *mem,
+					u32 size);
 enum iavf_status iavf_free_virt_mem(struct iavf_hw *hw,
 				    struct iavf_virt_mem *mem);
 

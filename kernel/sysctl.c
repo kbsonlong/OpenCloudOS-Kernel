@@ -68,6 +68,7 @@
 #include <linux/bpf.h>
 #include <linux/mount.h>
 #include <linux/userfaultfd_k.h>
+#include <linux/trackgpu.h>
 
 #include "../lib/kstrtox.h"
 
@@ -105,6 +106,7 @@
 
 /* External variables not in a header file. */
 extern int suid_dumpable;
+extern int cpuset_cpuinfo_show_realinfo;
 #ifdef CONFIG_COREDUMP
 extern int core_uses_pid;
 extern char core_pattern[];
@@ -118,6 +120,12 @@ extern unsigned int sysctl_nr_open_min, sysctl_nr_open_max;
 #ifndef CONFIG_MMU
 extern int sysctl_nr_trim_pages;
 #endif
+
+extern int sysctl_min_epoll_wait_time;
+extern unsigned int sysctl_softirq_accel_target;
+extern int sysctl_softirq_accel_mask;
+extern int min_softirq_accel_mask;
+extern int max_softirq_accel_mask;
 
 /* Constants used for minimum and  maximum */
 #ifdef CONFIG_LOCKUP_DETECTOR
@@ -214,6 +222,9 @@ static int proc_taint(struct ctl_table *table, int write,
 			       void __user *buffer, size_t *lenp, loff_t *ppos);
 #endif
 
+static int proc_dointvec_max_map_count(struct ctl_table *table, int write,
+		void __user *buffer, size_t *lenp, loff_t *ppos);
+
 #ifdef CONFIG_PRINTK
 static int proc_dointvec_minmax_sysadmin(struct ctl_table *table, int write,
 				void __user *buffer, size_t *lenp, loff_t *ppos);
@@ -231,6 +242,7 @@ static int proc_dopipe_max_size(struct ctl_table *table, int write,
 #ifdef CONFIG_MAGIC_SYSRQ
 /* Note: sysrq code uses its own private copy */
 static int __sysrq_enabled = CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE;
+static int __sysrq_use_leftctrl = 1;
 
 static int sysrq_sysctl_handler(struct ctl_table *table, int write,
 				void __user *buffer, size_t *lenp,
@@ -244,6 +256,22 @@ static int sysrq_sysctl_handler(struct ctl_table *table, int write,
 
 	if (write)
 		sysrq_toggle_support(__sysrq_enabled);
+
+	return 0;
+}
+
+static int sysrq_use_leftctrl_sysctl_handler(struct ctl_table * table ,int write,
+		void __user *buffer,size_t *lenp,
+		loff_t *ppos)
+{
+	int error;
+
+	error = proc_dointvec(table, write, buffer, lenp, ppos);
+	if (error)
+		return error;
+
+	if (write)
+		sysrq_toggle_sysrq_key(__sysrq_use_leftctrl);
 
 	return 0;
 }
@@ -268,6 +296,12 @@ extern struct ctl_table firmware_config_table[];
     defined(CONFIG_ARCH_WANT_DEFAULT_TOPDOWN_MMAP_LAYOUT)
 int sysctl_legacy_va_layout;
 #endif
+
+int connect_info_flag;
+int accept_info_flag;
+int sendto_info_flag;
+int recvfrom_info_flag;
+int execve_info_flag;
 
 /* The default sysctl tables: */
 
@@ -297,6 +331,13 @@ static struct ctl_table sysctl_base_table[] = {
 		.mode		= 0555,
 		.child		= dev_table,
 	},
+	{
+		.procname	= "min_epoll_wait_time",
+		.data		= &sysctl_min_epoll_wait_time,
+		.maxlen		= sizeof(sysctl_min_epoll_wait_time),
+		.mode		= 0644,
+		.proc_handler	= &proc_dointvec,
+	},
 	{ }
 };
 
@@ -318,9 +359,85 @@ static int max_extfrag_threshold = 1000;
 
 static struct ctl_table kern_table[] = {
 	{
+		.procname	= "connect_info_switch",
+		.data		= &connect_info_flag,
+		.maxlen		= sizeof(connect_info_flag),
+		.mode		= 0644,
+		.proc_handler	= &proc_dointvec,
+	},
+	{
+		.procname	= "accept_info_switch",
+		.data		= &accept_info_flag,
+		.maxlen		= sizeof(accept_info_flag),
+		.mode		= 0644,
+		.proc_handler	= &proc_dointvec,
+	},
+	{
+		.procname	= "sendto_info_switch",
+		.data		= &sendto_info_flag,
+		.maxlen		= sizeof(sendto_info_flag),
+		.mode		= 0644,
+		.proc_handler	= &proc_dointvec,
+	},
+	{
+		.procname	= "recvfrom_info_switch",
+		.data		= &recvfrom_info_flag,
+		.maxlen		= sizeof(recvfrom_info_flag),
+		.mode		= 0644,
+		.proc_handler	= &proc_dointvec,
+	},
+	{
+		.procname	= "execve_info_switch",
+		.data		= &execve_info_flag,
+		.maxlen		= sizeof(execve_info_flag),
+		.mode		= 0644,
+		.proc_handler	= &proc_dointvec,
+	},
+	{
+		.procname	= "softirq_accel_target_us",
+		.data		= &sysctl_softirq_accel_target,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec,
+	},
+	{
+		.procname	= "softirq_accel_mask",
+		.data		= &sysctl_softirq_accel_mask,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &min_softirq_accel_mask,
+		.extra2		= &max_softirq_accel_mask,
+	},
+#ifdef CONFIG_PID_NS
+	{
+		.procname	= "watch_host_pid",
+		.data		= &sysctl_watch_host_pid,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec,
+	},
+	{
+		.procname       = "isolate_max_map_count",
+		.data           = &max_map_count_isolated,
+		.maxlen         = sizeof(max_map_count_isolated),
+		.mode           = 0644,
+		.proc_handler   = proc_dointvec_minmax,
+		.extra1         = SYSCTL_ZERO,
+		.extra2         = SYSCTL_ONE,
+	},
+#endif
+	{
 		.procname	= "sched_child_runs_first",
 		.data		= &sysctl_sched_child_runs_first,
 		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec,
+	},
+	{
+		.procname	= "cpuset_cpuinfo_show_realinfo",
+		.data		= &cpuset_cpuinfo_show_realinfo,
+		.maxlen		= sizeof(int),
 		.mode		= 0644,
 		.proc_handler	= proc_dointvec,
 	},
@@ -751,6 +868,14 @@ static struct ctl_table kern_table[] = {
 		.maxlen		= sizeof (int),
 		.mode		= 0644,
 		.proc_handler	= sysrq_sysctl_handler,
+	},
+	{
+		.procname       = "sysrq_use_leftctrl",
+		.data           = &__sysrq_use_leftctrl,
+		.maxlen         = sizeof(int),
+		.mode           = 0644,
+		.proc_handler   = sysrq_use_leftctrl_sysctl_handler,
+
 	},
 #endif
 #ifdef CONFIG_PROC_SYSCTL
@@ -1290,8 +1415,35 @@ static struct ctl_table kern_table[] = {
 		.extra2		= SYSCTL_ONE,
 	},
 #endif
+	{
+		.procname       = "track_gpu",
+		.data           = &sysctl_track_gpu,
+		.maxlen         = sizeof(unsigned int),
+		.mode           = 0644,
+		.proc_handler   = proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
+	{
+		.procname       = "nvidia_smi_trap",
+		.data           = &sysctl_nvidia_smi_trap,
+		.maxlen         = sizeof(unsigned int),
+		.mode           = 0644,
+		.proc_handler   = proc_dointvec_minmax,
+		.extra1         = SYSCTL_ZERO,
+		.extra2         = SYSCTL_ONE,
+	},
 	{ }
 };
+
+static int pc_limit_proc_dointvec(struct ctl_table *table, int write,
+		     void __user *buffer, size_t *lenp, loff_t *ppos);
+
+static int pc_reclaim_limit_proc_dointvec(struct ctl_table *table, int write,
+		     void __user *buffer, size_t *lenp, loff_t *ppos);
+
+static int pc_limit_async_handler(struct ctl_table *table, int write,
+ 		     void __user *buffer, size_t *lenp, loff_t *ppos);
 
 static struct ctl_table vm_table[] = {
 	{
@@ -1414,6 +1566,45 @@ static struct ctl_table vm_table[] = {
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= &one_hundred,
 	},
+	{
+		.procname	= "pagecache_limit_ratio",
+		.data		= &vm_pagecache_limit_ratio,
+		.maxlen		= sizeof(vm_pagecache_limit_ratio),
+		.mode		= 0644,
+		.proc_handler	= &pc_limit_proc_dointvec,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= &one_hundred,
+	},
+	{
+		.procname	= "pagecache_limit_reclaim_ratio",
+		.data		= &vm_pagecache_limit_reclaim_ratio,
+		.maxlen		= sizeof(vm_pagecache_limit_reclaim_ratio),
+		.mode		= 0644,
+		.proc_handler	= &pc_reclaim_limit_proc_dointvec,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= &one_hundred,
+	},
+	{
+		.procname	= "pagecache_limit_ignore_dirty",
+		.data		= &vm_pagecache_ignore_dirty,
+		.maxlen		= sizeof(vm_pagecache_ignore_dirty),
+		.mode		= 0644,
+		.proc_handler	= &proc_dointvec,
+	},
+	{
+		.procname	= "pagecache_limit_async",
+		.data		= &vm_pagecache_limit_async,
+		.maxlen		= sizeof(vm_pagecache_limit_async),
+		.mode		= 0644,
+		.proc_handler	= &pc_limit_async_handler,
+	},
+	{
+		.procname	= "pagecache_limit_ignore_slab",
+		.data		= &vm_pagecache_ignore_slab,
+		.maxlen		= sizeof(vm_pagecache_ignore_slab),
+		.mode		= 0644,
+		.proc_handler	= &proc_dointvec,
+	},
 #ifdef CONFIG_HUGETLB_PAGE
 	{
 		.procname	= "nr_hugepages",
@@ -1466,7 +1657,7 @@ static struct ctl_table vm_table[] = {
 		.procname	= "drop_caches",
 		.data		= &sysctl_drop_caches,
 		.maxlen		= sizeof(int),
-		.mode		= 0644,
+		.mode		= 0200,
 		.proc_handler	= drop_caches_sysctl_handler,
 		.extra1		= SYSCTL_ONE,
 		.extra2		= &four,
@@ -1538,7 +1729,7 @@ static struct ctl_table vm_table[] = {
 		.data		= &sysctl_max_map_count,
 		.maxlen		= sizeof(sysctl_max_map_count),
 		.mode		= 0644,
-		.proc_handler	= proc_dointvec_minmax,
+		.proc_handler	= proc_dointvec_max_map_count,
 		.extra1		= SYSCTL_ZERO,
 	},
 #else
@@ -2422,6 +2613,71 @@ static int do_proc_dointvec(struct ctl_table *table, int write,
 			buffer, lenp, ppos, conv, data);
 }
 
+int setup_pagecache_limit(void)
+{
+	/* reclaim $ADDITIONAL_RECLAIM_PAGES more than limit. */
+	vm_pagecache_limit_reclaim_ratio = vm_pagecache_limit_ratio + ADDITIONAL_RECLAIM_RATIO;
+
+	if (vm_pagecache_limit_reclaim_ratio > 100)
+		vm_pagecache_limit_reclaim_ratio = 100;
+	if (vm_pagecache_limit_ratio == 0)
+		vm_pagecache_limit_reclaim_ratio = 0;
+
+	vm_pagecache_limit_pages = vm_pagecache_limit_ratio * totalram_pages() / 100;
+	vm_pagecache_limit_reclaim_pages = vm_pagecache_limit_reclaim_ratio * totalram_pages() / 100;
+	return 0;
+}
+
+static int pc_limit_proc_dointvec(struct ctl_table *table, int write,
+		     void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	int ret = proc_dointvec_minmax(table, write, buffer, lenp, ppos);
+	if (write && !ret)
+		ret = setup_pagecache_limit();
+	return ret;
+}
+
+static int pc_reclaim_limit_proc_dointvec(struct ctl_table *table, int write,
+		     void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	int pre_reclaim_ratio = vm_pagecache_limit_reclaim_ratio;
+	int ret = proc_dointvec_minmax(table, write, buffer, lenp, ppos);
+
+	if (write && vm_pagecache_limit_ratio == 0)
+		return -EINVAL;
+
+	if (write && !ret) {
+		if (vm_pagecache_limit_reclaim_ratio - vm_pagecache_limit_ratio < ADDITIONAL_RECLAIM_RATIO) {
+			vm_pagecache_limit_reclaim_ratio = pre_reclaim_ratio;
+			return -EINVAL;
+		}
+		vm_pagecache_limit_reclaim_pages = vm_pagecache_limit_reclaim_ratio * totalram_pages() / 100;
+	}
+	return ret;
+}
+
+static int pc_limit_async_handler(struct ctl_table *table, int write,
+		     void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	int ret = proc_dointvec_minmax(table, write, buffer, lenp, ppos);
+
+	if (write && vm_pagecache_limit_ratio == 0)
+		return -EINVAL;
+
+	if (write && !ret) {
+		if (vm_pagecache_limit_async > 0) {
+			if (kpagecache_limitd_run()) {
+				vm_pagecache_limit_async = 0;
+				return -EINVAL;
+			}
+		}
+		else {
+			kpagecache_limitd_stop();
+		}
+	}
+	return ret;
+}
+
 static int do_proc_douintvec_w(unsigned int *tbl_data,
 			       struct ctl_table *table,
 			       void __user *buffer,
@@ -2712,6 +2968,22 @@ int proc_dointvec_minmax(struct ctl_table *table, int write,
 	};
 	return do_proc_dointvec(table, write, buffer, lenp, ppos,
 				do_proc_dointvec_minmax_conv, &param);
+}
+
+int proc_dointvec_max_map_count(struct ctl_table *table, int write,
+		     void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+
+#ifdef CONFIG_PID_NS
+	table->data = max_map_count_isolated ?
+		&task_active_pid_ns(current)->max_map_count : &sysctl_max_map_count;
+#endif
+	struct do_proc_dointvec_minmax_conv_param param = {
+		.min = (int *) table->extra1,
+		.max = (int *) table->extra2,
+	};
+	return do_proc_dointvec(table, write, buffer, lenp, ppos,
+			do_proc_dointvec_minmax_conv, &param);
 }
 
 /**

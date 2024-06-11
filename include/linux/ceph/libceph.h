@@ -25,6 +25,9 @@
 #include <linux/ceph/ceph_fs.h>
 #include <linux/ceph/string_table.h>
 
+extern int sysctl_ceph_ignore_epoch_barrier;
+extern unsigned int sysctl_ceph_epoch_barrier_ceiling;
+
 /*
  * mount options
  */
@@ -36,8 +39,9 @@
 #define CEPH_OPT_TCP_NODELAY	  (1<<5) /* TCP_NODELAY on TCP sockets */
 #define CEPH_OPT_NOMSGSIGN	  (1<<6) /* don't sign msgs */
 #define CEPH_OPT_ABORT_ON_FULL	  (1<<7) /* abort w/ ENOSPC when full */
+#define CEPH_OPT_REQ_RESEND	  (1<<8) /* resend request if timeout */
 
-#define CEPH_OPT_DEFAULT   (CEPH_OPT_TCP_NODELAY)
+#define CEPH_OPT_DEFAULT   (CEPH_OPT_TCP_NODELAY | CEPH_OPT_REQ_RESEND)
 
 #define ceph_set_opt(client, opt) \
 	(client)->options->flags |= CEPH_OPT_##opt;
@@ -142,6 +146,7 @@ struct ceph_client {
 	struct dentry *debugfs_monmap;
 	struct dentry *debugfs_osdmap;
 	struct dentry *debugfs_options;
+	struct dentry *debugfs_req_resend;
 #endif
 };
 

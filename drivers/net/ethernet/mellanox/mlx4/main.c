@@ -1141,6 +1141,8 @@ int mlx4_change_port_types(struct mlx4_dev *dev,
 			}
 		}
 		mlx4_set_port_mask(dev);
+		
+		mlx4_load_mlx4_en();
 		err = mlx4_register_device(dev);
 		if (err) {
 			mlx4_err(dev, "Failed to register device\n");

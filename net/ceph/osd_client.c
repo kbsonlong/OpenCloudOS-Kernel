@@ -54,6 +54,17 @@ static void unlink_linger(struct ceph_osd *osd,
 			  struct ceph_osd_linger_request *lreq);
 static void clear_backoffs(struct ceph_osd *osd);
 
+bool ceph_epoch_barrier_cmp(struct ceph_osd_client *osdc)
+{
+	if (sysctl_ceph_ignore_epoch_barrier) {
+		if (!sysctl_ceph_epoch_barrier_ceiling || osdc->epoch_barrier > sysctl_ceph_epoch_barrier_ceiling) {
+			net_warn_ratelimited("osdc %p, epoch_barrir: %u ignored\n", osdc, osdc->epoch_barrier);
+			return false;
+		}	
+	}
+	return (osdc->osdmap->epoch < osdc->epoch_barrier);
+}
+
 #if 1
 static inline bool rwsem_is_wrlocked(struct rw_semaphore *sem)
 {
@@ -962,7 +973,7 @@ static void ceph_osdc_msg_data_add(struct ceph_msg *msg,
 		BUG_ON(length > (u64) SIZE_MAX);
 		if (length)
 			ceph_msg_data_add_pages(msg, osd_data->pages,
-					length, osd_data->alignment);
+					length, osd_data->alignment, false);
 	} else if (osd_data->type == CEPH_OSD_DATA_TYPE_PAGELIST) {
 		BUG_ON(!length);
 		ceph_msg_data_add_pagelist(msg, osd_data->pagelist);
@@ -1348,7 +1359,7 @@ static int reopen_osd(struct ceph_osd *osd)
 {
 	struct ceph_entity_addr *peer_addr;
 
-	dout("%s osd %p osd%d\n", __func__, osd, osd->o_osd);
+	pr_info("%s osd %p osd%d\n", __func__, osd, osd->o_osd);
 
 	if (RB_EMPTY_ROOT(&osd->o_requests) &&
 	    RB_EMPTY_ROOT(&osd->o_linger_requests)) {
@@ -1361,7 +1372,7 @@ static int reopen_osd(struct ceph_osd *osd)
 			!ceph_con_opened(&osd->o_con)) {
 		struct rb_node *n;
 
-		dout("osd addr hasn't changed and connection never opened, "
+		pr_info("osd addr hasn't changed and connection never opened, "
 		     "letting msgr retry\n");
 		/* touch each r_stamp for handle_timeout()'s benfit */
 		for (n = rb_first(&osd->o_requests); n; n = rb_next(n)) {
@@ -1494,7 +1505,7 @@ static bool target_should_be_paused(struct ceph_osd_client *osdc,
 	WARN_ON(pi->id != t->target_oloc.pool);
 	return ((t->flags & CEPH_OSD_FLAG_READ) && pauserd) ||
 	       ((t->flags & CEPH_OSD_FLAG_WRITE) && pausewr) ||
-	       (osdc->osdmap->epoch < osdc->epoch_barrier);
+		   ceph_epoch_barrier_cmp(osdc);
 }
 
 enum calc_target_result {
@@ -2301,8 +2312,8 @@ again:
 	if (osdc->abort_err) {
 		dout("req %p abort_err %d\n", req, osdc->abort_err);
 		err = osdc->abort_err;
-	} else if (osdc->osdmap->epoch < osdc->epoch_barrier) {
-		dout("req %p epoch %u barrier %u\n", req, osdc->osdmap->epoch,
+	} else if (ceph_epoch_barrier_cmp(osdc)) {
+		printk(KERN_INFO "req %p osdc %p epoch %u barrier %u\n", req, osdc, osdc->osdmap->epoch,
 		     osdc->epoch_barrier);
 		req->r_t.paused = true;
 		maybe_request_map(osdc);
@@ -3275,6 +3286,7 @@ static void handle_timeout(struct work_struct *work)
 	unsigned long cutoff = jiffies - opts->osd_keepalive_timeout;
 	unsigned long expiry_cutoff = jiffies - opts->osd_request_timeout;
 	LIST_HEAD(slow_osds);
+	LIST_HEAD(timeout_osds);
 	struct rb_node *n, *p;
 
 	dout("%s osdc %p\n", __func__, osdc);
@@ -3288,6 +3300,7 @@ static void handle_timeout(struct work_struct *work)
 	for (n = rb_first(&osdc->osds); n; n = rb_next(n)) {
 		struct ceph_osd *osd = rb_entry(n, struct ceph_osd, o_node);
 		bool found = false;
+		bool found_timeout = false;
 
 		for (p = rb_first(&osd->o_requests); p; ) {
 			struct ceph_osd_request *req =
@@ -3302,9 +3315,12 @@ static void handle_timeout(struct work_struct *work)
 			}
 			if (opts->osd_request_timeout &&
 			    time_before(req->r_start_stamp, expiry_cutoff)) {
-				pr_err_ratelimited("tid %llu on osd%d timeout\n",
+				pr_err("tid %llu on osd%d timeout\n",
 				       req->r_tid, osd->o_osd);
-				abort_request(req, -ETIMEDOUT);
+				if (ceph_test_opt(osdc->client, REQ_RESEND))
+					found_timeout = true;
+				else
+					abort_request(req, -ETIMEDOUT);
 			}
 		}
 		for (p = rb_first(&osd->o_linger_requests); p; p = rb_next(p)) {
@@ -3323,6 +3339,12 @@ static void handle_timeout(struct work_struct *work)
 
 		if (found)
 			list_move_tail(&osd->o_keepalive_item, &slow_osds);
+		/*
+		 * When timeout, we move the osd into the timeout queue to re-send requests,
+		 * and if the osd was in the slow_osd queue, then we save the keepalive.
+		 */
+		if (found_timeout)
+			list_move_tail(&osd->o_keepalive_item, &timeout_osds);
 	}
 
 	if (opts->osd_request_timeout) {
@@ -3340,7 +3362,8 @@ static void handle_timeout(struct work_struct *work)
 		}
 	}
 
-	if (atomic_read(&osdc->num_homeless) || !list_empty(&slow_osds))
+	if (atomic_read(&osdc->num_homeless) || !list_empty(&slow_osds)
+	    || !list_empty(&timeout_osds))
 		maybe_request_map(osdc);
 
 	while (!list_empty(&slow_osds)) {
@@ -3349,6 +3372,14 @@ static void handle_timeout(struct work_struct *work)
 							o_keepalive_item);
 		list_del_init(&osd->o_keepalive_item);
 		ceph_con_keepalive(&osd->o_con);
+	}
+
+	while (!list_empty(&timeout_osds)) {
+		struct ceph_osd *osd = list_first_entry(&timeout_osds,
+							struct ceph_osd,
+							o_keepalive_item);
+		list_del_init(&osd->o_keepalive_item);
+		ceph_con_fault_force(&osd->o_con);
 	}
 
 	up_write(&osdc->lock);
@@ -4042,7 +4073,7 @@ done:
 		  ceph_osdmap_flag(osdc, CEPH_OSDMAP_FULL) ||
 		  have_pool_full(osdc);
 	if (was_pauserd || was_pausewr || pauserd || pausewr ||
-	    osdc->osdmap->epoch < osdc->epoch_barrier)
+	    ceph_epoch_barrier_cmp(osdc))
 		maybe_request_map(osdc);
 
 	kick_requests(osdc, &need_resend, &need_resend_linger);
@@ -4097,8 +4128,10 @@ static void osd_fault(struct ceph_connection *con)
 {
 	struct ceph_osd *osd = con->private;
 	struct ceph_osd_client *osdc = osd->o_osdc;
+	int osd_num = osd->o_osd;
+	int ret;
 
-	dout("%s osd %p osd%d\n", __func__, osd, osd->o_osd);
+	pr_info("%s osd %p osd%d\n", __func__, osd, osd->o_osd);
 
 	down_write(&osdc->lock);
 	if (!osd_registered(osd)) {
@@ -4106,7 +4139,9 @@ static void osd_fault(struct ceph_connection *con)
 		goto out_unlock;
 	}
 
-	if (!reopen_osd(osd))
+	ret = reopen_osd(osd);
+	pr_info("%s reopen osd%d ret=%d\n", __func__, osd_num, ret);
+	if (ret == 0)
 		kick_osd_requests(osd);
 	maybe_request_map(osdc);
 
@@ -4436,9 +4471,7 @@ static void handle_watch_notify(struct ceph_osd_client *osdc,
 							CEPH_MSG_DATA_PAGES);
 					*lreq->preply_pages = data->pages;
 					*lreq->preply_len = data->length;
-				} else {
-					ceph_release_page_vector(data->pages,
-					       calc_pages_for(0, data->length));
+					data->own_pages = false;
 				}
 			}
 			lreq->notify_finish_error = return_code;
@@ -5500,9 +5533,6 @@ out_unlock_osdc:
 	return m;
 }
 
-/*
- * TODO: switch to a msg-owned pagelist
- */
 static struct ceph_msg *alloc_msg_with_page_vector(struct ceph_msg_header *hdr)
 {
 	struct ceph_msg *m;
@@ -5516,7 +5546,6 @@ static struct ceph_msg *alloc_msg_with_page_vector(struct ceph_msg_header *hdr)
 
 	if (data_len) {
 		struct page **pages;
-		struct ceph_osd_data osd_data;
 
 		pages = ceph_alloc_page_vector(calc_pages_for(0, data_len),
 					       GFP_NOIO);
@@ -5525,9 +5554,7 @@ static struct ceph_msg *alloc_msg_with_page_vector(struct ceph_msg_header *hdr)
 			return NULL;
 		}
 
-		ceph_osd_data_pages_init(&osd_data, pages, data_len, 0, false,
-					 false);
-		ceph_osdc_msg_data_add(m, &osd_data);
+		ceph_msg_data_add_pages(m, pages, data_len, 0, true);
 	}
 
 	return m;

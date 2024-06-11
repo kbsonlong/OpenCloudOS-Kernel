@@ -31,10 +31,12 @@
 #include <net/netfilter/nf_conntrack.h>
 #endif
 #include <net/net_namespace.h>		/* Netw namespace */
-
+#include <linux/netdevice.h>
 #define IP_VS_HDR_INVERSE	1
 #define IP_VS_HDR_ICMP		2
-
+struct net *ip_vs_skb_net(struct sk_buff *skb);
+extern struct net init_net;
+extern bool share_ns;
 /* Generic access of ipvs struct */
 static inline struct netns_ipvs *net_ipvs(struct net* net)
 {
@@ -925,11 +927,14 @@ struct netns_ipvs {
 	unsigned int		sysctl_sync_refresh_period;
 	int			sysctl_sync_retries;
 	int			sysctl_nat_icmp_send;
+	int			sysctl_estimation_timer_work;
 	int			sysctl_pmtu_disc;
 	int			sysctl_backup_only;
 	int			sysctl_conn_reuse_mode;
 	int			sysctl_schedule_icmp;
 	int			sysctl_ignore_tunneled;
+	int			sysctl_ignore_no_rs_error;
+	int			sysctl_tunnel_df_force_zero;
 
 	/* ip_vs_lblc */
 	int			sysctl_lblc_expiration;
@@ -1057,6 +1062,11 @@ static inline int sysctl_schedule_icmp(struct netns_ipvs *ipvs)
 static inline int sysctl_ignore_tunneled(struct netns_ipvs *ipvs)
 {
 	return ipvs->sysctl_ignore_tunneled;
+}
+
+static inline int sysctl_ignore_no_rs_error(struct netns_ipvs *ipvs)
+{
+	return ipvs->sysctl_ignore_no_rs_error;
 }
 
 static inline int sysctl_cache_bypass(struct netns_ipvs *ipvs)
@@ -1624,18 +1634,16 @@ static inline void ip_vs_conn_drop_conntrack(struct ip_vs_conn *cp)
 }
 #endif /* CONFIG_IP_VS_NFCT */
 
-/* Really using conntrack? */
-static inline bool ip_vs_conn_uses_conntrack(struct ip_vs_conn *cp,
-					     struct sk_buff *skb)
+/* Using old conntrack that can not be redirected to another real server? */
+static inline bool ip_vs_conn_uses_old_conntrack(struct ip_vs_conn *cp,
+						struct sk_buff *skb)
 {
 #ifdef CONFIG_IP_VS_NFCT
 	enum ip_conntrack_info ctinfo;
 	struct nf_conn *ct;
 
-	if (!(cp->flags & IP_VS_CONN_F_NFCT))
-		return false;
 	ct = nf_ct_get(skb, &ctinfo);
-	if (ct)
+	if (ct && nf_ct_is_confirmed(ct))
 		return true;
 #endif
 	return false;

@@ -214,7 +214,8 @@ static struct module *mod_find(unsigned long addr)
 {
 	struct module *mod;
 
-	list_for_each_entry_rcu(mod, &modules, list) {
+	list_for_each_entry_rcu(mod, &modules, list,
+				lockdep_is_held(&module_mutex)) {
 		if (within_module(addr, mod))
 			return mod;
 	}
@@ -448,7 +449,8 @@ bool each_symbol_section(bool (*fn)(const struct symsearch *arr,
 	if (each_symbol_in_section(arr, ARRAY_SIZE(arr), NULL, fn, data))
 		return true;
 
-	list_for_each_entry_rcu(mod, &modules, list) {
+	list_for_each_entry_rcu(mod, &modules, list,
+				lockdep_is_held(&module_mutex)) {
 		struct symsearch arr[] = {
 			{ mod->syms, mod->syms + mod->num_syms, mod->crcs,
 			  NOT_GPL_ONLY, false },
@@ -616,7 +618,8 @@ static struct module *find_module_all(const char *name, size_t len,
 
 	module_assert_mutex_or_preempt();
 
-	list_for_each_entry_rcu(mod, &modules, list) {
+	list_for_each_entry_rcu(mod, &modules, list,
+				lockdep_is_held(&module_mutex)) {
 		if (!even_unformed && mod->state == MODULE_STATE_UNFORMED)
 			continue;
 		if (strlen(mod->name) == len && !memcmp(mod->name, name, len))
@@ -1033,6 +1036,8 @@ SYSCALL_DEFINE2(delete_module, const char __user *, name_user,
 	strlcpy(last_unloaded_module, mod->name, sizeof(last_unloaded_module));
 
 	free_module(mod);
+	/* someone could wait for the module in add_unformed_module() */
+	wake_up_all(&module_wq);
 	return 0;
 out:
 	mutex_unlock(&module_mutex);
@@ -1360,9 +1365,16 @@ static inline int check_modstruct_version(const struct load_info *info,
 static inline int same_magic(const char *amagic, const char *bmagic,
 			     bool has_crcs)
 {
+	int l1, l2;
 	if (has_crcs) {
-		amagic += strcspn(amagic, " ");
-		bmagic += strcspn(bmagic, " ");
+		l1 = strcspn(amagic, " ");
+		l2 = strcspn(bmagic, " ");
+		if (l1 != l2)
+			return false;
+		if (memcmp(amagic, bmagic, l1))
+			return false;
+		amagic += l1;
+		bmagic += l2;
 	}
 	return strcmp(amagic, bmagic) == 0;
 }
@@ -1779,6 +1791,8 @@ static int module_add_modinfo_attrs(struct module *mod)
 error_out:
 	if (i > 0)
 		module_remove_modinfo_attrs(mod, --i);
+	else
+		kfree(mod->modinfo_attrs);
 	return error;
 }
 
@@ -2002,6 +2016,7 @@ void module_disable_ro(const struct module *mod)
 	frob_text(&mod->init_layout, set_memory_rw);
 	frob_rodata(&mod->init_layout, set_memory_rw);
 }
+EXPORT_SYMBOL_GPL(module_disable_ro);
 
 void module_enable_ro(const struct module *mod, bool after_init)
 {
@@ -2019,6 +2034,7 @@ void module_enable_ro(const struct module *mod, bool after_init)
 	if (after_init)
 		frob_ro_after_init(&mod->core_layout, set_memory_ro);
 }
+EXPORT_SYMBOL_GPL(module_enable_ro);
 
 static void module_enable_nx(const struct module *mod)
 {
@@ -2161,6 +2177,81 @@ static void free_module_elf(struct module *mod)
 }
 #endif /* CONFIG_LIVEPATCH */
 
+#if IS_ENABLED(CONFIG_KPATCH)
+/*
+ * Persist Elf information about a module. Copy the Elf header,
+ * section header table, section string table, and symtab section
+ * index from info to mod->kpatch_info.
+ */
+static int copy_module_elf_kpatch(struct module *mod, struct load_info *info)
+{
+	unsigned int size, symndx;
+	int ret;
+
+	size = sizeof(*mod->kpatch_info);
+	mod->kpatch_info = kmalloc(size, GFP_KERNEL);
+	if (mod->kpatch_info == NULL)
+		return -ENOMEM;
+
+	/* Elf header */
+	size = sizeof(mod->kpatch_info->hdr);
+	memcpy(&mod->kpatch_info->hdr, info->hdr, size);
+
+	/* Elf section header table */
+	size = sizeof(*info->sechdrs) * info->hdr->e_shnum;
+	mod->kpatch_info->sechdrs = kmemdup(info->sechdrs, size, GFP_KERNEL);
+	if (mod->kpatch_info->sechdrs == NULL) {
+		ret = -ENOMEM;
+		goto free_info;
+	}
+
+	/* Elf section name string table */
+	size = info->sechdrs[info->hdr->e_shstrndx].sh_size;
+	mod->kpatch_info->secstrings = kmemdup(info->secstrings, size, GFP_KERNEL);
+	if (mod->kpatch_info->secstrings == NULL) {
+		ret = -ENOMEM;
+		goto free_sechdrs;
+	}
+
+	/* Elf symbol section index */
+	symndx = info->index.sym;
+	mod->kpatch_info->symndx = symndx;
+
+	/*
+	 * For livepatch modules, core_kallsyms.symtab is a complete
+	 * copy of the original symbol table. Adjust sh_addr to point
+	 * to core_kallsyms.symtab since the copy of the symtab in module
+	 * init memory is freed at the end of do_init_module().
+	 */
+	mod->kpatch_info->sechdrs[symndx].sh_addr = \
+		(unsigned long) mod->core_kallsyms.symtab;
+
+	return 0;
+
+free_sechdrs:
+	kfree(mod->kpatch_info->sechdrs);
+free_info:
+	kfree(mod->kpatch_info);
+	return ret;
+}
+
+static void free_module_elf_kpatch(struct module *mod)
+{
+	kfree(mod->kpatch_info->sechdrs);
+	kfree(mod->kpatch_info->secstrings);
+	kfree(mod->kpatch_info);
+}
+#else /* !CONFIG_KPATCH */
+static int copy_module_elf_kpatch(struct module *mod, struct load_info *info)
+{
+	return 0;
+}
+
+static void free_module_elf_kpatch(struct module *mod)
+{
+}
+#endif /* CONFIG_KPATCH */
+
 void __weak module_memfree(void *module_region)
 {
 	/*
@@ -2206,6 +2297,9 @@ static void free_module(struct module *mod)
 
 	if (is_livepatch_module(mod))
 		free_module_elf(mod);
+
+	if (is_kpatch_module(mod))
+		free_module_elf_kpatch(mod);
 
 	/* Now we can delete it from the lists */
 	mutex_lock(&module_mutex);
@@ -2958,6 +3052,27 @@ static int check_modinfo_livepatch(struct module *mod, struct load_info *info)
 }
 #endif /* CONFIG_LIVEPATCH */
 
+#if IS_ENABLED(CONFIG_KPATCH)
+static int check_modinfo_kpatch(struct module *mod, struct load_info *info)
+{
+	if (get_modinfo(info, "kpatch"))
+		mod->is_kpatch_mod = true;
+
+	return 0;
+}
+#else /* !CONFIG_KPATCH */
+static int check_modinfo_kpatch(struct module *mod, struct load_info *info)
+{
+        if (get_modinfo(info, "kpatch")) {
+                pr_err("%s: module is marked as kpatch module, but kpatch support is disabled",
+                       mod->name);
+                return -ENOEXEC;
+        }
+
+        return 0;
+}
+#endif /* CONFIG_KPATCH */
+
 static void check_modinfo_retpoline(struct module *mod, struct load_info *info)
 {
 	if (retpoline_module_ok(get_modinfo(info, "retpoline")))
@@ -3052,9 +3167,7 @@ static int setup_load_info(struct load_info *info, int flags)
 
 	/* Try to find a name early so we can log errors with a module name */
 	info->index.info = find_sec(info, ".modinfo");
-	if (!info->index.info)
-		info->name = "(missing .modinfo section)";
-	else
+	if (info->index.info)
 		info->name = get_modinfo(info, "name");
 
 	/* Find internal symbols and strings. */
@@ -3069,14 +3182,15 @@ static int setup_load_info(struct load_info *info, int flags)
 	}
 
 	if (info->index.sym == 0) {
-		pr_warn("%s: module has no symbols (stripped?)\n", info->name);
+		pr_warn("%s: module has no symbols (stripped?)\n",
+			info->name ?: "(missing .modinfo section or name field)");
 		return -ENOEXEC;
 	}
 
 	info->index.mod = find_sec(info, ".gnu.linkonce.this_module");
 	if (!info->index.mod) {
 		pr_warn("%s: No module found in object\n",
-			info->name ?: "(missing .modinfo name field)");
+			info->name ?: "(missing .modinfo section or name field)");
 		return -ENOEXEC;
 	}
 	/* This is temporary: point mod into copy of data. */
@@ -3134,6 +3248,10 @@ static int check_modinfo(struct module *mod, struct load_info *info, int flags)
 	}
 
 	err = check_modinfo_livepatch(mod, info);
+	if (err)
+		return err;
+
+	err = check_modinfo_kpatch(mod, info);
 	if (err)
 		return err;
 
@@ -3222,7 +3340,7 @@ static int find_module_sections(struct module *mod, struct load_info *info)
 #endif
 #ifdef CONFIG_FTRACE_MCOUNT_RECORD
 	/* sechdrs[0].sh_size is always zero */
-	mod->ftrace_callsites = section_objs(info, "__mcount_loc",
+	mod->ftrace_callsites = section_objs(info, FTRACE_CALLSITE_SECTION,
 					     sizeof(*mod->ftrace_callsites),
 					     &mod->num_ftrace_callsites);
 #endif
@@ -3918,6 +4036,12 @@ static int load_module(struct load_info *info, const char __user *uargs,
 			goto sysfs_cleanup;
 	}
 
+	if (is_kpatch_module(mod)) {
+		err = copy_module_elf_kpatch(mod, info);
+		if (err < 0)
+			goto livepatch_cleanup;
+	}
+
 	/* Get rid of temporary copy. */
 	free_copy(info);
 
@@ -3926,6 +4050,9 @@ static int load_module(struct load_info *info, const char __user *uargs,
 
 	return do_init_module(mod);
 
+ livepatch_cleanup:
+	if (is_livepatch_module(mod))
+		free_module_elf(mod);
  sysfs_cleanup:
 	mod_sysfs_teardown(mod);
  coming_cleanup:

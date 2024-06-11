@@ -3,9 +3,10 @@
  * for access to MPT (Message Passing Technology) firmware.
  *
  * This code is based on drivers/scsi/mpt3sas/mpt3sas_base.c
- * Copyright (C) 2012-2014  LSI Corporation
- * Copyright (C) 2013-2014 Avago Technologies
- *  (mailto: MPT-FusionLinux.pdl@avagotech.com)
+ * Copyright (C) 2013-2018  LSI Corporation
+ * Copyright (C) 2013-2018  Avago Technologies
+ * Copyright (C) 2013-2018  Broadcom Inc.
+ *  (mailto:MPT-FusionLinux.pdl@broadcom.com)
  *
  * This program is free software; you can redistribute it and/or
  * modify it under the terms of the GNU General Public License
@@ -43,6 +44,7 @@
  * USA.
  */
 
+#include <linux/version.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/errno.h>
@@ -60,15 +62,22 @@
 #include <linux/ktime.h>
 #include <linux/kthread.h>
 #include <asm/page.h>        /* To get host page size per arch */
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,19))
 #include <linux/aer.h>
-
+#endif
 
 #include "mpt3sas_base.h"
 
 static MPT_CALLBACK	mpt_callbacks[MPT_MAX_CALLBACKS];
 
+#if defined(TARGET_MODE)
+static struct STM_CALLBACK stm_callbacks;
+EXPORT_SYMBOL(mpt3sas_ioc_list);
+#endif
 
 #define FAULT_POLLING_INTERVAL 1000 /* in milliseconds */
+#define HBA_HOTUNPLUG_POLLING_INTERVAL 1000 /* in milliseconds */
+#define SATA_SMART_POLLING_INTERVAL 300 /* in seconds */
 
  /* maximum controller queue depth */
 #define MAX_HBA_QUEUE_DEPTH	30000
@@ -85,36 +94,54 @@ static int msix_disable = -1;
 module_param(msix_disable, int, 0444);
 MODULE_PARM_DESC(msix_disable, " disable msix routed interrupts (default=0)");
 
+#if ((defined(RHEL_MAJOR) && (RHEL_MAJOR == 6)) || LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,36))
 static int smp_affinity_enable = 1;
 module_param(smp_affinity_enable, int, 0444);
-MODULE_PARM_DESC(smp_affinity_enable, "SMP affinity feature enable/disable Default: enable(1)");
+MODULE_PARM_DESC(smp_affinity_enable, "SMP affinity feature enable/disbale Default: enable(1)");
+#endif
 
 static int max_msix_vectors = -1;
 module_param(max_msix_vectors, int, 0444);
-MODULE_PARM_DESC(max_msix_vectors,
-	" max msix vectors");
+MODULE_PARM_DESC(max_msix_vectors, " max msix vectors");
 
 static int irqpoll_weight = -1;
 module_param(irqpoll_weight, int, 0444);
 MODULE_PARM_DESC(irqpoll_weight,
-	"irq poll weight (default= one fourth of HBA queue depth)");
+    "irq poll weight (default= one fourth of HBA queue depth)");
+
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,20))
+/* diag_buffer_enable is bitwise
+ * bit 0 set = TRACE
+ * bit 1 set = SNAPSHOT
+ * bit 2 set = EXTENDED
+ *
+ * Either bit can be set, or both
+ */
+static int diag_buffer_enable = -1;
+module_param(diag_buffer_enable, int, 0444);
+MODULE_PARM_DESC(diag_buffer_enable, " post diag buffers "
+	"(TRACE=1/SNAPSHOT=2/EXTENDED=4/default=0)");
+
+int disable_discovery = -1;
+module_param(disable_discovery, int, 0444);
+MODULE_PARM_DESC(disable_discovery, " disable discovery ");
+#endif
 
 static int mpt3sas_fwfault_debug;
-MODULE_PARM_DESC(mpt3sas_fwfault_debug,
-	" enable detection of firmware fault and halt firmware - (default=0)");
+MODULE_PARM_DESC(mpt3sas_fwfault_debug, " enable detection of firmware fault "
+	"and halt firmware - (default=0)");
 
 static int perf_mode = -1;
 module_param(perf_mode, int, 0444);
 MODULE_PARM_DESC(perf_mode,
-	"Performance mode (only for Aero/Sea Generation), options:\n\t\t"
-	"0 - balanced: high iops mode is enabled &\n\t\t"
-	"interrupt coalescing is enabled only on high iops queues,\n\t\t"
-	"1 - iops: high iops mode is disabled &\n\t\t"
-	"interrupt coalescing is enabled on all queues,\n\t\t"
-	"2 - latency: high iops mode is disabled &\n\t\t"
-	"interrupt coalescing is enabled on all queues with timeout value 0xA,\n"
-	"\t\tdefault - default perf_mode is 'balanced'"
-	);
+    "Performance mode (only for Aero/Sea Generation), options:\n\t\t"
+    "0 - balanced: high iops mode is enabled &"
+    " interrupt coalescing is enabled only on high iops queues,\n\t\t"
+    "1 - iops: high iops mode is disabled &"
+    " interrupt coalescing is enabled on all queues,\n\t\t"
+    "2 - latency: high iops mode is disabled &"
+    " interrupt coalescing is enabled on all queues with timeout value 0xA,\n"
+    "\t\tdefault - default perf_mode is 'balanced'.");
 
 enum mpt3sas_perf_mode {
 	MPT_PERF_MODE_DEFAULT	= -1,
@@ -123,46 +150,19 @@ enum mpt3sas_perf_mode {
 	MPT_PERF_MODE_LATENCY	= 2,
 };
 
-static int
-_base_get_ioc_facts(struct MPT3SAS_ADAPTER *ioc);
-
-/**
- * mpt3sas_base_check_cmd_timeout - Function
- *		to check timeout and command termination due
- *		to Host reset.
- *
- * @ioc:	per adapter object.
- * @status:	Status of issued command.
- * @mpi_request:mf request pointer.
- * @sz:		size of buffer.
- *
- * @Returns - 1/0 Reset to be done or Not
- */
-u8
-mpt3sas_base_check_cmd_timeout(struct MPT3SAS_ADAPTER *ioc,
-		u8 status, void *mpi_request, int sz)
-{
-	u8 issue_reset = 0;
-
-	if (!(status & MPT3_CMD_RESET))
-		issue_reset = 1;
-
-	ioc_err(ioc, "Command %s\n",
-		issue_reset == 0 ? "terminated due to Host Reset" : "Timeout");
-	_debug_dump_mf(mpi_request, sz);
-
-	return issue_reset;
-}
+static void
+_base_clear_outstanding_mpt_commands(struct MPT3SAS_ADAPTER *ioc);
 
 /**
  * _scsih_set_fwfault_debug - global setting of ioc->fwfault_debug.
- * @val: ?
- * @kp: ?
  *
- * Return: ?
  */
 static int
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4,15,0))
 _scsih_set_fwfault_debug(const char *val, const struct kernel_param *kp)
+#else
+_scsih_set_fwfault_debug(const char *val, struct kernel_param *kp)
+#endif
 {
 	int ret = param_set_int(val, kp);
 	struct MPT3SAS_ADAPTER *ioc;
@@ -170,8 +170,8 @@ _scsih_set_fwfault_debug(const char *val, const struct kernel_param *kp)
 	if (ret)
 		return ret;
 
+	printk(KERN_INFO "setting fwfault_debug(%d)\n", mpt3sas_fwfault_debug);
 	/* global ioc spinlock to protect controller list on list operations */
-	pr_info("setting fwfault_debug(%d)\n", mpt3sas_fwfault_debug);
 	spin_lock(&gioc_lock);
 	list_for_each_entry(ioc, &mpt3sas_ioc_list, list)
 		ioc->fwfault_debug = mpt3sas_fwfault_debug;
@@ -182,11 +182,11 @@ module_param_call(mpt3sas_fwfault_debug, _scsih_set_fwfault_debug,
 	param_get_int, &mpt3sas_fwfault_debug, 0644);
 
 /**
- * _base_readl_aero - retry readl for max three times.
+ * _base_readl_aero - retry the readl for max three times
  * @addr - MPT Fusion system interface register address
  *
- * Retry the readl() for max three times if it gets zero value
- * while reading the system interface register.
+ * Retry the readl() for max three times it gets zero value
+ * while reading the system interface registers.
  */
 static inline u32
 _base_readl_aero(const volatile void __iomem *addr)
@@ -207,36 +207,63 @@ _base_readl(const volatile void __iomem *addr)
 	return readl(addr);
 }
 
+
+/**
+ * mpt3sas_base_check_cmd_timeout - Function
+ *		to check timeout and command termination due
+ *		to Host reset.
+ *
+ * @ioc:	per adapter object.
+ * @status:	Status of issued command.	
+ * @mpi_request:mf request pointer.
+ * @sz:		size of buffer. 
+ *
+ * @Returns - 1/0 Reset to be done or Not
+ */
+u8 
+mpt3sas_base_check_cmd_timeout(struct MPT3SAS_ADAPTER *ioc,
+		U8 status, void *mpi_request, int sz)
+{
+	u8 issue_reset = 0;
+
+	if (!(status & MPT3_CMD_RESET))
+		issue_reset = 1;
+
+	printk(MPT3SAS_ERR_FMT "Command %s\n", ioc->name,
+	    ((issue_reset == 0) ? "terminated due to Host Reset" : "Timeout"));	
+	_debug_dump_mf(mpi_request, sz);
+
+	return issue_reset;
+}
+
 /**
  * _base_clone_reply_to_sys_mem - copies reply to reply free iomem
  *				  in BAR0 space.
  *
  * @ioc: per adapter object
  * @reply: reply message frame(lower 32bit addr)
- * @index: System request message index.
+ * @index: System request message index. 
+ *
+ * @Returns - Nothing
  */
 static void
 _base_clone_reply_to_sys_mem(struct MPT3SAS_ADAPTER *ioc, u32 reply,
 		u32 index)
 {
-	/*
-	 * 256 is offset within sys register.
-	 * 256 offset MPI frame starts. Max MPI frame supported is 32.
-	 * 32 * 128 = 4K. From here, Clone of reply free for mcpu starts
-	 */
+	/*256 is offset within sys register. 
+	 256 offset MPI frame starts. Max MPI frame supported is 32.
+	 32 * 128 = 4K. From here, Clone of reply free for mcpu starts*/
 	u16 cmd_credit = ioc->facts.RequestCredit + 1;
-	void __iomem *reply_free_iomem = (void __iomem *)ioc->chip +
-			MPI_FRAME_START_OFFSET +
-			(cmd_credit * ioc->request_sz) + (index * sizeof(u32));
-
-	writel(reply, reply_free_iomem);
+	void *reply_free_iomem = (void*)ioc->chip + MPI_FRAME_START_OFFSET + 
+		(cmd_credit * ioc->request_sz) + (index * sizeof(u32));
+	writel(reply, reply_free_iomem);     
 }
 
 /**
- * _base_clone_mpi_to_sys_mem - Writes/copies MPI frames
- *				to system/BAR0 region.
+ * _base_clone_mpi_to_sys_mem - Writes/copies MPI frames 
+ *                              to system/BAR0 region.
  *
- * @dst_iomem: Pointer to the destination location in BAR0 space.
+ * @dst_iomem: Pointer to the destinaltion location in BAR0 space.
  * @src: Pointer to the Source data.
  * @size: Size of data to be copied.
  */
@@ -247,26 +274,24 @@ _base_clone_mpi_to_sys_mem(void *dst_iomem, void *src, u32 size)
 	u32 *src_virt_mem = (u32 *)src;
 
 	for (i = 0; i < size/4; i++)
-		writel((u32)src_virt_mem[i],
-				(void __iomem *)dst_iomem + (i * 4));
+		writel((u32)src_virt_mem[i], dst_iomem + (i * 4));
 }
 
 /**
  * _base_clone_to_sys_mem - Writes/copies data to system/BAR0 region
- *
- * @dst_iomem: Pointer to the destination location in BAR0 space.
+ * 
+ * @dst_iomem: Pointer to the destinaltion location in BAR0 space.
  * @src: Pointer to the Source data.
  * @size: Size of data to be copied.
  */
 static void
-_base_clone_to_sys_mem(void __iomem *dst_iomem, void *src, u32 size)
+_base_clone_to_sys_mem( void *dst_iomem, void *src, u32 size)
 {
 	int i;
 	u32 *src_virt_mem = (u32 *)(src);
 
-	for (i = 0; i < size/4; i++)
-		writel((u32)src_virt_mem[i],
-			(void __iomem *)dst_iomem + (i * 4));
+	for ( i = 0; i < size/4; i++ )
+		writel((u32)src_virt_mem[i], dst_iomem + (i * 4));
 }
 
 /**
@@ -277,33 +302,31 @@ _base_clone_to_sys_mem(void __iomem *dst_iomem, void *src, u32 size)
  * @smid: system request message index
  * @sge_chain_count: Scatter gather chain count.
  *
- * Return: the chain address.
+ * @Return: chain address.
  */
-static inline void __iomem*
+static inline void *
 _base_get_chain(struct MPT3SAS_ADAPTER *ioc, u16 smid,
 		u8 sge_chain_count)
 {
-	void __iomem *base_chain, *chain_virt;
+	void *base_chain, *chain_virt;
 	u16 cmd_credit = ioc->facts.RequestCredit + 1;
-
-	base_chain  = (void __iomem *)ioc->chip + MPI_FRAME_START_OFFSET +
-		(cmd_credit * ioc->request_sz) +
-		REPLY_FREE_POOL_SIZE;
+	base_chain  = (void *)ioc->chip + MPI_FRAME_START_OFFSET +
+			(cmd_credit * ioc->request_sz) +
+			(cmd_credit * 4 * sizeof(U32));
 	chain_virt = base_chain + (smid * ioc->facts.MaxChainDepth *
 			ioc->request_sz) + (sge_chain_count * ioc->request_sz);
 	return chain_virt;
 }
 
 /**
- * _base_get_chain_phys - Calculates and Returns physical address
- *			in BAR0 for scatter gather chains, for
- *			the provided smid.
+ * _base_get_chain_phys - Calculates and Returns physical address in BAR0 for 
+ *			  scatter gather chains, for the provided smid.
  *
  * @ioc: per adapter object
  * @smid: system request message index
  * @sge_chain_count: Scatter gather chain count.
  *
- * Return: Physical chain address.
+ * @Return - Physical chain address.
  */
 static inline phys_addr_t
 _base_get_chain_phys(struct MPT3SAS_ADAPTER *ioc, u16 smid,
@@ -313,44 +336,44 @@ _base_get_chain_phys(struct MPT3SAS_ADAPTER *ioc, u16 smid,
 	u16 cmd_credit = ioc->facts.RequestCredit + 1;
 
 	base_chain_phys  = ioc->chip_phys + MPI_FRAME_START_OFFSET +
-		(cmd_credit * ioc->request_sz) +
-		REPLY_FREE_POOL_SIZE;
+				(cmd_credit * ioc->request_sz) +
+				REPLY_FREE_POOL_SIZE;
 	chain_phys = base_chain_phys + (smid * ioc->facts.MaxChainDepth *
 			ioc->request_sz) + (sge_chain_count * ioc->request_sz);
 	return chain_phys;
 }
 
 /**
- * _base_get_buffer_bar0 - Calculates and Returns BAR0 mapped Host
- *			buffer address for the provided smid.
- *			(Each smid can have 64K starts from 17024)
- *
+ * _base_get_buffer_bar0 - Calculates and Returns BAR0 mapped Host buffer address
+ *			   for the provided smid.
+ *			   (Each smid can have 64K starts from 17024)
+ *			 
  * @ioc: per adapter object
  * @smid: system request message index
  *
- * Return: Pointer to buffer location in BAR0.
+ * @Returns - Pointer to buffer location in BAR0.
  */
 
-static void __iomem *
+static void *
 _base_get_buffer_bar0(struct MPT3SAS_ADAPTER *ioc, u16 smid)
 {
 	u16 cmd_credit = ioc->facts.RequestCredit + 1;
 	// Added extra 1 to reach end of chain.
-	void __iomem *chain_end = _base_get_chain(ioc,
-			cmd_credit + 1,
-			ioc->facts.MaxChainDepth);
+	void *chain_end = _base_get_chain(ioc,
+				cmd_credit + 1,
+				ioc->facts.MaxChainDepth);
 	return chain_end + (smid * 64 * 1024);
 }
 
 /**
- * _base_get_buffer_phys_bar0 - Calculates and Returns BAR0 mapped
- *		Host buffer Physical address for the provided smid.
- *		(Each smid can have 64K starts from 17024)
- *
+ * _base_get_buffer_phys_bar0 - Calculates and Returns BAR0 mapped Host buffer 
+ *				Physical address for the provided smid.
+ *				(Each smid can have 64K starts from 17024)
+ *			 
  * @ioc: per adapter object
  * @smid: system request message index
  *
- * Return: Pointer to buffer location in BAR0.
+ * @Returns - Pointer to buffer location in BAR0.
  */
 static phys_addr_t
 _base_get_buffer_phys_bar0(struct MPT3SAS_ADAPTER *ioc, u16 smid)
@@ -363,15 +386,14 @@ _base_get_buffer_phys_bar0(struct MPT3SAS_ADAPTER *ioc, u16 smid)
 }
 
 /**
- * _base_get_chain_buffer_dma_to_chain_buffer - Iterates chain
- *			lookup list and Provides chain_buffer
- *			address for the matching dma address.
- *			(Each smid can have 64K starts from 17024)
- *
+ * _base_get_chain_buffer_dma_to_chain_buffer - Iterates chain lookup list and Provides 
+ *				chain_buffer address for the matching dma address.
+ *				(Each smid can have 64K starts from 17024)
+ *			 
  * @ioc: per adapter object
- * @chain_buffer_dma: Chain buffer dma address.
+ * @chain_buffer_dma: Chain buffer dma address. 
  *
- * Return: Pointer to chain buffer. Or Null on Failure.
+ * @Returns - Pointer to chain buffer. Or Null on Failure.
  */
 static void *
 _base_get_chain_buffer_dma_to_chain_buffer(struct MPT3SAS_ADAPTER *ioc,
@@ -379,15 +401,18 @@ _base_get_chain_buffer_dma_to_chain_buffer(struct MPT3SAS_ADAPTER *ioc,
 {
 	u16 index, j;
 	struct chain_tracker *ct;
-
+	
 	for (index = 0; index < ioc->scsiio_depth; index++) {
 		for (j = 0; j < ioc->chains_needed_per_io; j++) {
 			ct = &ioc->chain_lookup[index].chains_per_smid[j];
 			if (ct && ct->chain_buffer_dma == chain_buffer_dma)
 				return ct->chain_buffer;
+			else
+				continue; 
 		}
 	}
-	ioc_info(ioc, "Provided chain_buffer_dma address is not in the lookup list\n");
+	printk(MPT3SAS_ERR_FMT "Provided chain_buffer_dma"
+			" address is not in the lookup list \n", ioc->name);
 	return NULL;
 }
 
@@ -400,6 +425,8 @@ _base_get_chain_buffer_dma_to_chain_buffer(struct MPT3SAS_ADAPTER *ioc,
  * @ioc: per adapter object.
  * @mpi_request: mf request pointer.
  * @smid: system request message index.
+ *
+ * @Returns: Nothing.
  */
 static void _clone_sg_entries(struct MPT3SAS_ADAPTER *ioc,
 		void *mpi_request, u16 smid)
@@ -439,11 +466,12 @@ static void _clone_sg_entries(struct MPT3SAS_ADAPTER *ioc,
 	 * address associated with sgel->Address.
 	 */
 
-	if (is_scsiio_req) {
+	if (is_scsiio_req) 
+	{
 		/* Get scsi_cmd using smid */
 		scmd = mpt3sas_scsih_scsi_lookup_get(ioc, smid);
-		if (scmd == NULL) {
-			ioc_err(ioc, "scmd is NULL\n");
+		if(scmd == NULL) {
+			printk(MPT3SAS_ERR_FMT "scmd is NULL\n", ioc->name);
 			return;
 		}
 
@@ -454,12 +482,10 @@ static void _clone_sg_entries(struct MPT3SAS_ADAPTER *ioc,
 	/*
 	 * 0 - 255	System register
 	 * 256 - 4352	MPI Frame. (This is based on maxCredit 32)
-	 * 4352 - 4864	Reply_free pool (512 byte is reserved
-	 *		considering maxCredit 32. Reply need extra
-	 *		room, for mCPU case kept four times of
-	 *		maxCredit).
-	 * 4864 - 17152	SGE chain element. (32cmd * 3 chain of
-	 *		128 byte size = 12288)
+	 * 4352 - 4864	Reply_free pool (512 byte is reserved considering
+	 * 		maxCredit 32. Reply need extra room, for mCPU case kept
+	 *		four times of maxCredit).
+	 * 4864 - 17152	SGE chain element. (32cmd * 3 chain of 128 byte size = 12288)
 	 * 17152 - x	Host buffer mapped with smid.
 	 *		(Each smid can have 64K Max IO.)
 	 * BAR0+Last 1K MSIX Addr and Data
@@ -572,36 +598,102 @@ eob_clone_chain:
  *  mpt3sas_remove_dead_ioc_func - kthread context to remove dead ioc
  * @arg: input argument, used to derive ioc
  *
- * Return:
- * 0 if controller is removed from pci subsystem.
- * -1 for other case.
+ * Return 0 if controller is removed from pci subsystem.
+ * Return -1 for other case.
  */
 static int mpt3sas_remove_dead_ioc_func(void *arg)
 {
 	struct MPT3SAS_ADAPTER *ioc = (struct MPT3SAS_ADAPTER *)arg;
 	struct pci_dev *pdev;
 
-	if (!ioc)
+	if ((ioc == NULL))
 		return -1;
 
 	pdev = ioc->pdev;
-	if (!pdev)
+	if ((pdev == NULL))
 		return -1;
-	pci_stop_and_remove_bus_device_locked(pdev);
+
+#if defined(DISABLE_RESET_SUPPORT)
+	ssleep(2);
+#endif
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,4,3))
+	pci_stop_and_remove_bus_device(pdev);
+#else
+	pci_remove_bus_device(pdev);
+#endif
 	return 0;
+}
+
+/**
+ * mpt3sas_base_pci_device_is_unplugged - Check whether HBA device is
+ *				 hot unplugged or not
+ * @ioc: per adapter object 
+ *
+ * Return 1 if the HBA device is hot unplugged else return 0.
+ */
+u8
+mpt3sas_base_pci_device_is_unplugged(struct MPT3SAS_ADAPTER *ioc)
+{
+	struct pci_dev *pdev = ioc->pdev;
+	struct pci_bus *bus = pdev->bus;
+	int devfn = pdev->devfn;
+	u32 vendor_id;
+
+	if (pci_bus_read_config_dword(bus, devfn, PCI_VENDOR_ID, &vendor_id))
+		return 1;
+
+	/* some broken boards return 0 or ~0 if a slot is empty: */
+	if (vendor_id == 0xffffffff || vendor_id == 0x00000000 ||
+	    vendor_id == 0x0000ffff || vendor_id == 0xffff0000)
+		return 1;
+
+	/*
+	 * Configuration Request Retry Status.  Some root ports return the
+	 * actual device ID instead of the synthetic ID (0xFFFF) required
+	 * by the PCIe spec.  Ignore the device ID and only check for
+	 * (vendor id == 1).
+	 */
+
+	if ((vendor_id & 0xffff) == 0x0001)
+		return 1;
+
+	return 0;	
+}
+
+/**
+ * mpt3sas_base_pci_device_is_available - check whether pci device is
+ * 				 available for any transactions with FW
+ *
+ * @ioc: per adapter object 
+ *
+ * Return 1 if pci device state is up and running else return 0.
+ */
+u8
+mpt3sas_base_pci_device_is_available(struct MPT3SAS_ADAPTER *ioc)
+{
+	if (ioc->pci_error_recovery || mpt3sas_base_pci_device_is_unplugged(ioc))
+		return 0;
+	return 1;
 }
 
 /**
  * _base_fault_reset_work - workq handling ioc fault conditions
  * @work: input argument, used to derive ioc
- *
  * Context: sleep.
+ *
+ * Return nothing.
  */
 static void
+#if (LINUX_VERSION_CODE > KERNEL_VERSION(2,6,19))
 _base_fault_reset_work(struct work_struct *work)
 {
 	struct MPT3SAS_ADAPTER *ioc =
 	    container_of(work, struct MPT3SAS_ADAPTER, fault_reset_work.work);
+#else
+_base_fault_reset_work(void *arg)
+{
+	struct MPT3SAS_ADAPTER *ioc = (struct MPT3SAS_ADAPTER *)arg;
+#endif
 	unsigned long	 flags;
 	u32 doorbell;
 	int rc;
@@ -609,13 +701,14 @@ _base_fault_reset_work(struct work_struct *work)
 
 
 	spin_lock_irqsave(&ioc->ioc_reset_in_progress_lock, flags);
-	if (ioc->shost_recovery || ioc->pci_error_recovery)
+	if (ioc->shost_recovery || ioc->pci_error_recovery || ioc->remove_host)
 		goto rearm_timer;
 	spin_unlock_irqrestore(&ioc->ioc_reset_in_progress_lock, flags);
 
 	doorbell = mpt3sas_base_get_iocstate(ioc, 0);
 	if ((doorbell & MPI2_IOC_STATE_MASK) == MPI2_IOC_STATE_MASK) {
-		ioc_err(ioc, "SAS host is non-operational !!!!\n");
+		printk(MPT3SAS_ERR_FMT "SAS host is non-operational !!!!\n",
+		    ioc->name);
 
 		/* It may be possible that EEH recovery can resolve some of
 		 * pci bus failure issues rather removing the dead ioc function
@@ -632,6 +725,12 @@ _base_fault_reset_work(struct work_struct *work)
 		}
 
 		/*
+		 * Set remove_host flag early since kernel thread will
+		 * take some time to execute.
+		 */
+		ioc->remove_host = 1;
+
+		/*
 		 * Call _scsih_flush_pending_cmds callback so that we flush all
 		 * pending commands back to OS. This call is required to aovid
 		 * deadlock at block layer. Dead IOC will fail to do diag reset,
@@ -639,20 +738,16 @@ _base_fault_reset_work(struct work_struct *work)
 		 * command back from HW.
 		 */
 		ioc->schedule_dead_ioc_flush_running_cmds(ioc);
-		/*
-		 * Set remove_host flag early since kernel thread will
-		 * take some time to execute.
-		 */
-		ioc->remove_host = 1;
+
 		/*Remove the Dead Host */
 		p = kthread_run(mpt3sas_remove_dead_ioc_func, ioc,
-		    "%s_dead_ioc_%d", ioc->driver_name, ioc->id);
+				"%s_dead_ioc_%d", ioc->driver_name, ioc->id);
 		if (IS_ERR(p))
-			ioc_err(ioc, "%s: Running mpt3sas_dead_ioc thread failed !!!!\n",
-				__func__);
+			printk(MPT3SAS_ERR_FMT "%s: Running mpt3sas_dead_ioc "
+			    "thread failed !!!!\n", ioc->name, __func__);
 		else
-			ioc_err(ioc, "%s: Running mpt3sas_dead_ioc thread success !!!!\n",
-				__func__);
+			printk(MPT3SAS_ERR_FMT "%s: Running mpt3sas_dead_ioc "
+			    "thread success !!!!\n", ioc->name, __func__);
 		return; /* don't rearm timer */
 	}
 
@@ -660,8 +755,8 @@ _base_fault_reset_work(struct work_struct *work)
 
 	if ((doorbell & MPI2_IOC_STATE_MASK) != MPI2_IOC_STATE_OPERATIONAL) {
 		rc = mpt3sas_base_hard_reset_handler(ioc, FORCE_BIG_HAMMER);
-		ioc_warn(ioc, "%s: hard reset: %s\n",
-			 __func__, rc == 0 ? "success" : "failed");
+		printk(MPT3SAS_WARN_FMT "%s: hard reset: %s\n", ioc->name,
+		    __func__, (rc == 0) ? "success" : "failed");
 		doorbell = mpt3sas_base_get_iocstate(ioc, 0);
 		if ((doorbell & MPI2_IOC_STATE_MASK) == MPI2_IOC_STATE_FAULT)
 			mpt3sas_base_fault_info(ioc, doorbell &
@@ -669,6 +764,12 @@ _base_fault_reset_work(struct work_struct *work)
 		if (rc && (doorbell & MPI2_IOC_STATE_MASK) !=
 		    MPI2_IOC_STATE_OPERATIONAL)
 			return; /* don't rearm timer */
+#if defined(TARGET_MODE)
+	} else {
+		if (stm_callbacks.watchdog)
+			/* target mode drivers watchdog */
+			stm_callbacks.watchdog(ioc);
+#endif
 	}
 
 	spin_lock_irqsave(&ioc->ioc_reset_in_progress_lock, flags);
@@ -680,11 +781,88 @@ _base_fault_reset_work(struct work_struct *work)
 	spin_unlock_irqrestore(&ioc->ioc_reset_in_progress_lock, flags);
 }
 
+static void
+#if (LINUX_VERSION_CODE > KERNEL_VERSION(2,6,19))
+_base_hba_hot_unplug_work(struct work_struct *work)
+{
+	struct MPT3SAS_ADAPTER *ioc =
+	    container_of(work, struct MPT3SAS_ADAPTER, hba_hot_unplug_work.work);
+#else
+_base_hba_hot_unplug_work(void *arg)
+{
+	struct MPT3SAS_ADAPTER *ioc = (struct MPT3SAS_ADAPTER *)arg;
+#endif  
+	unsigned long	 flags;
+
+	spin_lock_irqsave(&ioc->hba_hot_unplug_lock, flags);
+	if (ioc->shost_recovery || ioc->pci_error_recovery)
+		goto rearm_timer;
+
+	if (mpt3sas_base_pci_device_is_unplugged(ioc)) {
+		if (ioc->remove_host) {
+			printk(MPT3SAS_ERR_FMT
+			    "The IOC seems hot unplugged and the driver is "
+			    "waiting for pciehp module to remove the PCIe "
+			    "device instance associated with IOC!!!\n",
+			    ioc->name);
+			goto rearm_timer;
+		}
+
+		/* Set remove_host flag here, since kernel will invoke driver's
+		 * .remove() callback function one after the other for all hot
+		 * un-plugged devices, so it may take some time to call
+		 * .remove() function for subsequent hot un-plugged
+		 * PCI devices.
+		 */
+		ioc->remove_host = 1;
+		_base_clear_outstanding_mpt_commands(ioc);
+		mpt3sas_scsih_clear_outstanding_scsi_tm_commands(ioc);
+		mpt3sas_ctl_clear_outstanding_ioctls(ioc);
+	}
+
+rearm_timer:
+	if (ioc->hba_hot_unplug_work_q)
+		queue_delayed_work(ioc->hba_hot_unplug_work_q,
+		    &ioc->hba_hot_unplug_work,
+		    msecs_to_jiffies(HBA_HOTUNPLUG_POLLING_INTERVAL));
+	spin_unlock_irqrestore(&ioc->hba_hot_unplug_lock, flags);
+}
+
+/**
+ * _base_sata_smart_poll_work - worker thread which will poll for SMART error
+ * 				SATA drives for every 5 mints
+ * @work: input argument, used to derive ioc
+ * Context: sleep.
+ *
+ * Returns nothing.
+ */
+static void
+#if (LINUX_VERSION_CODE > KERNEL_VERSION(2,6,19))
+_base_sata_smart_poll_work(struct work_struct *work)
+{
+	struct MPT3SAS_ADAPTER *ioc =
+	    container_of(work, struct MPT3SAS_ADAPTER, smart_poll_work.work);
+#else
+_base_sata_smart_poll_work(void *arg)
+{
+	struct MPT3SAS_ADAPTER *ioc = (struct MPT3SAS_ADAPTER *)arg;
+#endif
+	if (ioc->shost_recovery || !mpt3sas_base_pci_device_is_available(ioc))
+		goto rearm_timer;
+	mpt3sas_scsih_sata_smart_polling(ioc);
+rearm_timer:
+	if (ioc->smart_poll_work_q)
+		queue_delayed_work(ioc->smart_poll_work_q,
+		    &ioc->smart_poll_work,
+		    SATA_SMART_POLLING_INTERVAL * HZ);
+}
+
 /**
  * mpt3sas_base_start_watchdog - start the fault_reset_work_q
  * @ioc: per adapter object
- *
  * Context: sleep.
+ *
+ * Return nothing.
  */
 void
 mpt3sas_base_start_watchdog(struct MPT3SAS_ADAPTER *ioc)
@@ -695,16 +873,20 @@ mpt3sas_base_start_watchdog(struct MPT3SAS_ADAPTER *ioc)
 		return;
 
 	/* initialize fault polling */
-
+#if (LINUX_VERSION_CODE > KERNEL_VERSION(2,6,19))
 	INIT_DELAYED_WORK(&ioc->fault_reset_work, _base_fault_reset_work);
+#else
+	INIT_WORK(&ioc->fault_reset_work, _base_fault_reset_work, (void *)ioc);
+#endif
 	snprintf(ioc->fault_reset_work_q_name,
-	    sizeof(ioc->fault_reset_work_q_name), "poll_%s%d_status",
-	    ioc->driver_name, ioc->id);
+		sizeof(ioc->fault_reset_work_q_name), "poll_%s%d_status",
+     		ioc->driver_name, ioc->id);
 	ioc->fault_reset_work_q =
 		create_singlethread_workqueue(ioc->fault_reset_work_q_name);
 	if (!ioc->fault_reset_work_q) {
-		ioc_err(ioc, "%s: failed (line=%d)\n", __func__, __LINE__);
-		return;
+		printk(MPT3SAS_ERR_FMT "%s: failed (line=%d)\n",
+		    ioc->name, __func__, __LINE__);
+			return;
 	}
 	spin_lock_irqsave(&ioc->ioc_reset_in_progress_lock, flags);
 	if (ioc->fault_reset_work_q)
@@ -717,8 +899,9 @@ mpt3sas_base_start_watchdog(struct MPT3SAS_ADAPTER *ioc)
 /**
  * mpt3sas_base_stop_watchdog - stop the fault_reset_work_q
  * @ioc: per adapter object
- *
  * Context: sleep.
+ *
+ * Return nothing.
  */
 void
 mpt3sas_base_stop_watchdog(struct MPT3SAS_ADAPTER *ioc)
@@ -731,7 +914,124 @@ mpt3sas_base_stop_watchdog(struct MPT3SAS_ADAPTER *ioc)
 	ioc->fault_reset_work_q = NULL;
 	spin_unlock_irqrestore(&ioc->ioc_reset_in_progress_lock, flags);
 	if (wq) {
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,23))
 		if (!cancel_delayed_work_sync(&ioc->fault_reset_work))
+#else
+		if (!cancel_delayed_work(&ioc->fault_reset_work))
+#endif
+			flush_workqueue(wq);
+		destroy_workqueue(wq);
+	}
+}
+
+void
+mpt3sas_base_start_hba_unplug_watchdog(struct MPT3SAS_ADAPTER *ioc)
+{
+	unsigned long	 flags;
+
+	if (ioc->hba_hot_unplug_work_q)
+		return;
+
+	/* initialize fault polling */
+#if (LINUX_VERSION_CODE > KERNEL_VERSION(2,6,19))
+	INIT_DELAYED_WORK(&ioc->hba_hot_unplug_work,
+	    _base_hba_hot_unplug_work);
+#else
+	INIT_WORK(&ioc->hba_hot_unplug_work,
+	    _base_hba_hot_unplug_work, (void *)ioc);
+#endif
+	snprintf(ioc->hba_hot_unplug_work_q_name,
+		sizeof(ioc->hba_hot_unplug_work_q_name), "poll_%s%d_hba_unplug",
+     		ioc->driver_name, ioc->id);
+	ioc->hba_hot_unplug_work_q =
+		create_singlethread_workqueue(ioc->hba_hot_unplug_work_q_name);
+	if (!ioc->hba_hot_unplug_work_q) {
+		printk(MPT3SAS_ERR_FMT "%s: failed (line=%d)\n",
+		    ioc->name, __func__, __LINE__);
+			return;
+	}
+
+	spin_lock_irqsave(&ioc->hba_hot_unplug_lock, flags);
+	if (ioc->hba_hot_unplug_work_q)
+		queue_delayed_work(ioc->hba_hot_unplug_work_q,
+		    &ioc->hba_hot_unplug_work,
+		    msecs_to_jiffies(FAULT_POLLING_INTERVAL));
+	spin_unlock_irqrestore(&ioc->hba_hot_unplug_lock, flags);
+}
+
+void
+mpt3sas_base_stop_hba_unplug_watchdog(struct MPT3SAS_ADAPTER *ioc)
+{
+	unsigned long flags;
+	struct workqueue_struct *wq;
+
+	spin_lock_irqsave(&ioc->hba_hot_unplug_lock, flags);
+	wq = ioc->hba_hot_unplug_work_q;
+	ioc->hba_hot_unplug_work_q = NULL;
+	spin_unlock_irqrestore(&ioc->hba_hot_unplug_lock, flags);
+
+	if (wq) {
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,23))
+		if (!cancel_delayed_work_sync(&ioc->hba_hot_unplug_work))
+#else
+		if (!cancel_delayed_work(&ioc->hba_hot_unplug_work))
+#endif
+			flush_workqueue(wq);
+		destroy_workqueue(wq);
+	}
+}
+
+/**
+ * mpt3sas_base_start_smart_polling - Create and start the smart polling
+ * 					thread for SMART SATA drive
+ * @ioc: per adapter object
+ * Context: sleep.
+ *
+ * Return nothing.
+ */
+void
+mpt3sas_base_start_smart_polling(struct MPT3SAS_ADAPTER *ioc)
+{
+	if (ioc->smart_poll_work_q)
+		return;
+
+	/* initialize SMART SATA drive polling */
+#if (LINUX_VERSION_CODE > KERNEL_VERSION(2,6,19))
+	INIT_DELAYED_WORK(&ioc->smart_poll_work, _base_sata_smart_poll_work);
+#else
+	INIT_WORK(&ioc->smart_poll_work, _base_sata_smart_poll_work, (void *)ioc);
+#endif
+	snprintf(ioc->smart_poll_work_q_name,
+	    sizeof(ioc->smart_poll_work_q_name), "smart_poll_%d", ioc->id);
+	ioc->smart_poll_work_q =
+		create_singlethread_workqueue(ioc->smart_poll_work_q_name);
+	if (!ioc->smart_poll_work_q) {
+		printk(MPT3SAS_ERR_FMT "%s: failed (line=%d)\n",
+		    ioc->name, __func__, __LINE__);
+			return;
+	}
+	if (ioc->smart_poll_work_q)
+		queue_delayed_work(ioc->smart_poll_work_q,
+		    &ioc->smart_poll_work,
+		    SATA_SMART_POLLING_INTERVAL * HZ);
+}
+
+/**
+ * mpt3sas_base_stop_smart_polling - stop the smart polling thread
+ * @ioc: per adapter object
+ * Context: sleep.
+ *
+ * Return nothing.
+ */
+void
+mpt3sas_base_stop_smart_polling(struct MPT3SAS_ADAPTER *ioc)
+{
+	struct workqueue_struct *wq;
+
+	wq = ioc->smart_poll_work_q;
+	ioc->smart_poll_work_q = NULL;
+	if (wq) {
+		if (!cancel_delayed_work(&ioc->smart_poll_work))
 			flush_workqueue(wq);
 		destroy_workqueue(wq);
 	}
@@ -741,16 +1041,20 @@ mpt3sas_base_stop_watchdog(struct MPT3SAS_ADAPTER *ioc)
  * mpt3sas_base_fault_info - verbose translation of firmware FAULT code
  * @ioc: per adapter object
  * @fault_code: fault code
+ *
+ * Return nothing.
  */
 void
 mpt3sas_base_fault_info(struct MPT3SAS_ADAPTER *ioc , u16 fault_code)
 {
-	ioc_err(ioc, "fault_state(0x%04x)!\n", fault_code);
+	printk(MPT3SAS_ERR_FMT "fault_state(0x%04x)!\n",
+	    ioc->name, fault_code);
 }
 
 /**
  * mpt3sas_halt_firmware - halt's mpt controller firmware
  * @ioc: per adapter object
+ * @set_fault: set fw fault
  *
  * For debugging timeout related issues.  Writing 0xCOFFEE00
  * to the doorbell register will halt controller firmware. With
@@ -758,35 +1062,84 @@ mpt3sas_base_fault_info(struct MPT3SAS_ADAPTER *ioc , u16 fault_code)
  * obtain a ring buffer from controller UART.
  */
 void
-mpt3sas_halt_firmware(struct MPT3SAS_ADAPTER *ioc)
+mpt3sas_halt_firmware(struct MPT3SAS_ADAPTER *ioc, u8 set_fault)
 {
 	u32 doorbell;
 
-	if (!ioc->fwfault_debug)
+	if ((!ioc->fwfault_debug) && (!set_fault))
 		return;
 
-	dump_stack();
+	if (!set_fault)
+		dump_stack();
 
 	doorbell = ioc->base_readl(&ioc->chip->Doorbell);
 	if ((doorbell & MPI2_IOC_STATE_MASK) == MPI2_IOC_STATE_FAULT)
 		mpt3sas_base_fault_info(ioc , doorbell);
 	else {
 		writel(0xC0FFEE00, &ioc->chip->Doorbell);
-		ioc_err(ioc, "Firmware is halted due to command timeout\n");
+		if (!set_fault)
+			printk(MPT3SAS_ERR_FMT "Firmware is halted due to"
+		    	 " command timeout\n", ioc->name);
 	}
+	
+	if (set_fault)
+		return;
 
 	if (ioc->fwfault_debug == 2)
-		for (;;)
-			;
+		for (;;);
 	else
 		panic("panic in %s\n", __func__);
 }
+
+
+#if ((LINUX_VERSION_CODE >= KERNEL_VERSION(5,0,0)) || \
+    (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,36) && \
+     (defined(RHEL_MAJOR) && (RHEL_MAJOR != 6))))
+/**
+ * _base_group_cpus_on_irq - when there are more cpus than available 
+ *				 msix vectors, then group cpus 
+ * 				 together on same irq
+ * @ioc: per adapter object
+ *
+ * Return nothing.
+ */
+static void
+_base_group_cpus_on_irq(struct MPT3SAS_ADAPTER *ioc)
+{
+	struct adapter_reply_queue *reply_q;
+	unsigned int i, cpu, group, nr_cpus, nr_msix, index = 0;
+	cpu = cpumask_first(cpu_online_mask);
+	nr_msix = ioc->reply_queue_count - ioc->high_iops_queues;
+	nr_cpus = num_online_cpus();
+	group = nr_cpus / nr_msix;
+
+	list_for_each_entry(reply_q, &ioc->reply_queue_list, list) {
+
+		if (reply_q->msix_index < ioc->high_iops_queues)
+			continue;
+
+		if (cpu >= nr_cpus)
+			break;
+
+		if (index < nr_cpus % nr_msix)
+			group++;
+
+		for (i = 0 ; i < group ; i++) {
+			ioc->cpu_msix_table[cpu] = reply_q->msix_index;
+			cpu = cpumask_next(cpu, cpu_online_mask);
+		}
+		index++;
+	}
+}
+#endif
 
 /**
  * _base_sas_ioc_info - verbose translation of the ioc status
  * @ioc: per adapter object
  * @mpi_reply: reply mf payload returned from firmware
  * @request_hdr: request mf
+ *
+ * Return nothing.
  */
 static void
 _base_sas_ioc_info(struct MPT3SAS_ADAPTER *ioc, MPI2DefaultReply_t *mpi_reply,
@@ -806,6 +1159,8 @@ _base_sas_ioc_info(struct MPT3SAS_ADAPTER *ioc, MPI2DefaultReply_t *mpi_reply,
 
 	if (ioc_status == MPI2_IOCSTATUS_CONFIG_INVALID_PAGE)
 		return;
+
+
 
 	switch (ioc_status) {
 
@@ -854,9 +1209,6 @@ _base_sas_ioc_info(struct MPT3SAS_ADAPTER *ioc, MPI2DefaultReply_t *mpi_reply,
 	case MPI2_IOCSTATUS_CONFIG_INVALID_TYPE:
 		desc = "config invalid type";
 		break;
-	case MPI2_IOCSTATUS_CONFIG_INVALID_PAGE:
-		desc = "config invalid page";
-		break;
 	case MPI2_IOCSTATUS_CONFIG_INVALID_DATA:
 		desc = "config invalid data";
 		break;
@@ -890,13 +1242,16 @@ _base_sas_ioc_info(struct MPT3SAS_ADAPTER *ioc, MPI2DefaultReply_t *mpi_reply,
 ****************************************************************************/
 
 	case MPI2_IOCSTATUS_EEDP_GUARD_ERROR:
-		desc = "eedp guard error";
+		if (!ioc->disable_eedp_support)
+			desc = "eedp guard error";
 		break;
 	case MPI2_IOCSTATUS_EEDP_REF_TAG_ERROR:
-		desc = "eedp ref tag error";
+		if (!ioc->disable_eedp_support)
+			desc = "eedp ref tag error";
 		break;
 	case MPI2_IOCSTATUS_EEDP_APP_TAG_ERROR:
-		desc = "eedp app tag error";
+		if (!ioc->disable_eedp_support)
+			desc = "eedp app tag error";
 		break;
 
 /****************************************************************************
@@ -999,8 +1354,8 @@ _base_sas_ioc_info(struct MPT3SAS_ADAPTER *ioc, MPI2DefaultReply_t *mpi_reply,
 		break;
 	}
 
-	ioc_warn(ioc, "ioc_status: %s(0x%04x), request(0x%p),(%s)\n",
-		 desc, ioc_status, request_hdr, func_str);
+	printk(MPT3SAS_WARN_FMT "ioc_status: %s(0x%04x), request(0x%p),"
+	    " (%s)\n", ioc->name, desc, ioc_status, request_hdr, func_str);
 
 	_debug_dump_mf(request_hdr, frame_sz/4);
 }
@@ -1009,6 +1364,8 @@ _base_sas_ioc_info(struct MPT3SAS_ADAPTER *ioc, MPI2DefaultReply_t *mpi_reply,
  * _base_display_event_data - verbose translation of firmware asyn events
  * @ioc: per adapter object
  * @mpi_reply: reply mf payload returned from firmware
+ *
+ * Return nothing.
  */
 static void
 _base_display_event_data(struct MPT3SAS_ADAPTER *ioc,
@@ -1021,6 +1378,17 @@ _base_display_event_data(struct MPT3SAS_ADAPTER *ioc,
 		return;
 
 	event = le16_to_cpu(mpi_reply->Event);
+
+	if (ioc->warpdrive_msg)	{
+		switch (event) {
+		case MPI2_EVENT_IR_OPERATION_STATUS:
+		case MPI2_EVENT_IR_VOLUME:
+		case MPI2_EVENT_IR_PHYSICAL_DISK:
+		case MPI2_EVENT_IR_CONFIGURATION_CHANGE_LIST:
+		case MPI2_EVENT_LOG_ENTRY_ADDED:
+			return;
+		}	
+	}
 
 	switch (event) {
 	case MPI2_EVENT_LOG_DATA:
@@ -1039,20 +1407,19 @@ _base_display_event_data(struct MPT3SAS_ADAPTER *ioc,
 		desc = "Device Status Change";
 		break;
 	case MPI2_EVENT_IR_OPERATION_STATUS:
-		if (!ioc->hide_ir_msg)
-			desc = "IR Operation Status";
+		desc = "IR Operation Status";
 		break;
 	case MPI2_EVENT_SAS_DISCOVERY:
 	{
 		Mpi2EventDataSasDiscovery_t *event_data =
 		    (Mpi2EventDataSasDiscovery_t *)mpi_reply->EventData;
-		ioc_info(ioc, "Discovery: (%s)",
-			 event_data->ReasonCode == MPI2_EVENT_SAS_DISC_RC_STARTED ?
-			 "start" : "stop");
+		printk(MPT3SAS_INFO_FMT "SAS Discovery: (%s)", ioc->name,
+		    (event_data->ReasonCode == MPI2_EVENT_SAS_DISC_RC_STARTED) ?
+		    "start" : "stop");
 		if (event_data->DiscoveryStatus)
-			pr_cont(" discovery_status(0x%08x)",
+			printk("discovery_status(0x%08x)",
 			    le32_to_cpu(event_data->DiscoveryStatus));
-		pr_cont("\n");
+		printk("\n");
 		return;
 	}
 	case MPI2_EVENT_SAS_BROADCAST_PRIMITIVE:
@@ -1071,20 +1438,16 @@ _base_display_event_data(struct MPT3SAS_ADAPTER *ioc,
 		desc = "SAS Enclosure Device Status Change";
 		break;
 	case MPI2_EVENT_IR_VOLUME:
-		if (!ioc->hide_ir_msg)
-			desc = "IR Volume";
+		desc = "IR Volume";
 		break;
 	case MPI2_EVENT_IR_PHYSICAL_DISK:
-		if (!ioc->hide_ir_msg)
-			desc = "IR Physical Disk";
+		desc = "IR Physical Disk";
 		break;
 	case MPI2_EVENT_IR_CONFIGURATION_CHANGE_LIST:
-		if (!ioc->hide_ir_msg)
-			desc = "IR Configuration Change List";
+		desc = "IR Configuration Change List";
 		break;
 	case MPI2_EVENT_LOG_ENTRY_ADDED:
-		if (!ioc->hide_ir_msg)
-			desc = "Log Entry Added";
+		desc = "Log Entry Added";
 		break;
 	case MPI2_EVENT_TEMP_THRESHOLD:
 		desc = "Temperature Threshold";
@@ -1102,13 +1465,13 @@ _base_display_event_data(struct MPT3SAS_ADAPTER *ioc,
 	{
 		Mpi26EventDataPCIeEnumeration_t *event_data =
 			(Mpi26EventDataPCIeEnumeration_t *)mpi_reply->EventData;
-		ioc_info(ioc, "PCIE Enumeration: (%s)",
-			 event_data->ReasonCode == MPI26_EVENT_PCIE_ENUM_RC_STARTED ?
-			 "start" : "stop");
+		printk(MPT3SAS_INFO_FMT "PCIE Enumeration: (%s)", ioc->name,
+			   (event_data->ReasonCode == MPI26_EVENT_PCIE_ENUM_RC_STARTED) ?
+			   "start" : "stop");
 		if (event_data->EnumerationStatus)
-			pr_cont("enumeration_status(0x%08x)",
-				le32_to_cpu(event_data->EnumerationStatus));
-		pr_cont("\n");
+			printk("enumeration_status(0x%08x)",
+				   le32_to_cpu(event_data->EnumerationStatus));
+		printk("\n");
 		return;
 	}
 	case MPI2_EVENT_PCIE_TOPOLOGY_CHANGE_LIST:
@@ -1119,13 +1482,15 @@ _base_display_event_data(struct MPT3SAS_ADAPTER *ioc,
 	if (!desc)
 		return;
 
-	ioc_info(ioc, "%s\n", desc);
+	printk(MPT3SAS_INFO_FMT "%s\n", ioc->name, desc);
 }
 
 /**
  * _base_sas_log_info - verbose translation of firmware log info
  * @ioc: per adapter object
  * @log_info: log info
+ *
+ * Return nothing.
  */
 static void
 _base_sas_log_info(struct MPT3SAS_ADAPTER *ioc , u32 log_info)
@@ -1163,16 +1528,17 @@ _base_sas_log_info(struct MPT3SAS_ADAPTER *ioc , u32 log_info)
 		originator_str = "PL";
 		break;
 	case 2:
-		if (!ioc->hide_ir_msg)
-			originator_str = "IR";
-		else
+		if (ioc->warpdrive_msg)
 			originator_str = "WarpDrive";
+		else
+			originator_str = "IR";
 		break;
 	}
 
-	ioc_warn(ioc, "log_info(0x%08x): originator(%s), code(0x%02x), sub_code(0x%04x)\n",
-		 log_info,
-		 originator_str, sas_loginfo.dw.code, sas_loginfo.dw.subcode);
+	printk(MPT3SAS_WARN_FMT "log_info(0x%08x): originator(%s), "
+	    "code(0x%02x), sub_code(0x%04x)\n", ioc->name, log_info,
+	     originator_str, sas_loginfo.dw.code,
+	     sas_loginfo.dw.subcode);
 }
 
 /**
@@ -1181,6 +1547,8 @@ _base_sas_log_info(struct MPT3SAS_ADAPTER *ioc , u32 log_info)
  * @smid: system request message index
  * @msix_index: MSIX table index supplied by the OS
  * @reply: reply message frame(lower 32bit addr)
+ *
+ * Return nothing.
  */
 static void
 _base_display_reply_info(struct MPT3SAS_ADAPTER *ioc, u16 smid, u8 msix_index,
@@ -1192,18 +1560,16 @@ _base_display_reply_info(struct MPT3SAS_ADAPTER *ioc, u16 smid, u8 msix_index,
 
 	mpi_reply = mpt3sas_base_get_reply_virt_addr(ioc, reply);
 	if (unlikely(!mpi_reply)) {
-		ioc_err(ioc, "mpi_reply not valid at %s:%d/%s()!\n",
-			__FILE__, __LINE__, __func__);
+		printk(MPT3SAS_ERR_FMT "mpi_reply not valid at %s:%d/%s()!\n",
+		    ioc->name, __FILE__, __LINE__, __func__);
 		return;
 	}
 	ioc_status = le16_to_cpu(mpi_reply->IOCStatus);
-
 	if ((ioc_status & MPI2_IOCSTATUS_MASK) &&
 	    (ioc->logging_level & MPT_DEBUG_REPLY)) {
 		_base_sas_ioc_info(ioc , mpi_reply,
 		   mpt3sas_base_get_msg_frame(ioc, smid));
 	}
-
 	if (ioc_status & MPI2_IOCSTATUS_FLAG_LOG_INFO_AVAILABLE) {
 		loginfo = le32_to_cpu(mpi_reply->IOCLogInfo);
 		_base_sas_log_info(ioc, loginfo);
@@ -1222,9 +1588,8 @@ _base_display_reply_info(struct MPT3SAS_ADAPTER *ioc, u16 smid, u8 msix_index,
  * @msix_index: MSIX table index supplied by the OS
  * @reply: reply message frame(lower 32bit addr)
  *
- * Return:
- * 1 meaning mf should be freed from _base_interrupt
- * 0 means the mf is freed from this function.
+ * Return 1 meaning mf should be freed from _base_interrupt
+ *        0 means the mf is freed from this function.
  */
 u8
 mpt3sas_base_done(struct MPT3SAS_ADAPTER *ioc, u16 smid, u8 msix_index,
@@ -1256,9 +1621,8 @@ mpt3sas_base_done(struct MPT3SAS_ADAPTER *ioc, u16 smid, u8 msix_index,
  * @msix_index: MSIX table index supplied by the OS
  * @reply: reply message frame(lower 32bit addr)
  *
- * Return:
- * 1 meaning mf should be freed from _base_interrupt
- * 0 means the mf is freed from this function.
+ * Return 1 meaning mf should be freed from _base_interrupt
+ *        0 means the mf is freed from this function.
  */
 static u8
 _base_async_event(struct MPT3SAS_ADAPTER *ioc, u8 msix_index, u32 reply)
@@ -1273,28 +1637,24 @@ _base_async_event(struct MPT3SAS_ADAPTER *ioc, u8 msix_index, u32 reply)
 		return 1;
 	if (mpi_reply->Function != MPI2_FUNCTION_EVENT_NOTIFICATION)
 		return 1;
-
 	_base_display_event_data(ioc, mpi_reply);
-
 	if (!(mpi_reply->AckRequired & MPI2_EVENT_NOTIFICATION_ACK_REQUIRED))
 		goto out;
 	smid = mpt3sas_base_get_smid(ioc, ioc->base_cb_idx);
 	if (!smid) {
-		delayed_event_ack = kzalloc(sizeof(*delayed_event_ack),
-					GFP_ATOMIC);
+		delayed_event_ack = kzalloc(sizeof(*delayed_event_ack), GFP_ATOMIC);
 		if (!delayed_event_ack)
 			goto out;
 		INIT_LIST_HEAD(&delayed_event_ack->list);
 		delayed_event_ack->Event = mpi_reply->Event;
 		delayed_event_ack->EventContext = mpi_reply->EventContext;
 		list_add_tail(&delayed_event_ack->list,
-				&ioc->delayed_event_ack_list);
-		dewtprintk(ioc,
-			   ioc_info(ioc, "DELAYED: EVENT ACK: event (0x%04x)\n",
-				    le16_to_cpu(mpi_reply->Event)));
+			      &ioc->delayed_event_ack_list);
+		dewtprintk(ioc, printk(MPT3SAS_INFO_FMT
+		    "DELAYED: EVENT ACK: event (0x%04x)\n",
+		    ioc->name, le16_to_cpu(mpi_reply->Event)));
 		goto out;
 	}
-
 	ack_request = mpt3sas_base_get_msg_frame(ioc, smid);
 	memset(ack_request, 0, sizeof(Mpi2EventAckRequest_t));
 	ack_request->Function = MPI2_FUNCTION_EVENT_ACK;
@@ -1315,8 +1675,18 @@ _base_async_event(struct MPT3SAS_ADAPTER *ioc, u8 msix_index, u32 reply)
 	return 1;
 }
 
-static struct scsiio_tracker *
-_get_st_from_smid(struct MPT3SAS_ADAPTER *ioc, u16 smid)
+inline struct scsiio_tracker *
+mpt3sas_base_scsi_cmd_priv(struct scsi_cmnd *scmd)
+{
+#if LINUX_VERSION_CODE < KERNEL_VERSION(3,16,0)
+	return (struct scsiio_tracker *)scmd->host_scribble;
+#else
+	return scsi_cmd_priv(scmd);
+#endif
+}
+
+struct scsiio_tracker *
+mpt3sas_get_st_from_smid(struct MPT3SAS_ADAPTER *ioc, u16 smid)
 {
 	struct scsi_cmnd *cmd;
 
@@ -1326,7 +1696,7 @@ _get_st_from_smid(struct MPT3SAS_ADAPTER *ioc, u16 smid)
 
 	cmd = mpt3sas_scsih_scsi_lookup_get(ioc, smid);
 	if (cmd)
-		return scsi_cmd_priv(cmd);
+		return mpt3sas_base_scsi_cmd_priv(cmd);
 
 	return NULL;
 }
@@ -1336,24 +1706,28 @@ _get_st_from_smid(struct MPT3SAS_ADAPTER *ioc, u16 smid)
  * @ioc: per adapter object
  * @smid: system request message index
  *
- * Return: callback index.
+ * Return callback index.
  */
 static u8
 _base_get_cb_idx(struct MPT3SAS_ADAPTER *ioc, u16 smid)
 {
 	int i;
-	u16 ctl_smid = ioc->scsiio_depth - INTERNAL_SCSIIO_CMDS_COUNT + 1;
+	u16 ctl_smid = ioc->shost->can_queue + INTERNAL_SCSIIO_FOR_IOCTL;
+	u16 discovery_smid =
+	    ioc->shost->can_queue + INTERNAL_SCSIIO_FOR_DISCOVERY;
 	u8 cb_idx = 0xFF;
 
 	if (smid < ioc->hi_priority_smid) {
 		struct scsiio_tracker *st;
 
 		if (smid < ctl_smid) {
-			st = _get_st_from_smid(ioc, smid);
+			st = mpt3sas_get_st_from_smid(ioc, smid);
 			if (st)
 				cb_idx = st->cb_idx;
-		} else if (smid == ctl_smid)
+		} else if (smid < discovery_smid)
 			cb_idx = ioc->ctl_cb_idx;
+		else
+			cb_idx = ioc->scsih_cb_idx;
 	} else if (smid < ioc->internal_smid) {
 		i = smid - ioc->hi_priority_smid;
 		cb_idx = ioc->hpr_lookup[i].cb_idx;
@@ -1365,13 +1739,15 @@ _base_get_cb_idx(struct MPT3SAS_ADAPTER *ioc, u16 smid)
 }
 
 /**
- * _base_mask_interrupts - disable interrupts
+ * mpt3sas_base_mask_interrupts - disable interrupts
  * @ioc: per adapter object
  *
  * Disabling ResetIRQ, Reply and Doorbell Interrupts
+ *
+ * Return nothing.
  */
-static void
-_base_mask_interrupts(struct MPT3SAS_ADAPTER *ioc)
+void
+mpt3sas_base_mask_interrupts(struct MPT3SAS_ADAPTER *ioc)
 {
 	u32 him_register;
 
@@ -1387,6 +1763,8 @@ _base_mask_interrupts(struct MPT3SAS_ADAPTER *ioc)
  * @ioc: per adapter object
  *
  * Enabling only Reply Interrupts
+ *
+ * Return nothing.
  */
 static void
 _base_unmask_interrupts(struct MPT3SAS_ADAPTER *ioc)
@@ -1407,25 +1785,13 @@ union reply_descriptor {
 	} u;
 };
 
-static u32 base_mod64(u64 dividend, u32 divisor)
-{
-	u32 remainder;
-
-	if (!divisor)
-		pr_err("mpt3sas: DIVISOR is zero, in div fn\n");
-	remainder = do_div(dividend, divisor);
-	return remainder;
-}
-
 /**
- * _base_process_reply_queue - Process reply descriptors from reply
- *		descriptor post queue.
- * @reply_q: per IRQ's reply queue object.
+ * _base_process_reply_queue - process the reply descriptors from reply queue
+ * @reply_q : per IRQ's reply queue object
  *
- * Return: number of reply descriptors processed from reply
- *		descriptor queue.
+ * returns number of reply descriptors processed from a reply queue.
  */
-static int
+int
 _base_process_reply_queue(struct adapter_reply_queue *reply_q)
 {
 	union reply_descriptor rd;
@@ -1493,6 +1859,11 @@ _base_process_reply_queue(struct adapter_reply_queue *reply_q)
 						    smid);
 				}
 			} else {
+#if defined(TARGET_MODE)
+				if (stm_callbacks.smid_handler)
+					stm_callbacks.smid_handler(ioc,
+					    msix_index, reply);
+#endif
 				_base_async_event(ioc, msix_index, reply);
 			}
 
@@ -1505,13 +1876,29 @@ _base_process_reply_queue(struct adapter_reply_queue *reply_q)
 				ioc->reply_free[ioc->reply_free_host_index] =
 				    cpu_to_le32(reply);
 				if (ioc->is_mcpu_endpoint)
-					_base_clone_reply_to_sys_mem(ioc,
-						reply,
-						ioc->reply_free_host_index);
+					_base_clone_reply_to_sys_mem(ioc, reply,
+								ioc->reply_free_host_index);
+				wmb();
 				writel(ioc->reply_free_host_index,
 				    &ioc->chip->ReplyFreeHostIndex);
+
 			}
+#if defined(TARGET_MODE)
+		} else if (request_descript_type ==
+		    MPI2_RPY_DESCRIPT_FLAGS_TARGET_COMMAND_BUFFER) {
+			if (stm_callbacks.target_command)
+				stm_callbacks.target_command(ioc,
+				    &rpf->TargetCommandBuffer, msix_index);
+		} else if (request_descript_type ==
+		    MPI2_RPY_DESCRIPT_FLAGS_TARGETASSIST_SUCCESS) {
+			if (stm_callbacks.target_assist)
+				stm_callbacks.target_assist(ioc,
+				    &rpf->TargetAssistSuccess);
+			mpt3sas_base_free_smid(ioc, smid);
 		}
+#else
+		}
+#endif
 
 		rpf->Words = cpu_to_le64(ULLONG_MAX);
 		reply_q->reply_post_host_index =
@@ -1522,6 +1909,7 @@ _base_process_reply_queue(struct adapter_reply_queue *reply_q)
 		    reply_q->reply_post_free[reply_q->reply_post_host_index].
 		    Default.ReplyFlags & MPI2_RPY_DESCRIPT_FLAGS_TYPE_MASK;
 		completed_cmds++;
+
 		/* Update the reply post host index after continuously
 		 * processing the threshold number of Reply Descriptors.
 		 * So that FW can find enough entries to post the Reply
@@ -1530,21 +1918,23 @@ _base_process_reply_queue(struct adapter_reply_queue *reply_q)
 		if (!base_mod64(completed_cmds, ioc->thresh_hold)) {
 			if (ioc->combined_reply_queue) {
 				writel(reply_q->reply_post_host_index |
-						((msix_index  & 7) <<
-						 MPI2_RPHI_MSIX_INDEX_SHIFT),
-				    ioc->replyPostRegisterIndex[msix_index/8]);
+				 ((msix_index  & 7) <<
+				 MPI2_RPHI_MSIX_INDEX_SHIFT),
+				 ioc->replyPostRegisterIndex[msix_index/8]);
 			} else {
 				writel(reply_q->reply_post_host_index |
-						(msix_index <<
-						 MPI2_RPHI_MSIX_INDEX_SHIFT),
-						&ioc->chip->ReplyPostHostIndex);
+				 (msix_index << MPI2_RPHI_MSIX_INDEX_SHIFT),
+				 &ioc->chip->ReplyPostHostIndex);
 			}
+
+#if defined(MPT3SAS_ENABLE_IRQ_POLL)
 			if (!reply_q->irq_poll_scheduled) {
 				reply_q->irq_poll_scheduled = true;
 				irq_poll_sched(&reply_q->irqpoll);
 			}
 			atomic_dec(&reply_q->busy);
 			return completed_cmds;
+#endif
 		}
 		if (request_descript_type == MPI2_RPY_DESCRIPT_FLAGS_UNUSED)
 			goto out;
@@ -1561,36 +1951,21 @@ _base_process_reply_queue(struct adapter_reply_queue *reply_q)
 		return completed_cmds;
 	}
 
-	if (ioc->is_warpdrive) {
-		writel(reply_q->reply_post_host_index,
-		ioc->reply_post_host_index[msix_index]);
+	wmb();
+ 	if (ioc->is_warpdrive) {
+ 		writel(reply_q->reply_post_host_index,
+ 			ioc->reply_post_host_index[msix_index]);
 		atomic_dec(&reply_q->busy);
 		return completed_cmds;
 	}
 
-	/* Update Reply Post Host Index.
-	 * For those HBA's which support combined reply queue feature
-	 * 1. Get the correct Supplemental Reply Post Host Index Register.
-	 *    i.e. (msix_index / 8)th entry from Supplemental Reply Post Host
-	 *    Index Register address bank i.e replyPostRegisterIndex[],
-	 * 2. Then update this register with new reply host index value
-	 *    in ReplyPostIndex field and the MSIxIndex field with
-	 *    msix_index value reduced to a value between 0 and 7,
-	 *    using a modulo 8 operation. Since each Supplemental Reply Post
-	 *    Host Index Register supports 8 MSI-X vectors.
-	 *
-	 * For other HBA's just update the Reply Post Host Index register with
-	 * new reply host index value in ReplyPostIndex Field and msix_index
-	 * value in MSIxIndex field.
-	 */
-	if (ioc->combined_reply_queue)
+	if (ioc->combined_reply_queue) {
 		writel(reply_q->reply_post_host_index | ((msix_index  & 7) <<
-			MPI2_RPHI_MSIX_INDEX_SHIFT),
-			ioc->replyPostRegisterIndex[msix_index/8]);
-	else
+			MPI2_RPHI_MSIX_INDEX_SHIFT), ioc->replyPostRegisterIndex[msix_index/8]);
+	} else {
 		writel(reply_q->reply_post_host_index | (msix_index <<
-			MPI2_RPHI_MSIX_INDEX_SHIFT),
-			&ioc->chip->ReplyPostHostIndex);
+			MPI2_RPHI_MSIX_INDEX_SHIFT), &ioc->chip->ReplyPostHostIndex);
+	}
 	atomic_dec(&reply_q->busy);
 	return completed_cmds;
 }
@@ -1599,42 +1974,52 @@ _base_process_reply_queue(struct adapter_reply_queue *reply_q)
  * _base_interrupt - MPT adapter (IOC) specific interrupt handler.
  * @irq: irq number (not used)
  * @bus_id: bus identifier cookie == pointer to MPT_ADAPTER structure
+ * @r: pt_regs pointer (not used)
  *
- * Return: IRQ_HANDLED if processed, else IRQ_NONE.
+ * Return IRQ_HANDLE if processed, else IRQ_NONE.
  */
 static irqreturn_t
+#if (LINUX_VERSION_CODE > KERNEL_VERSION(2,6,18))
 _base_interrupt(int irq, void *bus_id)
+#else
+_base_interrupt(int irq, void *bus_id, struct pt_regs *r)
+#endif
 {
 	struct adapter_reply_queue *reply_q = bus_id;
 	struct MPT3SAS_ADAPTER *ioc = reply_q->ioc;
 
 	if (ioc->mask_interrupts)
 		return IRQ_NONE;
+
+#if defined(MPT3SAS_ENABLE_IRQ_POLL)
 	if (reply_q->irq_poll_scheduled)
 		return IRQ_HANDLED;
+#endif
+
 	return ((_base_process_reply_queue(reply_q) > 0) ?
-			IRQ_HANDLED : IRQ_NONE);
+	    IRQ_HANDLED : IRQ_NONE); 
 }
 
+#if defined(MPT3SAS_ENABLE_IRQ_POLL)
 /**
  * _base_irqpoll - IRQ poll callback handler
  * @irqpoll - irq_poll object
  * @budget - irq poll weight
  *
  * returns number of reply descriptors processed
- */
-static int
-_base_irqpoll(struct irq_poll *irqpoll, int budget)
-{
+ */ 
+int
+_base_irqpoll(struct irq_poll *irqpoll, int budget) {
 	struct adapter_reply_queue *reply_q;
 	int num_entries = 0;
 
 	reply_q = container_of(irqpoll, struct adapter_reply_queue,
-			irqpoll);
+            irqpoll);
 	if (reply_q->irq_line_enable) {
 		disable_irq(reply_q->os_irq);
 		reply_q->irq_line_enable = false;
 	}
+	
 	num_entries = _base_process_reply_queue(reply_q);
 	if (num_entries < budget) {
 		irq_poll_complete(irqpoll);
@@ -1651,30 +2036,38 @@ _base_irqpoll(struct irq_poll *irqpoll, int budget)
  * @ioc: per adapter object
  *
  * returns nothing
- */
-static void
+ */  
+void
 _base_init_irqpolls(struct MPT3SAS_ADAPTER *ioc)
 {
 	struct adapter_reply_queue *reply_q, *next;
+
+
 
 	if (list_empty(&ioc->reply_queue_list))
 		return;
 
 	list_for_each_entry_safe(reply_q, next, &ioc->reply_queue_list, list) {
-		irq_poll_init(&reply_q->irqpoll,
-			ioc->hba_queue_depth/4, _base_irqpoll);
+		irq_poll_init(&reply_q->irqpoll, ioc->thresh_hold, _base_irqpoll);
 		reply_q->irq_poll_scheduled = false;
 		reply_q->irq_line_enable = true;
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(4,9,0))
+		if (ioc->msix_enable)
+			reply_q->os_irq = reply_q->vector;
+		else
+			reply_q->os_irq = ioc->pdev->irq;
+#else
 		reply_q->os_irq = pci_irq_vector(ioc->pdev,
 		    reply_q->msix_index);
+#endif
 	}
 }
+#endif
 
 /**
  * _base_is_controller_msix_enabled - is controller support muli-reply queues
  * @ioc: per adapter object
  *
- * Return: Whether or not MSI/X is enabled.
  */
 static inline int
 _base_is_controller_msix_enabled(struct MPT3SAS_ADAPTER *ioc)
@@ -1683,13 +2076,26 @@ _base_is_controller_msix_enabled(struct MPT3SAS_ADAPTER *ioc)
 	    MPI2_IOCFACTS_CAPABILITY_MSI_X_INDEX) && ioc->msix_enable;
 }
 
+
 /**
- * mpt3sas_base_sync_reply_irqs - flush pending MSIX interrupts
- * @ioc: per adapter object
- * Context: non ISR conext
- *
- * Called when a Task Management request has completed.
- */
+ ** This routine was added because mpt3sas_base_flush_reply_queues()
+ ** skips over reply queues that are currently busy (i.e. being handled
+ ** by interrupt processing in another core). If a reply queue was busy,
+ ** then we need to call synchronize_irq() to make sure the other core
+ ** has finished flushing the queue and completed any calls to the
+ ** mid-layer scsi_done() routine.
+ ** It might be possible to just add the synchronize_irq() call to
+ ** mpt3sas_base_flush_reply_queues(), but that means it would be called
+ ** from an IRQ context, which may lead to deadlocks or other issues.
+ **
+ ** mpt3sas_base_sync_reply_irqs - flush pending MSIX interrupts
+ ** @ioc: per adapter object
+ ** Context: non ISR conext
+ **
+ ** Called when a Task Management request has completed.
+ **
+ ** Return nothing.
+ **/
 void
 mpt3sas_base_sync_reply_irqs(struct MPT3SAS_ADAPTER *ioc)
 {
@@ -1700,14 +2106,15 @@ mpt3sas_base_sync_reply_irqs(struct MPT3SAS_ADAPTER *ioc)
 	 */
 	if (!_base_is_controller_msix_enabled(ioc))
 		return;
-
 	list_for_each_entry(reply_q, &ioc->reply_queue_list, list) {
 		if (ioc->shost_recovery || ioc->remove_host ||
-				ioc->pci_error_recovery)
+			ioc->pci_error_recovery)
 			return;
 		/* TMs are on msix_index == 0 */
 		if (reply_q->msix_index == 0)
 			continue;
+
+#if defined(MPT3SAS_ENABLE_IRQ_POLL)
 		if (reply_q->irq_poll_scheduled) {
 			/* Calling irq_poll_disable will wait for any pending
 			 * callbacks to have completed.
@@ -1719,25 +2126,37 @@ mpt3sas_base_sync_reply_irqs(struct MPT3SAS_ADAPTER *ioc)
 			enable_irq(reply_q->os_irq);
 			continue;
 		}
+#endif
+
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(4,9,0))
+		synchronize_irq(reply_q->vector);
+#else
 		synchronize_irq(pci_irq_vector(ioc->pdev, reply_q->msix_index));
+#endif
 	}
 }
 
+
 /**
- * mpt3sas_base_release_callback_handler - clear interrupt callback handler
+ * mpt3sas_base_release_callback_handler - clear interupt callback handler
  * @cb_idx: callback index
+ *
+ * Return nothing.
  */
 void
 mpt3sas_base_release_callback_handler(u8 cb_idx)
 {
 	mpt_callbacks[cb_idx] = NULL;
 }
+#if defined(TARGET_MODE)
+EXPORT_SYMBOL(mpt3sas_base_release_callback_handler);
+#endif
 
 /**
- * mpt3sas_base_register_callback_handler - obtain index for the interrupt callback handler
+ * mpt3sas_base_register_callback_handler - obtain index for the ISR handler
  * @cb_func: callback function
  *
- * Return: Index of @cb_func.
+ * Returns cb_func.
  */
 u8
 mpt3sas_base_register_callback_handler(MPT_CALLBACK cb_func)
@@ -1751,9 +2170,14 @@ mpt3sas_base_register_callback_handler(MPT_CALLBACK cb_func)
 	mpt_callbacks[cb_idx] = cb_func;
 	return cb_idx;
 }
+#if defined(TARGET_MODE)
+EXPORT_SYMBOL(mpt3sas_base_register_callback_handler);
+#endif
 
 /**
- * mpt3sas_base_initialize_callback_handler - initialize the interrupt callback handler
+ * mpt3sas_base_initialize_callback_handler - initialize the ISR handler
+ *
+ * Return nothing.
  */
 void
 mpt3sas_base_initialize_callback_handler(void)
@@ -1764,6 +2188,51 @@ mpt3sas_base_initialize_callback_handler(void)
 		mpt3sas_base_release_callback_handler(cb_idx);
 }
 
+#if defined(TARGET_MODE)
+/**
+ * mpt3sas_base_stm_release_callback_handler - clear STM callback handler
+ *
+ * Return nothing.
+ */
+void
+mpt3sas_base_stm_release_callback_handler(void)
+{
+	stm_callbacks.watchdog = NULL;
+	stm_callbacks.target_command = NULL;
+	stm_callbacks.target_assist = NULL;
+	stm_callbacks.smid_handler = NULL;
+	stm_callbacks.reset_handler = NULL;
+}
+EXPORT_SYMBOL(mpt3sas_base_stm_release_callback_handler);
+
+/**
+ * mpt3sas_base_stm_register_callback_handler - Set the STM callbacks
+ * @stm_funcs: Structure containing the function pointers
+ *
+ */
+void
+mpt3sas_base_stm_register_callback_handler(struct STM_CALLBACK stm_funcs)
+{
+
+	stm_callbacks.watchdog = stm_funcs.watchdog;
+	stm_callbacks.target_command = stm_funcs.target_command;
+	stm_callbacks.target_assist = stm_funcs.target_assist;
+	stm_callbacks.smid_handler = stm_funcs.smid_handler;
+	stm_callbacks.reset_handler = stm_funcs.reset_handler;
+}
+EXPORT_SYMBOL(mpt3sas_base_stm_register_callback_handler);
+
+/**
+ * mpt3sas_base_stm_initialize_callback_handler - initialize the stm handler
+ *
+ * Return nothing.
+ */
+void
+mpt3sas_base_stm_initialize_callback_handler(void)
+{
+	mpt3sas_base_stm_release_callback_handler();
+}
+#endif
 
 /**
  * _base_build_zero_len_sge - build zero length sg entry
@@ -1773,6 +2242,8 @@ mpt3sas_base_initialize_callback_handler(void)
  * Create a zero length scatter gather entry to insure the IOCs hardware has
  * something to use if the target device goes brain dead and tries
  * to send data even when none is asked for.
+ *
+ * Return nothing.
  */
 static void
 _base_build_zero_len_sge(struct MPT3SAS_ADAPTER *ioc, void *paddr)
@@ -1789,6 +2260,8 @@ _base_build_zero_len_sge(struct MPT3SAS_ADAPTER *ioc, void *paddr)
  * @paddr: virtual address for SGE
  * @flags_length: SGE flags and data transfer length
  * @dma_addr: Physical address
+ *
+ * Return nothing.
  */
 static void
 _base_add_sg_single_32(void *paddr, u32 flags_length, dma_addr_t dma_addr)
@@ -1807,6 +2280,8 @@ _base_add_sg_single_32(void *paddr, u32 flags_length, dma_addr_t dma_addr)
  * @paddr: virtual address for SGE
  * @flags_length: SGE flags and data transfer length
  * @dma_addr: Physical address
+ *
+ * Return nothing.
  */
 static void
 _base_add_sg_single_64(void *paddr, u32 flags_length, dma_addr_t dma_addr)
@@ -1822,17 +2297,17 @@ _base_add_sg_single_64(void *paddr, u32 flags_length, dma_addr_t dma_addr)
 /**
  * _base_get_chain_buffer_tracker - obtain chain tracker
  * @ioc: per adapter object
- * @scmd: SCSI commands of the IO request
+ * @smid: smid associated to an IO request
  *
- * Return: chain tracker from chain_lookup table using key as
+ * Returns chain tracker from chain_lookup table using key as
  * smid and smid's chain_offset.
  */
 static struct chain_tracker *
 _base_get_chain_buffer_tracker(struct MPT3SAS_ADAPTER *ioc,
-			       struct scsi_cmnd *scmd)
+			      struct scsi_cmnd *scmd)
 {
 	struct chain_tracker *chain_req;
-	struct scsiio_tracker *st = scsi_cmd_priv(scmd);
+	struct scsiio_tracker *st = mpt3sas_base_scsi_cmd_priv(scmd);
 	u16 smid = st->smid;
 	u8 chain_offset =
 	   atomic_read(&ioc->chain_lookup[smid - 1].chain_offset);
@@ -1854,6 +2329,8 @@ _base_get_chain_buffer_tracker(struct MPT3SAS_ADAPTER *ioc,
  * @data_out_sz: data xfer size for WRITES
  * @data_in_dma: physical address for READS
  * @data_in_sz: data xfer size for READS
+ *
+ * Return nothing.
  */
 static void
 _base_build_sg(struct MPT3SAS_ADAPTER *ioc, void *psge,
@@ -1905,68 +2382,70 @@ _base_build_sg(struct MPT3SAS_ADAPTER *ioc, void *psge,
 /* IEEE format sgls */
 
 /**
- * _base_build_nvme_prp - This function is called for NVMe end devices to build
- * a native SGL (NVMe PRP). The native SGL is built starting in the first PRP
- * entry of the NVMe message (PRP1).  If the data buffer is small enough to be
- * described entirely using PRP1, then PRP2 is not used.  If needed, PRP2 is
- * used to describe a larger data buffer.  If the data buffer is too large to
- * describe using the two PRP entriess inside the NVMe message, then PRP1
- * describes the first data memory segment, and PRP2 contains a pointer to a PRP
- * list located elsewhere in memory to describe the remaining data memory
- * segments.  The PRP list will be contiguous.
- *
- * The native SGL for NVMe devices is a Physical Region Page (PRP).  A PRP
- * consists of a list of PRP entries to describe a number of noncontigous
- * physical memory segments as a single memory buffer, just as a SGL does.  Note
- * however, that this function is only used by the IOCTL call, so the memory
- * given will be guaranteed to be contiguous.  There is no need to translate
- * non-contiguous SGL into a PRP in this case.  All PRPs will describe
- * contiguous space that is one page size each.
- *
- * Each NVMe message contains two PRP entries.  The first (PRP1) either contains
- * a PRP list pointer or a PRP element, depending upon the command.  PRP2
- * contains the second PRP element if the memory being described fits within 2
- * PRP entries, or a PRP list pointer if the PRP spans more than two entries.
- *
- * A PRP list pointer contains the address of a PRP list, structured as a linear
- * array of PRP entries.  Each PRP entry in this list describes a segment of
- * physical memory.
- *
- * Each 64-bit PRP entry comprises an address and an offset field.  The address
- * always points at the beginning of a 4KB physical memory page, and the offset
- * describes where within that 4KB page the memory segment begins.  Only the
- * first element in a PRP list may contain a non-zero offest, implying that all
- * memory segments following the first begin at the start of a 4KB page.
- *
- * Each PRP element normally describes 4KB of physical memory, with exceptions
- * for the first and last elements in the list.  If the memory being described
- * by the list begins at a non-zero offset within the first 4KB page, then the
- * first PRP element will contain a non-zero offset indicating where the region
- * begins within the 4KB page.  The last memory segment may end before the end
- * of the 4KB segment, depending upon the overall size of the memory being
- * described by the PRP list.
- *
- * Since PRP entries lack any indication of size, the overall data buffer length
- * is used to determine where the end of the data memory buffer is located, and
- * how many PRP entries are required to describe it.
- *
- * @ioc: per adapter object
- * @smid: system request message index for getting asscociated SGL
- * @nvme_encap_request: the NVMe request msg frame pointer
- * @data_out_dma: physical address for WRITES
- * @data_out_sz: data xfer size for WRITES
- * @data_in_dma: physical address for READS
- * @data_in_sz: data xfer size for READS
- */
+* _base_build_nvme_prp - This function is called for NVMe end devices to build
+* a native SGL (NVMe PRP). The native SGL is built starting in the first PRP
+* entry of the NVMe message (PRP1).  If the data buffer is small enough to be
+* described entirely using PRP1, then PRP2 is not used.  If needed, PRP2 is
+* used to describe a larger data buffer.  If the data buffer is too large to
+* describe using the two PRP entriess inside the NVMe message, then PRP1
+* describes the first data memory segment, and PRP2 contains a pointer to a PRP
+* list located elsewhere in memory to describe the remaining data memory
+* segments.  The PRP list will be contiguous.
+
+* The native SGL for NVMe devices is a Physical Region Page (PRP).  A PRP
+* consists of a list of PRP entries to describe a number of noncontigous
+* physical memory segments as a single memory buffer, just as a SGL does.  Note
+* however, that this function is only used by the IOCTL call, so the memory
+* given will be guaranteed to be contiguous.  There is no need to translate
+* non-contiguous SGL into a PRP in this case.  All PRPs will describe
+* contiguous space that is one page size each.
+*
+* Each NVMe message contains two PRP entries.  The first (PRP1) either contains
+* a PRP list pointer or a PRP element, depending upon the command.  PRP2
+* contains the second PRP element if the memory being described fits within 2
+* PRP entries, or a PRP list pointer if the PRP spans more than two entries.
+*
+* A PRP list pointer contains the address of a PRP list, structured as a linear
+* array of PRP entries.  Each PRP entry in this list describes a segment of
+* physical memory.
+*
+* Each 64-bit PRP entry comprises an address and an offset field.  The address
+* always points at the beginning of a 4KB physical memory page, and the offset 
+* describes where within that 4KB page the memory segment begins.  Only the
+* first element in a PRP list may contain a non-zero offest, implying that all
+* memory segments following the first begin at the start of a 4KB page.
+*
+* Each PRP element normally describes 4KB of physical memory, with exceptions
+* for the first and last elements in the list.  If the memory being described
+* by the list begins at a non-zero offset within the first 4KB page, then the
+* first PRP element will contain a non-zero offset indicating where the region
+* begins within the 4KB page.  The last memory segment may end before the end
+* of the 4KB segment, depending upon the overall size of the memory being
+* described by the PRP list. 
+*
+* Since PRP entries lack any indication of size, the overall data buffer length
+* is used to determine where the end of the data memory buffer is located, and
+* how many PRP entries are required to describe it.
+*
+* @ioc: per adapter object 
+* @smid: system request message index for getting asscociated SGL
+* @nvme_encap_request: the NVMe request msg frame pointer
+* @data_out_dma: physical address for WRITES
+* @data_out_sz: data xfer size for WRITES
+* @data_in_dma: physical address for READS
+* @data_in_sz: data xfer size for READS
+*
+* Returns nothing.
+*/
 static void
 _base_build_nvme_prp(struct MPT3SAS_ADAPTER *ioc, u16 smid,
-	Mpi26NVMeEncapsulatedRequest_t *nvme_encap_request,
-	dma_addr_t data_out_dma, size_t data_out_sz, dma_addr_t data_in_dma,
-	size_t data_in_sz)
+    Mpi26NVMeEncapsulatedRequest_t *nvme_encap_request,
+    dma_addr_t data_out_dma, size_t data_out_sz, dma_addr_t data_in_dma,
+    size_t data_in_sz)
 {
 	int		prp_size = NVME_PRP_SIZE;
-	__le64		*prp_entry, *prp1_entry, *prp2_entry;
-	__le64		*prp_page;
+	u64		*prp_entry, *prp1_entry, *prp2_entry;
+	u64		*prp_page;
 	dma_addr_t	prp_entry_dma, prp_page_dma, dma_addr;
 	u32		offset, entry_len;
 	u32		page_mask_result, page_mask;
@@ -1980,15 +2459,30 @@ _base_build_nvme_prp(struct MPT3SAS_ADAPTER *ioc, u16 smid,
 	 */
 	if (!data_in_sz && !data_out_sz)
 		return;
+
+	/*
+	 * Set pointers to PRP1 and PRP2, which are in the NVMe command.
+	 * PRP1 is located at a 24 byte offset from the start of the NVMe
+	 * command.  Then set the current PRP entry pointer to PRP1.
+	 */
 	prp1_entry = &nvme_cmd->prp1;
 	prp2_entry = &nvme_cmd->prp2;
 	prp_entry = prp1_entry;
+
 	/*
 	 * For the PRP entries, use the specially allocated buffer of
 	 * contiguous memory.
+	 * We don't need any PRP list, if data lengh is <= page_size,
+	 * Also we are reusing this buffer while framing native NVMe 
+	 * DSM command for SCSI UNMAP.
 	 */
-	prp_page = (__le64 *)mpt3sas_base_get_pcie_sgl(ioc, smid);
-	prp_page_dma = mpt3sas_base_get_pcie_sgl_dma(ioc, smid);
+	if (data_in_sz > ioc->page_size || data_out_sz > ioc->page_size) {
+		prp_page = (u64 *)mpt3sas_base_get_pcie_sgl(ioc, smid);
+		prp_page_dma = mpt3sas_base_get_pcie_sgl_dma(ioc, smid);
+	} else {
+		prp_page = NULL;
+		prp_page_dma = 0;
+	}
 
 	/*
 	 * Check if we are within 1 entry of a page boundary we don't
@@ -1996,9 +2490,10 @@ _base_build_nvme_prp(struct MPT3SAS_ADAPTER *ioc, u16 smid,
 	 */
 	page_mask = ioc->page_size - 1;
 	page_mask_result = (uintptr_t)((u8 *)prp_page + prp_size) & page_mask;
-	if (!page_mask_result) {
+	if (!page_mask_result)
+	{
 		/* Bump up to next page boundary. */
-		prp_page = (__le64 *)((u8 *)prp_page + prp_size);
+		prp_page = (u64 *)((u8 *)prp_page + prp_size);
 		prp_page_dma = prp_page_dma + prp_size;
 	}
 
@@ -2009,22 +2504,27 @@ _base_build_nvme_prp(struct MPT3SAS_ADAPTER *ioc, u16 smid,
 	prp_entry_dma = prp_page_dma;
 
 	/* Get physical address and length of the data buffer. */
-	if (data_in_sz) {
+	if (data_in_sz)
+	{
 		dma_addr = data_in_dma;
 		length = data_in_sz;
-	} else {
+	}
+	else
+	{
 		dma_addr = data_out_dma;
 		length = data_out_sz;
 	}
 
 	/* Loop while the length is not zero. */
-	while (length) {
+	while (length)
+	{
 		/*
 		 * Check if we need to put a list pointer here if we are at
 		 * page boundary - prp_size (8 bytes).
 		 */
 		page_mask_result = (prp_entry_dma + prp_size) & page_mask;
-		if (!page_mask_result) {
+		if (!page_mask_result)
+		{
 			/*
 			 * This is the last entry in a PRP List, so we need to
 			 * put a PRP list pointer here.  What this does is:
@@ -2046,7 +2546,8 @@ _base_build_nvme_prp(struct MPT3SAS_ADAPTER *ioc, u16 smid,
 		offset = dma_addr & page_mask;
 		entry_len = ioc->page_size - offset;
 
-		if (prp_entry == prp1_entry) {
+		if (prp_entry == prp1_entry)
+		{
 			/*
 			 * Must fill in the first PRP pointer (PRP1) before
 			 * moving on.
@@ -2058,13 +2559,16 @@ _base_build_nvme_prp(struct MPT3SAS_ADAPTER *ioc, u16 smid,
 			 * command (PRP2).
 			 */
 			prp_entry = prp2_entry;
-		} else if (prp_entry == prp2_entry) {
+		}
+		else if (prp_entry == prp2_entry)
+		{
 			/*
 			 * Should the PRP2 entry be a PRP List pointer or just
 			 * a regular PRP pointer?  If there is more than one
 			 * more page of data, must use a PRP List pointer.
 			 */
-			if (length > ioc->page_size) {
+			if (length > ioc->page_size)
+			{
 				/*
 				 * PRP2 will contain a PRP List pointer because
 				 * more PRP's are needed with this command. The
@@ -2078,14 +2582,18 @@ _base_build_nvme_prp(struct MPT3SAS_ADAPTER *ioc, u16 smid,
 				 * first PRP List.
 				 */
 				prp_entry = prp_page;
-			} else {
+			}
+			else
+			{
 				/*
 				 * After this, the PRP Entries are complete.
 				 * This command uses 2 PRP's and no PRP list.
 				 */
 				*prp2_entry = cpu_to_le64(dma_addr);
 			}
-		} else {
+		}
+		else
+		{
 			/*
 			 * Put entry in list and bump the addresses.
 			 *
@@ -2118,27 +2626,27 @@ _base_build_nvme_prp(struct MPT3SAS_ADAPTER *ioc, u16 smid,
  *
  * @ioc:		per adapter object
  * @scmd:		SCSI command from the mid-layer
+ * @sg_scmd:		SG list pointer
  * @mpi_request:	mpi request
  * @smid:		msg Index
  * @sge_count:		scatter gather element count.
  *
- * Return:		true: PRPs are built
- *			false: IEEE SGLs needs to be built
+ * Returns:		Nothing
  */
-static void
+void
 base_make_prp_nvme(struct MPT3SAS_ADAPTER *ioc,
-		struct scsi_cmnd *scmd,
+		struct scsi_cmnd *scmd, 
+		struct scatterlist *sg_scmd,
 		Mpi25SCSIIORequest_t *mpi_request,
 		u16 smid, int sge_count)
 {
 	int sge_len, num_prp_in_chain = 0;
 	Mpi25IeeeSgeChain64_t *main_chain_element, *ptr_first_sgl;
-	__le64 *curr_buff;
+	u64 *curr_buff;
 	dma_addr_t msg_dma, sge_addr, offset;
 	u32 page_mask, page_mask_result;
-	struct scatterlist *sg_scmd;
 	u32 first_prp_len;
-	int data_len = scsi_bufflen(scmd);
+	int data_len;
 	u32 nvme_pg_size;
 
 	nvme_pg_size = max_t(u32, ioc->page_size, NVME_PRP_PAGE_SIZE);
@@ -2191,7 +2699,11 @@ base_make_prp_nvme(struct MPT3SAS_ADAPTER *ioc,
 
 	/* Build first prp, sge need not to be page aligned*/
 	ptr_first_sgl = (pMpi25IeeeSgeChain64_t)&mpi_request->SGL;
-	sg_scmd = scsi_sglist(scmd);
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,23))
+	data_len = scmd->request_bufflen;
+#else
+	data_len = scsi_bufflen(scmd);
+#endif
 	sge_addr = sg_dma_address(sg_scmd);
 	sge_len = sg_dma_len(sg_scmd);
 
@@ -2207,7 +2719,11 @@ base_make_prp_nvme(struct MPT3SAS_ADAPTER *ioc,
 		sge_addr += first_prp_len;
 		sge_len -= first_prp_len;
 	} else if (data_len && (sge_len == first_prp_len)) {
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,24))
+		sg_scmd++;
+#else
 		sg_scmd = sg_next(sg_scmd);
+#endif
 		sge_addr = sg_dma_address(sg_scmd);
 		sge_len = sg_dma_len(sg_scmd);
 	}
@@ -2242,26 +2758,62 @@ base_make_prp_nvme(struct MPT3SAS_ADAPTER *ioc,
 		if (sge_len > 0)
 			continue;
 
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,24))
+		sg_scmd++;
+#else
 		sg_scmd = sg_next(sg_scmd);
+#endif
 		sge_addr = sg_dma_address(sg_scmd);
 		sge_len = sg_dma_len(sg_scmd);
 	}
 
 	main_chain_element->Length =
 		cpu_to_le32(num_prp_in_chain * sizeof(u64));
+
 	return;
 }
 
+u32 base_mod64(u64 dividend, u32 divisor)
+{
+	u32 remainder;
+
+	if (!divisor)
+		pr_err(KERN_ERR "mpt3sas : DIVISOR is zero, in div fn\n");
+	remainder = do_div(dividend, divisor);
+	return remainder;
+}
+
+
+/**
+ * base_is_prp_possible - This function is called for PCIe end devices to
+ * check if we need to build a native NVMe PRP.
+ * @ioc: per adapter object
+ * @pcie_device: points to the PCIe device's info
+ * @scmd: scsi command
+ * @sg_scmd: SG list pointer
+ * @sge_count: scatter gather element count.
+ *
+ * Returns 1 if native NVMe PRP to be built else 0 to build native SGL.
+ */
 static bool
 base_is_prp_possible(struct MPT3SAS_ADAPTER *ioc,
-	struct _pcie_device *pcie_device, struct scsi_cmnd *scmd, int sge_count)
+	struct _pcie_device *pcie_device, struct scsi_cmnd *scmd, 
+	struct scatterlist *sg_scmd, int sge_count)
 {
 	u32 data_length = 0;
 	bool build_prp = true;
+	u32 i, nvme_pg_size;
 
-	data_length = scsi_bufflen(scmd);
+	nvme_pg_size = max_t(u32, ioc->page_size,
+			NVME_PRP_PAGE_SIZE);
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,23))
+	data_length = cpu_to_le32(scmd->request_bufflen);
+#else
+	data_length = cpu_to_le32(scsi_bufflen(scmd));
+#endif
+
 	if (pcie_device &&
-	    (mpt3sas_scsih_is_pcie_scsi_device(pcie_device->device_info))) {
+		(mpt3sas_scsih_is_pcie_scsi_device(pcie_device->device_info))) {
 		build_prp = false;
 		return build_prp;
 	}
@@ -2269,9 +2821,64 @@ base_is_prp_possible(struct MPT3SAS_ADAPTER *ioc,
 	/* If Datalenth is <= 16K and number of SGE’s entries are <= 2
 	 * we built IEEE SGL
 	 */
-	if ((data_length <= NVME_PRP_PAGE_SIZE*4) && (sge_count <= 2))
+	if ((data_length <= NVME_PRP_PAGE_SIZE*4) && (sge_count <= 2)) {
 		build_prp = false;
+		return build_prp;
+	}
+	/*
+	 ** Below code detects gaps/holes in IO data buffers.
+	 ** What does holes/gaps mean?
+	 ** Any SGE except first one in a SGL starts at non NVME page size
+	 ** aligned address OR Any SGE except last one in a SGL ends at
+	 ** non NVME page size boundary.
+	 **
+	 ** Driver has already informed block layer by setting boundary rules
+	 ** for bio merging done at NVME page size boundary calling kernel API
+	 ** blk_queue_virt_boundary inside slave_config.
+	 ** Still there is possibility of IO coming with holes to driver because
+	 ** of IO merging done by IO scheduler.
+	 **
+	 ** With SCSI BLK MQ enabled, there will be no IO with holes as there
+	 ** is no IO scheduling so no IO merging.
+	 **
+	 ** With SCSI BLK MQ disabled, IO scheduler may attempt to merge IOs and
+	 ** then sending IOs with holes.
+	 **
+	 ** Though driver can request block layer to disable IO merging by
+	 ** calling queue_flag_set_unlocked(QUEUE_FLAG_NOMERGES,
+	 ** sdev->request_queue) but user may tune sysfs parameter- nomerges
+	 ** again to 0 or 1.
+	 **
+	 ** If in future IO scheduling is enabled with SCSI BLK MQ,
+	 ** this algorithm to detect holes will be required in driver
+	 ** for SCSI BLK MQ enabled case as well.
+	 **
+	 **/
+	scsi_for_each_sg(scmd, sg_scmd, sge_count, i) {
+		if ((i != 0) && (i != (sge_count - 1))) {
+			if (base_mod64(sg_dma_len(sg_scmd), nvme_pg_size) ||
+				base_mod64(sg_dma_address(sg_scmd),
+					nvme_pg_size)) {
+				build_prp = false;
+				break;
+			}
+		}
 
+		if ((sge_count > 1) && (i == 0)) {
+			if ((base_mod64((sg_dma_address(sg_scmd) +
+				sg_dma_len(sg_scmd)), nvme_pg_size))) {
+				build_prp = false;
+				break;
+			}
+		}
+
+		if ((sge_count > 1) && (i == (sge_count - 1))) {
+			if (base_mod64(sg_dma_address(sg_scmd), nvme_pg_size)) {
+				build_prp = false;
+				break;
+			}
+		}
+	}
 	return build_prp;
 }
 
@@ -2288,27 +2895,61 @@ base_is_prp_possible(struct MPT3SAS_ADAPTER *ioc,
  * @scmd: scsi command
  * @pcie_device: points to the PCIe device's info
  *
- * Return: 0 if native SGL was built, 1 if no SGL was built
+ * Returns 0 if native SGL was built, 1 if no SGL was built
  */
 static int
 _base_check_pcie_native_sgl(struct MPT3SAS_ADAPTER *ioc,
 	Mpi25SCSIIORequest_t *mpi_request, u16 smid, struct scsi_cmnd *scmd,
 	struct _pcie_device *pcie_device)
 {
+	struct scatterlist *sg_scmd;
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,23))
+	u32 sges_left;
+#else
 	int sges_left;
+#endif
 
 	/* Get the SG list pointer and info. */
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,23))
+	if (!scmd->use_sg) {
+		/* single buffer sge */
+		scmd->SCp.dma_handle = pci_map_single(ioc->pdev,
+		    scmd->request_buffer, scmd->request_bufflen,
+		    scmd->sc_data_direction);
+		if (pci_dma_mapping_error(scmd->SCp.dma_handle)) {
+			sdev_printk(KERN_ERR, scmd->device, "pci_map_single"
+			" failed: request for %d bytes!\n",
+			scmd->request_bufflen);
+			return 1;
+		}
+		sg_scmd = (struct scatterlist *) scmd->request_buffer;
+		sges_left = 1;
+	} else {
+		/* sg list provided */
+		sg_scmd = (struct scatterlist *) scmd->request_buffer;
+		sges_left = pci_map_sg(ioc->pdev, sg_scmd, scmd->use_sg,
+		    scmd->sc_data_direction);
+
+		if (!sges_left) {
+			sdev_printk(KERN_ERR, scmd->device, "pci_map_sg"
+			    " failed: request for %d bytes!\n",
+			    scmd->request_bufflen);
+			return 1;
+		}
+	}
+#else
+	sg_scmd = scsi_sglist(scmd);
 	sges_left = scsi_dma_map(scmd);
 	if (sges_left < 0) {
-		sdev_printk(KERN_ERR, scmd->device,
-			"scsi_dma_map failed: request for %d bytes!\n",
-			scsi_bufflen(scmd));
+		sdev_printk(KERN_ERR, scmd->device, "scsi_dma_map"
+		" failed: request for %d bytes!\n", scsi_bufflen(scmd));
 		return 1;
 	}
+#endif
 
 	/* Check if we need to build a native SG list. */
 	if (base_is_prp_possible(ioc, pcie_device,
-				scmd, sges_left) == 0) {
+				scmd, sg_scmd, sges_left) == 0) {
 		/* We built a native SG list, just return. */
 		goto out;
 	}
@@ -2316,80 +2957,56 @@ _base_check_pcie_native_sgl(struct MPT3SAS_ADAPTER *ioc,
 	/*
 	 * Build native NVMe PRP.
 	 */
-	base_make_prp_nvme(ioc, scmd, mpi_request,
+	base_make_prp_nvme(ioc, scmd, sg_scmd, mpi_request,
 			smid, sges_left);
 
 	return 0;
 out:
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,23))
+	if (scmd->use_sg)
+		pci_unmap_sg(ioc->pdev, (struct scatterlist *)
+		    scmd->request_buffer, scmd->use_sg,
+		    scmd->sc_data_direction);
+	else if (scmd->request_bufflen)
+		pci_unmap_single(ioc->pdev, scmd->SCp.dma_handle,
+		    scmd->request_bufflen, scmd->sc_data_direction);
+#else
 	scsi_dma_unmap(scmd);
+#endif
 	return 1;
 }
 
 /**
- * _base_add_sg_single_ieee - add sg element for IEEE format
- * @paddr: virtual address for SGE
- * @flags: SGE flags
- * @chain_offset: number of 128 byte elements from start of segment
- * @length: data transfer length
- * @dma_addr: Physical address
- */
-static void
-_base_add_sg_single_ieee(void *paddr, u8 flags, u8 chain_offset, u32 length,
-	dma_addr_t dma_addr)
-{
-	Mpi25IeeeSgeChain64_t *sgel = paddr;
-
-	sgel->Flags = flags;
-	sgel->NextChainOffset = chain_offset;
-	sgel->Length = cpu_to_le32(length);
-	sgel->Address = cpu_to_le64(dma_addr);
-}
-
-/**
- * _base_build_zero_len_sge_ieee - build zero length sg entry for IEEE format
- * @ioc: per adapter object
- * @paddr: virtual address for SGE
- *
- * Create a zero length scatter gather entry to insure the IOCs hardware has
- * something to use if the target device goes brain dead and tries
- * to send data even when none is asked for.
- */
-static void
-_base_build_zero_len_sge_ieee(struct MPT3SAS_ADAPTER *ioc, void *paddr)
-{
-	u8 sgl_flags = (MPI2_IEEE_SGE_FLAGS_SIMPLE_ELEMENT |
-		MPI2_IEEE_SGE_FLAGS_SYSTEM_ADDR |
-		MPI25_IEEE_SGE_FLAGS_END_OF_LIST);
-
-	_base_add_sg_single_ieee(paddr, sgl_flags, 0, 0, -1);
-}
-
-/**
- * _base_build_sg_scmd - main sg creation routine
+ * _base_build_sg_scmd - mpt2sas main sg creation routine
  *		pcie_device is unused here!
  * @ioc: per adapter object
  * @scmd: scsi command
- * @smid: system request message index
+ * @smid: system request message index 
  * @unused: unused pcie_device pointer
+ * 
  * Context: none.
  *
  * The main routine that builds scatter gather table from a given
  * scsi request sent via the .queuecommand main handler.
  *
- * Return: 0 success, anything else error
+ * Returns 0 success, anything else error
  */
 static int
 _base_build_sg_scmd(struct MPT3SAS_ADAPTER *ioc,
 	struct scsi_cmnd *scmd, u16 smid, struct _pcie_device *unused)
 {
-	Mpi2SCSIIORequest_t *mpi_request;
+	Mpi25SCSIIORequest_t *mpi_request;
 	dma_addr_t chain_dma;
 	struct scatterlist *sg_scmd;
 	void *sg_local, *chain;
 	u32 chain_offset;
 	u32 chain_length;
 	u32 chain_flags;
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,23))
+	u32 sges_left;
+#else
 	int sges_left;
+#endif
 	u32 sges_in_segment;
 	u32 sgl_flags;
 	u32 sgl_flags_last_element;
@@ -2409,14 +3026,63 @@ _base_build_sg_scmd(struct MPT3SAS_ADAPTER *ioc,
 	    << MPI2_SGE_FLAGS_SHIFT;
 	sgl_flags = sgl_flags << MPI2_SGE_FLAGS_SHIFT;
 
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,23))
+	/* single buffer sge */
+	if (!scmd->use_sg) {
+		scmd->SCp.dma_handle = pci_map_single(ioc->pdev,
+		    scmd->request_buffer, scmd->request_bufflen,
+		    scmd->sc_data_direction);
+		if (pci_dma_mapping_error(scmd->SCp.dma_handle)) {
+			sdev_printk(KERN_ERR, scmd->device, "pci_map_single"
+			" failed: request for %d bytes!\n",
+			scmd->request_bufflen);
+			return -ENOMEM;
+		}
+		ioc->base_add_sg_single(&mpi_request->SGL,
+		    sgl_flags_end_buffer | scmd->request_bufflen,
+		    scmd->SCp.dma_handle);
+		return 0;
+	}
+
+	/* sg list provided */
+	sg_scmd = (struct scatterlist *) scmd->request_buffer;
+	sges_left = pci_map_sg(ioc->pdev, sg_scmd, scmd->use_sg,
+	    scmd->sc_data_direction);
+
+#if defined(CRACK_MONKEY_EEDP) 
+	if (!ioc->disable_eedp_support) {
+		if (scmd->cmnd[0] == INQUIRY) {
+			scmd->host_scribble =
+				page_address(((struct scatterlist *)
+					scmd->request_buffer)[0].page)+
+				      ((struct scatterlist *)
+				       scmd->request_buffer)[0].offset;
+		}
+	}
+#endif /* CRACK_MONKEY_EEDP */
+	if (!sges_left) {
+		sdev_printk(KERN_ERR, scmd->device, "pci_map_sg"
+		" failed: request for %d bytes!\n", scmd->request_bufflen);
+		return -ENOMEM;
+	}
+#else
 	sg_scmd = scsi_sglist(scmd);
 	sges_left = scsi_dma_map(scmd);
 	if (sges_left < 0) {
-		sdev_printk(KERN_ERR, scmd->device,
-		 "scsi_dma_map failed: request for %d bytes!\n",
-		 scsi_bufflen(scmd));
+		sdev_printk(KERN_ERR, scmd->device, "scsi_dma_map"
+		" failed: request for %d bytes!\n", scsi_bufflen(scmd));
 		return -ENOMEM;
 	}
+
+#if defined(CRACK_MONKEY_EEDP)
+	if (!ioc->disable_eedp_support) {
+		if (scmd->cmnd[0] == INQUIRY)
+			scmd->host_scribble = page_address(sg_page(sg_scmd)) +
+				sg_scmd[0].offset;
+	}
+#endif /* CRACK_MONKEY_EEDP */
+#endif
+
 
 	sg_local = &mpi_request->SGL;
 	sges_in_segment = ioc->max_sges_in_main_message;
@@ -2435,7 +3101,11 @@ _base_build_sg_scmd(struct MPT3SAS_ADAPTER *ioc,
 		else
 			ioc->base_add_sg_single(sg_local, sgl_flags |
 			    sg_dma_len(sg_scmd), sg_dma_address(sg_scmd));
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,24))
+		sg_scmd++;
+#else
 		sg_scmd = sg_next(sg_scmd);
+#endif
 		sg_local += ioc->sge_size;
 		sges_left--;
 		sges_in_segment--;
@@ -2477,7 +3147,11 @@ _base_build_sg_scmd(struct MPT3SAS_ADAPTER *ioc,
 				ioc->base_add_sg_single(sg_local, sgl_flags |
 				    sg_dma_len(sg_scmd),
 				    sg_dma_address(sg_scmd));
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,24))
+			sg_scmd++;
+#else
 			sg_scmd = sg_next(sg_scmd);
+#endif
 			sg_local += ioc->sge_size;
 			sges_left--;
 			sges_in_segment--;
@@ -2501,7 +3175,11 @@ _base_build_sg_scmd(struct MPT3SAS_ADAPTER *ioc,
 		else
 			ioc->base_add_sg_single(sg_local, sgl_flags |
 			    sg_dma_len(sg_scmd), sg_dma_address(sg_scmd));
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,24))
+		sg_scmd++;
+#else
 		sg_scmd = sg_next(sg_scmd);
+#endif
 		sg_local += ioc->sge_size;
 		sges_left--;
 	}
@@ -2509,19 +3187,65 @@ _base_build_sg_scmd(struct MPT3SAS_ADAPTER *ioc,
 	return 0;
 }
 
+/* IEEE format sgls */
+
+/**
+ * _base_add_sg_single_ieee - add sg element for IEEE format
+ * @paddr: virtual address for SGE
+ * @flags: SGE flags
+ * @chain_offset: number of 128 byte elements from start of segment
+ * @length: data transfer length
+ * @dma_addr: Physical address
+ *
+ * Return nothing.
+ */
+static void
+_base_add_sg_single_ieee(void *paddr, u8 flags, u8 chain_offset, u32 length,
+	dma_addr_t dma_addr)
+{
+	Mpi25IeeeSgeChain64_t *sgel = paddr;
+
+	sgel->Flags = flags;
+	sgel->NextChainOffset = chain_offset;
+	sgel->Length = cpu_to_le32(length);
+	sgel->Address = cpu_to_le64(dma_addr);
+}
+
+/**
+ * _base_build_zero_len_sge_ieee - build zero length sg entry for IEEE format
+ * @ioc: per adapter object
+ * @paddr: virtual address for SGE
+ *
+ * Create a zero length scatter gather entry to insure the IOCs hardware has
+ * something to use if the target device goes brain dead and tries
+ * to send data even when none is asked for.
+ *
+ * Return nothing.
+ */
+static void
+_base_build_zero_len_sge_ieee(struct MPT3SAS_ADAPTER *ioc, void *paddr)
+{
+	u8 sgl_flags = (MPI2_IEEE_SGE_FLAGS_SIMPLE_ELEMENT |
+		MPI2_IEEE_SGE_FLAGS_SYSTEM_ADDR |
+		MPI25_IEEE_SGE_FLAGS_END_OF_LIST);
+
+	_base_add_sg_single_ieee(paddr, sgl_flags, 0, 0, -1);
+}
+
 /**
  * _base_build_sg_scmd_ieee - main sg creation routine for IEEE format
  * @ioc: per adapter object
  * @scmd: scsi command
- * @smid: system request message index
+ * @smid: system request message index 
  * @pcie_device: Pointer to pcie_device. If set, the pcie native sgl will be
  * constructed on need.
+ * 
  * Context: none.
  *
  * The main routine that builds scatter gather table from a given
  * scsi request sent via the .queuecommand main handler.
  *
- * Return: 0 success, anything else error
+ * Returns 0 success, anything else error
  */
 static int
 _base_build_sg_scmd_ieee(struct MPT3SAS_ADAPTER *ioc,
@@ -2529,17 +3253,26 @@ _base_build_sg_scmd_ieee(struct MPT3SAS_ADAPTER *ioc,
 {
 	Mpi25SCSIIORequest_t *mpi_request;
 	dma_addr_t chain_dma;
-	struct scatterlist *sg_scmd;
-	void *sg_local, *chain;
+	struct scatterlist *sg_scmd;	/* s/g data entry */
+	void *sg_local, *chain, *sgl_zero_addr;
 	u32 chain_offset;
 	u32 chain_length;
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,23))
+	u32 sges_left;
+#else
 	int sges_left;
-	u32 sges_in_segment;
+#endif
+	u32 sges_in_segment, sges_in_request_frame = 0;
 	u8 simple_sgl_flags;
 	u8 simple_sgl_flags_last;
 	u8 chain_sgl_flags;
 	struct chain_tracker *chain_req;
-
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,27))
+	struct scatterlist *sg_prot_scmd = NULL; /* s/g prot entry */
+	void *sg_prot_local;
+	int prot_sges_left;
+	u32 prot_sges_in_segment;
+#endif
 	mpi_request = mpt3sas_base_get_msg_frame(ioc, smid);
 
 	/* init scatter gather flags */
@@ -2552,23 +3285,80 @@ _base_build_sg_scmd_ieee(struct MPT3SAS_ADAPTER *ioc,
 
 	/* Check if we need to build a native SG list. */
 	if ((pcie_device) && (_base_check_pcie_native_sgl(ioc, mpi_request,
-			smid, scmd, pcie_device) == 0)) {
+	    smid, scmd, pcie_device) == 0)) {
 		/* We built a native SG list, just return. */
 		return 0;
 	}
 
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,23))
+	/* single buffer sge */
+	if (!scmd->use_sg) {
+		scmd->SCp.dma_handle = pci_map_single(ioc->pdev,
+		    scmd->request_buffer, scmd->request_bufflen,
+		    scmd->sc_data_direction);
+		if (pci_dma_mapping_error(scmd->SCp.dma_handle)) {
+			sdev_printk(KERN_ERR, scmd->device, "pci_map_single"
+			" failed: request for %d bytes!\n",
+			scmd->request_bufflen);
+			return -ENOMEM;
+		}
+
+		_base_add_sg_single_ieee(&mpi_request->SGL,
+		    simple_sgl_flags_last, 0, scmd->request_bufflen,
+		    scmd->SCp.dma_handle);
+		return 0;
+	}
+
+	/* sg list provided */
+	sg_scmd = (struct scatterlist *) scmd->request_buffer;
+	sges_left = pci_map_sg(ioc->pdev, sg_scmd, scmd->use_sg,
+	    scmd->sc_data_direction);
+
+#if defined(CRACK_MONKEY_EEDP)
+	if (!ioc->disable_eedp_support) {
+		if (scmd->cmnd[0] == INQUIRY) {
+			scmd->host_scribble =
+				page_address(((struct scatterlist *)
+					scmd->request_buffer)[0].page)+
+				      ((struct scatterlist *)
+				       scmd->request_buffer)[0].offset;
+		}
+	}
+#endif /* CRACK_MONKEY */
+	if (!sges_left) {
+		sdev_printk(KERN_ERR, scmd->device, "pci_map_sg"
+		" failed: request for %d bytes!\n", scmd->request_bufflen);
+		return -ENOMEM;
+	}
+#else
 	sg_scmd = scsi_sglist(scmd);
 	sges_left = scsi_dma_map(scmd);
 	if (sges_left < 0) {
-		sdev_printk(KERN_ERR, scmd->device,
-			"scsi_dma_map failed: request for %d bytes!\n",
-			scsi_bufflen(scmd));
+		sdev_printk(KERN_ERR, scmd->device, "scsi_dma_map"
+		" failed: request for %d bytes!\n", scsi_bufflen(scmd));
 		return -ENOMEM;
 	}
 
-	sg_local = &mpi_request->SGL;
-	sges_in_segment = (ioc->request_sz -
+#if defined(CRACK_MONKEY_EEDP)
+	if (!ioc->disable_eedp_support) {
+		if (scmd->cmnd[0] == INQUIRY)
+			scmd->host_scribble = page_address(sg_page(sg_scmd)) +
+				sg_scmd[0].offset;
+	}
+#endif /* CRACK_MONKEY */
+#endif
+	sgl_zero_addr = sg_local = &mpi_request->SGL;
+
+	if (mpi_request->DMAFlags == MPI25_TA_DMAFLAGS_OP_D_H_D_D) {
+		/* reserve last SGE for SGL1 */ 
+		sges_in_request_frame = sges_in_segment =
+		    ((ioc->request_sz - ioc->sge_size_ieee) -
+		    offsetof(Mpi25SCSIIORequest_t, SGL))/ioc->sge_size_ieee;
+	} else {
+		sges_in_segment = (ioc->request_sz -
 		   offsetof(Mpi25SCSIIORequest_t, SGL))/ioc->sge_size_ieee;
+	}
+
 	if (sges_left <= sges_in_segment)
 		goto fill_in_last_segment;
 
@@ -2579,7 +3369,11 @@ _base_build_sg_scmd_ieee(struct MPT3SAS_ADAPTER *ioc,
 	while (sges_in_segment > 1) {
 		_base_add_sg_single_ieee(sg_local, simple_sgl_flags, 0,
 		    sg_dma_len(sg_scmd), sg_dma_address(sg_scmd));
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,24))
+		sg_scmd++;
+#else
 		sg_scmd = sg_next(sg_scmd);
+#endif
 		sg_local += ioc->sge_size_ieee;
 		sges_left--;
 		sges_in_segment--;
@@ -2611,7 +3405,11 @@ _base_build_sg_scmd_ieee(struct MPT3SAS_ADAPTER *ioc,
 		while (sges_in_segment) {
 			_base_add_sg_single_ieee(sg_local, simple_sgl_flags, 0,
 			    sg_dma_len(sg_scmd), sg_dma_address(sg_scmd));
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,24))
+			sg_scmd++;
+#else
 			sg_scmd = sg_next(sg_scmd);
+#endif
 			sg_local += ioc->sge_size_ieee;
 			sges_left--;
 			sges_in_segment--;
@@ -2636,13 +3434,98 @@ _base_build_sg_scmd_ieee(struct MPT3SAS_ADAPTER *ioc,
 		else
 			_base_add_sg_single_ieee(sg_local, simple_sgl_flags, 0,
 			    sg_dma_len(sg_scmd), sg_dma_address(sg_scmd));
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,24))
+		sg_scmd++;
+#else
 		sg_scmd = sg_next(sg_scmd);
+#endif
 		sg_local += ioc->sge_size_ieee;
 		sges_left--;
 	}
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,27))
+	if (mpi_request->DMAFlags == MPI25_TA_DMAFLAGS_OP_D_H_D_D)
+		{
+		mpi_request->SGLOffset1 = ((ioc->request_sz - ioc->sge_size_ieee)/4);
+			sg_prot_scmd = scsi_prot_sglist(scmd);
 
+			prot_sges_left = dma_map_sg(&ioc->pdev->dev, scsi_prot_sglist(scmd),
+					scsi_prot_sg_count(scmd), scmd->sc_data_direction);
+			if (!prot_sges_left) {
+				sdev_printk(KERN_ERR, scmd->device, "pci_map_sg"
+				" failed: request for %d bytes!\n", scsi_bufflen(scmd));
+				scsi_dma_unmap(scmd);
+				return -ENOMEM;
+			}
+
+			sg_prot_local = sgl_zero_addr +
+					(sges_in_request_frame * ioc->sge_size_ieee);
+			prot_sges_in_segment = 1; 
+
+			if (prot_sges_left <= prot_sges_in_segment)
+				goto fill_in_last_prot_segment;
+
+
+			/* initializing the chain flags and pointers */
+			chain_req = _base_get_chain_buffer_tracker(ioc, scmd);
+			if (!chain_req)
+				return -1;
+			chain = chain_req->chain_buffer;
+			chain_dma = chain_req->chain_buffer_dma;
+			do {
+				prot_sges_in_segment = (prot_sges_left <=
+				    ioc->max_sges_in_chain_message) ? prot_sges_left :
+				    ioc->max_sges_in_chain_message;
+				chain_offset = (prot_sges_left == prot_sges_in_segment) ?
+				    0 : prot_sges_in_segment;
+				chain_length = prot_sges_in_segment * ioc->sge_size_ieee;
+				if (chain_offset)
+					chain_length += ioc->sge_size_ieee;
+				_base_add_sg_single_ieee(sg_prot_local, chain_sgl_flags,
+				    chain_offset, chain_length, chain_dma);
+
+				sg_prot_local = chain;
+				if (!chain_offset)
+					goto fill_in_last_prot_segment;
+
+				/* fill in chain segments */
+				while (prot_sges_in_segment) {
+					_base_add_sg_single_ieee(sg_prot_local, simple_sgl_flags, 0,
+					    sg_dma_len(sg_prot_scmd), sg_dma_address(sg_prot_scmd));
+					sg_prot_scmd = sg_next(sg_prot_scmd);
+					sg_prot_local += ioc->sge_size_ieee;
+					prot_sges_left--;
+					prot_sges_in_segment--;
+				}
+
+				chain_req = _base_get_chain_buffer_tracker(ioc, scmd);
+				if (!chain_req)
+					return -1;
+				chain = chain_req->chain_buffer;
+				chain_dma = chain_req->chain_buffer_dma;
+			} while (1);
+
+		 fill_in_last_prot_segment:
+
+			/* fill the last segment */
+			while (prot_sges_left) {
+				if (prot_sges_left == 1) {
+					_base_add_sg_single_ieee(sg_prot_local,
+					    simple_sgl_flags_last, 0, sg_dma_len(sg_prot_scmd),
+					    sg_dma_address(sg_prot_scmd));
+					}
+				else {
+					_base_add_sg_single_ieee(sg_prot_local, simple_sgl_flags, 0,
+					    sg_dma_len(sg_prot_scmd), sg_dma_address(sg_prot_scmd));
+					}
+				sg_prot_scmd = sg_next(sg_prot_scmd);
+				sg_prot_local += ioc->sge_size_ieee;
+				prot_sges_left--;
+			}
+		}
+#endif
 	return 0;
 }
+
 
 /**
  * _base_build_sg_ieee - build generic sg for IEEE format
@@ -2652,6 +3535,8 @@ _base_build_sg_scmd_ieee(struct MPT3SAS_ADAPTER *ioc,
  * @data_out_sz: data xfer size for WRITES
  * @data_in_dma: physical address for READS
  * @data_in_sz: data xfer size for READS
+ *
+ * Return nothing.
  */
 static void
 _base_build_sg_ieee(struct MPT3SAS_ADAPTER *ioc, void *psge,
@@ -2696,122 +3581,281 @@ _base_build_sg_ieee(struct MPT3SAS_ADAPTER *ioc, void *psge,
 
 #define convert_to_kb(x) ((x) << (PAGE_SHIFT - 10))
 
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,30))
 /**
  * _base_config_dma_addressing - set dma addressing
  * @ioc: per adapter object
  * @pdev: PCI device struct
  *
- * Return: 0 for success, non-zero for failure.
+ * Returns 0 for success, non-zero for failure.
  */
 static int
 _base_config_dma_addressing(struct MPT3SAS_ADAPTER *ioc, struct pci_dev *pdev)
 {
-	u64 required_mask, coherent_mask;
 	struct sysinfo s;
+	char *desc = "64";
+	u64 consistant_dma_mask = DMA_BIT_MASK(64); 
+	
+	if(ioc->is_mcpu_endpoint)
+		goto try_32bit:
+
 	/* Set 63 bit DMA mask for all SAS3 and SAS35 controllers */
-	int dma_mask = (ioc->hba_mpi_version_belonged > MPI2_VERSION) ? 63 : 64;
+	if (ioc->hba_mpi_version_belonged > MPI2_VERSION) { 
+		consistant_dma_mask = DMA_BIT_MASK(63); 
+		desc = "63";
+	}
+
+	if (sizeof(dma_addr_t) > 4) {
+		uint64_t required_mask;
+
+		/* have to first set mask to 64 to find max mask required */
+		if (pci_set_dma_mask(pdev, consistant_dma_mask) != 0)
+			goto try_32bit;
+
+		required_mask = dma_get_required_mask(&pdev->dev);
+
+		if (required_mask > DMA_32BIT_MASK &&
+		    !pci_set_consistent_dma_mask(pdev, consistant_dma_mask)) {
+			ioc->base_add_sg_single = &_base_add_sg_single_64;
+			ioc->sge_size = sizeof(Mpi2SGESimple64_t);
+			goto out;
+		}
+	}
+
+ try_32bit:
+
+	if (!pci_set_dma_mask(pdev, DMA_32BIT_MASK) &&
+	    !pci_set_consistent_dma_mask(pdev, DMA_32BIT_MASK)) {
+		ioc->base_add_sg_single = &_base_add_sg_single_32;
+		ioc->sge_size = sizeof(Mpi2SGESimple32_t);
+		desc = "32";
+	} else
+		return -ENODEV;
+
+ out:
+	si_meminfo(&s);
+	printk(MPT3SAS_INFO_FMT "%s BIT PCI BUS DMA ADDRESSING SUPPORTED, "
+	    "total mem (%ld kB)\n", ioc->name, desc, convert_to_kb(s.totalram));
+
+	return 0;
+}
+#else
+/**
+ * _base_config_dma_addressing - set dma addressing
+ * @ioc: per adapter object
+ * @pdev: PCI device struct
+ *
+ * Returns 0 for success, non-zero for failure.
+ */
+static int
+_base_config_dma_addressing(struct MPT3SAS_ADAPTER *ioc, struct pci_dev *pdev)
+{
+	struct sysinfo s;
+	char *desc = "64";
+	u64 consistant_dma_mask = DMA_BIT_MASK(64); 
 
 	if (ioc->is_mcpu_endpoint)
 		goto try_32bit;
 
-	required_mask = dma_get_required_mask(&pdev->dev);
-	if (sizeof(dma_addr_t) == 4 || required_mask == 32)
-		goto try_32bit;
+	/* Set 63 bit DMA mask for all SAS3 and SAS35 controllers */
+	if (ioc->hba_mpi_version_belonged > MPI2_VERSION) { 
+		consistant_dma_mask = DMA_BIT_MASK(63); 
+		desc = "63";
+	}
 
-	if (ioc->dma_mask)
-		coherent_mask = DMA_BIT_MASK(dma_mask);
-	else
-		coherent_mask = DMA_BIT_MASK(32);
+	if (sizeof(dma_addr_t) > 4) {
+		const uint64_t required_mask =
+		    dma_get_required_mask(&pdev->dev);
+		if ((required_mask > DMA_BIT_MASK(32)) &&
+		    !pci_set_dma_mask(pdev, consistant_dma_mask) &&
+		    !pci_set_consistent_dma_mask(pdev, consistant_dma_mask)) {
+			ioc->base_add_sg_single = &_base_add_sg_single_64;
+			ioc->sge_size = sizeof(Mpi2SGESimple64_t);
+			goto out;
+		}
+	}
 
-	if (dma_set_mask(&pdev->dev, DMA_BIT_MASK(dma_mask)) ||
-	    dma_set_coherent_mask(&pdev->dev, coherent_mask))
-		goto try_32bit;
-
-	ioc->base_add_sg_single = &_base_add_sg_single_64;
-	ioc->sge_size = sizeof(Mpi2SGESimple64_t);
-	ioc->dma_mask = dma_mask;
-	goto out;
-
- try_32bit:
-	if (dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32)))
+try_32bit:
+	if (!pci_set_dma_mask(pdev, DMA_BIT_MASK(32))
+	    && !pci_set_consistent_dma_mask(pdev, DMA_BIT_MASK(32))) {
+		ioc->base_add_sg_single = &_base_add_sg_single_32;
+		ioc->sge_size = sizeof(Mpi2SGESimple32_t);
+		desc = "32";
+	} else
 		return -ENODEV;
 
-	ioc->base_add_sg_single = &_base_add_sg_single_32;
-	ioc->sge_size = sizeof(Mpi2SGESimple32_t);
-	ioc->dma_mask = 32;
  out:
 	si_meminfo(&s);
-	ioc_info(ioc, "%d BIT PCI BUS DMA ADDRESSING SUPPORTED, total mem (%ld kB)\n",
-		 ioc->dma_mask, convert_to_kb(s.totalram));
+	printk(MPT3SAS_INFO_FMT "%s BIT PCI BUS DMA ADDRESSING SUPPORTED, "
+	    "total mem (%ld kB)\n", ioc->name, desc, convert_to_kb(s.totalram));
 
 	return 0;
 }
-
-static int
-_base_change_consistent_dma_mask(struct MPT3SAS_ADAPTER *ioc,
-				      struct pci_dev *pdev)
-{
-	if (pci_set_consistent_dma_mask(pdev, DMA_BIT_MASK(ioc->dma_mask))) {
-		if (pci_set_consistent_dma_mask(pdev, DMA_BIT_MASK(32)))
-			return -ENODEV;
-	}
-	return 0;
-}
+#endif
 
 /**
- * _base_check_enable_msix - checks MSIX capabable.
+ * _base_check_and_get_msix_vectors - checks MSIX capabable.
  * @ioc: per adapter object
  *
- * Check to see if card is capable of MSIX, and set number
- * of available msix vectors
+ * Check to see if card is capable of MSIX, and return number
+ * of avaliable msix vectors
  */
-static int
-_base_check_enable_msix(struct MPT3SAS_ADAPTER *ioc)
+int
+_base_check_and_get_msix_vectors(struct pci_dev *pdev)
 {
 	int base;
-	u16 message_control;
-
+	u16 message_control, msix_vector_count;
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,23))
+	u8 revision;
+#endif
+	
 	/* Check whether controller SAS2008 B0 controller,
-	 * if it is SAS2008 B0 controller use IO-APIC instead of MSIX
-	 */
-	if (ioc->pdev->device == MPI2_MFGPAGE_DEVID_SAS2008 &&
-	    ioc->pdev->revision == SAS2_PCI_DEVICE_B0_REVISION) {
+	   if it is SAS2008 B0 controller use IO-APIC instead of MSIX */
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,23))
+	pci_read_config_byte(pdev, PCI_CLASS_REVISION, &revision);
+	if (pdev->device == MPI2_MFGPAGE_DEVID_SAS2008 &&
+		revision == SAS2_PCI_DEVICE_B0_REVISION) {
+#else
+	if (pdev->device == MPI2_MFGPAGE_DEVID_SAS2008 &&
+	    pdev->revision == SAS2_PCI_DEVICE_B0_REVISION) {
+#endif
 		return -EINVAL;
 	}
 
-	base = pci_find_capability(ioc->pdev, PCI_CAP_ID_MSIX);
-	if (!base) {
-		dfailprintk(ioc, ioc_info(ioc, "msix not supported\n"));
+	base = pci_find_capability(pdev, PCI_CAP_ID_MSIX);
+	if (!base)
 		return -EINVAL;
+	
+	/* NUMA_IO not supported for older controllers */
+	switch(pdev->device) {
+		case MPI2_MFGPAGE_DEVID_SAS2004:
+		case MPI2_MFGPAGE_DEVID_SAS2008:
+		case MPI2_MFGPAGE_DEVID_SAS2108_1:
+		case MPI2_MFGPAGE_DEVID_SAS2108_2:
+		case MPI2_MFGPAGE_DEVID_SAS2108_3:
+		case MPI2_MFGPAGE_DEVID_SAS2116_1:
+		case MPI2_MFGPAGE_DEVID_SAS2116_2:
+			return 1;
 	}
 
 	/* get msix vector count */
-	/* NUMA_IO not supported for older controllers */
-	if (ioc->pdev->device == MPI2_MFGPAGE_DEVID_SAS2004 ||
-	    ioc->pdev->device == MPI2_MFGPAGE_DEVID_SAS2008 ||
-	    ioc->pdev->device == MPI2_MFGPAGE_DEVID_SAS2108_1 ||
-	    ioc->pdev->device == MPI2_MFGPAGE_DEVID_SAS2108_2 ||
-	    ioc->pdev->device == MPI2_MFGPAGE_DEVID_SAS2108_3 ||
-	    ioc->pdev->device == MPI2_MFGPAGE_DEVID_SAS2116_1 ||
-	    ioc->pdev->device == MPI2_MFGPAGE_DEVID_SAS2116_2)
-		ioc->msix_vector_count = 1;
-	else {
-		pci_read_config_word(ioc->pdev, base + 2, &message_control);
-		ioc->msix_vector_count = (message_control & 0x3FF) + 1;
+	pci_read_config_word(pdev, base + 2, &message_control);
+	msix_vector_count = (message_control & 0x3FF) + 1;
+
+	return msix_vector_count;
+}
+
+enum mpt3sas_pci_bus_speed {
+	MPT_PCIE_SPEED_2_5GT		= 0x14,
+	MPT_PCIE_SPEED_5_0GT		= 0x15,
+	MPT_PCIE_SPEED_8_0GT		= 0x16,
+	MPT_PCIE_SPEED_16_0GT		= 0x17,
+	MPT_PCI_SPEED_UNKNOWN		= 0xff,
+};
+
+const unsigned char mpt3sas_pcie_link_speed[] = {
+	MPT_PCI_SPEED_UNKNOWN,              /* 0 */
+	MPT_PCIE_SPEED_2_5GT,               /* 1 */
+	MPT_PCIE_SPEED_5_0GT,               /* 2 */
+	MPT_PCIE_SPEED_8_0GT,               /* 3 */
+	MPT_PCIE_SPEED_16_0GT,              /* 4 */
+	MPT_PCI_SPEED_UNKNOWN,              /* 5 */
+	MPT_PCI_SPEED_UNKNOWN,              /* 6 */
+	MPT_PCI_SPEED_UNKNOWN,              /* 7 */
+	MPT_PCI_SPEED_UNKNOWN,              /* 8 */
+	MPT_PCI_SPEED_UNKNOWN,              /* 9 */
+	MPT_PCI_SPEED_UNKNOWN,              /* A */
+	MPT_PCI_SPEED_UNKNOWN,              /* B */
+	MPT_PCI_SPEED_UNKNOWN,              /* C */
+	MPT_PCI_SPEED_UNKNOWN,              /* D */
+	MPT_PCI_SPEED_UNKNOWN,              /* E */
+	MPT_PCI_SPEED_UNKNOWN               /* F */
+};
+
+
+/**
+ * _base_check_and_enable_high_iops_queues - enable high iops mode
+ * @ ioc - per adapter object
+ * @ hba_msix_vector_count - msix vectors supported by HBA
+ *
+ * Enable high iops queues only if
+ *  - HBA is a SEA/AERO controller and
+ *  - MSI-Xs vector supported by the HBA is 128 and
+ *  - total CPU count in the system >=16 and
+ *  - loaded driver with default max_msix_vectors module parameter and
+ *  - system booted in non kdump mode
+ *
+ * returns nothing.
+ */
+static void
+_base_check_and_enable_high_iops_queues(struct MPT3SAS_ADAPTER *ioc,
+    int hba_msix_vector_count)
+{
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 7, 0))
+	u16 lnksta;
+	enum mpt3sas_pci_bus_speed speed;
+
+	if (perf_mode == MPT_PERF_MODE_IOPS ||
+	    perf_mode == MPT_PERF_MODE_LATENCY) {
+		ioc->high_iops_queues = 0;
+		return;
 	}
-	dinitprintk(ioc, ioc_info(ioc, "msix is supported, vector_count(%d)\n",
-				  ioc->msix_vector_count));
-	return 0;
+
+	if (perf_mode == MPT_PERF_MODE_DEFAULT) {
+
+		pcie_capability_read_word(ioc->pdev, PCI_EXP_LNKSTA, &lnksta);
+		speed = mpt3sas_pcie_link_speed[lnksta & PCI_EXP_LNKSTA_CLS];
+
+		dev_info(&ioc->pdev->dev, "PCIe device speed is %s\n",
+		     speed == MPT_PCIE_SPEED_2_5GT ? "2.5GHz" :
+		     speed == MPT_PCIE_SPEED_5_0GT ? "5.0GHz" :
+		     speed == MPT_PCIE_SPEED_8_0GT ? "8.0GHz" :
+		     speed == MPT_PCIE_SPEED_16_0GT ? "16.0GHz" :
+		     "Unknown");
+
+		if (speed < MPT_PCIE_SPEED_16_0GT) {
+			ioc->high_iops_queues = 0;
+			return;
+		}
+	}
+
+	if (!reset_devices &&
+	    hba_msix_vector_count == MPT3SAS_GEN35_MAX_MSIX_QUEUES &&
+	    num_online_cpus() >= MPT3SAS_HIGH_IOPS_REPLY_QUEUES &&
+	    max_msix_vectors == -1)
+		ioc->high_iops_queues = MPT3SAS_HIGH_IOPS_REPLY_QUEUES;
+	else
+#endif
+		ioc->high_iops_queues = 0;
+}
+
+
+/**
+ * mpt3sas_base_disable_msix - disables msix
+ * @ioc: per adapter object
+ *
+ */
+void
+mpt3sas_base_disable_msix(struct MPT3SAS_ADAPTER *ioc)
+{
+	if (!ioc->msix_enable)
+		return;
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5,0,0))
+	pci_free_irq_vectors(ioc->pdev);
+#else
+	pci_disable_msix(ioc->pdev);
+#endif
+	ioc->msix_enable = 0;
 }
 
 /**
- * _base_free_irq - free irq
+ * mpt3sas_base_free_irq - free irq
  * @ioc: per adapter object
  *
  * Freeing respective reply_queue from the list.
  */
-static void
-_base_free_irq(struct MPT3SAS_ADAPTER *ioc)
+void
+mpt3sas_base_free_irq(struct MPT3SAS_ADAPTER *ioc)
 {
 	struct adapter_reply_queue *reply_q, *next;
 
@@ -2819,12 +3863,25 @@ _base_free_irq(struct MPT3SAS_ADAPTER *ioc)
 		return;
 
 	list_for_each_entry_safe(reply_q, next, &ioc->reply_queue_list, list) {
+#if defined(MPT3SAS_ENABLE_IRQ_POLL)
+		irq_poll_disable(&reply_q->irqpoll);
+#endif
 		list_del(&reply_q->list);
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5,0,0))
 		if (ioc->smp_affinity_enable)
 			irq_set_affinity_hint(pci_irq_vector(ioc->pdev,
 			    reply_q->msix_index), NULL);
 		free_irq(pci_irq_vector(ioc->pdev, reply_q->msix_index),
-			 reply_q);
+		    reply_q);
+#elif ((defined(RHEL_MAJOR) && (RHEL_MAJOR == 6)) || LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,36))
+		if (ioc->smp_affinity_enable) {
+			irq_set_affinity_hint(reply_q->vector, NULL);
+			free_cpumask_var(reply_q->affinity_hint);
+		}
+		free_irq(reply_q->vector, reply_q);
+#else
+		free_irq(reply_q->vector, reply_q);
+#endif
 		kfree(reply_q);
 	}
 }
@@ -2833,25 +3890,39 @@ _base_free_irq(struct MPT3SAS_ADAPTER *ioc)
  * _base_request_irq - request irq
  * @ioc: per adapter object
  * @index: msix index into vector table
+ * @vector: irq vector
  *
  * Inserting respective reply_queue into the list.
  */
 static int
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5,0,0))
 _base_request_irq(struct MPT3SAS_ADAPTER *ioc, u8 index)
-{
-	struct pci_dev *pdev = ioc->pdev;
+#else
+_base_request_irq(struct MPT3SAS_ADAPTER *ioc, u8 index, u32 vector)
+#endif
+{	
 	struct adapter_reply_queue *reply_q;
 	int r;
 
 	reply_q =  kzalloc(sizeof(struct adapter_reply_queue), GFP_KERNEL);
 	if (!reply_q) {
-		ioc_err(ioc, "unable to allocate memory %zu!\n",
-			sizeof(struct adapter_reply_queue));
+		printk(MPT3SAS_ERR_FMT "unable to allocate memory %d!\n",
+		    ioc->name, (int)sizeof(struct adapter_reply_queue));
 		return -ENOMEM;
 	}
 	reply_q->ioc = ioc;
 	reply_q->msix_index = index;
-
+#if ((defined(RHEL_MAJOR) && (RHEL_MAJOR == 6)) || \
+    (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,36) && \
+     LINUX_VERSION_CODE < KERNEL_VERSION(5,0,0)))
+	if (ioc->smp_affinity_enable) {	
+		if (!alloc_cpumask_var(&reply_q->affinity_hint, GFP_KERNEL)) {
+			kfree(reply_q);
+			return -ENOMEM;
+		}
+		cpumask_clear(reply_q->affinity_hint);
+	}
+#endif
 	atomic_set(&reply_q->busy, 0);
 	if (ioc->msix_enable)
 		snprintf(reply_q->name, MPT_NAME_LENGTH, "%s%d-msix%d",
@@ -2859,47 +3930,244 @@ _base_request_irq(struct MPT3SAS_ADAPTER *ioc, u8 index)
 	else
 		snprintf(reply_q->name, MPT_NAME_LENGTH, "%s%d",
 		    ioc->driver_name, ioc->id);
-	r = request_irq(pci_irq_vector(pdev, index), _base_interrupt,
-			IRQF_SHARED, reply_q->name, reply_q);
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5,0,0))
+	r = request_irq(pci_irq_vector(ioc->pdev, index), _base_interrupt,
+	    IRQF_SHARED, reply_q->name, reply_q);
 	if (r) {
-		pr_err("%s: unable to allocate interrupt %d!\n",
-		       reply_q->name, pci_irq_vector(pdev, index));
+		printk(MPT3SAS_ERR_FMT "unable to allocate interrupt %d!\n",
+		    reply_q->name, pci_irq_vector(ioc->pdev, index));
 		kfree(reply_q);
 		return -EBUSY;
 	}
+#elif (LINUX_VERSION_CODE > KERNEL_VERSION(2,6,18))
+	reply_q->vector = vector;
+	r = request_irq(vector, _base_interrupt, IRQF_SHARED, reply_q->name,
+	    reply_q);
+	if (r) {
+		printk(MPT3SAS_ERR_FMT "unable to allocate interrupt %d!\n",
+		    reply_q->name, vector);
+		kfree(reply_q);
+		return -EBUSY;
+	}
+#else
+	reply_q->vector = vector;
+	r = request_irq(vector, _base_interrupt, SA_SHIRQ, reply_q->name,
+	    reply_q);
+	if (r) {
+		printk(MPT3SAS_ERR_FMT "unable to allocate interrupt %d!\n",
+		    reply_q->name, vector);
+		kfree(reply_q);
+		return -EBUSY;
+	}
+#endif
 
 	INIT_LIST_HEAD(&reply_q->list);
 	list_add_tail(&reply_q->list, &ioc->reply_queue_list);
 	return 0;
 }
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5,0,0))
 /**
- * _base_assign_reply_queues - assigning msix index for each cpu
+ * _base_alloc_irq_vectors - allocate msix vectors
  * @ioc: per adapter object
  *
- * The enduser would need to set the affinity via /proc/irq/#/smp_affinity
+ */
+static int
+_base_alloc_irq_vectors(struct MPT3SAS_ADAPTER *ioc)
+{
+	int i, irq_flags = PCI_IRQ_MSIX;
+	struct irq_affinity desc = { .pre_vectors = ioc->high_iops_queues };
+	struct irq_affinity *descp = &desc;
+
+	if (ioc->smp_affinity_enable)
+		irq_flags |= PCI_IRQ_AFFINITY;
+	else
+		descp = NULL;
+
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT
+	    "high_iops_queues: %d, reply_queue_count: %d\n",
+	    ioc->name, ioc->high_iops_queues,
+	    ioc->reply_queue_count));
+
+	i = pci_alloc_irq_vectors_affinity(ioc->pdev,
+	    ioc->high_iops_queues,
+	    ioc->reply_queue_count, irq_flags, descp);
+
+	return i;
+}
+#endif
+
+/**
+ * _base_enable_msix - enables msix, failback to io_apic
+ * @ioc: per adapter object
  *
- * It would nice if we could call irq_set_affinity, however it is not
- * an exported symbol
+ */
+static int
+_base_enable_msix(struct MPT3SAS_ADAPTER *ioc)
+{
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(5,0,0))
+	struct msix_entry *entries, *a;
+#endif
+	int r, i, msix_vector_count, local_max_msix_vectors;
+	u8 try_msix = 0;
+
+	ioc->msix_load_balance = false;
+
+	if (msix_disable == -1 || msix_disable == 0)
+		try_msix = 1;
+
+	if (!try_msix)
+		goto try_ioapic;
+
+	msix_vector_count = _base_check_and_get_msix_vectors(ioc->pdev);
+	if (msix_vector_count <= 0) {
+		dfailprintk(ioc, printk(MPT3SAS_INFO_FMT "msix not "
+		    "supported\n", ioc->name));
+		goto try_ioapic;
+	}
+	
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT
+	    "MSI-X vectors supported: %d, no of cores: %d\n",
+	    ioc->name, msix_vector_count, ioc->cpu_count));
+
+	if (ioc->is_aero_ioc)
+		_base_check_and_enable_high_iops_queues(ioc, msix_vector_count);
+
+	ioc->reply_queue_count = min_t(int,
+	    ioc->cpu_count + ioc->high_iops_queues,
+	    msix_vector_count);
+
+	if (!ioc->rdpq_array_enable && max_msix_vectors == -1) 
+	{
+		if(reset_devices)
+			local_max_msix_vectors = 1;
+		else
+			local_max_msix_vectors = 8;
+	}else
+		local_max_msix_vectors = max_msix_vectors;
+
+
+	if (local_max_msix_vectors > 0) {
+		ioc->reply_queue_count = min_t(int, local_max_msix_vectors,
+		    ioc->reply_queue_count);
+	} else if (local_max_msix_vectors == 0)
+		goto try_ioapic;
+
+	/*
+	 * Enable msix_load_balance only if combined reply queue mode is
+	 * disabled on SAS3 & above generation HBA devices.
+	 */
+	if (!ioc->combined_reply_queue &&
+	    ioc->hba_mpi_version_belonged != MPI2_VERSION) {
+		ioc->msix_load_balance = true;
+	}
+
+	/*
+	 * smp affinity setting is not need when msix load balance
+	 * is enabled.
+	 */
+	if (ioc->msix_load_balance)
+		ioc->smp_affinity_enable = 0;
+
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5,0,0))
+	r = _base_alloc_irq_vectors(ioc);
+	if (r < 0) {
+		dfailprintk(ioc, printk(MPT3SAS_INFO_FMT
+		    "pci_alloc_irq_vectors failed (r=%d) !!!\n",
+		    ioc->name, r));
+		goto try_ioapic;
+	}
+
+	ioc->msix_enable = 1;
+	for (i = 0; i < ioc->reply_queue_count; i++) {
+		r = _base_request_irq(ioc, i);
+		if (r) {
+			mpt3sas_base_free_irq(ioc);
+			mpt3sas_base_disable_msix(ioc);
+			goto try_ioapic;
+		}
+	}
+#else
+	entries = kcalloc(ioc->reply_queue_count, sizeof(struct msix_entry),
+	    GFP_KERNEL);
+	if (!entries) {
+		dfailprintk(ioc, printk(MPT3SAS_INFO_FMT "kcalloc "
+		    "failed @ at %s:%d/%s() !!!\n", ioc->name, __FILE__,
+		    __LINE__, __func__));
+		goto try_ioapic;
+	}
+	for (i = 0, a = entries; i < ioc->reply_queue_count; i++, a++)
+		a->entry = i;
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,16,0))
+	r = pci_enable_msix_exact(ioc->pdev, entries, ioc->reply_queue_count);
+#else
+	r = pci_enable_msix(ioc->pdev, entries, ioc->reply_queue_count);
+#endif	
+
+	if (r) {
+		dfailprintk(ioc, printk(MPT3SAS_INFO_FMT
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,16,0))
+		"pci_enable_msix_exact "
+#else
+		"pci_enable_msix "
+#endif		
+		"failed (r=%d) !!!\n", ioc->name, r));
+		kfree(entries);
+		goto try_ioapic;
+	}
+
+	ioc->msix_enable = 1;
+	for (i = 0, a = entries; i < ioc->reply_queue_count; i++, a++) {
+		r = _base_request_irq(ioc, i, a->vector);
+		if (r) {
+			mpt3sas_base_free_irq(ioc);
+			mpt3sas_base_disable_msix(ioc);
+			kfree(entries);
+			goto try_ioapic;
+		}
+	}
+
+	kfree(entries);
+#endif
+
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "High IOPs queues : %s \n",
+	    ioc->name, ioc->high_iops_queues ? "enabled" : "disabled"));
+
+	return 0;
+
+/* failback to io_apic interrupt routing */
+ try_ioapic:
+	ioc->high_iops_queues = 0;
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT
+	    "High IOPs queues : disabled \n", ioc->name));
+	ioc->reply_queue_count = 1;
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5,0,0))
+	r = _base_request_irq(ioc, 0);
+#else
+	r = _base_request_irq(ioc, 0, ioc->pdev->irq);
+#endif
+	return r;
+}
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5,0,0))
+/**
+ * _base_import_managed_irqs_affinity - import msix affinity of managed IRQs
+ *     into local cpu mapping table.
+ * @ioc - per adapter object 
+ * 
+ * Return nothing.
  */
 static void
-_base_assign_reply_queues(struct MPT3SAS_ADAPTER *ioc)
+_base_import_managed_irqs_affinity(struct MPT3SAS_ADAPTER *ioc)
 {
-	unsigned int cpu, nr_cpus, nr_msix, index = 0;
 	struct adapter_reply_queue *reply_q;
+	unsigned int cpu, nr_msix;
 	int local_numa_node;
+	unsigned int index = 0;
 
-	if (!_base_is_controller_msix_enabled(ioc))
-		return;
-
-	if (ioc->msix_load_balance)
-		return;
-
-	memset(ioc->cpu_msix_table, 0, ioc->cpu_msix_table_sz);
-
-	nr_cpus = num_online_cpus();
-	nr_msix = ioc->reply_queue_count = min(ioc->reply_queue_count,
-					       ioc->facts.MaxMSIxVectors);
+	nr_msix = ioc->reply_queue_count;
 	if (!nr_msix)
 		return;
 
@@ -2927,8 +4195,9 @@ _base_assign_reply_queues(struct MPT3SAS_ADAPTER *ioc)
 			mask = pci_irq_get_affinity(ioc->pdev,
 			    reply_q->msix_index);
 			if (!mask) {
-				ioc_warn(ioc, "no affinity for msi %x\n",
-					 reply_q->msix_index);
+				dinitprintk(ioc, printk(MPT3SAS_WARN_FMT
+				    "no affinity for msi %x\n", ioc->name,
+				    reply_q->msix_index));
 				goto fall_back;
 			}
 
@@ -2942,256 +4211,653 @@ _base_assign_reply_queues(struct MPT3SAS_ADAPTER *ioc)
 	}
 
 fall_back:
-	cpu = cpumask_first(cpu_online_mask);
-	nr_msix -= ioc->high_iops_queues;
-	index = 0;
+	_base_group_cpus_on_irq(ioc);
+}
+#endif
 
-	list_for_each_entry(reply_q, &ioc->reply_queue_list, list) {
-		unsigned int i, group = nr_cpus / nr_msix;
+#if ((defined(RHEL_MAJOR) && (RHEL_MAJOR == 6)) || \
+    ((LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,36)) && \
+    (LINUX_VERSION_CODE < KERNEL_VERSION(5,0,0))))
 
-		if (reply_q->msix_index < ioc->high_iops_queues)
+/**
+ * _base_distribute_msix_vectors_explicity - distribute allocated msix vectors
+ *     among the numa node and then distribute the per node allocated vectors
+ *      among the CPUs exist in that node.
+ * @ioc - per adapter object 
+ *
+ * Return nothing.
+ */
+static void
+_base_distribute_msix_vectors_explicity(struct MPT3SAS_ADAPTER *ioc)
+{
+	struct adapter_reply_queue *reply_q;
+	unsigned int cpu, nr_msix;
+	unsigned long nr_nodes;
+	int node_index=0; 
+
+	/* First distribute the msix vectors among the numa nodes,
+	 * then distribute the per node allocated vectors among the
+	 * CPUs exist in that node. So that same MSIX vector is not
+	 * assigned to the CPUs across the numa nodes.
+	 *
+	 * Only general reply queues are used for determine the affinity hint,
+	 * high iops queues are excluded, so these high iops msix vectors are
+	 * affinity to local numa node.
+	 */
+	nr_nodes = num_online_nodes();
+	nr_msix = ioc->reply_queue_count - ioc->high_iops_queues;
+	reply_q = list_entry(ioc->reply_queue_list.next,
+	    struct adapter_reply_queue, list);
+	while (reply_q && reply_q->msix_index < ioc->high_iops_queues)
+		reply_q = list_entry(reply_q->list.next,
+		     struct adapter_reply_queue, list);
+	
+	for (node_index=0; node_index < nr_nodes; node_index++) {
+		unsigned int group, nr_msix_group;
+		int cpu_count = 0, cpu_group_count = 0;
+		int nr_cpus_per_node =  cpumask_weight(cpumask_of_node(node_index));
+		nr_msix_group = nr_msix / nr_nodes;
+		
+		if (node_index < nr_msix % nr_nodes)
+			nr_msix_group++;
+
+		if (!nr_msix_group)
 			continue;
 
-		if (cpu >= nr_cpus)
+		for_each_cpu(cpu, cpumask_of_node(node_index)) {
+
+			if(!reply_q)
+				return;
+
+			group = nr_cpus_per_node / nr_msix_group;
+
+			if (cpu_count < ((nr_cpus_per_node % nr_msix_group) * (group + 1)))
+				group++;
+
+			ioc->cpu_msix_table[cpu] = reply_q->msix_index;
+			if (ioc->smp_affinity_enable)
+			    cpumask_or(reply_q->affinity_hint,
+				reply_q->affinity_hint, get_cpu_mask(cpu));
+			
+			cpu_count++;
+			cpu_group_count++;
+			if (cpu_group_count < group)
+				continue;
+
+			if (ioc->smp_affinity_enable) {
+			    if (irq_set_affinity_hint(reply_q->vector,
+					reply_q->affinity_hint))
+				dinitprintk(ioc, printk(MPT3SAS_FMT
+				    "error setting affinity hint for irq "
+				    " vector %d\n", ioc->name, reply_q->vector));
+			}
+			reply_q = list_entry(reply_q->list.next,
+                                    struct adapter_reply_queue, list);
+
+			while (reply_q &&
+			    reply_q->msix_index < ioc->high_iops_queues)
+				reply_q = list_entry(reply_q->list.next,
+				     struct adapter_reply_queue, list);
+
+			cpu_group_count = 0;
+		}
+	}
+}
+#endif
+
+/**
+ * _base_assign_reply_queues - assigning msix index for each cpu
+ * @ioc: per adapter object
+ *
+ * The enduser would need to set the affinity via /proc/irq/#/smp_affinity
+ *
+ * It would nice if we could call irq_set_affinity, however it is not
+ * an exported symbol
+ */
+static void
+_base_assign_reply_queues(struct MPT3SAS_ADAPTER *ioc)
+{
+	struct adapter_reply_queue *reply_q;
+	int reply_queue;
+
+	if (!_base_is_controller_msix_enabled(ioc))
+		return;
+
+	if (ioc->msix_load_balance)
+		return;
+	
+	memset(ioc->cpu_msix_table, 0, ioc->cpu_msix_table_sz);
+
+	/* NUMA Hardware bug workaround - drop to less reply queues */
+	if (ioc->reply_queue_count > ioc->facts.MaxMSIxVectors) {
+		ioc->reply_queue_count = ioc->facts.MaxMSIxVectors;
+		reply_queue = 0;
+		list_for_each_entry(reply_q, &ioc->reply_queue_list, list) {
+			reply_q->msix_index = reply_queue;
+			if (++reply_queue == ioc->reply_queue_count)
+				reply_queue = 0;
+		}
+	}
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5,0,0))
+
+	_base_import_managed_irqs_affinity(ioc);
+	
+#elif ((defined(RHEL_MAJOR) && (RHEL_MAJOR == 6)) || ((LINUX_VERSION_CODE >= \
+       KERNEL_VERSION(2,6,36))))
+
+	_base_distribute_msix_vectors_explicity(ioc);
+
+#else
+	/* when there are more cpus than available msix vectors,
+	 * then group cpus togeather on same irq
+	 */
+
+	_base_group_cpus_on_irq(ioc);	
+#endif
+}
+
+/**
+ * _base_wait_for_doorbell_int - waiting for controller interrupt(generated by
+ * a write to the doorbell)
+ * @ioc: per adapter object
+ * @timeout: timeout in second
+ *
+ * Returns 0 for success, non-zero for failure.
+ *
+ * Notes: MPI2_HIS_IOC2SYS_DB_STATUS - set to one when IOC writes to doorbell.
+ */
+static int
+_base_wait_for_doorbell_int(struct MPT3SAS_ADAPTER *ioc, int timeout)
+{
+	u32 cntdn, count;
+	u32 int_status;
+
+	count = 0;
+	cntdn = 1000*timeout;
+	do {
+		int_status = ioc->base_readl(&ioc->chip->HostInterruptStatus);
+		if (int_status & MPI2_HIS_IOC2SYS_DB_STATUS) {
+			dhsprintk(ioc, printk(MPT3SAS_INFO_FMT "%s: "
+			    "successfull count(%d), timeout(%d)\n", ioc->name,
+			    __func__, count, timeout));
+			return 0;
+		}
+		msleep(1);
+		count++;
+	} while (--cntdn);
+
+	printk(MPT3SAS_ERR_FMT "%s: failed due to timeout count(%d), "
+	    "int_status(%x)!\n", ioc->name, __func__, count, int_status);
+	return -EFAULT;
+}
+
+/**
+ * _base_spin_on_doorbell_int - waiting for controller interrupt(generated by
+ * a write to the doorbell)
+ * @ioc: per adapter object
+ * @timeout: timeout in second
+ *
+ * Returns 0 for success, non-zero for failure.
+ *
+ * Notes: MPI2_HIS_IOC2SYS_DB_STATUS - set to one when IOC writes to doorbell.
+ */
+static int
+_base_spin_on_doorbell_int(struct MPT3SAS_ADAPTER *ioc, int timeout)
+{
+	u32 cntdn, count;
+	u32 int_status;
+
+	count = 0;
+	cntdn = 2000 * timeout;
+	do {
+		int_status = ioc->base_readl(&ioc->chip->HostInterruptStatus);
+		if (int_status & MPI2_HIS_IOC2SYS_DB_STATUS) {
+			dhsprintk(ioc, pr_info(MPT3SAS_FMT
+				"%s: successful count(%d), timeout(%d)\n",
+				ioc->name, __func__, count, timeout));
+			return 0;
+		}
+		udelay(500);
+		count++;
+	} while (--cntdn);
+
+	printk(MPT3SAS_ERR_FMT "%s: failed due to timeout count(%d), "
+	    "int_status(%x)!\n", ioc->name, __func__, count, int_status);
+	return -EFAULT;
+}
+
+/**
+ * _base_wait_for_doorbell_ack - waiting for controller to read the doorbell.
+ * @ioc: per adapter object
+ * @timeout: timeout in second
+ *
+ * Returns 0 for success, non-zero for failure.
+ *
+ * Notes: MPI2_HIS_SYS2IOC_DB_STATUS - set to one when host writes to
+ * doorbell.
+ */
+static int
+_base_wait_for_doorbell_ack(struct MPT3SAS_ADAPTER *ioc, int timeout)
+{
+	u32 cntdn, count;
+	u32 int_status;
+	u32 doorbell;
+
+	count = 0;
+	cntdn = 1000*timeout;
+	do {
+		int_status = ioc->base_readl(&ioc->chip->HostInterruptStatus);
+		if (!(int_status & MPI2_HIS_SYS2IOC_DB_STATUS)) {
+			dhsprintk(ioc, printk(MPT3SAS_INFO_FMT "%s: "
+			    "successfull count(%d), timeout(%d)\n", ioc->name,
+			    __func__, count, timeout));
+			return 0;
+		} else if (int_status & MPI2_HIS_IOC2SYS_DB_STATUS) {
+			doorbell = ioc->base_readl(&ioc->chip->Doorbell);
+			if ((doorbell & MPI2_IOC_STATE_MASK) ==
+			    MPI2_IOC_STATE_FAULT) {
+				mpt3sas_base_fault_info(ioc , doorbell);
+				return -EFAULT;
+			}
+		} else if (int_status == 0xFFFFFFFF)
+			goto out;
+
+		msleep(1);
+		count++;
+	} while (--cntdn);
+
+ out:
+	printk(MPT3SAS_ERR_FMT "%s: failed due to timeout count(%d), "
+	    "int_status(%x)!\n", ioc->name, __func__, count, int_status);
+	return -EFAULT;
+}
+
+/**
+ * _base_wait_for_doorbell_not_used - waiting for doorbell to not be in use
+ * @ioc: per adapter object
+ * @timeout: timeout in second
+ *
+ * Returns 0 for success, non-zero for failure.
+ *
+ */
+static int
+_base_wait_for_doorbell_not_used(struct MPT3SAS_ADAPTER *ioc, int timeout)
+{
+	u32 cntdn, count;
+	u32 doorbell_reg;
+
+	count = 0;
+	cntdn = 1000*timeout;
+	do {
+		doorbell_reg = ioc->base_readl(&ioc->chip->Doorbell);
+		if (!(doorbell_reg & MPI2_DOORBELL_USED)) {
+			dhsprintk(ioc, printk(MPT3SAS_INFO_FMT "%s: "
+			    "successfull count(%d), timeout(%d)\n", ioc->name,
+			    __func__, count, timeout));
+			return 0;
+		}
+		msleep(1);
+		count++;
+	} while (--cntdn);
+
+	printk(MPT3SAS_ERR_FMT "%s: failed due to timeout count(%d), "
+	    "doorbell_reg(%x)!\n", ioc->name, __func__, count, doorbell_reg);
+	return -EFAULT;
+}
+
+/**
+ * _base_handshake_req_reply_wait - send request thru doorbell interface
+ * @ioc: per adapter object
+ * @request_bytes: request length
+ * @request: pointer having request payload
+ * @reply_bytes: reply length
+ * @reply: pointer to reply payload
+ * @timeout: timeout in second
+ *
+ * Returns 0 for success, non-zero for failure.
+ */
+static int
+_base_handshake_req_reply_wait(struct MPT3SAS_ADAPTER *ioc, int request_bytes,
+	u32 *request, int reply_bytes, u16 *reply, int timeout)
+{
+	MPI2DefaultReply_t *default_reply = (MPI2DefaultReply_t *)reply;
+	int i;
+	u8 failed;
+	__le32 *mfp;
+
+	/* make sure doorbell is not in use */
+	if ((ioc->base_readl(&ioc->chip->Doorbell) & MPI2_DOORBELL_USED)) {
+		printk(MPT3SAS_ERR_FMT "doorbell is in use "
+		    " (line=%d)\n", ioc->name, __LINE__);
+		return -EFAULT;
+	}
+
+	/* clear pending doorbell interrupts from previous state changes */
+	if (ioc->base_readl(&ioc->chip->HostInterruptStatus) &
+	    MPI2_HIS_IOC2SYS_DB_STATUS)
+		writel(0, &ioc->chip->HostInterruptStatus);
+
+	/* send message to ioc */
+	writel(((MPI2_FUNCTION_HANDSHAKE<<MPI2_DOORBELL_FUNCTION_SHIFT) |
+	    ((request_bytes/4)<<MPI2_DOORBELL_ADD_DWORDS_SHIFT)),
+	    &ioc->chip->Doorbell);
+
+	if ((_base_spin_on_doorbell_int(ioc, 5))) {
+		printk(MPT3SAS_ERR_FMT "doorbell handshake "
+		   "int failed (line=%d)\n", ioc->name, __LINE__);
+		return -EFAULT;
+	}
+	writel(0, &ioc->chip->HostInterruptStatus);
+
+	if ((_base_wait_for_doorbell_ack(ioc, 5))) {
+		printk(MPT3SAS_ERR_FMT "doorbell handshake "
+		    "ack failed (line=%d)\n", ioc->name, __LINE__);
+		return -EFAULT;
+	}
+
+	/* send message 32-bits at a time */
+	for (i = 0, failed = 0; i < request_bytes/4 && !failed; i++) {
+		writel((u32)(request[i]), &ioc->chip->Doorbell);
+		if ((_base_wait_for_doorbell_ack(ioc, 5)))
+			failed = 1;
+	}
+
+	if (failed) {
+		printk(MPT3SAS_ERR_FMT "doorbell handshake "
+		    "sending request failed (line=%d)\n", ioc->name, __LINE__);
+		return -EFAULT;
+	}
+
+	/* now wait for the reply */
+	if ((_base_wait_for_doorbell_int(ioc, timeout))) {
+		printk(MPT3SAS_ERR_FMT "doorbell handshake "
+		   "int failed (line=%d)\n", ioc->name, __LINE__);
+		return -EFAULT;
+	}
+
+	/* read the first two 16-bits, it gives the total length of the reply */
+	reply[0] = (u16)(ioc->base_readl(&ioc->chip->Doorbell)
+	    & MPI2_DOORBELL_DATA_MASK);
+	writel(0, &ioc->chip->HostInterruptStatus);
+	if ((_base_wait_for_doorbell_int(ioc, 5))) {
+		printk(MPT3SAS_ERR_FMT "doorbell handshake "
+		   "int failed (line=%d)\n", ioc->name, __LINE__);
+		return -EFAULT;
+	}
+	reply[1] = (u16)(ioc->base_readl(&ioc->chip->Doorbell)
+	    & MPI2_DOORBELL_DATA_MASK);
+	writel(0, &ioc->chip->HostInterruptStatus);
+
+	for (i = 2; i < default_reply->MsgLength * 2; i++)  {
+		if ((_base_wait_for_doorbell_int(ioc, 5))) {
+			printk(MPT3SAS_ERR_FMT "doorbell "
+			    "handshake int failed (line=%d)\n", ioc->name,
+			    __LINE__);
+			return -EFAULT;
+		}
+		if (i >=  reply_bytes/2) /* overflow case */
+			ioc->base_readl(&ioc->chip->Doorbell);
+		else
+			reply[i] = (u16)(ioc->base_readl(&ioc->chip->Doorbell)
+			    & MPI2_DOORBELL_DATA_MASK);
+		writel(0, &ioc->chip->HostInterruptStatus);
+	}
+
+	if (_base_wait_for_doorbell_int(ioc, 5)) {
+		printk(MPT3SAS_ERR_FMT "doorbell handshake "
+		   "int failed (line=%d)\n", ioc->name, __LINE__);
+		return -EFAULT;
+	}
+	if (_base_wait_for_doorbell_not_used(ioc, 5) != 0) {
+		dhsprintk(ioc, printk(MPT3SAS_INFO_FMT "doorbell is in use "
+		    " (line=%d)\n", ioc->name, __LINE__));
+	}
+	writel(0, &ioc->chip->HostInterruptStatus);
+
+	if (ioc->logging_level & MPT_DEBUG_INIT) {
+		mfp = (__le32 *)reply;
+		printk(KERN_INFO "\toffset:data\n");
+		for (i = 0; i < reply_bytes/4; i++)
+			printk(KERN_INFO "\t[0x%02x]:%08x\n", i*4,
+			    le32_to_cpu(mfp[i]));
+	}
+	return 0;
+}
+
+/**
+ * _base_wait_on_iocstate - waiting on a particular ioc state
+ * @ioc_state: controller state { READY, OPERATIONAL, or RESET }
+ * @timeout: timeout in second
+ *
+ * Returns 0 for success, non-zero for failure.
+ */
+static int
+_base_wait_on_iocstate(struct MPT3SAS_ADAPTER *ioc, u32 ioc_state, int timeout)
+{
+	u32 count, cntdn;
+	u32 current_state;
+
+	count = 0;
+	cntdn = 1000*timeout;
+	do {
+		current_state = mpt3sas_base_get_iocstate(ioc, 1);
+		if (current_state == ioc_state)
+			return 0;
+		if (count && current_state == MPI2_IOC_STATE_FAULT)
+			break;
+		msleep(1);
+		count++;
+	} while (--cntdn);
+
+	return current_state;
+}
+
+/**
+ * _base_diag_reset - the "big hammer" start of day reset
+ * @ioc: per adapter object
+ *
+ * Returns 0 for success, non-zero for failure.
+ */
+static int
+_base_diag_reset(struct MPT3SAS_ADAPTER *ioc)
+{
+	u32 host_diagnostic;
+	u32 ioc_state;
+	u32 count;
+	u32 hcb_size;
+
+	printk(MPT3SAS_INFO_FMT "sending diag reset !!\n", ioc->name);
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,3,0))
+	drsprintk(ioc, printk(MPT3SAS_INFO_FMT "Locking pci cfg space access\n",
+	    ioc->name));
+	pci_cfg_access_lock(ioc->pdev);
+#endif
+	drsprintk(ioc, printk(MPT3SAS_INFO_FMT "clear interrupts\n",
+	    ioc->name));
+
+	count = 0;
+	do {
+		/* Write magic sequence to WriteSequence register
+		 * Loop until in diagnostic mode
+		 */
+		drsprintk(ioc, printk(MPT3SAS_INFO_FMT "write magic "
+		    "sequence\n", ioc->name));
+		writel(MPI2_WRSEQ_FLUSH_KEY_VALUE, &ioc->chip->WriteSequence);
+		writel(MPI2_WRSEQ_1ST_KEY_VALUE, &ioc->chip->WriteSequence);
+		writel(MPI2_WRSEQ_2ND_KEY_VALUE, &ioc->chip->WriteSequence);
+		writel(MPI2_WRSEQ_3RD_KEY_VALUE, &ioc->chip->WriteSequence);
+		writel(MPI2_WRSEQ_4TH_KEY_VALUE, &ioc->chip->WriteSequence);
+		writel(MPI2_WRSEQ_5TH_KEY_VALUE, &ioc->chip->WriteSequence);
+		writel(MPI2_WRSEQ_6TH_KEY_VALUE, &ioc->chip->WriteSequence);
+
+		/* wait 100 msec */
+		msleep(100);
+
+		if (count++ > 20)
+			goto out;
+
+		host_diagnostic = ioc->base_readl(&ioc->chip->HostDiagnostic);
+		drsprintk(ioc, printk(MPT3SAS_INFO_FMT "wrote magic "
+		    "sequence: count(%d), host_diagnostic(0x%08x)\n",
+		    ioc->name, count, host_diagnostic));
+
+	} while ((host_diagnostic & MPI2_DIAG_DIAG_WRITE_ENABLE) == 0);
+
+	hcb_size = ioc->base_readl(&ioc->chip->HCBSize);
+
+	drsprintk(ioc, printk(MPT3SAS_INFO_FMT "diag reset: issued\n",
+	    ioc->name));
+	writel(host_diagnostic | MPI2_DIAG_RESET_ADAPTER,
+	     &ioc->chip->HostDiagnostic);
+
+#if defined(DISABLE_RESET_SUPPORT)
+	count = 0;
+	do {
+		/* wait 50 msec per loop */
+		msleep(50);
+
+		host_diagnostic = ioc->base_readl(&ioc->chip->HostDiagnostic);
+		if (host_diagnostic == 0xFFFFFFFF)
+			goto out;
+		else if (count++ >= 300) /* wait for upto 15 seconds */
+			goto out;
+		if (!(count % 20))
+			printk(KERN_INFO "waiting on diag reset bit to clear, "
+			    "count = %d\n", (count / 20));
+	} while (host_diagnostic & MPI2_DIAG_RESET_ADAPTER);
+#else
+	/* This delay allows the chip PCIe hardware time to finish reset tasks */
+		msleep(MPI2_HARD_RESET_PCIE_FIRST_READ_DELAY_MICRO_SEC/1000);
+
+	/* Approximately 300 second max wait */
+	for (count = 0; count < (300000000 /
+	    MPI2_HARD_RESET_PCIE_SECOND_READ_DELAY_MICRO_SEC); count++) {
+
+		host_diagnostic = ioc->base_readl(&ioc->chip->HostDiagnostic);
+
+		if (host_diagnostic == 0xFFFFFFFF)
+			goto out;
+		if (!(host_diagnostic & MPI2_DIAG_RESET_ADAPTER))
 			break;
 
-		if (index < nr_cpus % nr_msix)
-			group++;
-
-		for (i = 0 ; i < group ; i++) {
-			ioc->cpu_msix_table[cpu] = reply_q->msix_index;
-			cpu = cpumask_next(cpu, cpu_online_mask);
-		}
-		index++;
+		/* Wait to pass the second read delay window */
+			msleep(MPI2_HARD_RESET_PCIE_SECOND_READ_DELAY_MICRO_SEC/1000);
 	}
-}
+#endif
 
-/**
- * _base_check_and_enable_high_iops_queues - enable high iops mode
- * @ ioc - per adapter object
- * @ hba_msix_vector_count - msix vectors supported by HBA
- *
- * Enable high iops queues only if
- *  - HBA is a SEA/AERO controller and
- *  - MSI-Xs vector supported by the HBA is 128 and
- *  - total CPU count in the system >=16 and
- *  - loaded driver with default max_msix_vectors module parameter and
- *  - system booted in non kdump mode
- *
- * returns nothing.
- */
-static void
-_base_check_and_enable_high_iops_queues(struct MPT3SAS_ADAPTER *ioc,
-		int hba_msix_vector_count)
-{
-	u16 lnksta, speed;
+	if (host_diagnostic & MPI2_DIAG_HCB_MODE) {
 
-	if (perf_mode == MPT_PERF_MODE_IOPS ||
-	    perf_mode == MPT_PERF_MODE_LATENCY) {
-		ioc->high_iops_queues = 0;
-		return;
+		drsprintk(ioc, printk(MPT3SAS_INFO_FMT "restart the adapter "
+		    "assuming the HCB Address points to good F/W\n",
+		    ioc->name));
+		host_diagnostic &= ~MPI2_DIAG_BOOT_DEVICE_SELECT_MASK;
+		host_diagnostic |= MPI2_DIAG_BOOT_DEVICE_SELECT_HCDW;
+		writel(host_diagnostic, &ioc->chip->HostDiagnostic);
+
+		drsprintk(ioc, printk(MPT3SAS_INFO_FMT
+		    "re-enable the HCDW\n", ioc->name));
+		writel(hcb_size | MPI2_HCB_SIZE_HCB_ENABLE,
+		    &ioc->chip->HCBSize);
 	}
 
-	if (perf_mode == MPT_PERF_MODE_DEFAULT) {
+	drsprintk(ioc, printk(MPT3SAS_INFO_FMT "restart the adapter\n",
+	    ioc->name));
+	writel(host_diagnostic & ~MPI2_DIAG_HOLD_IOC_RESET,
+	    &ioc->chip->HostDiagnostic);
 
-		pcie_capability_read_word(ioc->pdev, PCI_EXP_LNKSTA, &lnksta);
-		speed = lnksta & PCI_EXP_LNKSTA_CLS;
+	drsprintk(ioc, printk(MPT3SAS_INFO_FMT "disable writes to the "
+	    "diagnostic register\n", ioc->name));
+	writel(MPI2_WRSEQ_FLUSH_KEY_VALUE, &ioc->chip->WriteSequence);
 
-		if (speed < 0x4) {
-			ioc->high_iops_queues = 0;
-			return;
-		}
+	drsprintk(ioc, printk(MPT3SAS_INFO_FMT "Wait for FW to go to the "
+	    "READY state\n", ioc->name));
+	ioc_state = _base_wait_on_iocstate(ioc, MPI2_IOC_STATE_READY, 20);
+	if (ioc_state) {
+		printk(MPT3SAS_ERR_FMT "%s: failed going to ready state "
+		    " (ioc_state=0x%x)\n", ioc->name, __func__, ioc_state);
+		goto out;
 	}
 
-	if (!reset_devices && ioc->is_aero_ioc &&
-	    hba_msix_vector_count == MPT3SAS_GEN35_MAX_MSIX_QUEUES &&
-	    num_online_cpus() >= MPT3SAS_HIGH_IOPS_REPLY_QUEUES &&
-	    max_msix_vectors == -1)
-		ioc->high_iops_queues = MPT3SAS_HIGH_IOPS_REPLY_QUEUES;
-	else
-		ioc->high_iops_queues = 0;
-}
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,3,0))
+	drsprintk(ioc, printk(MPT3SAS_INFO_FMT
+	    "Unlocking pci cfg space access\n", ioc->name));
+	pci_cfg_access_unlock(ioc->pdev);
+#endif
 
-/**
- * _base_disable_msix - disables msix
- * @ioc: per adapter object
- *
- */
-static void
-_base_disable_msix(struct MPT3SAS_ADAPTER *ioc)
-{
-	if (!ioc->msix_enable)
-		return;
-	pci_free_irq_vectors(ioc->pdev);
-	ioc->msix_enable = 0;
-}
-
-/**
- * _base_alloc_irq_vectors - allocate msix vectors
- * @ioc: per adapter object
- *
- */
-static int
-_base_alloc_irq_vectors(struct MPT3SAS_ADAPTER *ioc)
-{
-	int i, irq_flags = PCI_IRQ_MSIX;
-	struct irq_affinity desc = { .pre_vectors = ioc->high_iops_queues };
-	struct irq_affinity *descp = &desc;
-
-	if (ioc->smp_affinity_enable)
-		irq_flags |= PCI_IRQ_AFFINITY;
-	else
-		descp = NULL;
-
-	ioc_info(ioc, " %d %d\n", ioc->high_iops_queues,
-	    ioc->msix_vector_count);
-
-	i = pci_alloc_irq_vectors_affinity(ioc->pdev,
-	    ioc->high_iops_queues,
-	    ioc->msix_vector_count, irq_flags, descp);
-
-	return i;
-}
-
-/**
- * _base_enable_msix - enables msix, failback to io_apic
- * @ioc: per adapter object
- *
- */
-static int
-_base_enable_msix(struct MPT3SAS_ADAPTER *ioc)
-{
-	int r;
-	int i, local_max_msix_vectors;
-	u8 try_msix = 0;
-
-	ioc->msix_load_balance = false;
-
-	if (msix_disable == -1 || msix_disable == 0)
-		try_msix = 1;
-
-	if (!try_msix)
-		goto try_ioapic;
-
-	if (_base_check_enable_msix(ioc) != 0)
-		goto try_ioapic;
-
-	ioc_info(ioc, "MSI-X vectors supported: %d\n", ioc->msix_vector_count);
-	pr_info("\t no of cores: %d, max_msix_vectors: %d\n",
-		ioc->cpu_count, max_msix_vectors);
-	if (ioc->is_aero_ioc)
-		_base_check_and_enable_high_iops_queues(ioc,
-			ioc->msix_vector_count);
-	ioc->reply_queue_count =
-		min_t(int, ioc->cpu_count + ioc->high_iops_queues,
-		ioc->msix_vector_count);
-
-	if (!ioc->rdpq_array_enable && max_msix_vectors == -1)
-		local_max_msix_vectors = (reset_devices) ? 1 : 8;
-	else
-		local_max_msix_vectors = max_msix_vectors;
-
-	if (local_max_msix_vectors > 0)
-		ioc->reply_queue_count = min_t(int, local_max_msix_vectors,
-			ioc->reply_queue_count);
-	else if (local_max_msix_vectors == 0)
-		goto try_ioapic;
-
-	/*
-	 * Enable msix_load_balance only if combined reply queue mode is
-	 * disabled on SAS3 & above generation HBA devices.
-	 */
-	if (!ioc->combined_reply_queue &&
-	    ioc->hba_mpi_version_belonged != MPI2_VERSION) {
-		ioc->msix_load_balance = true;
-	}
-
-	/*
-	 * smp affinity setting is not need when msix load balance
-	 * is enabled.
-	 */
-	if (ioc->msix_load_balance)
-		ioc->smp_affinity_enable = 0;
-
-	r = _base_alloc_irq_vectors(ioc);
-	if (r < 0) {
-		dfailprintk(ioc,
-			    ioc_info(ioc, "pci_alloc_irq_vectors failed (r=%d) !!!\n",
-				     r));
-		goto try_ioapic;
-	}
-
-	ioc->msix_enable = 1;
-	ioc->reply_queue_count = r;
-	for (i = 0; i < ioc->reply_queue_count; i++) {
-		r = _base_request_irq(ioc, i);
-		if (r) {
-			_base_free_irq(ioc);
-			_base_disable_msix(ioc);
-			goto try_ioapic;
-		}
-	}
-
-	ioc_info(ioc, "High IOPs queues : %s\n",
-			ioc->high_iops_queues ? "enabled" : "disabled");
-
+	printk(MPT3SAS_INFO_FMT "diag reset: SUCCESS\n", ioc->name);
 	return 0;
 
-/* failback to io_apic interrupt routing */
- try_ioapic:
-	ioc->high_iops_queues = 0;
-	ioc_info(ioc, "High IOPs queues : disabled\n");
-	ioc->reply_queue_count = 1;
-	r = pci_alloc_irq_vectors(ioc->pdev, 1, 1, PCI_IRQ_LEGACY);
-	if (r < 0) {
-		dfailprintk(ioc,
-			    ioc_info(ioc, "pci_alloc_irq_vector(legacy) failed (r=%d) !!!\n",
-				     r));
-	} else
-		r = _base_request_irq(ioc, 0);
+ out:
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3,3,0))
+	drsprintk(ioc, printk(MPT3SAS_INFO_FMT
+	    "Unlocking pci cfg space access\n", ioc->name));
+	pci_cfg_access_unlock(ioc->pdev);
+#endif
 
-	return r;
+	printk(MPT3SAS_ERR_FMT "diag reset: FAILED\n", ioc->name);
+	return -EFAULT;
 }
 
 /**
- * mpt3sas_base_unmap_resources - free controller resources
+ * _base_wait_for_iocstate - Wait until the card is in READY or OPERATIONAL
  * @ioc: per adapter object
+ * @timeout:
+ *
+ * Returns 0 for success, non-zero for failure.
  */
-static void
-mpt3sas_base_unmap_resources(struct MPT3SAS_ADAPTER *ioc)
-{
-	struct pci_dev *pdev = ioc->pdev;
-
-	dexitprintk(ioc, ioc_info(ioc, "%s\n", __func__));
-
-	_base_free_irq(ioc);
-	_base_disable_msix(ioc);
-
-	kfree(ioc->replyPostRegisterIndex);
-	ioc->replyPostRegisterIndex = NULL;
-
-
-	if (ioc->chip_phys) {
-		iounmap(ioc->chip);
-		ioc->chip_phys = 0;
-	}
-
-	if (pci_is_enabled(pdev)) {
-		pci_release_selected_regions(ioc->pdev, ioc->bars);
-		pci_disable_pcie_error_reporting(pdev);
-		pci_disable_device(pdev);
-	}
-}
-
 static int
-_base_diag_reset(struct MPT3SAS_ADAPTER *ioc);
+_base_wait_for_iocstate(struct MPT3SAS_ADAPTER *ioc, int timeout)
+{
+	u32 ioc_state;
+	int rc;
+
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+	    __func__));
+
+	if (!mpt3sas_base_pci_device_is_available(ioc))
+		return 0;
+
+	ioc_state = mpt3sas_base_get_iocstate(ioc, 0);
+	dhsprintk(ioc, printk(MPT3SAS_INFO_FMT "%s: ioc_state(0x%08x)\n",
+	    ioc->name, __func__, ioc_state));
+
+	if (((ioc_state & MPI2_IOC_STATE_MASK) == MPI2_IOC_STATE_READY) ||
+	    (ioc_state & MPI2_IOC_STATE_MASK) == MPI2_IOC_STATE_OPERATIONAL)
+		return 0;
+
+	if (ioc_state & MPI2_DOORBELL_USED) {
+		dhsprintk(ioc, printk(MPT3SAS_INFO_FMT "unexpected doorbell "
+		    "active!\n", ioc->name));
+		goto issue_diag_reset;
+	}
+
+	if ((ioc_state & MPI2_IOC_STATE_MASK) == MPI2_IOC_STATE_FAULT) {
+		mpt3sas_base_fault_info(ioc, ioc_state &
+		    MPI2_DOORBELL_DATA_MASK);
+		goto issue_diag_reset;
+	}
+
+	ioc_state = _base_wait_on_iocstate(ioc, MPI2_IOC_STATE_READY,
+	    timeout);
+	if (ioc_state) {
+		printk(MPT3SAS_ERR_FMT "%s: failed going to ready state "
+		    " (ioc_state=0x%x)\n", ioc->name, __func__, ioc_state);
+		return -EFAULT;
+	}
+
+ issue_diag_reset:
+	rc = _base_diag_reset(ioc);
+	return rc;
+}
 
 /**
  * _base_check_for_fault_and_issue_reset - check if IOC is in fault state
  *     and if it is in fault state then issue diag reset.
  * @ioc: per adapter object
  *
- * Returns: 0 for success, non-zero for failure.
+ * Returns 0 for success, non-zero for failure.
  */
 static int
 _base_check_for_fault_and_issue_reset(struct MPT3SAS_ADAPTER *ioc)
@@ -3199,11 +4865,15 @@ _base_check_for_fault_and_issue_reset(struct MPT3SAS_ADAPTER *ioc)
 	u32 ioc_state;
 	int rc = -EFAULT;
 
-	dinitprintk(ioc, pr_info("%s\n", __func__));
-	if (ioc->pci_error_recovery)
-		return 0;
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+	    __func__));
+
+	if (!mpt3sas_base_pci_device_is_available(ioc))
+		return rc;
+
 	ioc_state = mpt3sas_base_get_iocstate(ioc, 0);
-	dhsprintk(ioc, pr_info("%s: ioc_state(0x%08x)\n", __func__, ioc_state));
+	dhsprintk(ioc, printk(MPT3SAS_INFO_FMT "%s: ioc_state(0x%08x)\n",
+	    ioc->name, __func__, ioc_state));
 
 	if ((ioc_state & MPI2_IOC_STATE_MASK) == MPI2_IOC_STATE_FAULT) {
 		mpt3sas_base_fault_info(ioc, ioc_state &
@@ -3215,10 +4885,157 @@ _base_check_for_fault_and_issue_reset(struct MPT3SAS_ADAPTER *ioc)
 }
 
 /**
+ * _base_get_ioc_facts - obtain ioc facts reply and save in ioc
+ * @ioc: per adapter object
+ *
+ * Returns 0 for success, non-zero for failure.
+ */
+static int
+_base_get_ioc_facts(struct MPT3SAS_ADAPTER *ioc)
+{
+	Mpi2IOCFactsRequest_t mpi_request;
+	Mpi2IOCFactsReply_t mpi_reply;
+	struct mpt3sas_facts *facts;
+	int mpi_reply_sz, mpi_request_sz, r;
+
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+	    __func__));
+
+	r = _base_wait_for_iocstate(ioc, 10);
+	if (r) {
+		printk(MPT3SAS_ERR_FMT "%s: failed getting to correct state\n",
+		    ioc->name, __func__);
+		return r;
+	}
+	mpi_reply_sz = sizeof(Mpi2IOCFactsReply_t);
+	mpi_request_sz = sizeof(Mpi2IOCFactsRequest_t);
+	memset(&mpi_request, 0, mpi_request_sz);
+	mpi_request.Function = MPI2_FUNCTION_IOC_FACTS;
+	r = _base_handshake_req_reply_wait(ioc, mpi_request_sz,
+	    (u32 *)&mpi_request, mpi_reply_sz, (u16 *)&mpi_reply, 5);
+
+	if (r != 0) {
+		printk(MPT3SAS_ERR_FMT "%s: handshake failed (r=%d)\n",
+		    ioc->name, __func__, r);
+		return r;
+	}
+
+	facts = &ioc->facts;
+	memset(facts, 0, sizeof(struct mpt3sas_facts));
+	facts->MsgVersion = le16_to_cpu(mpi_reply.MsgVersion);
+	facts->HeaderVersion = le16_to_cpu(mpi_reply.HeaderVersion);
+	facts->IOCNumber = mpi_reply.IOCNumber;
+	printk(MPT3SAS_INFO_FMT
+	    "IOC Number : %d\n", ioc->name, facts->IOCNumber);
+	ioc->IOCNumber = facts->IOCNumber;
+	facts->VP_ID = mpi_reply.VP_ID;
+	facts->VF_ID = mpi_reply.VF_ID;
+	facts->IOCExceptions = le16_to_cpu(mpi_reply.IOCExceptions);
+	facts->MaxChainDepth = mpi_reply.MaxChainDepth;
+	facts->WhoInit = mpi_reply.WhoInit;
+	facts->NumberOfPorts = mpi_reply.NumberOfPorts;
+	facts->MaxMSIxVectors = mpi_reply.MaxMSIxVectors;
+	if (ioc->msix_enable && (facts->MaxMSIxVectors <= 
+	    MAX_COMBINED_MSIX_VECTORS(ioc->is_gen35_ioc)))
+		ioc->combined_reply_queue = 0;
+	facts->RequestCredit = le16_to_cpu(mpi_reply.RequestCredit);
+	facts->MaxReplyDescriptorPostQueueDepth =
+	    le16_to_cpu(mpi_reply.MaxReplyDescriptorPostQueueDepth);
+	facts->ProductID = le16_to_cpu(mpi_reply.ProductID);
+	facts->IOCCapabilities = le32_to_cpu(mpi_reply.IOCCapabilities);
+	if ((facts->IOCCapabilities & MPI2_IOCFACTS_CAPABILITY_INTEGRATED_RAID))
+		ioc->ir_firmware = 1;
+	if ((facts->IOCCapabilities & MPI2_IOCFACTS_CAPABILITY_RDPQ_ARRAY_CAPABLE)
+		&& (!reset_devices))
+		ioc->rdpq_array_capable = 1;
+	else
+		ioc->rdpq_array_capable = 0;
+	if ((facts->IOCCapabilities & MPI26_IOCFACTS_CAPABILITY_ATOMIC_REQ)
+		&& ioc->is_aero_ioc)
+		ioc->atomic_desc_capable = 1;
+	else
+		ioc->atomic_desc_capable = 0;
+	facts->FWVersion.Word = le32_to_cpu(mpi_reply.FWVersion.Word);
+	facts->IOCRequestFrameSize =
+	    le16_to_cpu(mpi_reply.IOCRequestFrameSize);
+	if (ioc->hba_mpi_version_belonged != MPI2_VERSION) {
+		facts->IOCMaxChainSegmentSize =
+	    		le16_to_cpu(mpi_reply.IOCMaxChainSegmentSize);
+	}
+	facts->MaxInitiators = le16_to_cpu(mpi_reply.MaxInitiators);
+	facts->MaxTargets = le16_to_cpu(mpi_reply.MaxTargets);
+	ioc->shost->max_id = -1;
+	facts->MaxSasExpanders = le16_to_cpu(mpi_reply.MaxSasExpanders);
+	facts->MaxEnclosures = le16_to_cpu(mpi_reply.MaxEnclosures);
+	facts->ProtocolFlags = le16_to_cpu(mpi_reply.ProtocolFlags);
+	facts->HighPriorityCredit =
+	    le16_to_cpu(mpi_reply.HighPriorityCredit);
+	facts->ReplyFrameSize = mpi_reply.ReplyFrameSize;
+	facts->MaxDevHandle = le16_to_cpu(mpi_reply.MaxDevHandle);
+	facts->CurrentHostPageSize = mpi_reply.CurrentHostPageSize;
+
+	/*
+	 * Get the Page Size from IOC Facts. If it's 0, default to 4k.
+	 */
+	ioc->page_size = 1 << facts->CurrentHostPageSize;
+	if (ioc->page_size == 1) {
+		printk(MPT3SAS_INFO_FMT "CurrentHostPageSize is 0: Setting "
+		    "default host page size to 4k\n", ioc->name);
+		ioc->page_size = 1 << MPT3SAS_HOST_PAGE_SIZE_4K;
+	}
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "CurrentHostPageSize(%d)\n",
+                               ioc->name, facts->CurrentHostPageSize));
+
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "hba queue depth(%d), "
+	    "max chains per io(%d)\n", ioc->name, facts->RequestCredit,
+	    facts->MaxChainDepth));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "request frame size(%d), "
+	    "reply frame size(%d)\n", ioc->name,
+	    facts->IOCRequestFrameSize * 4, facts->ReplyFrameSize * 4));
+	return 0;
+}
+
+/**
+ * _base_unmap_resources - free controller resources
+ * @ioc: per adapter object
+ */
+static void
+_base_unmap_resources(struct MPT3SAS_ADAPTER *ioc)
+{
+	struct pci_dev *pdev = ioc->pdev;
+
+	printk(MPT3SAS_INFO_FMT "%s\n",
+		ioc->name, __func__);
+
+	mpt3sas_base_free_irq(ioc);
+	mpt3sas_base_disable_msix(ioc);
+
+	kfree(ioc->replyPostRegisterIndex);
+
+	/* synchronizing freeing resource with pci_access_mutex lock */
+	mutex_lock(&ioc->pci_access_mutex);
+	if (ioc->chip_phys) {
+		iounmap(ioc->chip);
+		ioc->chip_phys = 0;
+	}
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,25))
+	pci_release_regions(pdev);
+#else
+	pci_release_selected_regions(ioc->pdev, ioc->bars);
+#endif
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,19))
+	pci_disable_pcie_error_reporting(pdev);
+#endif
+	pci_disable_device(pdev);
+	mutex_unlock(&ioc->pci_access_mutex);
+	return;
+}
+
+/**
  * mpt3sas_base_map_resources - map in controller resources (io/irq/memap)
  * @ioc: per adapter object
  *
- * Return: 0 for success, non-zero for failure.
+ * Returns 0 for success, non-zero for failure.
  */
 int
 mpt3sas_base_map_resources(struct MPT3SAS_ADAPTER *ioc)
@@ -3227,46 +5044,74 @@ mpt3sas_base_map_resources(struct MPT3SAS_ADAPTER *ioc)
 	u32 memap_sz;
 	u32 pio_sz;
 	int i, r = 0, rc;
+#ifndef CPQ_CIM
 	u64 pio_chip = 0;
+#endif
 	phys_addr_t chip_phys = 0;
 	struct adapter_reply_queue *reply_q;
 
-	dinitprintk(ioc, ioc_info(ioc, "%s\n", __func__));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "%s\n",
+	    ioc->name, __func__));
 
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,25))
+	if (pci_enable_device(pdev)) {
+		printk(MPT3SAS_WARN_FMT "pci_enable_device: failed\n",
+		    ioc->name);
+		return -ENODEV;
+	}
+
+	if (pci_request_regions(pdev, ioc->driver_name)) {
+		printk(MPT3SAS_WARN_FMT "pci_request_regions: failed\n",
+		    ioc->name);
+		r = -ENODEV;
+		goto out_fail;
+	}
+#else
 	ioc->bars = pci_select_bars(pdev, IORESOURCE_MEM);
 	if (pci_enable_device_mem(pdev)) {
-		ioc_warn(ioc, "pci_enable_device_mem: failed\n");
-		ioc->bars = 0;
+		printk(MPT3SAS_WARN_FMT "pci_enable_device_mem: "
+		    "failed\n", ioc->name);
 		return -ENODEV;
 	}
 
 
 	if (pci_request_selected_regions(pdev, ioc->bars,
 	    ioc->driver_name)) {
-		ioc_warn(ioc, "pci_request_selected_regions: failed\n");
-		ioc->bars = 0;
+		printk(MPT3SAS_WARN_FMT "pci_request_selected_regions: "
+		    "failed\n", ioc->name);
 		r = -ENODEV;
 		goto out_fail;
 	}
+#endif
 
 /* AER (Advanced Error Reporting) hooks */
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,19))
 	pci_enable_pcie_error_reporting(pdev);
+#endif
 
 	pci_set_master(pdev);
 
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,18))
+	/* for SLES10 ~ PCI EEH support */
+	pci_save_state(pdev);
+#endif
 
 	if (_base_config_dma_addressing(ioc, pdev) != 0) {
-		ioc_warn(ioc, "no suitable DMA mask for %s\n", pci_name(pdev));
+		printk(MPT3SAS_WARN_FMT "no suitable DMA mask for %s\n",
+		    ioc->name, pci_name(pdev));
 		r = -ENODEV;
 		goto out_fail;
 	}
 
-	for (i = 0, memap_sz = 0, pio_sz = 0; (i < DEVICE_COUNT_RESOURCE) &&
-	     (!memap_sz || !pio_sz); i++) {
+	for (i = 0, memap_sz = 0, pio_sz = 0 ; i < DEVICE_COUNT_RESOURCE; i++) {
 		if (pci_resource_flags(pdev, i) & IORESOURCE_IO) {
 			if (pio_sz)
 				continue;
+#if defined(CPQ_CIM)
+			ioc->pio_chip = (u64)pci_resource_start(pdev, i);
+#else
 			pio_chip = (u64)pci_resource_start(pdev, i);
+#endif
 			pio_sz = pci_resource_len(pdev, i);
 		} else if (pci_resource_flags(pdev, i) & IORESOURCE_MEM) {
 			if (memap_sz)
@@ -3275,21 +5120,21 @@ mpt3sas_base_map_resources(struct MPT3SAS_ADAPTER *ioc)
 			chip_phys = ioc->chip_phys;
 			memap_sz = pci_resource_len(pdev, i);
 			ioc->chip = ioremap(ioc->chip_phys, memap_sz);
+			if (ioc->chip == NULL) {
+				printk(MPT3SAS_ERR_FMT "unable to map adapter "
+				    "memory!\n", ioc->name);
+				r = -EINVAL;
+				goto out_fail;
+			}
 		}
 	}
 
-	if (ioc->chip == NULL) {
-		ioc_err(ioc, "unable to map adapter memory! or resource not found\n");
-		r = -EINVAL;
-		goto out_fail;
-	}
-
-	_base_mask_interrupts(ioc);
+	mpt3sas_base_mask_interrupts(ioc);
 
 	r = _base_get_ioc_facts(ioc);
 	if (r) {
 		rc = _base_check_for_fault_and_issue_reset(ioc);
-		if (rc || (_base_get_ioc_facts(ioc)))
+		if (rc || (r = _base_get_ioc_facts(ioc)))
 			goto out_fail;
 	}
 
@@ -3302,64 +5147,71 @@ mpt3sas_base_map_resources(struct MPT3SAS_ADAPTER *ioc)
 	if (r)
 		goto out_fail;
 
+#if defined(MPT3SAS_ENABLE_IRQ_POLL)
 	if (!ioc->is_driver_loading)
 		_base_init_irqpolls(ioc);
-	/* Use the Combined reply queue feature only for SAS3 C0 & higher
-	 * revision HBAs and also only when reply queue count is greater than 8
-	 */
+#endif
+
 	if (ioc->combined_reply_queue) {
-		/* Determine the Supplemental Reply Post Host Index Registers
-		 * Addresse. Supplemental Reply Post Host Index Registers
-		 * starts at offset MPI25_SUP_REPLY_POST_HOST_INDEX_OFFSET and
-		 * each register is at offset bytes of
-		 * MPT3_SUP_REPLY_POST_HOST_INDEX_REG_OFFSET from previous one.
-		 */
-		ioc->replyPostRegisterIndex = kcalloc(
-		     ioc->combined_reply_index_count,
-		     sizeof(resource_size_t *), GFP_KERNEL);
+	/* If this is an 96 vector supported device, set up ReplyPostIndex addresses */
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,18))
+		ioc->replyPostRegisterIndex = kcalloc(ioc->nc_reply_index_count,
+			sizeof(resource_size_t *), GFP_KERNEL);
+#else
+		ioc->replyPostRegisterIndex = kcalloc(ioc->nc_reply_index_count,
+			sizeof(u64 *), GFP_KERNEL);
+#endif
 		if (!ioc->replyPostRegisterIndex) {
-			dfailprintk(ioc,
-				    ioc_warn(ioc, "allocation for reply Post Register Index failed!!!\n"));
+			dfailprintk(ioc, printk(MPT3SAS_INFO_FMT "allocation "
+				"for reply Post Register Index failed!!!\n", ioc->name));
 			r = -ENOMEM;
 			goto out_fail;
 		}
 
-		for (i = 0; i < ioc->combined_reply_index_count; i++) {
-			ioc->replyPostRegisterIndex[i] = (resource_size_t *)
-			     ((u8 __force *)&ioc->chip->Doorbell +
-			     MPI25_SUP_REPLY_POST_HOST_INDEX_OFFSET +
-			     (i * MPT3_SUP_REPLY_POST_HOST_INDEX_REG_OFFSET));
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,18))
+		for ( i = 0; i < ioc->nc_reply_index_count; i++ ) {
+			ioc->replyPostRegisterIndex[i] =(resource_size_t *)
+				((u8 *)&ioc->chip->Doorbell +
+				MPI25_SUP_REPLY_POST_HOST_INDEX_OFFSET + (i * 0x10));
 		}
+#else
+		for ( i = 0; i < ioc->nc_reply_index_count; i++ ) {
+			ioc->replyPostRegisterIndex[i] = (u64 *)
+				((u8 *)&ioc->chip->Doorbell +
+                MPI25_SUP_REPLY_POST_HOST_INDEX_OFFSET + (i * 0x10));
+		}
+#endif
 	}
-
-	if (ioc->is_warpdrive) {
-		ioc->reply_post_host_index[0] = (resource_size_t __iomem *)
-		    &ioc->chip->ReplyPostHostIndex;
-
-		for (i = 1; i < ioc->cpu_msix_table_sz; i++)
-			ioc->reply_post_host_index[i] =
-			(resource_size_t __iomem *)
-			((u8 __iomem *)&ioc->chip->Doorbell + (0x4000 + ((i - 1)
-			* 4)));
-	}
-
 	list_for_each_entry(reply_q, &ioc->reply_queue_list, list)
-		pr_info("%s: %s enabled: IRQ %d\n",
-			reply_q->name,
-			ioc->msix_enable ? "PCI-MSI-X" : "IO-APIC",
-			pci_irq_vector(ioc->pdev, reply_q->msix_index));
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(4,9,0))
+		printk(MPT3SAS_INFO_FMT "%s: IRQ %d\n",
+		    reply_q->name,  ((ioc->msix_enable) ? "PCI-MSI-X enabled" :
+		    "IO-APIC enabled"),reply_q->vector);
+#else
+		printk(MPT3SAS_INFO_FMT "%s: IRQ %d\n",
+		    reply_q->name,  ((ioc->msix_enable) ? "PCI-MSI-X enabled" :
+		    "IO-APIC enabled"),
+		    pci_irq_vector(ioc->pdev, reply_q->msix_index));
+#endif
+	printk(MPT3SAS_INFO_FMT "iomem(%pap), mapped(0x%p), size(%d)\n",
+	    ioc->name, &chip_phys, ioc->chip, memap_sz);
+#if defined(CPQ_CIM)
+	printk(MPT3SAS_INFO_FMT "ioport(0x%016llx), size(%d)\n",
+	    ioc->name, (unsigned long long)ioc->pio_chip, pio_sz);
+#else
+	printk(MPT3SAS_INFO_FMT "ioport(0x%016llx), size(%d)\n",
+	    ioc->name, (unsigned long long)pio_chip, pio_sz);
+#endif
 
-	ioc_info(ioc, "iomem(%pap), mapped(0x%p), size(%d)\n",
-		 &chip_phys, ioc->chip, memap_sz);
-	ioc_info(ioc, "ioport(0x%016llx), size(%d)\n",
-		 (unsigned long long)pio_chip, pio_sz);
-
+/* This is causing SLES10 to fail when loading */
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,19))
 	/* Save PCI configuration state for recovery from PCI AER/EEH errors */
 	pci_save_state(pdev);
+#endif
 	return 0;
 
  out_fail:
-	mpt3sas_base_unmap_resources(ioc);
+	_base_unmap_resources(ioc);
 	return r;
 }
 
@@ -3368,20 +5220,23 @@ mpt3sas_base_map_resources(struct MPT3SAS_ADAPTER *ioc)
  * @ioc: per adapter object
  * @smid: system request message index(smid zero is invalid)
  *
- * Return: virt pointer to message frame.
+ * Returns virt pointer to message frame.
  */
 void *
 mpt3sas_base_get_msg_frame(struct MPT3SAS_ADAPTER *ioc, u16 smid)
 {
 	return (void *)(ioc->request + (smid * ioc->request_sz));
 }
+#if defined(TARGET_MODE)
+EXPORT_SYMBOL(mpt3sas_base_get_msg_frame);
+#endif
 
 /**
  * mpt3sas_base_get_sense_buffer - obtain a sense buffer virt addr
  * @ioc: per adapter object
  * @smid: system request message index
  *
- * Return: virt pointer to sense buffer.
+ * Returns virt pointer to sense buffer.
  */
 void *
 mpt3sas_base_get_sense_buffer(struct MPT3SAS_ADAPTER *ioc, u16 smid)
@@ -3394,7 +5249,7 @@ mpt3sas_base_get_sense_buffer(struct MPT3SAS_ADAPTER *ioc, u16 smid)
  * @ioc: per adapter object
  * @smid: system request message index
  *
- * Return: phys pointer to the low 32bit address of the sense buffer.
+ * Returns phys pointer to the low 32bit address of the sense buffer.
  */
 __le32
 mpt3sas_base_get_sense_buffer_dma(struct MPT3SAS_ADAPTER *ioc, u16 smid)
@@ -3404,11 +5259,25 @@ mpt3sas_base_get_sense_buffer_dma(struct MPT3SAS_ADAPTER *ioc, u16 smid)
 }
 
 /**
+ * mpt3sas_base_get_sense_buffer_dma_64 - obtain a sense buffer dma addr
+ * @ioc: per adapter object
+ * @smid: system request message index
+ *
+ * Returns phys pointer to the 64bit address of the sense buffer.
+ */
+__le64
+mpt3sas_base_get_sense_buffer_dma_64(struct MPT3SAS_ADAPTER *ioc, u16 smid)
+{
+	return cpu_to_le64(ioc->sense_dma + ((smid - 1) *
+	    SCSI_SENSE_BUFFERSIZE));
+}
+
+/**
  * mpt3sas_base_get_pcie_sgl - obtain a PCIe SGL virt addr
  * @ioc: per adapter object
  * @smid: system request message index
  *
- * Return: virt pointer to a PCIe SGL.
+ * Returns virt pointer to a PCIe SGL.
  */
 void *
 mpt3sas_base_get_pcie_sgl(struct MPT3SAS_ADAPTER *ioc, u16 smid)
@@ -3421,7 +5290,7 @@ mpt3sas_base_get_pcie_sgl(struct MPT3SAS_ADAPTER *ioc, u16 smid)
  * @ioc: per adapter object
  * @smid: system request message index
  *
- * Return: phys pointer to the address of the PCIe buffer.
+ * Returns phys pointer to the address of the PCIe buffer.
  */
 dma_addr_t
 mpt3sas_base_get_pcie_sgl_dma(struct MPT3SAS_ADAPTER *ioc, u16 smid)
@@ -3443,6 +5312,9 @@ mpt3sas_base_get_reply_virt_addr(struct MPT3SAS_ADAPTER *ioc, u32 phys_addr)
 		return NULL;
 	return ioc->reply + (phys_addr - (u32)ioc->reply_dma);
 }
+#if defined(TARGET_MODE)
+EXPORT_SYMBOL(mpt3sas_base_get_reply_virt_addr);
+#endif
 
 /**
  * _base_get_msix_index - get the msix index
@@ -3455,38 +5327,42 @@ mpt3sas_base_get_reply_virt_addr(struct MPT3SAS_ADAPTER *ioc, u32 phys_addr)
  */
 static inline u8
 _base_get_msix_index(struct MPT3SAS_ADAPTER *ioc,
-	struct scsi_cmnd *scmd)
+    struct scsi_cmnd *scmd)
 {
 	/* Enables reply_queue load balancing */
 	if (ioc->msix_load_balance)
-		return ioc->reply_queue_count ?
-		    base_mod64(atomic64_add_return(1,
+		return ioc->reply_queue_count ? base_mod64(atomic64_add_return(1,
 		    &ioc->total_io_cnt), ioc->reply_queue_count) : 0;
 
 	return ioc->cpu_msix_table[raw_smp_processor_id()];
 }
 
 /**
- * _base_get_high_iops_msix_index - get the msix index of
- *				high iops queues
+ * _base_get_high_iops_msix_index - get the msix index of high iops queues
  * @ioc: per adapter object
  * @scmd: scsi_cmnd object
  *
- * Returns: msix index of high iops reply queues.
+ * returns msix index of high iops reply queues,
  * i.e. high iops reply queue on which IO request's
  * reply should be posted by the HBA firmware.
  */
 static inline u8
 _base_get_high_iops_msix_index(struct MPT3SAS_ADAPTER *ioc,
-	struct scsi_cmnd *scmd)
+    struct scsi_cmnd *scmd)
 {
 	/**
 	 * Round robin the IO interrupts among the high iops
-	 * reply queues in terms of batch count 16 when outstanding
+	 * reply queues in terms of batch count 4 when outstanding
 	 * IOs on the target device is >=8.
 	 */
+#if ((defined(RHEL_MAJOR) && (RHEL_MAJOR == 7 && RHEL_MINOR >= 2)) || \
+    LINUX_VERSION_CODE >= KERNEL_VERSION(3,17,0))
 	if (atomic_read(&scmd->device->device_busy) >
 	    MPT3SAS_DEVICE_HIGH_IOPS_DEPTH)
+#else
+	if (scmd->device->device_busy >
+	    MPT3SAS_DEVICE_HIGH_IOPS_DEPTH)
+#endif
 		return base_mod64((
 		    atomic64_add_return(1, &ioc->high_iops_outstanding) /
 		    MPT3SAS_HIGH_IOPS_BATCH_COUNT),
@@ -3500,7 +5376,7 @@ _base_get_high_iops_msix_index(struct MPT3SAS_ADAPTER *ioc,
  * @ioc: per adapter object
  * @cb_idx: callback index
  *
- * Return: smid (zero is invalid)
+ * Returns smid (zero is invalid)
  */
 u16
 mpt3sas_base_get_smid(struct MPT3SAS_ADAPTER *ioc, u8 cb_idx)
@@ -3512,7 +5388,8 @@ mpt3sas_base_get_smid(struct MPT3SAS_ADAPTER *ioc, u8 cb_idx)
 	spin_lock_irqsave(&ioc->scsi_lookup_lock, flags);
 	if (list_empty(&ioc->internal_free_list)) {
 		spin_unlock_irqrestore(&ioc->scsi_lookup_lock, flags);
-		ioc_err(ioc, "%s: smid not available\n", __func__);
+		printk(MPT3SAS_ERR_FMT "%s: smid not available\n",
+		    ioc->name, __func__);
 		return 0;
 	}
 
@@ -3524,6 +5401,9 @@ mpt3sas_base_get_smid(struct MPT3SAS_ADAPTER *ioc, u8 cb_idx)
 	spin_unlock_irqrestore(&ioc->scsi_lookup_lock, flags);
 	return smid;
 }
+#if defined(TARGET_MODE)
+EXPORT_SYMBOL(mpt3sas_base_get_smid);
+#endif
 
 /**
  * mpt3sas_base_get_smid_scsiio - obtain a free smid from scsiio queue
@@ -3531,30 +5411,36 @@ mpt3sas_base_get_smid(struct MPT3SAS_ADAPTER *ioc, u8 cb_idx)
  * @cb_idx: callback index
  * @scmd: pointer to scsi command object
  *
- * Return: smid (zero is invalid)
+ * Returns smid (zero is invalid)
  */
 u16
 mpt3sas_base_get_smid_scsiio(struct MPT3SAS_ADAPTER *ioc, u8 cb_idx,
 	struct scsi_cmnd *scmd)
 {
-	struct scsiio_tracker *request = scsi_cmd_priv(scmd);
+	struct scsiio_tracker *request;
 	unsigned int tag = scmd->request->tag;
 	u16 smid;
 
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(3,16,0))
+	scmd->host_scribble = (unsigned char *)(&ioc->scsi_lookup[tag]);
+#endif
+	request = mpt3sas_base_scsi_cmd_priv(scmd);
 	smid = tag + 1;
 	request->cb_idx = cb_idx;
 	request->smid = smid;
 	request->scmd = scmd;
-	INIT_LIST_HEAD(&request->chain_list);
 	return smid;
 }
+#if defined(TARGET_MODE)
+EXPORT_SYMBOL(mpt3sas_base_get_smid_scsiio);
+#endif
 
 /**
  * mpt3sas_base_get_smid_hpr - obtain a free smid from hi-priority queue
  * @ioc: per adapter object
  * @cb_idx: callback index
  *
- * Return: smid (zero is invalid)
+ * Returns smid (zero is invalid)
  */
 u16
 mpt3sas_base_get_smid_hpr(struct MPT3SAS_ADAPTER *ioc, u8 cb_idx)
@@ -3582,52 +5468,55 @@ static void
 _base_recovery_check(struct MPT3SAS_ADAPTER *ioc)
 {
 	/*
-	 * See _wait_for_commands_to_complete() call with regards to this code.
+	 * See mpt3sas_wait_for_commands_to_complete() call with
+	 * regards to this code.
 	 */
 	if (ioc->shost_recovery && ioc->pending_io_count) {
-		ioc->pending_io_count = scsi_host_busy(ioc->shost);
-		if (ioc->pending_io_count == 0)
+		if (ioc->pending_io_count == 1)
 			wake_up(&ioc->reset_wq);
+		ioc->pending_io_count--;
 	}
 }
 
 void mpt3sas_base_clear_st(struct MPT3SAS_ADAPTER *ioc,
-			   struct scsiio_tracker *st)
+			  struct scsiio_tracker *st)
 {
+	if (!st)
+		return;
 	if (WARN_ON(st->smid == 0))
 		return;
 	st->cb_idx = 0xFF;
 	st->direct_io = 0;
 	st->scmd = NULL;
 	atomic_set(&ioc->chain_lookup[st->smid - 1].chain_offset, 0);
-	st->smid = 0;
 }
 
 /**
  * mpt3sas_base_free_smid - put smid back on free_list
  * @ioc: per adapter object
  * @smid: system request message index
+ *
+ * Return nothing.
  */
 void
 mpt3sas_base_free_smid(struct MPT3SAS_ADAPTER *ioc, u16 smid)
 {
 	unsigned long flags;
 	int i;
+	struct scsiio_tracker *st;
+	void *request;
 
 	if (smid < ioc->hi_priority_smid) {
-		struct scsiio_tracker *st;
-		void *request;
+		/* scsiio queue */
+		st = mpt3sas_get_st_from_smid(ioc, smid);
 
-		st = _get_st_from_smid(ioc, smid);
 		if (!st) {
 			_base_recovery_check(ioc);
 			return;
 		}
-
 		/* Clear MPI request frame */
 		request = mpt3sas_base_get_msg_frame(ioc, smid);
 		memset(request, 0, ioc->request_sz);
-
 		mpt3sas_base_clear_st(ioc, st);
 		_base_recovery_check(ioc);
 		return;
@@ -3648,6 +5537,9 @@ mpt3sas_base_free_smid(struct MPT3SAS_ADAPTER *ioc, u16 smid)
 	}
 	spin_unlock_irqrestore(&ioc->scsi_lookup_lock, flags);
 }
+#if defined(TARGET_MODE)
+EXPORT_SYMBOL(mpt3sas_base_free_smid);
+#endif
 
 /**
  * _base_mpi_ep_writeq - 32 bit write to MMIO
@@ -3655,24 +5547,28 @@ mpt3sas_base_free_smid(struct MPT3SAS_ADAPTER *ioc, u16 smid)
  * @addr: address in MMIO space
  * @writeq_lock: spin lock
  *
- * This special handling for MPI EP to take care of 32 bit
+ * This special handling for MPI EP to take care of 32 bit 
  * environment where its not quarenteed to send the entire word
  * in one transfer.
  */
 static inline void
-_base_mpi_ep_writeq(__u64 b, volatile void __iomem *addr,
-					spinlock_t *writeq_lock)
+_base_mpi_ep_writeq(__u64 b, volatile void __iomem *addr, spinlock_t *writeq_lock)
 {
 	unsigned long flags;
+	__u64 data_out = b;
 
 	spin_lock_irqsave(writeq_lock, flags);
-	__raw_writel((u32)(b), addr);
-	__raw_writel((u32)(b >> 32), (addr + 4));
+	writel((u32)(data_out), addr);
+	writel((u32)(data_out >> 32), (addr + 4));
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(5,2,0))
+	mmiowb();
+#endif
 	spin_unlock_irqrestore(writeq_lock, flags);
 }
 
 /**
  * _base_writeq - 64 bit write to MMIO
+ * @ioc: per adapter object
  * @b: data payload
  * @addr: address in MMIO space
  * @writeq_lock: spin lock
@@ -3685,15 +5581,19 @@ _base_mpi_ep_writeq(__u64 b, volatile void __iomem *addr,
 static inline void
 _base_writeq(__u64 b, volatile void __iomem *addr, spinlock_t *writeq_lock)
 {
-	wmb();
-	__raw_writeq(b, addr);
-	barrier();
+	writeq(b, addr);
 }
 #else
 static inline void
 _base_writeq(__u64 b, volatile void __iomem *addr, spinlock_t *writeq_lock)
 {
-	_base_mpi_ep_writeq(b, addr, writeq_lock);
+	unsigned long flags;
+	__u64 data_out = b;
+
+	spin_lock_irqsave(writeq_lock, flags);
+	writel((u32)(data_out), addr);
+	writel((u32)(data_out >> 32), (addr + 4));
+	spin_unlock_irqrestore(writeq_lock, flags);
 }
 #endif
 
@@ -3708,10 +5608,9 @@ _base_writeq(__u64 b, volatile void __iomem *addr, spinlock_t *writeq_lock)
 static u8
 _base_set_and_get_msix_index(struct MPT3SAS_ADAPTER *ioc, u16 smid)
 {
-	struct scsiio_tracker *st = NULL;
+	struct scsiio_tracker *st;
 
-	if (smid < ioc->hi_priority_smid)
-		st = _get_st_from_smid(ioc, smid);
+	st = (smid < ioc->hi_priority_smid) ? (mpt3sas_get_st_from_smid(ioc, smid)) : (NULL);
 
 	if (st == NULL)
 		return  _base_get_msix_index(ioc, NULL);
@@ -3725,35 +5624,36 @@ _base_set_and_get_msix_index(struct MPT3SAS_ADAPTER *ioc, u16 smid)
  * @ioc: per adapter object
  * @smid: system request message index
  * @handle: device handle
+ *
+ * Return nothing.
  */
 static void
-_base_put_smid_mpi_ep_scsi_io(struct MPT3SAS_ADAPTER *ioc,
-	u16 smid, u16 handle)
+_base_put_smid_mpi_ep_scsi_io(struct MPT3SAS_ADAPTER *ioc, u16 smid, u16 handle)
 {
 	Mpi2RequestDescriptorUnion_t descriptor;
 	u64 *request = (u64 *)&descriptor;
 	void *mpi_req_iomem;
-	__le32 *mfp = (__le32 *)mpt3sas_base_get_msg_frame(ioc, smid);
 
-	_clone_sg_entries(ioc, (void *) mfp, smid);
-	mpi_req_iomem = (void __force *)ioc->chip +
-			MPI_FRAME_START_OFFSET + (smid * ioc->request_sz);
-	_base_clone_mpi_to_sys_mem(mpi_req_iomem, (void *)mfp,
-					ioc->request_sz);
+	__le32 *mfp = (__le32 *)mpt3sas_base_get_msg_frame(ioc, smid);
+	_clone_sg_entries(ioc, (void*) mfp, smid);
+	mpi_req_iomem = (void*)ioc->chip + MPI_FRAME_START_OFFSET + (smid * ioc->request_sz);
+	_base_clone_mpi_to_sys_mem( mpi_req_iomem, (void*)mfp, ioc->request_sz);	
+	
 	descriptor.SCSIIO.RequestFlags = MPI2_REQ_DESCRIPT_FLAGS_SCSI_IO;
-	descriptor.SCSIIO.MSIxIndex = _base_set_and_get_msix_index(ioc, smid);
+	descriptor.SCSIIO.MSIxIndex =  _base_set_and_get_msix_index(ioc, smid);
 	descriptor.SCSIIO.SMID = cpu_to_le16(smid);
 	descriptor.SCSIIO.DevHandle = cpu_to_le16(handle);
 	descriptor.SCSIIO.LMID = 0;
 	_base_mpi_ep_writeq(*request, &ioc->chip->RequestDescriptorPostLow,
 	    &ioc->scsi_lookup_lock);
 }
-
 /**
  * _base_put_smid_scsi_io - send SCSI_IO request to firmware
  * @ioc: per adapter object
  * @smid: system request message index
  * @handle: device handle
+ *
+ * Return nothing.
  */
 static void
 _base_put_smid_scsi_io(struct MPT3SAS_ADAPTER *ioc, u16 smid, u16 handle)
@@ -3761,12 +5661,12 @@ _base_put_smid_scsi_io(struct MPT3SAS_ADAPTER *ioc, u16 smid, u16 handle)
 	Mpi2RequestDescriptorUnion_t descriptor;
 	u64 *request = (u64 *)&descriptor;
 
-
 	descriptor.SCSIIO.RequestFlags = MPI2_REQ_DESCRIPT_FLAGS_SCSI_IO;
-	descriptor.SCSIIO.MSIxIndex = _base_set_and_get_msix_index(ioc, smid);
+	descriptor.SCSIIO.MSIxIndex =  _base_set_and_get_msix_index(ioc, smid);
 	descriptor.SCSIIO.SMID = cpu_to_le16(smid);
 	descriptor.SCSIIO.DevHandle = cpu_to_le16(handle);
 	descriptor.SCSIIO.LMID = 0;
+
 	_base_writeq(*request, &ioc->chip->RequestDescriptorPostLow,
 	    &ioc->scsi_lookup_lock);
 }
@@ -3776,17 +5676,19 @@ _base_put_smid_scsi_io(struct MPT3SAS_ADAPTER *ioc, u16 smid, u16 handle)
  * @ioc: per adapter object
  * @smid: system request message index
  * @handle: device handle
+ * @msix_task: msix_task will be same as msix of IO incase of task abort else 0.
+ *
+ * Return nothing.
  */
 static void
-_base_put_smid_fast_path(struct MPT3SAS_ADAPTER *ioc, u16 smid,
-	u16 handle)
+_base_put_smid_fast_path(struct MPT3SAS_ADAPTER *ioc, u16 smid, u16 handle)
 {
 	Mpi2RequestDescriptorUnion_t descriptor;
 	u64 *request = (u64 *)&descriptor;
 
 	descriptor.SCSIIO.RequestFlags =
 	    MPI25_REQ_DESCRIPT_FLAGS_FAST_PATH_SCSI_IO;
-	descriptor.SCSIIO.MSIxIndex = _base_set_and_get_msix_index(ioc, smid);
+	descriptor.SCSIIO.MSIxIndex =  _base_set_and_get_msix_index(ioc, smid);
 	descriptor.SCSIIO.SMID = cpu_to_le16(smid);
 	descriptor.SCSIIO.DevHandle = cpu_to_le16(handle);
 	descriptor.SCSIIO.LMID = 0;
@@ -3795,28 +5697,26 @@ _base_put_smid_fast_path(struct MPT3SAS_ADAPTER *ioc, u16 smid,
 }
 
 /**
- * _base_put_smid_hi_priority - send Task Management request to firmware
+ * _base_put_smid_hi_priority - send Task Managment request to firmware
  * @ioc: per adapter object
  * @smid: system request message index
- * @msix_task: msix_task will be same as msix of IO incase of task abort else 0.
+ * @msix_task: msix_task will be same as msix of IO incase of task abort else 
+ * 0. Return nothing. 
  */
 static void
-_base_put_smid_hi_priority(struct MPT3SAS_ADAPTER *ioc, u16 smid,
-	u16 msix_task)
+_base_put_smid_hi_priority(struct MPT3SAS_ADAPTER *ioc, u16 smid, u16 msix_task)
 {
 	Mpi2RequestDescriptorUnion_t descriptor;
 	void *mpi_req_iomem;
 	u64 *request;
 
 	if (ioc->is_mcpu_endpoint) {
+		MPI2RequestHeader_t *request_hdr;
 		__le32 *mfp = (__le32 *)mpt3sas_base_get_msg_frame(ioc, smid);
-
-		/* TBD 256 is offset within sys register. */
-		mpi_req_iomem = (void __force *)ioc->chip
-					+ MPI_FRAME_START_OFFSET
-					+ (smid * ioc->request_sz);
-		_base_clone_mpi_to_sys_mem(mpi_req_iomem, (void *)mfp,
-							ioc->request_sz);
+		request_hdr = (MPI2RequestHeader_t*) mfp;
+		/*TBD 256 is offset within sys register. */
+		mpi_req_iomem = (void*)ioc->chip + MPI_FRAME_START_OFFSET + (smid * ioc->request_sz);
+		_base_clone_mpi_to_sys_mem( mpi_req_iomem, (void*)mfp, ioc->request_sz);	
 	}
 
 	request = (u64 *)&descriptor;
@@ -3828,22 +5728,23 @@ _base_put_smid_hi_priority(struct MPT3SAS_ADAPTER *ioc, u16 smid,
 	descriptor.HighPriority.LMID = 0;
 	descriptor.HighPriority.Reserved1 = 0;
 	if (ioc->is_mcpu_endpoint)
-		_base_mpi_ep_writeq(*request,
-				&ioc->chip->RequestDescriptorPostLow,
-				&ioc->scsi_lookup_lock);
+		_base_mpi_ep_writeq(*request, &ioc->chip->RequestDescriptorPostLow,
+	    	    &ioc->scsi_lookup_lock);
 	else
 		_base_writeq(*request, &ioc->chip->RequestDescriptorPostLow,
 		    &ioc->scsi_lookup_lock);
 }
 
 /**
- * mpt3sas_base_put_smid_nvme_encap - send NVMe encapsulated request to
+ * _base_put_smid_nvme_encap - send NVMe encapsulated request to
  *  firmware
  * @ioc: per adapter object
  * @smid: system request message index
+ *
+ * Return nothing.
  */
-void
-mpt3sas_base_put_smid_nvme_encap(struct MPT3SAS_ADAPTER *ioc, u16 smid)
+static void
+_base_put_smid_nvme_encap(struct MPT3SAS_ADAPTER *ioc, u16 smid)
 {
 	Mpi2RequestDescriptorUnion_t descriptor;
 	u64 *request = (u64 *)&descriptor;
@@ -3862,6 +5763,8 @@ mpt3sas_base_put_smid_nvme_encap(struct MPT3SAS_ADAPTER *ioc, u16 smid)
  * _base_put_smid_default - Default, primarily used for config pages
  * @ioc: per adapter object
  * @smid: system request message index
+ *
+ * Return nothing.
  */
 static void
 _base_put_smid_default(struct MPT3SAS_ADAPTER *ioc, u16 smid)
@@ -3869,41 +5772,68 @@ _base_put_smid_default(struct MPT3SAS_ADAPTER *ioc, u16 smid)
 	Mpi2RequestDescriptorUnion_t descriptor;
 	void *mpi_req_iomem;
 	u64 *request;
+	MPI2RequestHeader_t *request_hdr;
 
 	if (ioc->is_mcpu_endpoint) {
 		__le32 *mfp = (__le32 *)mpt3sas_base_get_msg_frame(ioc, smid);
-
-		_clone_sg_entries(ioc, (void *) mfp, smid);
+		request_hdr = (MPI2RequestHeader_t*) mfp;
+	
+		_clone_sg_entries(ioc, (void*) mfp, smid);
+	
 		/* TBD 256 is offset within sys register */
-		mpi_req_iomem = (void __force *)ioc->chip +
-			MPI_FRAME_START_OFFSET + (smid * ioc->request_sz);
-		_base_clone_mpi_to_sys_mem(mpi_req_iomem, (void *)mfp,
-							ioc->request_sz);
+		mpi_req_iomem = (void*)ioc->chip + MPI_FRAME_START_OFFSET + (smid * ioc->request_sz);
+		_base_clone_mpi_to_sys_mem( mpi_req_iomem, (void*)mfp, ioc->request_sz);
 	}
 	request = (u64 *)&descriptor;
 	descriptor.Default.RequestFlags = MPI2_REQ_DESCRIPT_FLAGS_DEFAULT_TYPE;
-	descriptor.Default.MSIxIndex = _base_set_and_get_msix_index(ioc, smid);
+	descriptor.Default.MSIxIndex =  _base_set_and_get_msix_index(ioc, smid);
 	descriptor.Default.SMID = cpu_to_le16(smid);
 	descriptor.Default.LMID = 0;
 	descriptor.Default.DescriptorTypeDependent = 0;
 	if (ioc->is_mcpu_endpoint)
-		_base_mpi_ep_writeq(*request,
-				&ioc->chip->RequestDescriptorPostLow,
-				&ioc->scsi_lookup_lock);
+		_base_mpi_ep_writeq(*request, &ioc->chip->RequestDescriptorPostLow,
+	    	    &ioc->scsi_lookup_lock);
 	else
 		_base_writeq(*request, &ioc->chip->RequestDescriptorPostLow,
-				&ioc->scsi_lookup_lock);
+	    	    &ioc->scsi_lookup_lock);
 }
 
+#if defined(TARGET_MODE)
 /**
- * _base_put_smid_scsi_io_atomic - send SCSI_IO request to firmware using
- *   Atomic Request Descriptor
+ * _base_put_smid_target_assist - send Target Assist/Status to firmware
  * @ioc: per adapter object
  * @smid: system request message index
- * @handle: device handle, unused in this function, for function type match
+ * @io_index: value used to track the IO
  *
  * Return nothing.
  */
+void
+_base_put_smid_target_assist(struct MPT3SAS_ADAPTER *ioc, u16 smid,
+	u16 io_index)
+{
+	Mpi2RequestDescriptorUnion_t descriptor;
+	u64 *request = (u64 *)&descriptor;
+
+	descriptor.SCSITarget.RequestFlags =
+	    MPI2_REQ_DESCRIPT_FLAGS_SCSI_TARGET;
+	descriptor.SCSITarget.MSIxIndex =  _base_set_and_get_msix_index(ioc, smid);
+	descriptor.SCSITarget.SMID = cpu_to_le16(smid);
+	descriptor.SCSITarget.LMID = 0;
+	descriptor.SCSITarget.IoIndex = cpu_to_le16(io_index);
+	_base_writeq(*request, &ioc->chip->RequestDescriptorPostLow,
+	    &ioc->scsi_lookup_lock);
+}
+#endif
+
+/**
+* _base_put_smid_scsi_io_atomic - send SCSI_IO request to firmware using
+*   Atomic Request Descriptor
+* @ioc: per adapter object
+* @smid: system request message index 
+* @handle: device handle, unused in this function, for function type match 
+*
+* Return nothing.
+*/
 static void
 _base_put_smid_scsi_io_atomic(struct MPT3SAS_ADAPTER *ioc, u16 smid,
 	u16 handle)
@@ -3919,13 +5849,13 @@ _base_put_smid_scsi_io_atomic(struct MPT3SAS_ADAPTER *ioc, u16 smid,
 }
 
 /**
- * _base_put_smid_fast_path_atomic - send fast path request to firmware
- * using Atomic Request Descriptor
- * @ioc: per adapter object
- * @smid: system request message index
- * @handle: device handle, unused in this function, for function type match
- * Return nothing
- */
+* _base_put_smid_fast_path_atomic - send fast path request to firmware
+*   using Atomic Request Descriptor
+* @ioc: per adapter object
+* @smid: system request message index
+* @handle: device handle, unused in this function, for function type match 
+* Return nothing.
+*/
 static void
 _base_put_smid_fast_path_atomic(struct MPT3SAS_ADAPTER *ioc, u16 smid,
 	u16 handle)
@@ -3941,14 +5871,15 @@ _base_put_smid_fast_path_atomic(struct MPT3SAS_ADAPTER *ioc, u16 smid,
 }
 
 /**
- * _base_put_smid_hi_priority_atomic - send Task Management request to
- * firmware using Atomic Request Descriptor
- * @ioc: per adapter object
- * @smid: system request message index
- * @msix_task: msix_task will be same as msix of IO incase of task abort else 0
- *
- * Return nothing.
- */
+* _base_put_smid_hi_priority_atomic - send Task Managment request to
+*   firmware using Atomic Request Descriptor
+* @ioc: per adapter object
+* @smid: system request message index
+*  
+* @msix_task: msix_task will be same as msix of IO incase of task abort else 0
+* 
+* Return nothing.
+*/
 static void
 _base_put_smid_hi_priority_atomic(struct MPT3SAS_ADAPTER *ioc, u16 smid,
 	u16 msix_task)
@@ -3964,13 +5895,34 @@ _base_put_smid_hi_priority_atomic(struct MPT3SAS_ADAPTER *ioc, u16 smid,
 }
 
 /**
- * _base_put_smid_default - Default, primarily used for config pages
- * use Atomic Request Descriptor
- * @ioc: per adapter object
- * @smid: system request message index
- *
- * Return nothing.
- */
+* _base_put_smid_nvme_encap_atomic - send NVMe encapsulated request to
+*   firmware using Atomic Request Descriptor
+* @ioc: per adapter object
+* @smid: system request message index
+*
+* Return nothing.
+*/
+static void
+_base_put_smid_nvme_encap_atomic(struct MPT3SAS_ADAPTER *ioc, u16 smid)
+{
+	Mpi26AtomicRequestDescriptor_t descriptor;
+	u32 *request = (u32 *)&descriptor;
+
+	descriptor.RequestFlags = MPI26_REQ_DESCRIPT_FLAGS_PCIE_ENCAPSULATED;
+	descriptor.MSIxIndex = _base_set_and_get_msix_index(ioc, smid);
+	descriptor.SMID = cpu_to_le16(smid);
+
+	writel(cpu_to_le32(*request), &ioc->chip->AtomicRequestDescriptorPost);
+}
+
+/**
+* _base_put_smid_default - Default, primarily used for config pages
+*   use Atomic Request Descriptor
+* @ioc: per adapter object
+* @smid: system request message index
+*
+* Return nothing.
+*/
 static void
 _base_put_smid_default_atomic(struct MPT3SAS_ADAPTER *ioc, u16 smid)
 {
@@ -3984,103 +5936,136 @@ _base_put_smid_default_atomic(struct MPT3SAS_ADAPTER *ioc, u16 smid)
 	writel(cpu_to_le32(*request), &ioc->chip->AtomicRequestDescriptorPost);
 }
 
+
+#if defined(TARGET_MODE)
+/**
+ * _base_put_smid_target_assist_atomic - send Target Assist/Status to 
+ *  firmware using Atomic Request Descriptor
+ * @ioc: per adapter object
+ * @smid: system request message index
+ * @io_index: value used to track the IO, unused, for function type match
+ *  
+ * Return nothing.
+ */
+static void
+_base_put_smid_target_assist_atomic(struct MPT3SAS_ADAPTER *ioc, u16 smid,
+	u16 io_index)
+{
+	Mpi26AtomicRequestDescriptor_t descriptor;
+	u32 *request = (u32 *)&descriptor;
+
+	descriptor.RequestFlags = MPI2_REQ_DESCRIPT_FLAGS_SCSI_TARGET;
+	descriptor.MSIxIndex = _base_set_and_get_msix_index(ioc, smid);
+	descriptor.SMID = cpu_to_le16(smid);
+
+	writel(cpu_to_le32(*request), &ioc->chip->AtomicRequestDescriptorPost);
+}
+#endif
+
+
 /**
  * _base_display_OEMs_branding - Display branding string
  * @ioc: per adapter object
+ *
+ * Return nothing.
  */
 static void
 _base_display_OEMs_branding(struct MPT3SAS_ADAPTER *ioc)
 {
-	if (ioc->pdev->subsystem_vendor != PCI_VENDOR_ID_INTEL)
-		return;
-
-	switch (ioc->pdev->subsystem_vendor) {
+	switch(ioc->pdev->subsystem_vendor) {
 	case PCI_VENDOR_ID_INTEL:
 		switch (ioc->pdev->device) {
 		case MPI2_MFGPAGE_DEVID_SAS2008:
 			switch (ioc->pdev->subsystem_device) {
 			case MPT2SAS_INTEL_RMS2LL080_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_INTEL_RMS2LL080_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_INTEL_RMS2LL080_BRANDING);
 				break;
 			case MPT2SAS_INTEL_RMS2LL040_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_INTEL_RMS2LL040_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_INTEL_RMS2LL040_BRANDING);
 				break;
 			case MPT2SAS_INTEL_SSD910_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_INTEL_SSD910_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_INTEL_SSD910_BRANDING);
 				break;
 			default:
-				ioc_info(ioc, "Intel(R) Controller: Subsystem ID: 0x%X\n",
-					 ioc->pdev->subsystem_device);
+				printk(MPT3SAS_INFO_FMT "Intel(R) Controller:"
+				    " Device ID: 0x%X Subsystem ID: 0x%X\n", ioc->name,
+				    ioc->pdev->device, ioc->pdev->subsystem_device);
 				break;
 			}
 			break;
 		case MPI2_MFGPAGE_DEVID_SAS2308_2:
 			switch (ioc->pdev->subsystem_device) {
 			case MPT2SAS_INTEL_RS25GB008_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_INTEL_RS25GB008_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_INTEL_RS25GB008_BRANDING);
 				break;
 			case MPT2SAS_INTEL_RMS25JB080_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_INTEL_RMS25JB080_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_INTEL_RMS25JB080_BRANDING);
 				break;
 			case MPT2SAS_INTEL_RMS25JB040_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_INTEL_RMS25JB040_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_INTEL_RMS25JB040_BRANDING);
 				break;
 			case MPT2SAS_INTEL_RMS25KB080_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_INTEL_RMS25KB080_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_INTEL_RMS25KB080_BRANDING);
 				break;
 			case MPT2SAS_INTEL_RMS25KB040_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_INTEL_RMS25KB040_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_INTEL_RMS25KB040_BRANDING);
 				break;
 			case MPT2SAS_INTEL_RMS25LB040_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_INTEL_RMS25LB040_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_INTEL_RMS25LB040_BRANDING);
 				break;
 			case MPT2SAS_INTEL_RMS25LB080_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_INTEL_RMS25LB080_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_INTEL_RMS25LB080_BRANDING);
 				break;
 			default:
-				ioc_info(ioc, "Intel(R) Controller: Subsystem ID: 0x%X\n",
-					 ioc->pdev->subsystem_device);
+				printk(MPT3SAS_INFO_FMT "Intel(R) Controller:"
+				    " Device ID: 0x%X Subsystem ID: 0x%X\n", ioc->name,
+				    ioc->pdev->device, ioc->pdev->subsystem_device);
 				break;
 			}
 			break;
 		case MPI25_MFGPAGE_DEVID_SAS3008:
 			switch (ioc->pdev->subsystem_device) {
 			case MPT3SAS_INTEL_RMS3JC080_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT3SAS_INTEL_RMS3JC080_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT3SAS_INTEL_RMS3JC080_BRANDING);
 				break;
-
 			case MPT3SAS_INTEL_RS3GC008_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT3SAS_INTEL_RS3GC008_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT3SAS_INTEL_RS3GC008_BRANDING);
 				break;
 			case MPT3SAS_INTEL_RS3FC044_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT3SAS_INTEL_RS3FC044_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT3SAS_INTEL_RS3FC044_BRANDING);
 				break;
 			case MPT3SAS_INTEL_RS3UC080_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT3SAS_INTEL_RS3UC080_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT3SAS_INTEL_RS3UC080_BRANDING);
+				break;
+			case MPT3SAS_INTEL_RS3PC_SSDID:
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT3SAS_INTEL_RS3PC_BRANDING);
 				break;
 			default:
-				ioc_info(ioc, "Intel(R) Controller: Subsystem ID: 0x%X\n",
-					 ioc->pdev->subsystem_device);
+				printk(MPT3SAS_INFO_FMT "Intel(R) Controller:"
+				    " Device ID: 0x%X Subsystem ID: 0x%X\n", ioc->name,
+				    ioc->pdev->device, ioc->pdev->subsystem_device);
 				break;
 			}
 			break;
 		default:
-			ioc_info(ioc, "Intel(R) Controller: Subsystem ID: 0x%X\n",
-				 ioc->pdev->subsystem_device);
+			printk(MPT3SAS_INFO_FMT "Intel(R) Controller:"
+			    " Device ID: 0x%X Subsystem ID: 0x%X\n", ioc->name,
+			    ioc->pdev->device, ioc->pdev->subsystem_device);
 			break;
 		}
 		break;
@@ -4089,187 +6074,205 @@ _base_display_OEMs_branding(struct MPT3SAS_ADAPTER *ioc)
 		case MPI2_MFGPAGE_DEVID_SAS2008:
 			switch (ioc->pdev->subsystem_device) {
 			case MPT2SAS_DELL_6GBPS_SAS_HBA_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_DELL_6GBPS_SAS_HBA_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_DELL_6GBPS_SAS_HBA_BRANDING);	
 				break;
 			case MPT2SAS_DELL_PERC_H200_ADAPTER_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_DELL_PERC_H200_ADAPTER_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_DELL_PERC_H200_ADAPTER_BRANDING);
 				break;
 			case MPT2SAS_DELL_PERC_H200_INTEGRATED_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_DELL_PERC_H200_INTEGRATED_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_DELL_PERC_H200_INTEGRATED_BRANDING);
 				break;
 			case MPT2SAS_DELL_PERC_H200_MODULAR_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_DELL_PERC_H200_MODULAR_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_DELL_PERC_H200_MODULAR_BRANDING);
 				break;
 			case MPT2SAS_DELL_PERC_H200_EMBEDDED_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_DELL_PERC_H200_EMBEDDED_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_DELL_PERC_H200_EMBEDDED_BRANDING);
 				break;
 			case MPT2SAS_DELL_PERC_H200_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_DELL_PERC_H200_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_DELL_PERC_H200_BRANDING);
 				break;
-			case MPT2SAS_DELL_6GBPS_SAS_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_DELL_6GBPS_SAS_BRANDING);
+			case MPT2SAS_DELL_6GBPS_SAS_SSDID:				
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_DELL_6GBPS_SAS_BRANDING);
 				break;
 			default:
-				ioc_info(ioc, "Dell 6Gbps HBA: Subsystem ID: 0x%X\n",
-					 ioc->pdev->subsystem_device);
+				printk(MPT3SAS_INFO_FMT "Dell 6Gbps SAS HBA:"
+				    " Device ID: 0x%X  Subsystem ID: 0x%X\n", ioc->name,
+				    ioc->pdev->device, ioc->pdev->subsystem_device);
 				break;
 			}
 			break;
 		case MPI25_MFGPAGE_DEVID_SAS3008:
 			switch (ioc->pdev->subsystem_device) {
 			case MPT3SAS_DELL_12G_HBA_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT3SAS_DELL_12G_HBA_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT3SAS_DELL_12G_HBA_BRANDING);
 				break;
-			default:
-				ioc_info(ioc, "Dell 12Gbps HBA: Subsystem ID: 0x%X\n",
-					 ioc->pdev->subsystem_device);
+			case MPT3SAS_DELL_HBA330_ADP_SSDID:
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT3SAS_DELL_HBA330_ADP_BRANDING);
 				break;
-			}
-			break;
+			case MPT3SAS_DELL_HBA330_MINI_SSDID:
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT3SAS_DELL_HBA330_MINI_BRANDING);
+				break;
+        	        default:
+				printk(MPT3SAS_INFO_FMT "Dell 12Gbps SAS HBA:"
+				    " Device ID: 0x%X  Subsystem ID: 0x%X\n", ioc->name,
+				    ioc->pdev->device, ioc->pdev->subsystem_device);
+				break;
+        	        }
+                	break;
 		default:
-			ioc_info(ioc, "Dell HBA: Subsystem ID: 0x%X\n",
-				 ioc->pdev->subsystem_device);
-			break;
+			printk(MPT3SAS_INFO_FMT "Dell SAS HBA:"
+			    " Device ID: 0x%X  Subsystem ID: 0x%X\n", ioc->name,
+			    ioc->pdev->device, ioc->pdev->subsystem_device);
+                        break;
 		}
 		break;
+#if ((defined(RHEL_MAJOR) && (RHEL_MAJOR == 5 && RHEL_MINOR >= 7)) || LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,39))
 	case PCI_VENDOR_ID_CISCO:
 		switch (ioc->pdev->device) {
 		case MPI25_MFGPAGE_DEVID_SAS3008:
 			switch (ioc->pdev->subsystem_device) {
 			case MPT3SAS_CISCO_12G_8E_HBA_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT3SAS_CISCO_12G_8E_HBA_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT3SAS_CISCO_12G_8E_HBA_BRANDING);
 				break;
 			case MPT3SAS_CISCO_12G_8I_HBA_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT3SAS_CISCO_12G_8I_HBA_BRANDING);
-				break;
-			case MPT3SAS_CISCO_12G_AVILA_HBA_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT3SAS_CISCO_12G_AVILA_HBA_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT3SAS_CISCO_12G_8I_HBA_BRANDING);
 				break;
 			default:
-				ioc_info(ioc, "Cisco 12Gbps SAS HBA: Subsystem ID: 0x%X\n",
-					 ioc->pdev->subsystem_device);
+				printk(MPT3SAS_INFO_FMT "Cisco 12Gbps SAS HBA:"
+				    " Device ID:0x%X Subsystem ID: 0x%X\n", ioc->name,
+				    ioc->pdev->device, ioc->pdev->subsystem_device);
 				break;
 			}
 			break;
 		case MPI25_MFGPAGE_DEVID_SAS3108_1:
 			switch (ioc->pdev->subsystem_device) {
 			case MPT3SAS_CISCO_12G_AVILA_HBA_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT3SAS_CISCO_12G_AVILA_HBA_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT3SAS_CISCO_12G_AVILA_HBA_BRANDING);
 				break;
 			case MPT3SAS_CISCO_12G_COLUSA_MEZZANINE_HBA_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT3SAS_CISCO_12G_COLUSA_MEZZANINE_HBA_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT3SAS_CISCO_12G_COLUSA_MEZZANINE_HBA_BRANDING);
 				break;
 			default:
-				ioc_info(ioc, "Cisco 12Gbps SAS HBA: Subsystem ID: 0x%X\n",
-					 ioc->pdev->subsystem_device);
+				printk(MPT3SAS_INFO_FMT "Cisco 12Gbps SAS HBA:"
+				    " Device ID: 0x%X Subsystem ID: 0x%X\n", ioc->name,
+				    ioc->pdev->device, ioc->pdev->subsystem_device);
 				break;
 			}
 			break;
 		default:
-			ioc_info(ioc, "Cisco SAS HBA: Subsystem ID: 0x%X\n",
-				 ioc->pdev->subsystem_device);
+			printk(MPT3SAS_INFO_FMT "Cisco SAS HBA:"
+				" Device ID: 0x%X Subsystem ID: 0x%X\n", ioc->name,
+				ioc->pdev->device, ioc->pdev->subsystem_device);
 			break;
 		}
 		break;
+#endif
 	case MPT2SAS_HP_3PAR_SSVID:
 		switch (ioc->pdev->device) {
 		case MPI2_MFGPAGE_DEVID_SAS2004:
 			switch (ioc->pdev->subsystem_device) {
 			case MPT2SAS_HP_DAUGHTER_2_4_INTERNAL_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_HP_DAUGHTER_2_4_INTERNAL_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_HP_DAUGHTER_2_4_INTERNAL_BRANDING);
 				break;
 			default:
-				ioc_info(ioc, "HP 6Gbps SAS HBA: Subsystem ID: 0x%X\n",
-					 ioc->pdev->subsystem_device);
+				printk(MPT3SAS_INFO_FMT "HP 6Gbps SAS HBA:"
+				    " Device ID: 0x%X Subsystem ID: 0x%X\n", ioc->name,
+				    ioc->pdev->device, ioc->pdev->subsystem_device);
 				break;
 			}
 			break;
 		case MPI2_MFGPAGE_DEVID_SAS2308_2:
 			switch (ioc->pdev->subsystem_device) {
 			case MPT2SAS_HP_2_4_INTERNAL_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_HP_2_4_INTERNAL_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_HP_2_4_INTERNAL_BRANDING);
 				break;
 			case MPT2SAS_HP_2_4_EXTERNAL_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_HP_2_4_EXTERNAL_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_HP_2_4_EXTERNAL_BRANDING);
 				break;
 			case MPT2SAS_HP_1_4_INTERNAL_1_4_EXTERNAL_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_HP_1_4_INTERNAL_1_4_EXTERNAL_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_HP_1_4_INTERNAL_1_4_EXTERNAL_BRANDING);
 				break;
 			case MPT2SAS_HP_EMBEDDED_2_4_INTERNAL_SSDID:
-				ioc_info(ioc, "%s\n",
-					 MPT2SAS_HP_EMBEDDED_2_4_INTERNAL_BRANDING);
+				printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+				    MPT2SAS_HP_EMBEDDED_2_4_INTERNAL_BRANDING);
 				break;
 			default:
-				ioc_info(ioc, "HP 6Gbps SAS HBA: Subsystem ID: 0x%X\n",
-					 ioc->pdev->subsystem_device);
+				printk(MPT3SAS_INFO_FMT "HP 12Gbps SAS HBA:"
+				    " Device ID: 0x%X Subsystem ID: 0x%X\n", ioc->name,
+				    ioc->pdev->device, ioc->pdev->subsystem_device);
 				break;
 			}
 			break;
 		default:
-			ioc_info(ioc, "HP SAS HBA: Subsystem ID: 0x%X\n",
-				 ioc->pdev->subsystem_device);
+			printk(MPT3SAS_INFO_FMT "HP 12Gbps SAS HBA:"
+			    " Device ID: 0x%X Subsystem ID: 0x%X\n", ioc->name,
+			    ioc->pdev->device, ioc->pdev->subsystem_device);
 			break;
 		}
-	default:
-		break;
 	}
 }
 
 /**
- * _base_display_fwpkg_version - sends FWUpload request to pull FWPkg
- *				version from FW Image Header.
+ * _base_display_fwpkg_version - sends FWUpload request to pull FWPkg 
+ * 				 version from FW Image Header.
  * @ioc: per adapter object
  *
- * Return: 0 for success, non-zero for failure.
+ * Returns 0 for success, non-zero for failure.
  */
-	static int
+static int
 _base_display_fwpkg_version(struct MPT3SAS_ADAPTER *ioc)
 {
-	Mpi2FWImageHeader_t *FWImgHdr;
+	Mpi2FWImageHeader_t *fw_img_hdr;
+	Mpi26ComponentImageHeader_t *cmp_img_hdr;
 	Mpi25FWUploadRequest_t *mpi_request;
 	Mpi2FWUploadReply_t mpi_reply;
 	int r = 0;
+	u32  package_version = 0;
 	void *fwpkg_data = NULL;
 	dma_addr_t fwpkg_data_dma;
 	u16 smid, ioc_status;
 	size_t data_length;
 
-	dinitprintk(ioc, ioc_info(ioc, "%s\n", __func__));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+	    __func__));
 
 	if (ioc->base_cmds.status & MPT3_CMD_PENDING) {
-		ioc_err(ioc, "%s: internal command already in use\n", __func__);
+		printk(MPT3SAS_ERR_FMT "%s: internal command already in use\n",
+		    ioc->name, __func__);
 		return -EAGAIN;
 	}
 
 	data_length = sizeof(Mpi2FWImageHeader_t);
-	fwpkg_data = dma_alloc_coherent(&ioc->pdev->dev, data_length,
-			&fwpkg_data_dma, GFP_KERNEL);
+	fwpkg_data = pci_alloc_consistent(ioc->pdev, data_length,
+		&fwpkg_data_dma);
 	if (!fwpkg_data) {
-		ioc_err(ioc, "failure at %s:%d/%s()!\n",
-			__FILE__, __LINE__, __func__);
+		printk(MPT3SAS_ERR_FMT "failure at %s:%d/%s()!\n",
+		    ioc->name, __FILE__, __LINE__, __func__);
 		return -ENOMEM;
 	}
 
 	smid = mpt3sas_base_get_smid(ioc, ioc->base_cb_idx);
 	if (!smid) {
-		ioc_err(ioc, "%s: failed obtaining a smid\n", __func__);
+		printk(MPT3SAS_ERR_FMT "%s: failed obtaining a smid\n",
+		    ioc->name, __func__);
 		r = -EAGAIN;
 		goto out;
 	}
@@ -4280,158 +6283,173 @@ _base_display_fwpkg_version(struct MPT3SAS_ADAPTER *ioc)
 	memset(mpi_request, 0, sizeof(Mpi25FWUploadRequest_t));
 	mpi_request->Function = MPI2_FUNCTION_FW_UPLOAD;
 	mpi_request->ImageType = MPI2_FW_UPLOAD_ITYPE_FW_FLASH;
-	mpi_request->ImageSize = cpu_to_le32(data_length);
+	mpi_request->ImageSize = data_length;
 	ioc->build_sg(ioc, &mpi_request->SGL, 0, 0, fwpkg_data_dma,
-			data_length);
+	    data_length);
 	init_completion(&ioc->base_cmds.done);
 	ioc->put_smid_default(ioc, smid);
 	/* Wait for 15 seconds */
-	wait_for_completion_timeout(&ioc->base_cmds.done,
+	wait_for_completion_timeout(&ioc->base_cmds.done, 
 			FW_IMG_HDR_READ_TIMEOUT*HZ);
-	ioc_info(ioc, "%s: complete\n", __func__);
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "%s: complete\n",
+	    ioc->name, __func__));
 	if (!(ioc->base_cmds.status & MPT3_CMD_COMPLETE)) {
-		ioc_err(ioc, "%s: timeout\n", __func__);
+		printk(MPT3SAS_ERR_FMT "%s: timeout\n",
+		    ioc->name, __func__);
 		_debug_dump_mf(mpi_request,
-				sizeof(Mpi25FWUploadRequest_t)/4);
+		    sizeof(Mpi25FWUploadRequest_t)/4);
 		r = -ETIME;
-	} else {
+	} 
+	else {
 		memset(&mpi_reply, 0, sizeof(Mpi2FWUploadReply_t));
 		if (ioc->base_cmds.status & MPT3_CMD_REPLY_VALID) {
 			memcpy(&mpi_reply, ioc->base_cmds.reply,
-					sizeof(Mpi2FWUploadReply_t));
-			ioc_status = le16_to_cpu(mpi_reply.IOCStatus) &
-						MPI2_IOCSTATUS_MASK;
+		    	    sizeof(Mpi2FWUploadReply_t));
+			ioc_status = le16_to_cpu(mpi_reply.IOCStatus) & 
+			    MPI2_IOCSTATUS_MASK;
 			if (ioc_status == MPI2_IOCSTATUS_SUCCESS) {
-				FWImgHdr = (Mpi2FWImageHeader_t *)fwpkg_data;
-				if (FWImgHdr->PackageVersion.Word) {
-					ioc_info(ioc, "FW Package Version (%02d.%02d.%02d.%02d)\n",
-						 FWImgHdr->PackageVersion.Struct.Major,
-						 FWImgHdr->PackageVersion.Struct.Minor,
-						 FWImgHdr->PackageVersion.Struct.Unit,
-						 FWImgHdr->PackageVersion.Struct.Dev);
+				fw_img_hdr = (Mpi2FWImageHeader_t *)fwpkg_data;
+				if (le32_to_cpu(fw_img_hdr->Signature) ==
+						MPI26_IMAGE_HEADER_SIGNATURE0_MPI26) {
+					cmp_img_hdr = (Mpi26ComponentImageHeader_t *)(fwpkg_data);
+					package_version =
+						le32_to_cpu(cmp_img_hdr->ApplicationSpecific);
 				}
-			} else {
+				else	
+					package_version =
+						le32_to_cpu(fw_img_hdr->PackageVersion.Word);
+				if (package_version)
+					printk(MPT3SAS_INFO_FMT "FW Package Version(%02d.%02d.%02d.%02d)\n",
+					    ioc->name, ((package_version) & 0xFF000000) >> 24,
+					    ((package_version) & 0x00FF0000) >> 16,
+					    ((package_version) & 0x0000FF00) >> 8,
+					    (package_version) & 0x000000FF);
+			}
+			else {
 				_debug_dump_mf(&mpi_reply,
-						sizeof(Mpi2FWUploadReply_t)/4);
+				    sizeof(Mpi2FWUploadReply_t)/4);
 			}
 		}
 	}
-	ioc->base_cmds.status = MPT3_CMD_NOT_USED;
-out:
+ 	ioc->base_cmds.status = MPT3_CMD_NOT_USED;
+ out:
 	if (fwpkg_data)
-		dma_free_coherent(&ioc->pdev->dev, data_length, fwpkg_data,
-				fwpkg_data_dma);
+		pci_free_consistent(ioc->pdev, data_length, fwpkg_data,
+		    fwpkg_data_dma);
 	return r;
 }
 
 /**
  * _base_display_ioc_capabilities - Disply IOC's capabilities.
  * @ioc: per adapter object
+ *
+ * Return nothing.
  */
 static void
 _base_display_ioc_capabilities(struct MPT3SAS_ADAPTER *ioc)
 {
 	int i = 0;
 	char desc[16];
+	u8 revision;
 	u32 iounit_pg1_flags;
 	u32 bios_version;
 
-	bios_version = le32_to_cpu(ioc->bios_pg3.BiosVersion);
+	pci_read_config_byte(ioc->pdev, PCI_CLASS_REVISION, &revision);
 	strncpy(desc, ioc->manu_pg0.ChipName, 16);
-	ioc_info(ioc, "%s: FWVersion(%02d.%02d.%02d.%02d), ChipRevision(0x%02x), BiosVersion(%02d.%02d.%02d.%02d)\n",
-		 desc,
-		 (ioc->facts.FWVersion.Word & 0xFF000000) >> 24,
-		 (ioc->facts.FWVersion.Word & 0x00FF0000) >> 16,
-		 (ioc->facts.FWVersion.Word & 0x0000FF00) >> 8,
-		 ioc->facts.FWVersion.Word & 0x000000FF,
-		 ioc->pdev->revision,
-		 (bios_version & 0xFF000000) >> 24,
-		 (bios_version & 0x00FF0000) >> 16,
-		 (bios_version & 0x0000FF00) >> 8,
-		 bios_version & 0x000000FF);
-
+	bios_version = le32_to_cpu(ioc->bios_pg3.BiosVersion);
+	printk(MPT3SAS_INFO_FMT "%s: FWVersion(%02d.%02d.%02d.%02d), "
+	   "ChipRevision(0x%02x), BiosVersion(%02d.%02d.%02d.%02d)\n",
+	   ioc->name, desc,
+	  (ioc->facts.FWVersion.Word & 0xFF000000) >> 24,
+	  (ioc->facts.FWVersion.Word & 0x00FF0000) >> 16,
+	  (ioc->facts.FWVersion.Word & 0x0000FF00) >> 8,
+	  ioc->facts.FWVersion.Word & 0x000000FF,
+	  revision,
+	  (bios_version & 0xFF000000) >> 24,
+	  (bios_version & 0x00FF0000) >> 16,
+	  (bios_version & 0x0000FF00) >> 8,
+	   bios_version & 0x000000FF);
 	_base_display_OEMs_branding(ioc);
 
-	if (ioc->facts.ProtocolFlags & MPI2_IOCFACTS_PROTOCOL_NVME_DEVICES) {
-		pr_info("%sNVMe", i ? "," : "");
-		i++;
-	}
-
-	ioc_info(ioc, "Protocol=(");
+	printk(MPT3SAS_INFO_FMT "Protocol=(", ioc->name);
 
 	if (ioc->facts.ProtocolFlags & MPI2_IOCFACTS_PROTOCOL_SCSI_INITIATOR) {
-		pr_cont("Initiator");
+		printk("Initiator");
 		i++;
 	}
 
 	if (ioc->facts.ProtocolFlags & MPI2_IOCFACTS_PROTOCOL_SCSI_TARGET) {
-		pr_cont("%sTarget", i ? "," : "");
+		printk("%sTarget", i ? "," : "");
+		i++;
+	}
+
+	if (ioc->facts.ProtocolFlags & MPI2_IOCFACTS_PROTOCOL_NVME_DEVICES) {
+		printk("%sNVMe", i ? "," : "");
 		i++;
 	}
 
 	i = 0;
-	pr_cont("), Capabilities=(");
+	printk("), ");
+	printk("Capabilities=(");
 
-	if (!ioc->hide_ir_msg) {
-		if (ioc->facts.IOCCapabilities &
-		    MPI2_IOCFACTS_CAPABILITY_INTEGRATED_RAID) {
-			pr_cont("Raid");
+	if ((!ioc->warpdrive_msg) && (ioc->facts.IOCCapabilities &
+		    MPI2_IOCFACTS_CAPABILITY_INTEGRATED_RAID)) {
+			printk("Raid");
 			i++;
-		}
 	}
 
 	if (ioc->facts.IOCCapabilities & MPI2_IOCFACTS_CAPABILITY_TLR) {
-		pr_cont("%sTLR", i ? "," : "");
+		printk("%sTLR", i ? "," : "");
 		i++;
 	}
 
 	if (ioc->facts.IOCCapabilities & MPI2_IOCFACTS_CAPABILITY_MULTICAST) {
-		pr_cont("%sMulticast", i ? "," : "");
+		printk("%sMulticast", i ? "," : "");
 		i++;
 	}
 
 	if (ioc->facts.IOCCapabilities &
 	    MPI2_IOCFACTS_CAPABILITY_BIDIRECTIONAL_TARGET) {
-		pr_cont("%sBIDI Target", i ? "," : "");
+		printk("%sBIDI Target", i ? "," : "");
 		i++;
 	}
 
 	if (ioc->facts.IOCCapabilities & MPI2_IOCFACTS_CAPABILITY_EEDP) {
-		pr_cont("%sEEDP", i ? "," : "");
+		printk("%sEEDP", i ? "," : "");
 		i++;
 	}
 
 	if (ioc->facts.IOCCapabilities &
 	    MPI2_IOCFACTS_CAPABILITY_SNAPSHOT_BUFFER) {
-		pr_cont("%sSnapshot Buffer", i ? "," : "");
+		printk("%sSnapshot Buffer", i ? "," : "");
 		i++;
 	}
 
 	if (ioc->facts.IOCCapabilities &
 	    MPI2_IOCFACTS_CAPABILITY_DIAG_TRACE_BUFFER) {
-		pr_cont("%sDiag Trace Buffer", i ? "," : "");
+		printk("%sDiag Trace Buffer", i ? "," : "");
 		i++;
 	}
 
 	if (ioc->facts.IOCCapabilities &
 	    MPI2_IOCFACTS_CAPABILITY_EXTENDED_BUFFER) {
-		pr_cont("%sDiag Extended Buffer", i ? "," : "");
+		printk("%sDiag Extended Buffer", i ? "," : "");
 		i++;
 	}
 
 	if (ioc->facts.IOCCapabilities &
 	    MPI2_IOCFACTS_CAPABILITY_TASK_SET_FULL_HANDLING) {
-		pr_cont("%sTask Set Full", i ? "," : "");
+		printk("%sTask Set Full", i ? "," : "");
 		i++;
 	}
 
 	iounit_pg1_flags = le32_to_cpu(ioc->iounit_pg1.Flags);
 	if (!(iounit_pg1_flags & MPI2_IOUNITPAGE1_NATIVE_COMMAND_Q_DISABLE)) {
-		pr_cont("%sNCQ", i ? "," : "");
+		printk("%sNCQ", i ? "," : "");
 		i++;
 	}
 
-	pr_cont(")\n");
+	printk(")\n");
 }
 
 /**
@@ -4439,6 +6457,8 @@ _base_display_ioc_capabilities(struct MPT3SAS_ADAPTER *ioc)
  * @ioc: per adapter object
  * @device_missing_delay: amount of time till device is reported missing
  * @io_missing_delay: interval IO is returned when there is a missing device
+ *
+ * Return nothing.
  *
  * Passed on the command line, this function will modify the device missing
  * delay, as well as the io missing delay. This should be called at driver
@@ -4464,21 +6484,21 @@ mpt3sas_base_update_missing_delay(struct MPT3SAS_ADAPTER *ioc,
 	    sizeof(Mpi2SasIOUnit1PhyData_t));
 	sas_iounit_pg1 = kzalloc(sz, GFP_KERNEL);
 	if (!sas_iounit_pg1) {
-		ioc_err(ioc, "failure at %s:%d/%s()!\n",
-			__FILE__, __LINE__, __func__);
+		printk(MPT3SAS_ERR_FMT "failure at %s:%d/%s()!\n",
+		    ioc->name, __FILE__, __LINE__, __func__);
 		goto out;
 	}
 	if ((mpt3sas_config_get_sas_iounit_pg1(ioc, &mpi_reply,
 	    sas_iounit_pg1, sz))) {
-		ioc_err(ioc, "failure at %s:%d/%s()!\n",
-			__FILE__, __LINE__, __func__);
+		printk(MPT3SAS_ERR_FMT "failure at %s:%d/%s()!\n",
+		    ioc->name, __FILE__, __LINE__, __func__);
 		goto out;
 	}
 	ioc_status = le16_to_cpu(mpi_reply.IOCStatus) &
 	    MPI2_IOCSTATUS_MASK;
 	if (ioc_status != MPI2_IOCSTATUS_SUCCESS) {
-		ioc_err(ioc, "failure at %s:%d/%s()!\n",
-			__FILE__, __LINE__, __func__);
+		printk(MPT3SAS_ERR_FMT "failure at %s:%d/%s()!\n",
+		    ioc->name, __FILE__, __LINE__, __func__);
 		goto out;
 	}
 
@@ -4510,16 +6530,16 @@ mpt3sas_base_update_missing_delay(struct MPT3SAS_ADAPTER *ioc,
 		else
 			dmd_new =
 		    dmd & MPI2_SASIOUNIT1_REPORT_MISSING_TIMEOUT_MASK;
-		ioc_info(ioc, "device_missing_delay: old(%d), new(%d)\n",
-			 dmd_orignal, dmd_new);
-		ioc_info(ioc, "ioc_missing_delay: old(%d), new(%d)\n",
-			 io_missing_delay_original,
-			 io_missing_delay);
+		printk(MPT3SAS_INFO_FMT "device_missing_delay: old(%d), "
+		    "new(%d)\n", ioc->name, dmd_orignal, dmd_new);
+		printk(MPT3SAS_INFO_FMT "ioc_missing_delay: old(%d), "
+		    "new(%d)\n", ioc->name, io_missing_delay_original,
+		    io_missing_delay);
 		ioc->device_missing_delay = dmd_new;
 		ioc->io_missing_delay = io_missing_delay;
 	}
 
-out:
+ out:
 	kfree(sas_iounit_pg1);
 }
 
@@ -4543,11 +6563,11 @@ _base_update_ioc_page1_inlinewith_perf_mode(struct MPT3SAS_ADAPTER *ioc)
 	case MPT_PERF_MODE_DEFAULT:
 	case MPT_PERF_MODE_BALANCED:
 		if (ioc->high_iops_queues) {
-			ioc_info(ioc,
-				"Enable interrupt coalescing only for first\t"
-				"%d reply queues\n",
-				MPT3SAS_HIGH_IOPS_REPLY_QUEUES);
-			/*
+			printk(MPT3SAS_INFO_FMT
+			    "Enable interrupt coalescing only for first %d"
+			    " reply queues\n", ioc->name,
+			    MPT3SAS_HIGH_IOPS_REPLY_QUEUES);
+			/* 
 			 * If 31st bit is zero then interrupt coalescing is
 			 * enabled for all reply descriptor post queues.
 			 * If 31st bit is set to one then user can
@@ -4559,10 +6579,10 @@ _base_update_ioc_page1_inlinewith_perf_mode(struct MPT3SAS_ADAPTER *ioc)
 			ioc_pg1.ProductSpecific = cpu_to_le32(0x80000000 |
 			    ((1 << MPT3SAS_HIGH_IOPS_REPLY_QUEUES/8) - 1));
 			mpt3sas_config_set_ioc_pg1(ioc, &mpi_reply, &ioc_pg1);
-			ioc_info(ioc, "performance mode: balanced\n");
+			printk(MPT3SAS_INFO_FMT
+			    "performance mode: balanced\n", ioc->name);
 			return;
 		}
-		/* Fall through */
 	case MPT_PERF_MODE_LATENCY:
 		/*
 		 * Enable interrupt coalescing on all reply queues
@@ -4572,15 +6592,16 @@ _base_update_ioc_page1_inlinewith_perf_mode(struct MPT3SAS_ADAPTER *ioc)
 		ioc_pg1.Flags |= cpu_to_le32(MPI2_IOCPAGE1_REPLY_COALESCING);
 		ioc_pg1.ProductSpecific = 0;
 		mpt3sas_config_set_ioc_pg1(ioc, &mpi_reply, &ioc_pg1);
-		ioc_info(ioc, "performance mode: latency\n");
+		printk(MPT3SAS_INFO_FMT
+		    "performance mode: latency\n", ioc->name);
 		break;
 	case MPT_PERF_MODE_IOPS:
 		/*
 		 * Enable interrupt coalescing on all reply queues.
 		 */
-		ioc_info(ioc,
+		printk(MPT3SAS_INFO_FMT
 		    "performance mode: iops with coalescing timeout: 0x%x\n",
-		    le32_to_cpu(ioc_pg1.CoalescingTimeout));
+		    ioc->name, le32_to_cpu(ioc_pg1.CoalescingTimeout));
 		ioc_pg1.Flags |= cpu_to_le32(MPI2_IOCPAGE1_REPLY_COALESCING);
 		ioc_pg1.ProductSpecific = 0;
 		mpt3sas_config_set_ioc_pg1(ioc, &mpi_reply, &ioc_pg1);
@@ -4591,42 +6612,51 @@ _base_update_ioc_page1_inlinewith_perf_mode(struct MPT3SAS_ADAPTER *ioc)
 /**
  * _base_static_config_pages - static start of day config pages
  * @ioc: per adapter object
+ *
+ * Return nothing.
  */
 static void
 _base_static_config_pages(struct MPT3SAS_ADAPTER *ioc)
 {
 	Mpi2ConfigReply_t mpi_reply;
 	u32 iounit_pg1_flags;
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 7, 0) && \
+    LINUX_VERSION_CODE < KERNEL_VERSION(4, 11, 0))
+	u32 cap;
+	int ret;
+#endif
 
 	ioc->nvme_abort_timeout = 30;
 	mpt3sas_config_get_manufacturing_pg0(ioc, &mpi_reply, &ioc->manu_pg0);
-	if (ioc->ir_firmware)
+	if (ioc->ir_firmware || ioc->is_warpdrive)
 		mpt3sas_config_get_manufacturing_pg10(ioc, &mpi_reply,
 		    &ioc->manu_pg10);
 
-	/*
-	 * Ensure correct T10 PI operation if vendor left EEDPTagMode
-	 * flag unset in NVDATA.
-	 */
 	mpt3sas_config_get_manufacturing_pg11(ioc, &mpi_reply, &ioc->manu_pg11);
-	if (!ioc->is_gen35_ioc && ioc->manu_pg11.EEDPTagMode == 0) {
-		pr_err("%s: overriding NVDATA EEDPTagMode setting\n",
-		    ioc->name);
-		ioc->manu_pg11.EEDPTagMode &= ~0x3;
-		ioc->manu_pg11.EEDPTagMode |= 0x1;
-		mpt3sas_config_set_manufacturing_pg11(ioc, &mpi_reply,
-		    &ioc->manu_pg11);
+	if ((!ioc->is_gen35_ioc) && (!ioc->disable_eedp_support)) {
+		/*
+		 * Ensure correct T10 PI operation if vendor left EEDPTagMode
+		 * flag unset in NVDATA.
+		 */
+		if (ioc->manu_pg11.EEDPTagMode == 0) {
+			printk(KERN_ERR "%s: overriding NVDATA EEDPTagMode setting\n",
+			    ioc->name);
+			ioc->manu_pg11.EEDPTagMode &= ~0x3;
+			ioc->manu_pg11.EEDPTagMode |= 0x1;
+			mpt3sas_config_set_manufacturing_pg11(ioc, &mpi_reply,
+			    &ioc->manu_pg11);
+		}
 	}
+
 	if (ioc->manu_pg11.AddlFlags2 & NVME_TASK_MNGT_CUSTOM_MASK)
 		ioc->tm_custom_handling = 1;
-	else {
+	else { 
 		ioc->tm_custom_handling = 0;
 		if (ioc->manu_pg11.NVMeAbortTO < NVME_TASK_ABORT_MIN_TIMEOUT)
 			ioc->nvme_abort_timeout = NVME_TASK_ABORT_MIN_TIMEOUT;
-		else if (ioc->manu_pg11.NVMeAbortTO >
-					NVME_TASK_ABORT_MAX_TIMEOUT)
+		else if (ioc->manu_pg11.NVMeAbortTO > NVME_TASK_ABORT_MAX_TIMEOUT)
 			ioc->nvme_abort_timeout = NVME_TASK_ABORT_MAX_TIMEOUT;
-		else
+		else 
 			ioc->nvme_abort_timeout = ioc->manu_pg11.NVMeAbortTO;
 	}
 
@@ -4638,13 +6668,16 @@ _base_static_config_pages(struct MPT3SAS_ADAPTER *ioc)
 	mpt3sas_config_get_iounit_pg8(ioc, &mpi_reply, &ioc->iounit_pg8);
 	_base_display_ioc_capabilities(ioc);
 
+#if defined(CPQ_CIM)
+	mpt3sas_config_get_ioc_pg1(ioc, &mpi_reply, &ioc->ioc_pg1);
+#endif
 	/*
 	 * Enable task_set_full handling in iounit_pg1 when the
 	 * facts capabilities indicate that its supported.
 	 */
 	iounit_pg1_flags = le32_to_cpu(ioc->iounit_pg1.Flags);
 	if ((ioc->facts.IOCCapabilities &
-	    MPI2_IOCFACTS_CAPABILITY_TASK_SET_FULL_HANDLING))
+		MPI2_IOCFACTS_CAPABILITY_TASK_SET_FULL_HANDLING))
 		iounit_pg1_flags &=
 		    ~MPI2_IOUNITPAGE1_DISABLE_TASK_SET_FULL_HANDLING;
 	else
@@ -4652,18 +6685,40 @@ _base_static_config_pages(struct MPT3SAS_ADAPTER *ioc)
 		    MPI2_IOUNITPAGE1_DISABLE_TASK_SET_FULL_HANDLING;
 	ioc->iounit_pg1.Flags = cpu_to_le32(iounit_pg1_flags);
 	mpt3sas_config_set_iounit_pg1(ioc, &mpi_reply, &ioc->iounit_pg1);
+	
 
-	if (ioc->iounit_pg8.NumSensors)
+	if(ioc->iounit_pg8.NumSensors)
 		ioc->temp_sensors_count = ioc->iounit_pg8.NumSensors;
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 7, 0) && \
+    LINUX_VERSION_CODE < KERNEL_VERSION(4, 11, 0))
+	/* Enabling PCIe extended tag feature if HBA supports,
+	 * On Aero/SEA card sometimes this feature is getting disabled
+	 * on kernel lessthan 4.11. */
+	pcie_capability_read_dword(ioc->pdev, PCI_EXP_DEVCAP, &cap);
+	if (cap & PCI_EXP_DEVCAP_EXT_TAG) {
+		ret = pcie_capability_set_word(ioc->pdev, PCI_EXP_DEVCTL,
+		    PCI_EXP_DEVCTL_EXT_TAG);
+		if (!ret)
+			dev_info(&ioc->pdev->dev,
+			    "Enabled Extended Tags as Controller Supports\n");
+		else
+			dev_info(&ioc->pdev->dev,
+			    "Unable to Enable Extended Tags feature\n");
+	}
+#endif
 	if (ioc->is_aero_ioc)
 		_base_update_ioc_page1_inlinewith_perf_mode(ioc);
 }
+
 
 /**
  * mpt3sas_free_enclosure_list - release memory
  * @ioc: per adapter object
  *
  * Free memory allocated during encloure add.
+ *
+ * Return nothing.
  */
 void
 mpt3sas_free_enclosure_list(struct MPT3SAS_ADAPTER *ioc)
@@ -4683,99 +6738,142 @@ mpt3sas_free_enclosure_list(struct MPT3SAS_ADAPTER *ioc)
  * @ioc: per adapter object
  *
  * Free memory allocated from _base_allocate_memory_pools.
+ *
+ * Return nothing.
  */
 static void
 _base_release_memory_pools(struct MPT3SAS_ADAPTER *ioc)
 {
-	int i = 0;
-	int j = 0;
+	int i, j;
 	struct chain_tracker *ct;
-	struct reply_post_struct *rps;
+	u16 set_of_rdpqs = (ioc->hba_mpi_version_belonged == MPI26_VERSION) ? 16 : 8;
 
-	dexitprintk(ioc, ioc_info(ioc, "%s\n", __func__));
+	dexitprintk(ioc, printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+	    __func__));
 
 	if (ioc->request) {
-		dma_free_coherent(&ioc->pdev->dev, ioc->request_dma_sz,
+		pci_free_consistent(ioc->pdev, ioc->request_dma_sz,
 		    ioc->request,  ioc->request_dma);
-		dexitprintk(ioc,
-			    ioc_info(ioc, "request_pool(0x%p): free\n",
-				     ioc->request));
+		dexitprintk(ioc, printk(MPT3SAS_INFO_FMT "request_pool(0x%p)"
+		    ": free\n", ioc->name, ioc->request));
 		ioc->request = NULL;
 	}
 
 	if (ioc->sense) {
-		dma_pool_free(ioc->sense_dma_pool, ioc->sense, ioc->sense_dma);
-		dma_pool_destroy(ioc->sense_dma_pool);
-		dexitprintk(ioc,
-			    ioc_info(ioc, "sense_pool(0x%p): free\n",
-				     ioc->sense));
+		pci_pool_free(ioc->sense_dma_pool, ioc->sense, ioc->sense_dma);
+		if (ioc->sense_dma_pool)
+			pci_pool_destroy(ioc->sense_dma_pool);
+		dexitprintk(ioc, printk(MPT3SAS_INFO_FMT "sense_pool(0x%p)"
+		    ": free\n", ioc->name, ioc->sense));
 		ioc->sense = NULL;
 	}
 
 	if (ioc->reply) {
-		dma_pool_free(ioc->reply_dma_pool, ioc->reply, ioc->reply_dma);
-		dma_pool_destroy(ioc->reply_dma_pool);
-		dexitprintk(ioc,
-			    ioc_info(ioc, "reply_pool(0x%p): free\n",
-				     ioc->reply));
+		pci_pool_free(ioc->reply_dma_pool, ioc->reply, ioc->reply_dma);
+		if (ioc->reply_dma_pool)
+			pci_pool_destroy(ioc->reply_dma_pool);
+		dexitprintk(ioc, printk(MPT3SAS_INFO_FMT "reply_pool(0x%p)"
+		     ": free\n", ioc->name, ioc->reply));
 		ioc->reply = NULL;
 	}
 
 	if (ioc->reply_free) {
-		dma_pool_free(ioc->reply_free_dma_pool, ioc->reply_free,
+		pci_pool_free(ioc->reply_free_dma_pool, ioc->reply_free,
 		    ioc->reply_free_dma);
-		dma_pool_destroy(ioc->reply_free_dma_pool);
-		dexitprintk(ioc,
-			    ioc_info(ioc, "reply_free_pool(0x%p): free\n",
-				     ioc->reply_free));
+		if (ioc->reply_free_dma_pool)
+			pci_pool_destroy(ioc->reply_free_dma_pool);
+		dexitprintk(ioc, printk(MPT3SAS_INFO_FMT "reply_free_pool"
+		    "(0x%p): free\n", ioc->name, ioc->reply_free));
 		ioc->reply_free = NULL;
 	}
 
 	if (ioc->reply_post) {
-		do {
-			rps = &ioc->reply_post[i];
-			if (rps->reply_post_free) {
-				dma_pool_free(
-				    ioc->reply_post_free_dma_pool,
-				    rps->reply_post_free,
-				    rps->reply_post_free_dma);
-				dexitprintk(ioc,
-					    ioc_info(ioc, "reply_post_free_pool(0x%p): free\n",
-						     rps->reply_post_free));
-				rps->reply_post_free = NULL;
+		if (ioc->rdpq_array_enable) {
+			for (i=0; i<ioc->reply_queue_count; i++) {
+				if ((i%set_of_rdpqs == 0) && ((i+(set_of_rdpqs - 1)) < ioc->reply_queue_count))
+				{
+					if (ioc->reply_post[i].reply_post_free) {
+						pci_pool_free(
+						    ioc->reply_post[i].dma_pool,
+						    ioc->reply_post[i].reply_post_free,
+						    ioc->reply_post[i].reply_post_free_dma);
+						dexitprintk(ioc, printk(MPT3SAS_INFO_FMT
+						    "reply_post_free_pool(0x%p): free\n",
+						    ioc->name,
+						    ioc->reply_post[i].reply_post_free));
+						ioc->reply_post[i].reply_post_free = NULL;
+					}
+				}
+				else if(i%set_of_rdpqs == 0) {
+					if (ioc->reply_post[i].reply_post_free) {
+						pci_pool_free(
+						    ioc->reply_post[i].dma_pool,
+						    ioc->reply_post[i].reply_post_free,
+						    ioc->reply_post[i].reply_post_free_dma);
+						dexitprintk(ioc, printk(MPT3SAS_INFO_FMT
+						    "reply_post_free_pool(0x%p): free\n",
+						    ioc->name,
+						    ioc->reply_post[i].reply_post_free));
+						ioc->reply_post[i].reply_post_free = NULL;
+					}
+				}
 			}
-		} while (ioc->rdpq_array_enable &&
-			   (++i < ioc->reply_queue_count));
-		if (ioc->reply_post_free_array &&
-			ioc->rdpq_array_enable) {
-			dma_pool_free(ioc->reply_post_free_array_dma_pool,
-				ioc->reply_post_free_array,
-				ioc->reply_post_free_array_dma);
-			ioc->reply_post_free_array = NULL;
+		
+                	if (ioc->reply_post_free_array) {
+                        	pci_pool_free(ioc->reply_post_free_array_dma_pool,
+                            	    ioc->reply_post_free_array, ioc->reply_post_free_array_dma);
+                        	ioc->reply_post_free_array = NULL;
+                	}
+                	if (ioc->reply_post_free_array_dma_pool)
+                        	pci_pool_destroy(ioc->reply_post_free_array_dma_pool);
+		} else {
+			if (ioc->reply_post[0].reply_post_free) {
+				pci_pool_free(ioc->reply_post_free_dma_pool,
+				    ioc->reply_post[0].reply_post_free,
+				    ioc->reply_post[0].reply_post_free_dma);
+				dexitprintk(ioc, printk(MPT3SAS_INFO_FMT
+				    "reply_post_free_pool(0x%p): free\n", ioc->name,
+				    ioc->reply_post[0].reply_post_free));
+				ioc->reply_post[0].reply_post_free = NULL;
+			}
 		}
-		dma_pool_destroy(ioc->reply_post_free_array_dma_pool);
-		dma_pool_destroy(ioc->reply_post_free_dma_pool);
+		if (ioc->reply_post_free_dma_pool)
+			pci_pool_destroy(ioc->reply_post_free_dma_pool);
+		if (ioc->reply_post_free_dma_pool_align)
+			pci_pool_destroy(ioc->reply_post_free_dma_pool_align);
+		if (ioc->reply_post_free_dma_pool_mod_rdpq_set)
+			pci_pool_destroy(ioc->reply_post_free_dma_pool_mod_rdpq_set);
+		if (ioc->reply_post_free_dma_pool_mod_rdpq_set_align)
+			pci_pool_destroy(ioc->reply_post_free_dma_pool_mod_rdpq_set_align);
 		kfree(ioc->reply_post);
 	}
-
-	if (ioc->pcie_sgl_dma_pool) {
+	
+	if(ioc->pcie_sgl_dma_pool) {
 		for (i = 0; i < ioc->scsiio_depth; i++) {
-			dma_pool_free(ioc->pcie_sgl_dma_pool,
-					ioc->pcie_sg_lookup[i].pcie_sgl,
-					ioc->pcie_sg_lookup[i].pcie_sgl_dma);
+			pci_pool_free(ioc->pcie_sgl_dma_pool,
+				      ioc->pcie_sg_lookup[i].pcie_sgl,
+				      ioc->pcie_sg_lookup[i].pcie_sgl_dma);
 		}
 		if (ioc->pcie_sgl_dma_pool)
-			dma_pool_destroy(ioc->pcie_sgl_dma_pool);
+			pci_pool_destroy(ioc->pcie_sgl_dma_pool);
 	}
+
+	if (ioc->pcie_sg_lookup)
+		kfree(ioc->pcie_sg_lookup);
 
 	if (ioc->config_page) {
-		dexitprintk(ioc,
-			    ioc_info(ioc, "config_page(0x%p): free\n",
-				     ioc->config_page));
-		dma_free_coherent(&ioc->pdev->dev, ioc->config_page_sz,
+		dexitprintk(ioc, printk(MPT3SAS_INFO_FMT
+		    "config_page(0x%p): free\n", ioc->name,
+		    ioc->config_page));
+		pci_free_consistent(ioc->pdev, ioc->config_page_sz,
 		    ioc->config_page, ioc->config_page_dma);
 	}
-
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(3,16,0))
+	if (ioc->scsi_lookup) {
+		free_pages((ulong)ioc->scsi_lookup, ioc->scsi_lookup_pages);
+		ioc->scsi_lookup = NULL;
+	}
+#endif
 	kfree(ioc->hpr_lookup);
 	kfree(ioc->internal_lookup);
 	if (ioc->chain_lookup) {
@@ -4784,13 +6882,14 @@ _base_release_memory_pools(struct MPT3SAS_ADAPTER *ioc)
 			    j < ioc->chains_needed_per_io; j++) {
 				ct = &ioc->chain_lookup[i].chains_per_smid[j];
 				if (ct && ct->chain_buffer)
-					dma_pool_free(ioc->chain_dma_pool,
-						ct->chain_buffer,
-						ct->chain_buffer_dma);
+					pci_pool_free(ioc->chain_dma_pool,
+					    ct->chain_buffer,
+					    ct->chain_buffer_dma);
 			}
 			kfree(ioc->chain_lookup[i].chains_per_smid);
 		}
-		dma_pool_destroy(ioc->chain_dma_pool);
+		if (ioc->chain_dma_pool)
+			pci_pool_destroy(ioc->chain_dma_pool);
 		kfree(ioc->chain_lookup);
 		ioc->chain_lookup = NULL;
 	}
@@ -4798,23 +6897,24 @@ _base_release_memory_pools(struct MPT3SAS_ADAPTER *ioc)
 
 /**
  * is_MSB_are_same - checks whether all reply queues in a set are
- *	having same upper 32bits in their base memory address.
+ * 		     having same upper 32bits in their base memory address.
  * @reply_pool_start_address: Base address of a reply queue set
  * @pool_sz: Size of single Reply Descriptor Post Queues pool size
  *
- * Return: 1 if reply queues in a set have a same upper 32bits in their base
- * memory address, else 0.
+ * Returns 1 if reply queues in a set have a same upper 32bits in their base memory address,
+ * else 0
  */
 
 static int
 is_MSB_are_same(long reply_pool_start_address, u32 pool_sz)
 {
 	long reply_pool_end_address;
+	unsigned long bit_divisor_16 = 0x10000;
 
 	reply_pool_end_address = reply_pool_start_address + pool_sz;
 
-	if (upper_32_bits(reply_pool_start_address) ==
-		upper_32_bits(reply_pool_end_address))
+	if (((reply_pool_start_address / bit_divisor_16) / (bit_divisor_16)) ==
+		((reply_pool_end_address / bit_divisor_16) / bit_divisor_16))
 		return 1;
 	else
 		return 0;
@@ -4824,7 +6924,7 @@ is_MSB_are_same(long reply_pool_start_address, u32 pool_sz)
  * _base_allocate_memory_pools - allocate start of day memory pools
  * @ioc: per adapter object
  *
- * Return: 0 success, anything else error.
+ * Returns 0 success, anything else error
  */
 static int
 _base_allocate_memory_pools(struct MPT3SAS_ADAPTER *ioc)
@@ -4832,22 +6932,29 @@ _base_allocate_memory_pools(struct MPT3SAS_ADAPTER *ioc)
 	struct mpt3sas_facts *facts;
 	u16 max_sge_elements;
 	u16 chains_needed_per_io;
-	u32 sz, total_sz, reply_post_free_sz, reply_post_free_array_sz;
-	u32 retry_sz;
+	u32 sz, total_sz, reply_post_free_sz, reply_post_free_array_sz, mod_sz=0, rc=0;
+	u32 retry_sz, reduce_sz;
 	u16 max_request_credit, nvme_blocks_needed;
 	unsigned short sg_tablesize;
 	u16 sge_size;
+	u16 set_of_rdpqs = (ioc->hba_mpi_version_belonged == MPI26_VERSION) ? 16 : 8;
+#if defined(TARGET_MODE)
+	int num_cmd_buffers;
+#endif
 	int i, j;
 	struct chain_tracker *ct;
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+	    __func__));
 
-	dinitprintk(ioc, ioc_info(ioc, "%s\n", __func__));
-
+#if defined(TARGET_MODE)
+	num_cmd_buffers = min_t(int, NUM_CMD_BUFFERS,
+	    ioc->pfacts[0].MaxPostedCmdBuffers);
+#endif
 
 	retry_sz = 0;
 	facts = &ioc->facts;
-
 	/* command line tunables for max sgl entries */
-	if (max_sgl_entries != -1)
+	if (max_sgl_entries != -1) 
 		sg_tablesize = max_sgl_entries;
 	else {
 		if (ioc->hba_mpi_version_belonged == MPI2_VERSION)
@@ -4855,52 +6962,67 @@ _base_allocate_memory_pools(struct MPT3SAS_ADAPTER *ioc)
 		else
 			sg_tablesize = MPT3SAS_SG_DEPTH;
 	}
-
 	/* max sgl entries <= MPT_KDUMP_MIN_PHYS_SEGMENTS in KDUMP mode */
 	if (reset_devices)
 		sg_tablesize = min_t(unsigned short, sg_tablesize,
-		   MPT_KDUMP_MIN_PHYS_SEGMENTS);
-
-	if (ioc->is_mcpu_endpoint)
-		ioc->shost->sg_tablesize = MPT_MIN_PHYS_SEGMENTS;
-	else {
-		if (sg_tablesize < MPT_MIN_PHYS_SEGMENTS)
-			sg_tablesize = MPT_MIN_PHYS_SEGMENTS;
-		else if (sg_tablesize > MPT_MAX_PHYS_SEGMENTS) {
-			sg_tablesize = min_t(unsigned short, sg_tablesize,
-					SG_MAX_SEGMENTS);
-			ioc_warn(ioc, "sg_tablesize(%u) is bigger than kernel defined SG_CHUNK_SIZE(%u)\n",
-				 sg_tablesize, MPT_MAX_PHYS_SEGMENTS);
-		}
-		ioc->shost->sg_tablesize = sg_tablesize;
+					MPT_KDUMP_MIN_PHYS_SEGMENTS);
+	if (sg_tablesize < MPT_MIN_PHYS_SEGMENTS)
+		sg_tablesize = MPT_MIN_PHYS_SEGMENTS;
+	else if (sg_tablesize > MPT_MAX_PHYS_SEGMENTS) {
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,25))
+		sg_tablesize = min_t(unsigned short, sg_tablesize,
+					MPT_MAX_SG_SEGMENTS);
+		printk(MPT3SAS_WARN_FMT
+			"sg_tablesize(%u) is bigger than kernel"
+			" defined %s(%u)\n", ioc->name,
+			sg_tablesize, MPT_MAX_PHYS_SEGMENTS_STRING, MPT_MAX_PHYS_SEGMENTS);
+#else
+		sg_tablesize = MPT_MAX_PHYS_SEGMENTS;
+#endif
 	}
 
+	if(ioc->is_mcpu_endpoint)
+		ioc->shost->sg_tablesize = MPT_MIN_PHYS_SEGMENTS;
+	else
+		ioc->shost->sg_tablesize = sg_tablesize;
+
+#if defined(TARGET_MODE)
+	/* allocating 5 extra mf's */
+	ioc->internal_depth = min_t(int,
+	     (max_t(int, facts->HighPriorityCredit, num_cmd_buffers) + (5)),
+	     (facts->RequestCredit / 4));
+#else
 	ioc->internal_depth = min_t(int, (facts->HighPriorityCredit + (5)),
 		(facts->RequestCredit / 4));
+#endif
 	if (ioc->internal_depth < INTERNAL_CMDS_COUNT) {
 		if (facts->RequestCredit <= (INTERNAL_CMDS_COUNT +
-				INTERNAL_SCSIIO_CMDS_COUNT)) {
-			ioc_err(ioc, "IOC doesn't have enough Request Credits, it has just %d number of credits\n",
-				facts->RequestCredit);
+		    INTERNAL_SCSIIO_CMDS_COUNT)) {
+			printk(MPT3SAS_ERR_FMT "IOC doesn't have enough"
+			 " RequestCredits, it has just %d number of credits\n",
+			 ioc->name, facts->RequestCredit);
 			return -ENOMEM;
-		}
+		 }
 		ioc->internal_depth = 10;
 	}
 
 	ioc->hi_priority_depth = ioc->internal_depth - (5);
-	/* command line tunables  for max controller queue depth */
+	
+	/* command line tunables for max controller queue depth */
 	if (max_queue_depth != -1 && max_queue_depth != 0) {
 		max_request_credit = min_t(u16, max_queue_depth +
-			ioc->internal_depth, facts->RequestCredit);
+		    ioc->internal_depth, facts->RequestCredit);
 		if (max_request_credit > MAX_HBA_QUEUE_DEPTH)
 			max_request_credit =  MAX_HBA_QUEUE_DEPTH;
-	} else if (reset_devices)
+	} 
+	else if (reset_devices) 
 		max_request_credit = min_t(u16, facts->RequestCredit,
-		    (MPT3SAS_KDUMP_SCSI_IO_DEPTH + ioc->internal_depth));
+			(MPT3SAS_KDUMP_SCSI_IO_DEPTH + ioc->internal_depth));
 	else
 		max_request_credit = min_t(u16, facts->RequestCredit,
 		    MAX_HBA_QUEUE_DEPTH);
 
+retry:
 	/* Firmware maintains additional facts->HighPriorityCredit number of
 	 * credits for HiPriprity Request messages, so hba queue depth will be
 	 * sum of max_request_credit and high priority queue depth.
@@ -4912,19 +7034,16 @@ _base_allocate_memory_pools(struct MPT3SAS_ADAPTER *ioc)
 
 	/* reply frame size */
 	ioc->reply_sz = facts->ReplyFrameSize * 4;
-
 	/* chain segment size */
 	if (ioc->hba_mpi_version_belonged != MPI2_VERSION) {
 		if (facts->IOCMaxChainSegmentSize)
-			ioc->chain_segment_sz =
-					facts->IOCMaxChainSegmentSize *
-					MAX_CHAIN_ELEMT_SZ;
+			ioc->chain_segment_sz = facts->IOCMaxChainSegmentSize * MAX_CHAIN_ELEMT_SZ;
 		else
-		/* set to 128 bytes size if IOCMaxChainSegmentSize is zero */
-			ioc->chain_segment_sz = DEFAULT_NUM_FWCHAIN_ELEMTS *
-						    MAX_CHAIN_ELEMT_SZ;
-	} else
-		ioc->chain_segment_sz = ioc->request_sz;
+			/* set to 128 bytes size if IOCMaxChainSegmentSize is zero */
+			ioc->chain_segment_sz = DEFAULT_NUM_FWCHAIN_ELEMTS * MAX_CHAIN_ELEMT_SZ;
+	}
+	else 
+       		ioc->chain_segment_sz = ioc->request_sz;
 
 	/* calculate the max scatter element size */
 	sge_size = max_t(u16, ioc->sge_size, ioc->sge_size_ieee);
@@ -4932,8 +7051,18 @@ _base_allocate_memory_pools(struct MPT3SAS_ADAPTER *ioc)
  retry_allocation:
 	total_sz = 0;
 	/* calculate number of sg elements left over in the 1st frame */
-	max_sge_elements = ioc->request_sz - ((sizeof(Mpi2SCSIIORequest_t) -
-	    sizeof(Mpi2SGEIOUnion_t)) + sge_size);
+	if (ioc->hba_mpi_version_belonged == MPI2_VERSION) {
+		max_sge_elements = ioc->request_sz - ((sizeof(Mpi2SCSIIORequest_t) -
+	    		sizeof(Mpi2SGEIOUnion_t)) + ioc->sge_size);
+	}
+	else {
+		/* reserve 2 SGE's, one for chain SGE and
+		 * anther for SGL1 (i.e. for meta data)
+		 */
+		max_sge_elements = ioc->request_sz -
+		 ((sizeof(Mpi25SCSIIORequest_t) -
+		   sizeof(Mpi25SGEIOUnion_t)) + 2 * sge_size);
+	}
 	ioc->max_sges_in_main_message = max_sge_elements/sge_size;
 
 	/* now do the same for a chain buffer */
@@ -4952,91 +7081,42 @@ _base_allocate_memory_pools(struct MPT3SAS_ADAPTER *ioc)
 		ioc->max_sges_in_main_message + (ioc->max_sges_in_chain_message
 		* chains_needed_per_io), ioc->shost->sg_tablesize);
 	}
-	ioc->chains_needed_per_io = chains_needed_per_io;
+	
+	/* Double the chains if DIX support is enabled for Meta data SGLs*/
+	if ((prot_mask & 0x78) && ioc->hba_mpi_version_belonged != MPI2_VERSION)
+		ioc->chains_needed_per_io = chains_needed_per_io * 2;
+	else
+		ioc->chains_needed_per_io = chains_needed_per_io;
 
 	/* reply free queue sizing - taking into account for 64 FW events */
 	ioc->reply_free_queue_depth = ioc->hba_queue_depth + 64;
 
 	/* mCPU manage single counters for simplicity */
-	if (ioc->is_mcpu_endpoint)
+	if(ioc->is_mcpu_endpoint)
 		ioc->reply_post_queue_depth = ioc->reply_free_queue_depth;
 	else {
 		/* calculate reply descriptor post queue depth */
 		ioc->reply_post_queue_depth = ioc->hba_queue_depth +
-			ioc->reply_free_queue_depth +  1;
+							ioc->reply_free_queue_depth +  1 ;
 		/* align the reply post queue on the next 16 count boundary */
 		if (ioc->reply_post_queue_depth % 16)
-			ioc->reply_post_queue_depth += 16 -
-				(ioc->reply_post_queue_depth % 16);
+			ioc->reply_post_queue_depth += 16 - (ioc->reply_post_queue_depth % 16);
 	}
+
 
 	if (ioc->reply_post_queue_depth >
 	    facts->MaxReplyDescriptorPostQueueDepth) {
-		ioc->reply_post_queue_depth =
-				facts->MaxReplyDescriptorPostQueueDepth -
+		ioc->reply_post_queue_depth = facts->MaxReplyDescriptorPostQueueDepth -
 		    (facts->MaxReplyDescriptorPostQueueDepth % 16);
-		ioc->hba_queue_depth =
-				((ioc->reply_post_queue_depth - 64) / 2) - 1;
+		ioc->hba_queue_depth = ((ioc->reply_post_queue_depth - 64) / 2) -1;
 		ioc->reply_free_queue_depth = ioc->hba_queue_depth + 64;
 	}
 
-	dinitprintk(ioc,
-		    ioc_info(ioc, "scatter gather: sge_in_main_msg(%d), sge_per_chain(%d), sge_per_io(%d), chains_per_io(%d)\n",
-			     ioc->max_sges_in_main_message,
-			     ioc->max_sges_in_chain_message,
-			     ioc->shost->sg_tablesize,
-			     ioc->chains_needed_per_io));
-
-	/* reply post queue, 16 byte align */
-	reply_post_free_sz = ioc->reply_post_queue_depth *
-	    sizeof(Mpi2DefaultReplyDescriptor_t);
-
-	sz = reply_post_free_sz;
-	if (_base_is_controller_msix_enabled(ioc) && !ioc->rdpq_array_enable)
-		sz *= ioc->reply_queue_count;
-
-	ioc->reply_post = kcalloc((ioc->rdpq_array_enable) ?
-	    (ioc->reply_queue_count):1,
-	    sizeof(struct reply_post_struct), GFP_KERNEL);
-
-	if (!ioc->reply_post) {
-		ioc_err(ioc, "reply_post_free pool: kcalloc failed\n");
-		goto out;
-	}
-	ioc->reply_post_free_dma_pool = dma_pool_create("reply_post_free pool",
-	    &ioc->pdev->dev, sz, 16, 0);
-	if (!ioc->reply_post_free_dma_pool) {
-		ioc_err(ioc, "reply_post_free pool: dma_pool_create failed\n");
-		goto out;
-	}
-	i = 0;
-	do {
-		ioc->reply_post[i].reply_post_free =
-		    dma_pool_zalloc(ioc->reply_post_free_dma_pool,
-		    GFP_KERNEL,
-		    &ioc->reply_post[i].reply_post_free_dma);
-		if (!ioc->reply_post[i].reply_post_free) {
-			ioc_err(ioc, "reply_post_free pool: dma_pool_alloc failed\n");
-			goto out;
-		}
-		dinitprintk(ioc,
-			    ioc_info(ioc, "reply post free pool (0x%p): depth(%d), element_size(%d), pool_size(%d kB)\n",
-				     ioc->reply_post[i].reply_post_free,
-				     ioc->reply_post_queue_depth,
-				     8, sz / 1024));
-		dinitprintk(ioc,
-			    ioc_info(ioc, "reply_post_free_dma = (0x%llx)\n",
-				     (u64)ioc->reply_post[i].reply_post_free_dma));
-		total_sz += sz;
-	} while (ioc->rdpq_array_enable && (++i < ioc->reply_queue_count));
-
-	if (ioc->dma_mask > 32) {
-		if (_base_change_consistent_dma_mask(ioc, ioc->pdev) != 0) {
-			ioc_warn(ioc, "no suitable consistent DMA mask for %s\n",
-				 pci_name(ioc->pdev));
-			goto out;
-		}
-	}
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "scatter gather: "
+	    "sge_in_main_msg(%d), sge_per_chain(%d), sge_per_io(%d), "
+	    "chains_per_io(%d)\n", ioc->name, ioc->max_sges_in_main_message,
+	    ioc->max_sges_in_chain_message, ioc->shost->sg_tablesize,
+	    ioc->chains_needed_per_io));
 
 	ioc->scsiio_depth = ioc->hba_queue_depth -
 	    ioc->hi_priority_depth - ioc->internal_depth;
@@ -5044,16 +7124,19 @@ _base_allocate_memory_pools(struct MPT3SAS_ADAPTER *ioc)
 	/* set the scsi host can_queue depth
 	 * with some internal commands that could be outstanding
 	 */
+#if defined(TARGET_MODE)
+	/* allocating 2 extra mf's */
+	ioc->shost->can_queue = ioc->scsiio_depth -
+				(num_cmd_buffers + INTERNAL_SCSIIO_CMDS_COUNT);
+#else
 	ioc->shost->can_queue = ioc->scsiio_depth - INTERNAL_SCSIIO_CMDS_COUNT;
-	dinitprintk(ioc,
-		    ioc_info(ioc, "scsi host: can_queue depth (%d)\n",
-			     ioc->shost->can_queue));
-
-
+#endif
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "scsi host: "
+	    "can_queue depth (%d)\n", ioc->name, ioc->shost->can_queue));
+	
 	/* contiguous pool for request and chains, 16 byte align, one extra "
 	 * "frame for smid=0
 	 */
-	ioc->chain_depth = ioc->chains_needed_per_io * ioc->scsiio_depth;
 	sz = ((ioc->scsiio_depth + 1) * ioc->request_sz);
 
 	/* hi-priority queue */
@@ -5063,25 +7146,34 @@ _base_allocate_memory_pools(struct MPT3SAS_ADAPTER *ioc)
 	sz += (ioc->internal_depth * ioc->request_sz);
 
 	ioc->request_dma_sz = sz;
-	ioc->request = dma_alloc_coherent(&ioc->pdev->dev, sz,
-			&ioc->request_dma, GFP_KERNEL);
+	ioc->request = pci_alloc_consistent(ioc->pdev, sz, &ioc->request_dma);
 	if (!ioc->request) {
-		ioc_err(ioc, "request pool: dma_alloc_coherent failed: hba_depth(%d), chains_per_io(%d), frame_sz(%d), total(%d kB)\n",
-			ioc->hba_queue_depth, ioc->chains_needed_per_io,
-			ioc->request_sz, sz / 1024);
-		if (ioc->scsiio_depth < MPT3SAS_SAS_QUEUE_DEPTH)
+		printk(MPT3SAS_ERR_FMT "request pool: pci_alloc_consistent "
+		    "failed: hba_depth(%d), chains_per_io(%d), frame_sz(%d), "
+		    "total(%d kB)\n", ioc->name, ioc->hba_queue_depth,
+		    ioc->chains_needed_per_io, ioc->request_sz, sz/1024);
+		if (ioc->scsiio_depth < MPT3SAS_SAS_QUEUE_DEPTH) {
+			rc = -ENOMEM;
 			goto out;
+		}
 		retry_sz = 64;
-		ioc->hba_queue_depth -= retry_sz;
-		_base_release_memory_pools(ioc);
-		goto retry_allocation;
+		if((ioc->hba_queue_depth - retry_sz) >
+		   (ioc->internal_depth + INTERNAL_SCSIIO_CMDS_COUNT)) {
+			ioc->hba_queue_depth -= retry_sz;
+			goto retry_allocation;
+		}
+		else {
+			rc = -ENOMEM;
+			goto out;
+		}
 	}
 	memset(ioc->request, 0, sz);
 
 	if (retry_sz)
-		ioc_err(ioc, "request pool: dma_alloc_coherent succeed: hba_depth(%d), chains_per_io(%d), frame_sz(%d), total(%d kb)\n",
-			ioc->hba_queue_depth, ioc->chains_needed_per_io,
-			ioc->request_sz, sz / 1024);
+		printk(MPT3SAS_ERR_FMT "request pool: pci_alloc_consistent "
+		    "succeed: hba_depth(%d), chains_per_io(%d), frame_sz(%d), "
+		    "total(%d kb)\n", ioc->name, ioc->hba_queue_depth,
+		    ioc->chains_needed_per_io, ioc->request_sz, sz/1024);
 
 	/* hi-priority queue */
 	ioc->hi_priority = ioc->request + ((ioc->scsiio_depth + 1) *
@@ -5095,113 +7187,166 @@ _base_allocate_memory_pools(struct MPT3SAS_ADAPTER *ioc)
 	ioc->internal_dma = ioc->hi_priority_dma + (ioc->hi_priority_depth *
 	    ioc->request_sz);
 
-	dinitprintk(ioc,
-		    ioc_info(ioc, "request pool(0x%p): depth(%d), frame_size(%d), pool_size(%d kB)\n",
-			     ioc->request, ioc->hba_queue_depth,
-			     ioc->request_sz,
-			     (ioc->hba_queue_depth * ioc->request_sz) / 1024));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "request pool(0x%p): "
+	    "depth(%d), frame_size(%d), pool_size(%d kB)\n", ioc->name,
+	    ioc->request, ioc->hba_queue_depth, ioc->request_sz,
+	    (ioc->hba_queue_depth * ioc->request_sz)/1024));
 
-	dinitprintk(ioc,
-		    ioc_info(ioc, "request pool: dma(0x%llx)\n",
-			     (unsigned long long)ioc->request_dma));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "request pool: dma(0x%llx)\n",
+	    ioc->name, (unsigned long long) ioc->request_dma));
 	total_sz += sz;
 
-	dinitprintk(ioc,
-		    ioc_info(ioc, "scsiio(0x%p): depth(%d)\n",
-			     ioc->request, ioc->scsiio_depth));
-
-	ioc->chain_depth = min_t(u32, ioc->chain_depth, MAX_CHAIN_DEPTH);
-	sz = ioc->scsiio_depth * sizeof(struct chain_lookup);
-	ioc->chain_lookup = kzalloc(sz, GFP_KERNEL);
-	if (!ioc->chain_lookup) {
-		ioc_err(ioc, "chain_lookup: __get_free_pages failed\n");
-		goto out;
-	}
-
-	sz = ioc->chains_needed_per_io * sizeof(struct chain_tracker);
-	for (i = 0; i < ioc->scsiio_depth; i++) {
-		ioc->chain_lookup[i].chains_per_smid = kzalloc(sz, GFP_KERNEL);
-		if (!ioc->chain_lookup[i].chains_per_smid) {
-			ioc_err(ioc, "chain_lookup: kzalloc failed\n");
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(3,16,0))
+	sz = ioc->scsiio_depth * sizeof(struct scsiio_tracker);
+	ioc->scsi_lookup_pages = get_order(sz);
+	ioc->scsi_lookup = (struct scsiio_tracker *)__get_free_pages(
+	    GFP_KERNEL, ioc->scsi_lookup_pages);
+	if (!ioc->scsi_lookup) {
+		// Retry allocating memory by reducing the queue depth
+		if ((max_request_credit - 64) >
+		    (ioc->internal_depth + INTERNAL_SCSIIO_CMDS_COUNT)) {
+			max_request_credit -= 64;
+			if (ioc->request) {
+				pci_free_consistent(ioc->pdev, ioc->request_dma_sz,
+				    ioc->request,  ioc->request_dma);
+				ioc->request = NULL;
+			}
+			goto retry;
+		}
+		else {
+			printk(MPT3SAS_ERR_FMT "scsi_lookup: get_free_pages failed, "
+			    "sz(%d)\n", ioc->name, (int)sz);
+			rc = -ENOMEM;
 			goto out;
 		}
 	}
+#endif 
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "scsiio(0x%p): "
+	    "depth(%d)\n", ioc->name, ioc->request,
+	    ioc->scsiio_depth));
 
 	/* initialize hi-priority queue smid's */
 	ioc->hpr_lookup = kcalloc(ioc->hi_priority_depth,
 	    sizeof(struct request_tracker), GFP_KERNEL);
 	if (!ioc->hpr_lookup) {
-		ioc_err(ioc, "hpr_lookup: kcalloc failed\n");
+		printk(MPT3SAS_ERR_FMT "hpr_lookup: kcalloc failed\n",
+		    ioc->name);
+		rc = -ENOMEM;
 		goto out;
 	}
 	ioc->hi_priority_smid = ioc->scsiio_depth + 1;
-	dinitprintk(ioc,
-		    ioc_info(ioc, "hi_priority(0x%p): depth(%d), start smid(%d)\n",
-			     ioc->hi_priority,
-			     ioc->hi_priority_depth, ioc->hi_priority_smid));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "hi_priority(0x%p): "
+	    "depth(%d), start smid(%d)\n", ioc->name, ioc->hi_priority,
+	    ioc->hi_priority_depth, ioc->hi_priority_smid));
 
 	/* initialize internal queue smid's */
 	ioc->internal_lookup = kcalloc(ioc->internal_depth,
 	    sizeof(struct request_tracker), GFP_KERNEL);
 	if (!ioc->internal_lookup) {
-		ioc_err(ioc, "internal_lookup: kcalloc failed\n");
+		printk(MPT3SAS_ERR_FMT "internal_lookup: kcalloc failed\n",
+		    ioc->name);
+		rc = -ENOMEM;
 		goto out;
 	}
 	ioc->internal_smid = ioc->hi_priority_smid + ioc->hi_priority_depth;
-	dinitprintk(ioc,
-		    ioc_info(ioc, "internal(0x%p): depth(%d), start smid(%d)\n",
-			     ioc->internal,
-			     ioc->internal_depth, ioc->internal_smid));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "internal(0x%p): "
+	    "depth(%d), start smid(%d)\n", ioc->name, ioc->internal,
+	     ioc->internal_depth, ioc->internal_smid));
+
+	sz = ioc->scsiio_depth * sizeof(struct chain_lookup);
+
+	ioc->chain_lookup = kzalloc(sz, GFP_KERNEL);
+	if (!ioc->chain_lookup) {
+		// Retry allocating memory by reducing the queue depth
+		if ((max_request_credit - 64) >
+		    (ioc->internal_depth + INTERNAL_SCSIIO_CMDS_COUNT)) {
+			max_request_credit -= 64;
+			_base_release_memory_pools(ioc);
+			goto retry;
+		}
+		else {
+			printk(MPT3SAS_ERR_FMT "chain_lookup: __get_free_pages "
+			"failed\n", ioc->name);
+			rc = -ENOMEM;
+			goto out;
+		}
+	}
+	
+	sz = ioc->chains_needed_per_io * sizeof(struct chain_tracker);
+	for (i=0; i < ioc->scsiio_depth; i++) {
+		ioc->chain_lookup[i].chains_per_smid = kzalloc(sz, GFP_KERNEL);
+		if (!ioc->chain_lookup[i].chains_per_smid) {
+			// Retry allocating memory by reducing the queue depth
+			if ((max_request_credit - 64) >
+			    (ioc->internal_depth + INTERNAL_SCSIIO_CMDS_COUNT)) {
+				max_request_credit -= 64;
+				_base_release_memory_pools(ioc);
+				goto retry;
+			}
+			else {
+				printk(MPT3SAS_ERR_FMT "chain_lookup: "
+				" kzalloc failed\n", ioc->name);
+				rc = -ENOMEM;
+				goto out;
+			}
+		}
+	}
+
 	/*
-	 * The number of NVMe page sized blocks needed is:
-	 *     (((sg_tablesize * 8) - 1) / (page_size - 8)) + 1
-	 * ((sg_tablesize * 8) - 1) is the max PRP's minus the first PRP entry
-	 * that is placed in the main message frame.  8 is the size of each PRP
-	 * entry or PRP list pointer entry.  8 is subtracted from page_size
-	 * because of the PRP list pointer entry at the end of a page, so this
-	 * is not counted as a PRP entry.  The 1 added page is a round up.
-	 *
-	 * To avoid allocation failures due to the amount of memory that could
-	 * be required for NVMe PRP's, only each set of NVMe blocks will be
-	 * contiguous, so a new set is allocated for each possible I/O.
-	 */
+	* The number of NVMe page sized blocks needed is: 
+	*     (((sg_tablesize * 8) - 1) / (page_size - 8)) + 1 
+	* ((sg_tablesize * 8) - 1) is the max PRP's minus the first PRP entry 
+	* that is placed in the main message frame.  8 is the size of each PRP 
+	* entry or PRP list pointer entry.  8 is subtracted from page_size 
+	* because of the PRP list pointer entry at the end of a page, so this 
+	* is not counted as a PRP entry.  The 1 added page is a round up. 
+	* 
+	* To avoid allocation failures due to the amount of memory that could 
+	* be required for NVMe PRP's, only each set of NVMe blocks will be 
+	* contiguous, so a new set is allocated for each possible I/O. 
+	*/
 	ioc->chains_per_prp_buffer = 0;
-	if (ioc->facts.ProtocolFlags & MPI2_IOCFACTS_PROTOCOL_NVME_DEVICES) {
-		nvme_blocks_needed =
-			(ioc->shost->sg_tablesize * NVME_PRP_SIZE) - 1;
+	if(ioc->facts.ProtocolFlags & MPI2_IOCFACTS_PROTOCOL_NVME_DEVICES) {
+		nvme_blocks_needed = (ioc->shost->sg_tablesize * NVME_PRP_SIZE) - 1;
 		nvme_blocks_needed /= (ioc->page_size - NVME_PRP_SIZE);
 		nvme_blocks_needed++;
 
 		sz = sizeof(struct pcie_sg_list) * ioc->scsiio_depth;
 		ioc->pcie_sg_lookup = kzalloc(sz, GFP_KERNEL);
 		if (!ioc->pcie_sg_lookup) {
-			ioc_info(ioc, "PCIe SGL lookup: kzalloc failed\n");
+			printk(MPT3SAS_ERR_FMT "PCIe SGL lookup: kzalloc "
+						"failed\n", ioc->name);
+			rc = -ENOMEM;
 			goto out;
 		}
+
 		sz = nvme_blocks_needed * ioc->page_size;
-		ioc->pcie_sgl_dma_pool =
-			dma_pool_create("PCIe SGL pool", &ioc->pdev->dev, sz, 16, 0);
+		ioc->pcie_sgl_dma_pool = pci_pool_create("PCIe SGL pool", ioc->pdev, sz,
+			ioc->page_size, 0);
 		if (!ioc->pcie_sgl_dma_pool) {
-			ioc_info(ioc, "PCIe SGL pool: dma_pool_create failed\n");
+			printk(MPT3SAS_ERR_FMT "PCIe SGL pool: pci_pool_create failed\n",
+			       ioc->name);
+			rc = -ENOMEM;
 			goto out;
 		}
 
 		ioc->chains_per_prp_buffer = sz/ioc->chain_segment_sz;
-		ioc->chains_per_prp_buffer = min(ioc->chains_per_prp_buffer,
-						ioc->chains_needed_per_io);
+		ioc->chains_per_prp_buffer = min(ioc->chains_per_prp_buffer, ioc->chains_needed_per_io);
 
 		for (i = 0; i < ioc->scsiio_depth; i++) {
-			ioc->pcie_sg_lookup[i].pcie_sgl = dma_pool_alloc(
+			ioc->pcie_sg_lookup[i].pcie_sgl = pci_pool_alloc(
 				ioc->pcie_sgl_dma_pool, GFP_KERNEL,
 				&ioc->pcie_sg_lookup[i].pcie_sgl_dma);
 			if (!ioc->pcie_sg_lookup[i].pcie_sgl) {
-				ioc_info(ioc, "PCIe SGL pool: dma_pool_alloc failed\n");
+				printk(MPT3SAS_ERR_FMT "PCIe SGL pool: pci_pool_alloc "
+                           	       "failed\n", ioc->name);
+				rc = -ENOMEM;
 				goto out;
 			}
 			for (j = 0; j < ioc->chains_per_prp_buffer; j++) {
 				ct = &ioc->chain_lookup[i].chains_per_smid[j];
 				ct->chain_buffer =
-				    ioc->pcie_sg_lookup[i].pcie_sgl +
+				    ioc->pcie_sg_lookup[i].pcie_sgl + 
 				    (j * ioc->chain_segment_sz);
 				ct->chain_buffer_dma =
 				    ioc->pcie_sg_lookup[i].pcie_sgl_dma +
@@ -5209,188 +7354,435 @@ _base_allocate_memory_pools(struct MPT3SAS_ADAPTER *ioc)
 			}
 		}
 
-		dinitprintk(ioc,
-			    ioc_info(ioc, "PCIe sgl pool depth(%d), element_size(%d), pool_size(%d kB)\n",
-				     ioc->scsiio_depth, sz,
-				     (sz * ioc->scsiio_depth) / 1024));
-		dinitprintk(ioc,
-			    ioc_info(ioc, "Number of chains can fit in a PRP page(%d)\n",
-				     ioc->chains_per_prp_buffer));
+		dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "PCIe sgl pool depth(%d), "
+		    "element_size(%d), pool_size(%d kB)\n", ioc->name,
+		    ioc->scsiio_depth, sz, (sz * ioc->scsiio_depth)/1024));
+		dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "Number of chains can "
+		    "fit in a PRP page(%d)\n", ioc->name,
+		    ioc->chains_per_prp_buffer));
 		total_sz += sz * ioc->scsiio_depth;
 	}
 
-	ioc->chain_dma_pool = dma_pool_create("chain pool", &ioc->pdev->dev,
-	    ioc->chain_segment_sz, 16, 0);
+	ioc->chain_dma_pool = pci_pool_create("chain pool", ioc->pdev,
+		ioc->chain_segment_sz, 16, 0);
 	if (!ioc->chain_dma_pool) {
-		ioc_err(ioc, "chain_dma_pool: dma_pool_create failed\n");
+		printk(MPT3SAS_ERR_FMT "chain_dma_pool: pci_pool_create "
+		    "failed\n", ioc->name);
+		rc = -ENOMEM;
 		goto out;
 	}
 	for (i = 0; i < ioc->scsiio_depth; i++) {
-		for (j = ioc->chains_per_prp_buffer;
-				j < ioc->chains_needed_per_io; j++) {
+		for (j = ioc->chains_per_prp_buffer; j < ioc->chains_needed_per_io; j++) {
 			ct = &ioc->chain_lookup[i].chains_per_smid[j];
-			ct->chain_buffer = dma_pool_alloc(
-					ioc->chain_dma_pool, GFP_KERNEL,
-					&ct->chain_buffer_dma);
+			ct->chain_buffer = pci_pool_alloc(ioc->chain_dma_pool,
+			    GFP_KERNEL, &ct->chain_buffer_dma);
 			if (!ct->chain_buffer) {
-				ioc_err(ioc, "chain_lookup: pci_pool_alloc failed\n");
-				_base_release_memory_pools(ioc);
-				goto out;
+				if ((max_request_credit - 64) >
+				    (ioc->internal_depth +
+				     INTERNAL_SCSIIO_CMDS_COUNT)) {
+					max_request_credit -= 64;
+					_base_release_memory_pools(ioc);
+					goto retry_allocation;
+				} else {
+					printk(MPT3SAS_ERR_FMT "chain_lookup: "
+					" pci_pool_alloc failed\n", ioc->name);
+					rc = -ENOMEM;
+					goto out;
+				}
 			}
+			total_sz += ioc->chain_segment_sz;
 		}
-		total_sz += ioc->chain_segment_sz;
 	}
 
-	dinitprintk(ioc,
-		    ioc_info(ioc, "chain pool depth(%d), frame_size(%d), pool_size(%d kB)\n",
-			     ioc->chain_depth, ioc->chain_segment_sz,
-			     (ioc->chain_depth * ioc->chain_segment_sz) / 1024));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "chain_lookup depth"
+	    "(%d), frame_size(%d), pool_size(%d kB)\n", ioc->name,
+	    ioc->scsiio_depth, ioc->chain_segment_sz, ((ioc->scsiio_depth *
+	    (ioc->chains_needed_per_io - ioc->chains_per_prp_buffer) *
+	    ioc->chain_segment_sz))/1024));
 
 	/* sense buffers, 4 byte align */
 	sz = ioc->scsiio_depth * SCSI_SENSE_BUFFERSIZE;
-	ioc->sense_dma_pool = dma_pool_create("sense pool", &ioc->pdev->dev, sz,
-					      4, 0);
+	ioc->sense_dma_pool = pci_pool_create("sense pool", ioc->pdev, sz, 4,
+	    0);
 	if (!ioc->sense_dma_pool) {
-		ioc_err(ioc, "sense pool: dma_pool_create failed\n");
+		printk(MPT3SAS_ERR_FMT "sense pool: pci_pool_create failed\n",
+		    ioc->name);
+		rc = -ENOMEM;
 		goto out;
 	}
-	ioc->sense = dma_pool_alloc(ioc->sense_dma_pool, GFP_KERNEL,
+	ioc->sense = pci_pool_alloc(ioc->sense_dma_pool , GFP_KERNEL,
 	    &ioc->sense_dma);
 	if (!ioc->sense) {
-		ioc_err(ioc, "sense pool: dma_pool_alloc failed\n");
+		printk(MPT3SAS_ERR_FMT "sense pool: pci_pool_alloc failed\n",
+		    ioc->name);
+		rc = -ENOMEM;
 		goto out;
 	}
 	/* sense buffer requires to be in same 4 gb region.
 	 * Below function will check the same.
-	 * In case of failure, new pci pool will be created with updated
-	 * alignment. Older allocation and pool will be destroyed.
-	 * Alignment will be used such a way that next allocation if
-	 * success, will always meet same 4gb region requirement.
+	 * In case of failure, new pci pool will be created with updated alignment.
+	 * Older allocation and pool will be destroyed.
+	 * Alignment will be used such a way that next allocation if success, will
+	 * always meet same 4gb region requirement.
 	 * Actual requirement is not alignment, but we need start and end of
 	 * DMA address must have same upper 32 bit address.
 	 */
 	if (!is_MSB_are_same((long)ioc->sense, sz)) {
-		//Release Sense pool & Reallocate
-		dma_pool_free(ioc->sense_dma_pool, ioc->sense, ioc->sense_dma);
-		dma_pool_destroy(ioc->sense_dma_pool);
+		//Release Sense pool & Allocations
+		pci_pool_free(ioc->sense_dma_pool, ioc->sense, ioc->sense_dma);
+		pci_pool_destroy(ioc->sense_dma_pool);
 		ioc->sense = NULL;
 
 		ioc->sense_dma_pool =
-			dma_pool_create("sense pool", &ioc->pdev->dev, sz,
-						roundup_pow_of_two(sz), 0);
+			pci_pool_create("sense pool", ioc->pdev, sz, 
+							roundup_pow_of_two(sz), 0);
 		if (!ioc->sense_dma_pool) {
-			ioc_err(ioc, "sense pool: pci_pool_create failed\n");
+			printk(MPT3SAS_ERR_FMT "sense pool: pci_pool_create failed\n",
+					ioc->name);
+			rc = -ENOMEM;
 			goto out;
 		}
-		ioc->sense = dma_pool_alloc(ioc->sense_dma_pool, GFP_KERNEL,
+		ioc->sense = pci_pool_alloc(ioc->sense_dma_pool , GFP_KERNEL,
 				&ioc->sense_dma);
 		if (!ioc->sense) {
-			ioc_err(ioc, "sense pool: pci_pool_alloc failed\n");
+			printk(MPT3SAS_ERR_FMT "sense pool: pci_pool_alloc failed\n",
+					ioc->name);
+			rc = -ENOMEM;
 			goto out;
 		}
 	}
-	dinitprintk(ioc,
-		    ioc_info(ioc, "sense pool(0x%p): depth(%d), element_size(%d), pool_size(%d kB)\n",
-			     ioc->sense, ioc->scsiio_depth,
-			     SCSI_SENSE_BUFFERSIZE, sz / 1024));
-	dinitprintk(ioc,
-		    ioc_info(ioc, "sense_dma(0x%llx)\n",
-			     (unsigned long long)ioc->sense_dma));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT
+	    "sense pool(0x%p): depth(%d), element_size(%d), pool_size"
+	    "(%d kB)\n", ioc->name, ioc->sense, ioc->scsiio_depth,
+	    SCSI_SENSE_BUFFERSIZE, sz/1024));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "sense_dma(0x%llx)\n",
+	    ioc->name, (unsigned long long)ioc->sense_dma));
 	total_sz += sz;
 
 	/* reply pool, 4 byte align */
 	sz = ioc->reply_free_queue_depth * ioc->reply_sz;
-	ioc->reply_dma_pool = dma_pool_create("reply pool", &ioc->pdev->dev, sz,
-					      4, 0);
+	ioc->reply_dma_pool = pci_pool_create("reply pool", ioc->pdev, sz, 4,
+	    0);
 	if (!ioc->reply_dma_pool) {
-		ioc_err(ioc, "reply pool: dma_pool_create failed\n");
+		printk(MPT3SAS_ERR_FMT "reply pool: pci_pool_create failed\n",
+		    ioc->name);
+		rc = -ENOMEM;
 		goto out;
 	}
-	ioc->reply = dma_pool_alloc(ioc->reply_dma_pool, GFP_KERNEL,
+	ioc->reply = pci_pool_alloc(ioc->reply_dma_pool , GFP_KERNEL,
 	    &ioc->reply_dma);
 	if (!ioc->reply) {
-		ioc_err(ioc, "reply pool: dma_pool_alloc failed\n");
+		printk(MPT3SAS_ERR_FMT "reply pool: pci_pool_alloc failed\n",
+		    ioc->name);
+		rc = -ENOMEM;
 		goto out;
 	}
 	ioc->reply_dma_min_address = (u32)(ioc->reply_dma);
 	ioc->reply_dma_max_address = (u32)(ioc->reply_dma) + sz;
-	dinitprintk(ioc,
-		    ioc_info(ioc, "reply pool(0x%p): depth(%d), frame_size(%d), pool_size(%d kB)\n",
-			     ioc->reply, ioc->reply_free_queue_depth,
-			     ioc->reply_sz, sz / 1024));
-	dinitprintk(ioc,
-		    ioc_info(ioc, "reply_dma(0x%llx)\n",
-			     (unsigned long long)ioc->reply_dma));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "reply pool(0x%p): depth"
+	    "(%d), frame_size(%d), pool_size(%d kB)\n", ioc->name, ioc->reply,
+	    ioc->reply_free_queue_depth, ioc->reply_sz, sz/1024));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "reply_dma(0x%llx)\n",
+	    ioc->name, (unsigned long long)ioc->reply_dma));
 	total_sz += sz;
 
 	/* reply free queue, 16 byte align */
 	sz = ioc->reply_free_queue_depth * 4;
-	ioc->reply_free_dma_pool = dma_pool_create("reply_free pool",
-	    &ioc->pdev->dev, sz, 16, 0);
+	ioc->reply_free_dma_pool = pci_pool_create("reply_free pool",
+	    ioc->pdev, sz, 16, 0);
 	if (!ioc->reply_free_dma_pool) {
-		ioc_err(ioc, "reply_free pool: dma_pool_create failed\n");
+		printk(MPT3SAS_ERR_FMT "reply_free pool: pci_pool_create "
+		    "failed\n", ioc->name);
+		rc = -ENOMEM;
 		goto out;
 	}
-	ioc->reply_free = dma_pool_zalloc(ioc->reply_free_dma_pool, GFP_KERNEL,
+	ioc->reply_free = pci_pool_alloc(ioc->reply_free_dma_pool , GFP_KERNEL,
 	    &ioc->reply_free_dma);
 	if (!ioc->reply_free) {
-		ioc_err(ioc, "reply_free pool: dma_pool_alloc failed\n");
+		printk(MPT3SAS_ERR_FMT "reply_free pool: pci_pool_alloc "
+		    "failed\n", ioc->name);
+		rc = -ENOMEM;
 		goto out;
 	}
-	dinitprintk(ioc,
-		    ioc_info(ioc, "reply_free pool(0x%p): depth(%d), element_size(%d), pool_size(%d kB)\n",
-			     ioc->reply_free, ioc->reply_free_queue_depth,
-			     4, sz / 1024));
-	dinitprintk(ioc,
-		    ioc_info(ioc, "reply_free_dma (0x%llx)\n",
-			     (unsigned long long)ioc->reply_free_dma));
+	memset(ioc->reply_free, 0, sz);
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "reply_free pool(0x%p): "
+	    "depth(%d), element_size(%d), pool_size(%d kB)\n", ioc->name,
+	    ioc->reply_free, ioc->reply_free_queue_depth, 4, sz/1024));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "reply_free_dma"
+	    "(0x%llx)\n", ioc->name, (unsigned long long)ioc->reply_free_dma));
 	total_sz += sz;
 
 	if (ioc->rdpq_array_enable) {
+/*
+ * According to MPI25 Spec each set of 8 reply queues(0-7, 8-15, ..) whereas for
+ * MPI26 Spec each set of 16 reply queues(0-15, 16-31, ..) should be within 4GB 
+ * boundary and also reply queues in a set must have same upper 32-bits in their
+ * memory address. so here driver is allocating the DMA'able memory for reply 
+ * queues based on MPI Spec specification.
+ */
+		ioc->reply_post = kcalloc(ioc->reply_queue_count,
+		    sizeof(struct reply_post_struct), GFP_KERNEL);
+
+		/* reply post queue, 16 byte align */
+		reply_post_free_sz = ioc->reply_post_queue_depth *
+		    sizeof(Mpi2DefaultReplyDescriptor_t);
+		sz = reply_post_free_sz * set_of_rdpqs;
+		ioc->reply_post_free_dma_pool =
+			pci_pool_create("reply_post_free pool", ioc->pdev, sz,
+				16, 0);
+		ioc->reply_post_free_dma_pool_align =
+			pci_pool_create("reply_post_free pool alligned", ioc->pdev, sz,
+				roundup_pow_of_two(sz), 0);
+		if ((!ioc->reply_post_free_dma_pool) ||
+				(!ioc->reply_post_free_dma_pool_align)) {
+			printk(MPT3SAS_ERR_FMT "reply_post_free pool: "
+			    "pci_pool_create failed\n", ioc->name);
+			rc = -ENOMEM;
+			goto out;
+		}
+		if (ioc->reply_queue_count % set_of_rdpqs)
+		{
+			mod_sz = reply_post_free_sz * (ioc->reply_queue_count % set_of_rdpqs);
+			ioc->reply_post_free_dma_pool_mod_rdpq_set =
+				pci_pool_create("reply_post_free_mod_rdpq_set pool", ioc->pdev, mod_sz,
+				16, 0);
+			ioc->reply_post_free_dma_pool_mod_rdpq_set_align =
+				pci_pool_create("reply_post_free_mod_rdpq_set pool", ioc->pdev, mod_sz,
+				roundup_pow_of_two(mod_sz), 0);
+			if (!ioc->reply_post_free_dma_pool_mod_rdpq_set || 
+				!ioc->reply_post_free_dma_pool_mod_rdpq_set_align) {
+				printk(MPT3SAS_ERR_FMT "reply_post_free_mod_rdpq_set pool: "
+				"pci_pool_create failed\n", ioc->name);
+				rc = -ENOMEM;
+				goto out;
+			}
+		}
+		for (i = 0; i < ioc->reply_queue_count; i++) {
+			if ((i % set_of_rdpqs == 0) && ((i + (set_of_rdpqs - 1)) < ioc->reply_queue_count)) {
+				ioc->reply_post[i].reply_post_free =
+				    pci_pool_alloc(ioc->reply_post_free_dma_pool,
+				    GFP_KERNEL,
+				    &ioc->reply_post[i].reply_post_free_dma);
+				if (!ioc->reply_post[i].reply_post_free) {
+					printk(MPT3SAS_ERR_FMT "reply_post_free pool: "
+					    "pci_pool_alloc failed\n", ioc->name);
+					reduce_sz = 64;
+					if((ioc->hba_queue_depth - reduce_sz) >
+		   			(ioc->internal_depth + INTERNAL_SCSIIO_CMDS_COUNT)) {
+						_base_release_memory_pools(ioc);
+						ioc->hba_queue_depth -= reduce_sz;
+						goto retry_allocation;
+					}
+					else {
+						rc = -ENOMEM;
+						goto out;
+					}
+				}
+
+				if (!is_MSB_are_same((long)ioc->reply_post[i].reply_post_free, sz))
+				{
+					dinitprintk(ioc, printk(MPT3SAS_INFO_FMT
+					    "bad reply post free pool (0x%p), reply_post_free_dma = (0x%llx)\n", ioc->name,
+					    ioc->reply_post[i].reply_post_free,
+					    (unsigned long long)ioc->reply_post[i].reply_post_free_dma));
+
+					pci_pool_free(ioc->reply_post_free_dma_pool,
+							ioc->reply_post[i].reply_post_free,
+							ioc->reply_post[i].reply_post_free_dma);
+
+					ioc->reply_post[i].reply_post_free = NULL;
+					ioc->reply_post[i].reply_post_free_dma = 0;
+
+					//Retry Here with modified alignment 
+					ioc->reply_post[i].reply_post_free =
+						pci_pool_alloc(ioc->reply_post_free_dma_pool_align,
+								GFP_KERNEL,
+								&ioc->reply_post[i].reply_post_free_dma);
+					if (!ioc->reply_post[i].reply_post_free) {
+						printk(MPT3SAS_ERR_FMT "reply_post_free pool: "
+								"pci_pool_alloc failed\n", ioc->name);
+						rc = -ENOMEM;
+						goto out;
+					}
+					ioc->reply_post[i].dma_pool = ioc->reply_post_free_dma_pool_align;	
+				} else
+					ioc->reply_post[i].dma_pool = ioc->reply_post_free_dma_pool;
+
+				memset(ioc->reply_post[i].reply_post_free, 0, sz);
+				total_sz += sz;
+			}
+			else if (i % set_of_rdpqs == 0) {
+				ioc->reply_post[i].reply_post_free =
+					pci_pool_alloc(ioc->reply_post_free_dma_pool_mod_rdpq_set,
+					GFP_KERNEL,
+					&ioc->reply_post[i].reply_post_free_dma);
+				if (!ioc->reply_post[i].reply_post_free) {
+					printk(MPT3SAS_ERR_FMT "reply_post_free pool: "
+						"pci_pool_alloc failed\n", ioc->name);
+					reduce_sz = 64;
+					if((ioc->hba_queue_depth - reduce_sz) >
+		   			(ioc->internal_depth + INTERNAL_SCSIIO_CMDS_COUNT)) {
+						_base_release_memory_pools(ioc);
+						ioc->hba_queue_depth -= reduce_sz;
+						goto retry_allocation;
+					}
+					else {
+						rc = -ENOMEM;
+						goto out;
+					}
+				}
+				if (!is_MSB_are_same((long)ioc->reply_post[i].reply_post_free, mod_sz))
+				{
+					dinitprintk(ioc, printk(MPT3SAS_INFO_FMT
+						"bad reply post free pool (0x%p), reply_post_free_dma = (0x%llx)\n", ioc->name,
+						ioc->reply_post[i].reply_post_free,
+						(unsigned long long)ioc->reply_post[i].reply_post_free_dma));
+
+					pci_pool_free(ioc->reply_post_free_dma_pool_mod_rdpq_set,
+						ioc->reply_post[i].reply_post_free,
+						ioc->reply_post[i].reply_post_free_dma);
+
+					ioc->reply_post[i].reply_post_free = NULL;
+					ioc->reply_post[i].reply_post_free_dma = 0;
+
+					//Try Allocating from modified allignment pool
+					ioc->reply_post[i].reply_post_free =
+						pci_pool_alloc(ioc->reply_post_free_dma_pool_mod_rdpq_set_align,
+								GFP_KERNEL,
+								&ioc->reply_post[i].reply_post_free_dma);
+					if (!ioc->reply_post[i].reply_post_free) {
+						printk(MPT3SAS_ERR_FMT "reply_post_free pool: "
+								"pci_pool_alloc failed\n", ioc->name);
+						rc = -ENOMEM;
+						goto out;
+					}
+					ioc->reply_post[i].dma_pool =
+						ioc->reply_post_free_dma_pool_mod_rdpq_set_align;	
+				} else 
+					ioc->reply_post[i].dma_pool =
+						ioc->reply_post_free_dma_pool_mod_rdpq_set;	
+
+                                memset(ioc->reply_post[i].reply_post_free, 0, mod_sz);
+                                total_sz += mod_sz;
+			}
+			else {
+				ioc->reply_post[i].reply_post_free = (Mpi2ReplyDescriptorsUnion_t *)
+					((long)ioc->reply_post[i-1].reply_post_free + reply_post_free_sz);
+				ioc->reply_post[i].reply_post_free_dma = (dma_addr_t)
+					(ioc->reply_post[i-1].reply_post_free_dma + reply_post_free_sz);
+			}
+			dinitprintk(ioc, printk(MPT3SAS_INFO_FMT
+			    "reply post free pool (0x%p): depth(%d), "
+			    "element_size(%d), pool_size(%d kB)\n", ioc->name,
+			    ioc->reply_post[i].reply_post_free,
+			    ioc->reply_post_queue_depth, set_of_rdpqs, reply_post_free_sz/1024));
+			dinitprintk(ioc, printk(MPT3SAS_INFO_FMT
+			    "reply_post_free_dma = (0x%llx)\n", ioc->name,
+			    (unsigned long long)ioc->reply_post[i].reply_post_free_dma));
+		}
+		
 		reply_post_free_array_sz = ioc->reply_queue_count *
 		    sizeof(Mpi2IOCInitRDPQArrayEntry);
 		ioc->reply_post_free_array_dma_pool =
-		    dma_pool_create("reply_post_free_array pool",
-		    &ioc->pdev->dev, reply_post_free_array_sz, 16, 0);
+		    pci_pool_create("reply_post_free_array pool",
+		    ioc->pdev, reply_post_free_array_sz, 16, 0);
 		if (!ioc->reply_post_free_array_dma_pool) {
-			dinitprintk(ioc,
-				    ioc_info(ioc, "reply_post_free_array pool: dma_pool_create failed\n"));
+			printk(MPT3SAS_ERR_FMT "reply_post_free_array pool: "
+			    "pci_pool_create failed\n", ioc->name);
+			rc = -ENOMEM;
 			goto out;
 		}
 		ioc->reply_post_free_array =
-		    dma_pool_alloc(ioc->reply_post_free_array_dma_pool,
+		    pci_pool_alloc(ioc->reply_post_free_array_dma_pool,
 		    GFP_KERNEL, &ioc->reply_post_free_array_dma);
 		if (!ioc->reply_post_free_array) {
-			dinitprintk(ioc,
-				    ioc_info(ioc, "reply_post_free_array pool: dma_pool_alloc failed\n"));
+			printk(MPT3SAS_ERR_FMT "reply_post_free_array pool: "
+			    "pci_pool_alloc failed\n", ioc->name);
+			rc = -ENOMEM;
 			goto out;
 		}
+	} else {
+		ioc->reply_post = kzalloc(sizeof(struct reply_post_struct),
+		    GFP_KERNEL);
+		/* reply post queue, 16 byte align */
+		reply_post_free_sz = ioc->reply_post_queue_depth *
+		    sizeof(Mpi2DefaultReplyDescriptor_t);
+		if (_base_is_controller_msix_enabled(ioc))
+			sz = reply_post_free_sz * ioc->reply_queue_count;
+		else
+			sz = reply_post_free_sz;
+		ioc->reply_post_free_dma_pool =
+		    pci_pool_create("reply_post_free pool",
+		    ioc->pdev, sz, 16, 0);
+		if (!ioc->reply_post_free_dma_pool) {
+			printk(MPT3SAS_ERR_FMT "reply_post_free pool: "
+			    "pci_pool_create failed\n", ioc->name);
+			rc = -ENOMEM;
+			goto out;
+		}
+		ioc->reply_post[0].reply_post_free =
+		    pci_pool_alloc(ioc->reply_post_free_dma_pool,
+		    GFP_KERNEL, &ioc->reply_post[0].reply_post_free_dma);
+		if (!ioc->reply_post[0].reply_post_free) {
+			printk(MPT3SAS_ERR_FMT "reply_post_free pool: "
+			    "pci_pool_alloc failed\n", ioc->name);
+			rc = -ENOMEM;
+			goto out;
+		}
+		memset(ioc->reply_post[0].reply_post_free, 0, sz);
+		dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "reply post free pool"
+		    "(0x%p): depth(%d), element_size(%d), pool_size(%d kB)\n",
+		    ioc->name, ioc->reply_post[0].reply_post_free,
+		    ioc->reply_post_queue_depth, set_of_rdpqs, sz/1024));
+		dinitprintk(ioc, printk(MPT3SAS_INFO_FMT
+		    "reply_post_free_dma = (0x%llx)\n", ioc->name,
+		    (unsigned long long)ioc->reply_post[0].reply_post_free_dma));
+		total_sz += sz;
 	}
+
 	ioc->config_page_sz = 512;
-	ioc->config_page = dma_alloc_coherent(&ioc->pdev->dev,
-			ioc->config_page_sz, &ioc->config_page_dma, GFP_KERNEL);
+	ioc->config_page = pci_alloc_consistent(ioc->pdev,
+	    ioc->config_page_sz, &ioc->config_page_dma);
 	if (!ioc->config_page) {
-		ioc_err(ioc, "config page: dma_pool_alloc failed\n");
+		printk(MPT3SAS_ERR_FMT "config page: pci_pool_alloc "
+		    "failed\n", ioc->name);
+		rc = -ENOMEM;
 		goto out;
 	}
-	dinitprintk(ioc,
-		    ioc_info(ioc, "config page(0x%p): size(%d)\n",
-			     ioc->config_page, ioc->config_page_sz));
-	dinitprintk(ioc,
-		    ioc_info(ioc, "config_page_dma(0x%llx)\n",
-			     (unsigned long long)ioc->config_page_dma));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "config page(0x%p): size"
+	    "(%d)\n", ioc->name, ioc->config_page, ioc->config_page_sz));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "config_page_dma"
+	    "(0x%llx)\n", ioc->name, (unsigned long long)ioc->config_page_dma));
 	total_sz += ioc->config_page_sz;
 
-	ioc_info(ioc, "Allocated physical memory: size(%d kB)\n",
-		 total_sz / 1024);
-	ioc_info(ioc, "Current Controller Queue Depth(%d),Max Controller Queue Depth(%d)\n",
-		 ioc->shost->can_queue, facts->RequestCredit);
-	ioc_info(ioc, "Scatter Gather Elements per IO(%d)\n",
-		 ioc->shost->sg_tablesize);
-	return 0;
+	printk(MPT3SAS_INFO_FMT "Allocated physical memory: size(%d kB)\n",
+	    ioc->name, total_sz/1024);
+	printk(MPT3SAS_INFO_FMT "Current Controller Queue Depth(%d), "
+	    "Max Controller Queue Depth(%d)\n",
+	    ioc->name, ioc->shost->can_queue, facts->RequestCredit);
+	printk(MPT3SAS_INFO_FMT "Scatter Gather Elements per IO(%d)\n",
+	    ioc->name, ioc->shost->sg_tablesize);
 
  out:
-	return -ENOMEM;
+	return rc;
+}
+
+/**
+ *_base_flush_ios_and_panic - Flush the IOs and panic
+ * @ioc: Pointer to MPT_ADAPTER structure
+ *
+ * Return nothing.
+ */
+void
+_base_flush_ios_and_panic(struct MPT3SAS_ADAPTER *ioc, u16 fault_code)
+{
+	ioc->adapter_over_temp = 1;
+	mpt3sas_base_stop_smart_polling(ioc);
+	mpt3sas_base_stop_watchdog(ioc);
+	mpt3sas_base_stop_hba_unplug_watchdog(ioc);
+	mpt3sas_scsih_flush_running_cmds(ioc);
+	mpt3sas_base_fault_info(ioc, fault_code);
+	panic("TEMPERATURE FAULT: STOPPING; panic in %s\n", __func__);
 }
 
 /**
@@ -5398,7 +7790,7 @@ _base_allocate_memory_pools(struct MPT3SAS_ADAPTER *ioc)
  * @ioc: Pointer to MPT_ADAPTER structure
  * @cooked: Request raw or cooked IOC state
  *
- * Return: all IOC Doorbell register bits if cooked==0, else just the
+ * Returns all IOC Doorbell register bits if cooked==0, else just the
  * Doorbell bits in MPI_IOC_STATE_MASK.
  */
 u32
@@ -5408,180 +7800,18 @@ mpt3sas_base_get_iocstate(struct MPT3SAS_ADAPTER *ioc, int cooked)
 
 	s = ioc->base_readl(&ioc->chip->Doorbell);
 	sc = s & MPI2_IOC_STATE_MASK;
+	if ((ioc->hba_mpi_version_belonged != MPI2_VERSION) &&
+	    (sc != MPI2_IOC_STATE_MASK)) {
+		if ((sc == MPI2_IOC_STATE_FAULT) &&
+		    ((s & MPI2_DOORBELL_DATA_MASK) ==
+		     IFAULT_IOP_OVER_TEMP_THRESHOLD_EXCEEDED))
+			_base_flush_ios_and_panic(ioc, s & MPI2_DOORBELL_DATA_MASK);
+	}
 	return cooked ? sc : s;
 }
-
-/**
- * _base_wait_on_iocstate - waiting on a particular ioc state
- * @ioc: ?
- * @ioc_state: controller state { READY, OPERATIONAL, or RESET }
- * @timeout: timeout in second
- *
- * Return: 0 for success, non-zero for failure.
- */
-static int
-_base_wait_on_iocstate(struct MPT3SAS_ADAPTER *ioc, u32 ioc_state, int timeout)
-{
-	u32 count, cntdn;
-	u32 current_state;
-
-	count = 0;
-	cntdn = 1000 * timeout;
-	do {
-		current_state = mpt3sas_base_get_iocstate(ioc, 1);
-		if (current_state == ioc_state)
-			return 0;
-		if (count && current_state == MPI2_IOC_STATE_FAULT)
-			break;
-
-		usleep_range(1000, 1500);
-		count++;
-	} while (--cntdn);
-
-	return current_state;
-}
-
-/**
- * _base_wait_for_doorbell_int - waiting for controller interrupt(generated by
- * a write to the doorbell)
- * @ioc: per adapter object
- *
- * Return: 0 for success, non-zero for failure.
- *
- * Notes: MPI2_HIS_IOC2SYS_DB_STATUS - set to one when IOC writes to doorbell.
- */
-
-static int
-_base_wait_for_doorbell_int(struct MPT3SAS_ADAPTER *ioc, int timeout)
-{
-	u32 cntdn, count;
-	u32 int_status;
-
-	count = 0;
-	cntdn = 1000 * timeout;
-	do {
-		int_status = ioc->base_readl(&ioc->chip->HostInterruptStatus);
-		if (int_status & MPI2_HIS_IOC2SYS_DB_STATUS) {
-			dhsprintk(ioc,
-				  ioc_info(ioc, "%s: successful count(%d), timeout(%d)\n",
-					   __func__, count, timeout));
-			return 0;
-		}
-
-		usleep_range(1000, 1500);
-		count++;
-	} while (--cntdn);
-
-	ioc_err(ioc, "%s: failed due to timeout count(%d), int_status(%x)!\n",
-		__func__, count, int_status);
-	return -EFAULT;
-}
-
-static int
-_base_spin_on_doorbell_int(struct MPT3SAS_ADAPTER *ioc, int timeout)
-{
-	u32 cntdn, count;
-	u32 int_status;
-
-	count = 0;
-	cntdn = 2000 * timeout;
-	do {
-		int_status = ioc->base_readl(&ioc->chip->HostInterruptStatus);
-		if (int_status & MPI2_HIS_IOC2SYS_DB_STATUS) {
-			dhsprintk(ioc,
-				  ioc_info(ioc, "%s: successful count(%d), timeout(%d)\n",
-					   __func__, count, timeout));
-			return 0;
-		}
-
-		udelay(500);
-		count++;
-	} while (--cntdn);
-
-	ioc_err(ioc, "%s: failed due to timeout count(%d), int_status(%x)!\n",
-		__func__, count, int_status);
-	return -EFAULT;
-
-}
-
-/**
- * _base_wait_for_doorbell_ack - waiting for controller to read the doorbell.
- * @ioc: per adapter object
- * @timeout: timeout in second
- *
- * Return: 0 for success, non-zero for failure.
- *
- * Notes: MPI2_HIS_SYS2IOC_DB_STATUS - set to one when host writes to
- * doorbell.
- */
-static int
-_base_wait_for_doorbell_ack(struct MPT3SAS_ADAPTER *ioc, int timeout)
-{
-	u32 cntdn, count;
-	u32 int_status;
-	u32 doorbell;
-
-	count = 0;
-	cntdn = 1000 * timeout;
-	do {
-		int_status = ioc->base_readl(&ioc->chip->HostInterruptStatus);
-		if (!(int_status & MPI2_HIS_SYS2IOC_DB_STATUS)) {
-			dhsprintk(ioc,
-				  ioc_info(ioc, "%s: successful count(%d), timeout(%d)\n",
-					   __func__, count, timeout));
-			return 0;
-		} else if (int_status & MPI2_HIS_IOC2SYS_DB_STATUS) {
-			doorbell = ioc->base_readl(&ioc->chip->Doorbell);
-			if ((doorbell & MPI2_IOC_STATE_MASK) ==
-			    MPI2_IOC_STATE_FAULT) {
-				mpt3sas_base_fault_info(ioc , doorbell);
-				return -EFAULT;
-			}
-		} else if (int_status == 0xFFFFFFFF)
-			goto out;
-
-		usleep_range(1000, 1500);
-		count++;
-	} while (--cntdn);
-
- out:
-	ioc_err(ioc, "%s: failed due to timeout count(%d), int_status(%x)!\n",
-		__func__, count, int_status);
-	return -EFAULT;
-}
-
-/**
- * _base_wait_for_doorbell_not_used - waiting for doorbell to not be in use
- * @ioc: per adapter object
- * @timeout: timeout in second
- *
- * Return: 0 for success, non-zero for failure.
- */
-static int
-_base_wait_for_doorbell_not_used(struct MPT3SAS_ADAPTER *ioc, int timeout)
-{
-	u32 cntdn, count;
-	u32 doorbell_reg;
-
-	count = 0;
-	cntdn = 1000 * timeout;
-	do {
-		doorbell_reg = ioc->base_readl(&ioc->chip->Doorbell);
-		if (!(doorbell_reg & MPI2_DOORBELL_USED)) {
-			dhsprintk(ioc,
-				  ioc_info(ioc, "%s: successful count(%d), timeout(%d)\n",
-					   __func__, count, timeout));
-			return 0;
-		}
-
-		usleep_range(1000, 1500);
-		count++;
-	} while (--cntdn);
-
-	ioc_err(ioc, "%s: failed due to timeout count(%d), doorbell_reg(%x)!\n",
-		__func__, count, doorbell_reg);
-	return -EFAULT;
-}
+#if defined(TARGET_MODE)
+EXPORT_SYMBOL(mpt3sas_base_get_iocstate);
+#endif
 
 /**
  * _base_send_ioc_reset - send doorbell reset
@@ -5589,7 +7819,7 @@ _base_wait_for_doorbell_not_used(struct MPT3SAS_ADAPTER *ioc, int timeout)
  * @reset_type: currently only supports: MPI2_FUNCTION_IOC_MESSAGE_UNIT_RESET
  * @timeout: timeout in second
  *
- * Return: 0 for success, non-zero for failure.
+ * Returns 0 for success, non-zero for failure.
  */
 static int
 _base_send_ioc_reset(struct MPT3SAS_ADAPTER *ioc, u8 reset_type, int timeout)
@@ -5598,7 +7828,8 @@ _base_send_ioc_reset(struct MPT3SAS_ADAPTER *ioc, u8 reset_type, int timeout)
 	int r = 0;
 
 	if (reset_type != MPI2_FUNCTION_IOC_MESSAGE_UNIT_RESET) {
-		ioc_err(ioc, "%s: unknown reset_type\n", __func__);
+		printk(MPT3SAS_ERR_FMT "%s: unknown reset_type\n",
+		    ioc->name, __func__);
 		return -EFAULT;
 	}
 
@@ -5606,7 +7837,7 @@ _base_send_ioc_reset(struct MPT3SAS_ADAPTER *ioc, u8 reset_type, int timeout)
 	   MPI2_IOCFACTS_CAPABILITY_EVENT_REPLAY))
 		return -EFAULT;
 
-	ioc_info(ioc, "sending message unit reset !!\n");
+	printk(MPT3SAS_INFO_FMT "sending message unit reset !!\n", ioc->name);
 
 	writel(reset_type << MPI2_DOORBELL_FUNCTION_SHIFT,
 	    &ioc->chip->Doorbell);
@@ -5614,165 +7845,53 @@ _base_send_ioc_reset(struct MPT3SAS_ADAPTER *ioc, u8 reset_type, int timeout)
 		r = -EFAULT;
 		goto out;
 	}
-	ioc_state = _base_wait_on_iocstate(ioc, MPI2_IOC_STATE_READY, timeout);
+	ioc_state = _base_wait_on_iocstate(ioc, MPI2_IOC_STATE_READY,
+	    timeout);
 	if (ioc_state) {
-		ioc_err(ioc, "%s: failed going to ready state (ioc_state=0x%x)\n",
-			__func__, ioc_state);
+		printk(MPT3SAS_ERR_FMT "%s: failed going to ready state "
+		    " (ioc_state=0x%x)\n", ioc->name, __func__, ioc_state);
 		r = -EFAULT;
 		goto out;
 	}
  out:
-	ioc_info(ioc, "message unit reset: %s\n",
-		 r == 0 ? "SUCCESS" : "FAILED");
+	printk(MPT3SAS_INFO_FMT "message unit reset: %s\n",
+	    ioc->name, ((r == 0) ? "SUCCESS" : "FAILED"));
 	return r;
 }
 
-/**
- * mpt3sas_wait_for_ioc - IOC's operational state is checked here.
- * @ioc: per adapter object
- * @wait_count: timeout in seconds
- *
- * Return: Waits up to timeout seconds for the IOC to
- * become operational. Returns 0 if IOC is present
- * and operational; otherwise returns -EFAULT.
- */
-
 int
-mpt3sas_wait_for_ioc(struct MPT3SAS_ADAPTER *ioc, int timeout)
+mpt3sas_wait_for_ioc_to_operational(struct MPT3SAS_ADAPTER *ioc,
+	int wait_count)
 {
 	int wait_state_count = 0;
 	u32 ioc_state;
 
-	do {
-		ioc_state = mpt3sas_base_get_iocstate(ioc, 1);
-		if (ioc_state == MPI2_IOC_STATE_OPERATIONAL)
-			break;
-		ssleep(1);
-		ioc_info(ioc, "%s: waiting for operational state(count=%d)\n",
-				__func__, ++wait_state_count);
-	} while (--timeout);
-	if (!timeout) {
-		ioc_err(ioc, "%s: failed due to ioc not operational\n", __func__);
+	if (mpt3sas_base_pci_device_is_unplugged(ioc))
 		return -EFAULT;
-	}
-	if (wait_state_count)
-		ioc_info(ioc, "ioc is operational\n");
-	return 0;
-}
 
-/**
- * _base_handshake_req_reply_wait - send request thru doorbell interface
- * @ioc: per adapter object
- * @request_bytes: request length
- * @request: pointer having request payload
- * @reply_bytes: reply length
- * @reply: pointer to reply payload
- * @timeout: timeout in second
- *
- * Return: 0 for success, non-zero for failure.
- */
-static int
-_base_handshake_req_reply_wait(struct MPT3SAS_ADAPTER *ioc, int request_bytes,
-	u32 *request, int reply_bytes, u16 *reply, int timeout)
-{
-	MPI2DefaultReply_t *default_reply = (MPI2DefaultReply_t *)reply;
-	int i;
-	u8 failed;
-	__le32 *mfp;
+	ioc_state = mpt3sas_base_get_iocstate(ioc, 1);
+	while (ioc_state != MPI2_IOC_STATE_OPERATIONAL) {
 
-	/* make sure doorbell is not in use */
-	if ((ioc->base_readl(&ioc->chip->Doorbell) & MPI2_DOORBELL_USED)) {
-		ioc_err(ioc, "doorbell is in use (line=%d)\n", __LINE__);
-		return -EFAULT;
-	}
+		if (mpt3sas_base_pci_device_is_unplugged(ioc))
+			return -EFAULT;
 
-	/* clear pending doorbell interrupts from previous state changes */
-	if (ioc->base_readl(&ioc->chip->HostInterruptStatus) &
-	    MPI2_HIS_IOC2SYS_DB_STATUS)
-		writel(0, &ioc->chip->HostInterruptStatus);
-
-	/* send message to ioc */
-	writel(((MPI2_FUNCTION_HANDSHAKE<<MPI2_DOORBELL_FUNCTION_SHIFT) |
-	    ((request_bytes/4)<<MPI2_DOORBELL_ADD_DWORDS_SHIFT)),
-	    &ioc->chip->Doorbell);
-
-	if ((_base_spin_on_doorbell_int(ioc, 5))) {
-		ioc_err(ioc, "doorbell handshake int failed (line=%d)\n",
-			__LINE__);
-		return -EFAULT;
-	}
-	writel(0, &ioc->chip->HostInterruptStatus);
-
-	if ((_base_wait_for_doorbell_ack(ioc, 5))) {
-		ioc_err(ioc, "doorbell handshake ack failed (line=%d)\n",
-			__LINE__);
-		return -EFAULT;
-	}
-
-	/* send message 32-bits at a time */
-	for (i = 0, failed = 0; i < request_bytes/4 && !failed; i++) {
-		writel(cpu_to_le32(request[i]), &ioc->chip->Doorbell);
-		if ((_base_wait_for_doorbell_ack(ioc, 5)))
-			failed = 1;
-	}
-
-	if (failed) {
-		ioc_err(ioc, "doorbell handshake sending request failed (line=%d)\n",
-			__LINE__);
-		return -EFAULT;
-	}
-
-	/* now wait for the reply */
-	if ((_base_wait_for_doorbell_int(ioc, timeout))) {
-		ioc_err(ioc, "doorbell handshake int failed (line=%d)\n",
-			__LINE__);
-		return -EFAULT;
-	}
-
-	/* read the first two 16-bits, it gives the total length of the reply */
-	reply[0] = le16_to_cpu(ioc->base_readl(&ioc->chip->Doorbell)
-	    & MPI2_DOORBELL_DATA_MASK);
-	writel(0, &ioc->chip->HostInterruptStatus);
-	if ((_base_wait_for_doorbell_int(ioc, 5))) {
-		ioc_err(ioc, "doorbell handshake int failed (line=%d)\n",
-			__LINE__);
-		return -EFAULT;
-	}
-	reply[1] = le16_to_cpu(ioc->base_readl(&ioc->chip->Doorbell)
-	    & MPI2_DOORBELL_DATA_MASK);
-	writel(0, &ioc->chip->HostInterruptStatus);
-
-	for (i = 2; i < default_reply->MsgLength * 2; i++)  {
-		if ((_base_wait_for_doorbell_int(ioc, 5))) {
-			ioc_err(ioc, "doorbell handshake int failed (line=%d)\n",
-				__LINE__);
+		if (wait_state_count++ == wait_count) {
+			printk(MPT3SAS_ERR_FMT
+			    "%s: failed due to ioc not operational\n",
+			    ioc->name, __func__);
 			return -EFAULT;
 		}
-		if (i >=  reply_bytes/2) /* overflow case */
-			ioc->base_readl(&ioc->chip->Doorbell);
-		else
-			reply[i] = le16_to_cpu(
-			    ioc->base_readl(&ioc->chip->Doorbell)
-			    & MPI2_DOORBELL_DATA_MASK);
-		writel(0, &ioc->chip->HostInterruptStatus);
+		ssleep(1);
+		ioc_state = mpt3sas_base_get_iocstate(ioc, 1);
+		printk(MPT3SAS_INFO_FMT "%s: waiting for "
+		    "operational state(count=%d)\n", ioc->name,
+		    __func__, wait_state_count);
 	}
+	if (wait_state_count)
+		printk(MPT3SAS_INFO_FMT "%s: ioc is operational\n",
+		    ioc->name, __func__);
 
-	_base_wait_for_doorbell_int(ioc, 5);
-	if (_base_wait_for_doorbell_not_used(ioc, 5) != 0) {
-		dhsprintk(ioc,
-			  ioc_info(ioc, "doorbell is in use (line=%d)\n",
-				   __LINE__));
-	}
-	writel(0, &ioc->chip->HostInterruptStatus);
-
-	if (ioc->logging_level & MPT_DEBUG_INIT) {
-		mfp = (__le32 *)reply;
-		pr_info("\toffset:data\n");
-		for (i = 0; i < reply_bytes/4; i++)
-			pr_info("\t[0x%02x]:%08x\n", i*4,
-			    le32_to_cpu(mfp[i]));
-	}
-	return 0;
+	return 0;	
 }
 
 /**
@@ -5787,7 +7906,7 @@ _base_handshake_req_reply_wait(struct MPT3SAS_ADAPTER *ioc, int request_bytes,
  * identifying information about the device, in addition allows the host to
  * remove IOC resources associated with the device.
  *
- * Return: 0 for success, non-zero for failure.
+ * Returns 0 for success, non-zero for failure.
  */
 int
 mpt3sas_base_sas_iounit_control(struct MPT3SAS_ADAPTER *ioc,
@@ -5795,27 +7914,30 @@ mpt3sas_base_sas_iounit_control(struct MPT3SAS_ADAPTER *ioc,
 	Mpi2SasIoUnitControlRequest_t *mpi_request)
 {
 	u16 smid;
-	u8 issue_reset = 0;
+	u8 issue_reset;
 	int rc;
 	void *request;
 
-	dinitprintk(ioc, ioc_info(ioc, "%s\n", __func__));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+	    __func__));
 
 	mutex_lock(&ioc->base_cmds.mutex);
 
 	if (ioc->base_cmds.status != MPT3_CMD_NOT_USED) {
-		ioc_err(ioc, "%s: base_cmd in use\n", __func__);
+		printk(MPT3SAS_ERR_FMT "%s: base_cmd in use\n",
+		    ioc->name, __func__);
 		rc = -EAGAIN;
 		goto out;
 	}
 
-	rc = mpt3sas_wait_for_ioc(ioc, IOC_OPERATIONAL_WAIT_COUNT);
+	rc = mpt3sas_wait_for_ioc_to_operational(ioc, 10);
 	if (rc)
 		goto out;
 
 	smid = mpt3sas_base_get_smid(ioc, ioc->base_cb_idx);
 	if (!smid) {
-		ioc_err(ioc, "%s: failed obtaining a smid\n", __func__);
+		printk(MPT3SAS_ERR_FMT "%s: failed obtaining a smid\n",
+		    ioc->name, __func__);
 		rc = -EAGAIN;
 		goto out;
 	}
@@ -5837,7 +7959,7 @@ mpt3sas_base_sas_iounit_control(struct MPT3SAS_ADAPTER *ioc,
 	    ioc->ioc_link_reset_in_progress)
 		ioc->ioc_link_reset_in_progress = 0;
 	if (!(ioc->base_cmds.status & MPT3_CMD_COMPLETE)) {
-		issue_reset =
+		issue_reset = 
 			mpt3sas_base_check_cmd_timeout(ioc,
 				ioc->base_cmds.status, mpi_request,
 				sizeof(Mpi2SasIoUnitControlRequest_t)/4);
@@ -5860,6 +7982,9 @@ mpt3sas_base_sas_iounit_control(struct MPT3SAS_ADAPTER *ioc,
 	mutex_unlock(&ioc->base_cmds.mutex);
 	return rc;
 }
+#if defined(TARGET_MODE)
+EXPORT_SYMBOL(mpt3sas_base_sas_iounit_control);
+#endif
 
 /**
  * mpt3sas_base_scsi_enclosure_processor - sending request to sep device
@@ -5870,34 +7995,37 @@ mpt3sas_base_sas_iounit_control(struct MPT3SAS_ADAPTER *ioc,
  * The SCSI Enclosure Processor request message causes the IOC to
  * communicate with SES devices to control LED status signals.
  *
- * Return: 0 for success, non-zero for failure.
+ * Returns 0 for success, non-zero for failure.
  */
 int
 mpt3sas_base_scsi_enclosure_processor(struct MPT3SAS_ADAPTER *ioc,
 	Mpi2SepReply_t *mpi_reply, Mpi2SepRequest_t *mpi_request)
 {
 	u16 smid;
-	u8 issue_reset = 0;
+	u8 issue_reset;
 	int rc;
 	void *request;
 
-	dinitprintk(ioc, ioc_info(ioc, "%s\n", __func__));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+	    __func__));
 
 	mutex_lock(&ioc->base_cmds.mutex);
 
 	if (ioc->base_cmds.status != MPT3_CMD_NOT_USED) {
-		ioc_err(ioc, "%s: base_cmd in use\n", __func__);
+		printk(MPT3SAS_ERR_FMT "%s: base_cmd in use\n",
+		    ioc->name, __func__);
 		rc = -EAGAIN;
 		goto out;
 	}
 
-	rc = mpt3sas_wait_for_ioc(ioc, IOC_OPERATIONAL_WAIT_COUNT);
+	rc = mpt3sas_wait_for_ioc_to_operational(ioc, 10);
 	if (rc)
 		goto out;
 
 	smid = mpt3sas_base_get_smid(ioc, ioc->base_cb_idx);
 	if (!smid) {
-		ioc_err(ioc, "%s: failed obtaining a smid\n", __func__);
+		printk(MPT3SAS_ERR_FMT "%s: failed obtaining a smid\n",
+		    ioc->name, __func__);
 		rc = -EAGAIN;
 		goto out;
 	}
@@ -5905,15 +8033,15 @@ mpt3sas_base_scsi_enclosure_processor(struct MPT3SAS_ADAPTER *ioc,
 	rc = 0;
 	ioc->base_cmds.status = MPT3_CMD_PENDING;
 	request = mpt3sas_base_get_msg_frame(ioc, smid);
-	ioc->base_cmds.smid = smid;
 	memset(request, 0, ioc->request_sz);
-	memcpy(request, mpi_request, sizeof(Mpi2SepReply_t));
+	ioc->base_cmds.smid = smid;
+	memcpy(request, mpi_request, sizeof(Mpi2SepRequest_t));
 	init_completion(&ioc->base_cmds.done);
 	ioc->put_smid_default(ioc, smid);
 	wait_for_completion_timeout(&ioc->base_cmds.done,
 	    msecs_to_jiffies(10000));
 	if (!(ioc->base_cmds.status & MPT3_CMD_COMPLETE)) {
-		issue_reset =
+		issue_reset = 
 			mpt3sas_base_check_cmd_timeout(ioc,
 				ioc->base_cmds.status, mpi_request,
 				sizeof(Mpi2SepRequest_t)/4);
@@ -5940,9 +8068,8 @@ mpt3sas_base_scsi_enclosure_processor(struct MPT3SAS_ADAPTER *ioc,
 /**
  * _base_get_port_facts - obtain port facts reply and save in ioc
  * @ioc: per adapter object
- * @port: ?
  *
- * Return: 0 for success, non-zero for failure.
+ * Returns 0 for success, non-zero for failure.
  */
 static int
 _base_get_port_facts(struct MPT3SAS_ADAPTER *ioc, int port)
@@ -5952,7 +8079,8 @@ _base_get_port_facts(struct MPT3SAS_ADAPTER *ioc, int port)
 	struct mpt3sas_port_facts *pfacts;
 	int mpi_reply_sz, mpi_request_sz, r;
 
-	dinitprintk(ioc, ioc_info(ioc, "%s\n", __func__));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+	    __func__));
 
 	mpi_reply_sz = sizeof(Mpi2PortFactsReply_t);
 	mpi_request_sz = sizeof(Mpi2PortFactsRequest_t);
@@ -5963,7 +8091,8 @@ _base_get_port_facts(struct MPT3SAS_ADAPTER *ioc, int port)
 	    (u32 *)&mpi_request, mpi_reply_sz, (u16 *)&mpi_reply, 5);
 
 	if (r != 0) {
-		ioc_err(ioc, "%s: handshake failed (r=%d)\n", __func__, r);
+		printk(MPT3SAS_ERR_FMT "%s: handshake failed (r=%d)\n",
+		    ioc->name, __func__, r);
 		return r;
 	}
 
@@ -5979,168 +8108,10 @@ _base_get_port_facts(struct MPT3SAS_ADAPTER *ioc, int port)
 }
 
 /**
- * _base_wait_for_iocstate - Wait until the card is in READY or OPERATIONAL
- * @ioc: per adapter object
- * @timeout:
- *
- * Return: 0 for success, non-zero for failure.
- */
-static int
-_base_wait_for_iocstate(struct MPT3SAS_ADAPTER *ioc, int timeout)
-{
-	u32 ioc_state;
-	int rc;
-
-	dinitprintk(ioc, ioc_info(ioc, "%s\n", __func__));
-
-	if (ioc->pci_error_recovery) {
-		dfailprintk(ioc,
-			    ioc_info(ioc, "%s: host in pci error recovery\n",
-				     __func__));
-		return -EFAULT;
-	}
-
-	ioc_state = mpt3sas_base_get_iocstate(ioc, 0);
-	dhsprintk(ioc,
-		  ioc_info(ioc, "%s: ioc_state(0x%08x)\n",
-			   __func__, ioc_state));
-
-	if (((ioc_state & MPI2_IOC_STATE_MASK) == MPI2_IOC_STATE_READY) ||
-	    (ioc_state & MPI2_IOC_STATE_MASK) == MPI2_IOC_STATE_OPERATIONAL)
-		return 0;
-
-	if (ioc_state & MPI2_DOORBELL_USED) {
-		dhsprintk(ioc, ioc_info(ioc, "unexpected doorbell active!\n"));
-		goto issue_diag_reset;
-	}
-
-	if ((ioc_state & MPI2_IOC_STATE_MASK) == MPI2_IOC_STATE_FAULT) {
-		mpt3sas_base_fault_info(ioc, ioc_state &
-		    MPI2_DOORBELL_DATA_MASK);
-		goto issue_diag_reset;
-	}
-
-	ioc_state = _base_wait_on_iocstate(ioc, MPI2_IOC_STATE_READY, timeout);
-	if (ioc_state) {
-		dfailprintk(ioc,
-			    ioc_info(ioc, "%s: failed going to ready state (ioc_state=0x%x)\n",
-				     __func__, ioc_state));
-		return -EFAULT;
-	}
-
- issue_diag_reset:
-	rc = _base_diag_reset(ioc);
-	return rc;
-}
-
-/**
- * _base_get_ioc_facts - obtain ioc facts reply and save in ioc
- * @ioc: per adapter object
- *
- * Return: 0 for success, non-zero for failure.
- */
-static int
-_base_get_ioc_facts(struct MPT3SAS_ADAPTER *ioc)
-{
-	Mpi2IOCFactsRequest_t mpi_request;
-	Mpi2IOCFactsReply_t mpi_reply;
-	struct mpt3sas_facts *facts;
-	int mpi_reply_sz, mpi_request_sz, r;
-
-	dinitprintk(ioc, ioc_info(ioc, "%s\n", __func__));
-
-	r = _base_wait_for_iocstate(ioc, 10);
-	if (r) {
-		dfailprintk(ioc,
-			    ioc_info(ioc, "%s: failed getting to correct state\n",
-				     __func__));
-		return r;
-	}
-	mpi_reply_sz = sizeof(Mpi2IOCFactsReply_t);
-	mpi_request_sz = sizeof(Mpi2IOCFactsRequest_t);
-	memset(&mpi_request, 0, mpi_request_sz);
-	mpi_request.Function = MPI2_FUNCTION_IOC_FACTS;
-	r = _base_handshake_req_reply_wait(ioc, mpi_request_sz,
-	    (u32 *)&mpi_request, mpi_reply_sz, (u16 *)&mpi_reply, 5);
-
-	if (r != 0) {
-		ioc_err(ioc, "%s: handshake failed (r=%d)\n", __func__, r);
-		return r;
-	}
-
-	facts = &ioc->facts;
-	memset(facts, 0, sizeof(struct mpt3sas_facts));
-	facts->MsgVersion = le16_to_cpu(mpi_reply.MsgVersion);
-	facts->HeaderVersion = le16_to_cpu(mpi_reply.HeaderVersion);
-	facts->VP_ID = mpi_reply.VP_ID;
-	facts->VF_ID = mpi_reply.VF_ID;
-	facts->IOCExceptions = le16_to_cpu(mpi_reply.IOCExceptions);
-	facts->MaxChainDepth = mpi_reply.MaxChainDepth;
-	facts->WhoInit = mpi_reply.WhoInit;
-	facts->NumberOfPorts = mpi_reply.NumberOfPorts;
-	facts->MaxMSIxVectors = mpi_reply.MaxMSIxVectors;
-	if (ioc->msix_enable && (facts->MaxMSIxVectors <=
-	    MAX_COMBINED_MSIX_VECTORS(ioc->is_gen35_ioc)))
-		ioc->combined_reply_queue = 0;
-	facts->RequestCredit = le16_to_cpu(mpi_reply.RequestCredit);
-	facts->MaxReplyDescriptorPostQueueDepth =
-	    le16_to_cpu(mpi_reply.MaxReplyDescriptorPostQueueDepth);
-	facts->ProductID = le16_to_cpu(mpi_reply.ProductID);
-	facts->IOCCapabilities = le32_to_cpu(mpi_reply.IOCCapabilities);
-	if ((facts->IOCCapabilities & MPI2_IOCFACTS_CAPABILITY_INTEGRATED_RAID))
-		ioc->ir_firmware = 1;
-	if ((facts->IOCCapabilities &
-	      MPI2_IOCFACTS_CAPABILITY_RDPQ_ARRAY_CAPABLE) && (!reset_devices))
-		ioc->rdpq_array_capable = 1;
-	if ((facts->IOCCapabilities & MPI26_IOCFACTS_CAPABILITY_ATOMIC_REQ)
-	    && ioc->is_aero_ioc)
-		ioc->atomic_desc_capable = 1;
-	facts->FWVersion.Word = le32_to_cpu(mpi_reply.FWVersion.Word);
-	facts->IOCRequestFrameSize =
-	    le16_to_cpu(mpi_reply.IOCRequestFrameSize);
-	if (ioc->hba_mpi_version_belonged != MPI2_VERSION) {
-		facts->IOCMaxChainSegmentSize =
-			le16_to_cpu(mpi_reply.IOCMaxChainSegmentSize);
-	}
-	facts->MaxInitiators = le16_to_cpu(mpi_reply.MaxInitiators);
-	facts->MaxTargets = le16_to_cpu(mpi_reply.MaxTargets);
-	ioc->shost->max_id = -1;
-	facts->MaxSasExpanders = le16_to_cpu(mpi_reply.MaxSasExpanders);
-	facts->MaxEnclosures = le16_to_cpu(mpi_reply.MaxEnclosures);
-	facts->ProtocolFlags = le16_to_cpu(mpi_reply.ProtocolFlags);
-	facts->HighPriorityCredit =
-	    le16_to_cpu(mpi_reply.HighPriorityCredit);
-	facts->ReplyFrameSize = mpi_reply.ReplyFrameSize;
-	facts->MaxDevHandle = le16_to_cpu(mpi_reply.MaxDevHandle);
-	facts->CurrentHostPageSize = mpi_reply.CurrentHostPageSize;
-
-	/*
-	 * Get the Page Size from IOC Facts. If it's 0, default to 4k.
-	 */
-	ioc->page_size = 1 << facts->CurrentHostPageSize;
-	if (ioc->page_size == 1) {
-		ioc_info(ioc, "CurrentHostPageSize is 0: Setting default host page size to 4k\n");
-		ioc->page_size = 1 << MPT3SAS_HOST_PAGE_SIZE_4K;
-	}
-	dinitprintk(ioc,
-		    ioc_info(ioc, "CurrentHostPageSize(%d)\n",
-			     facts->CurrentHostPageSize));
-
-	dinitprintk(ioc,
-		    ioc_info(ioc, "hba queue depth(%d), max chains per io(%d)\n",
-			     facts->RequestCredit, facts->MaxChainDepth));
-	dinitprintk(ioc,
-		    ioc_info(ioc, "request frame size(%d), reply frame size(%d)\n",
-			     facts->IOCRequestFrameSize * 4,
-			     facts->ReplyFrameSize * 4));
-	return 0;
-}
-
-/**
  * _base_send_ioc_init - send ioc_init to firmware
  * @ioc: per adapter object
  *
- * Return: 0 for success, non-zero for failure.
+ * Returns 0 for success, non-zero for failure.
  */
 static int
 _base_send_ioc_init(struct MPT3SAS_ADAPTER *ioc)
@@ -6148,18 +8119,23 @@ _base_send_ioc_init(struct MPT3SAS_ADAPTER *ioc)
 	Mpi2IOCInitRequest_t mpi_request;
 	Mpi2IOCInitReply_t mpi_reply;
 	int i, r = 0;
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4,6,0))
 	ktime_t current_time;
+#else
+	struct timeval current_time;
+#endif
 	u16 ioc_status;
-	u32 reply_post_free_array_sz = 0;
+	u32 reply_post_free_ary_sz;
 
-	dinitprintk(ioc, ioc_info(ioc, "%s\n", __func__));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+	    __func__));
 
 	memset(&mpi_request, 0, sizeof(Mpi2IOCInitRequest_t));
 	mpi_request.Function = MPI2_FUNCTION_IOC_INIT;
 	mpi_request.WhoInit = MPI2_WHOINIT_HOST_DRIVER;
 	mpi_request.VF_ID = 0; /* TODO */
 	mpi_request.VP_ID = 0;
-	mpi_request.MsgVersion = cpu_to_le16(ioc->hba_mpi_version_belonged);
+	mpi_request.MsgVersion = cpu_to_le16(ioc->hba_mpi_version_belonged); 
 	mpi_request.HeaderVersion = cpu_to_le16(MPI2_HEADER_VERSION);
 	mpi_request.HostPageSize = MPT3SAS_HOST_PAGE_SIZE_4K;
 
@@ -6181,13 +8157,12 @@ _base_send_ioc_init(struct MPT3SAS_ADAPTER *ioc)
 	    cpu_to_le64((u64)ioc->reply_free_dma);
 
 	if (ioc->rdpq_array_enable) {
-		reply_post_free_array_sz = ioc->reply_queue_count *
+		reply_post_free_ary_sz = ioc->reply_queue_count *
 		    sizeof(Mpi2IOCInitRDPQArrayEntry);
-		memset(ioc->reply_post_free_array, 0, reply_post_free_array_sz);
+		memset(ioc->reply_post_free_array, 0, reply_post_free_ary_sz);
 		for (i = 0; i < ioc->reply_queue_count; i++)
 			ioc->reply_post_free_array[i].RDPQBaseAddress =
-			    cpu_to_le64(
-				(u64)ioc->reply_post[i].reply_post_free_dma);
+			    cpu_to_le64((u64)ioc->reply_post[i].reply_post_free_dma);
 		mpi_request.MsgFlags = MPI2_IOCINIT_MSGFLAG_RDPQ_ARRAY_MODE;
 		mpi_request.ReplyDescriptorPostQueueAddress =
 		    cpu_to_le64((u64)ioc->reply_post_free_array_dma);
@@ -6199,17 +8174,23 @@ _base_send_ioc_init(struct MPT3SAS_ADAPTER *ioc)
 	/* This time stamp specifies number of milliseconds
 	 * since epoch ~ midnight January 1, 1970.
 	 */
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4,6,0))
 	current_time = ktime_get_real();
 	mpi_request.TimeStamp = cpu_to_le64(ktime_to_ms(current_time));
+#else
+	do_gettimeofday(&current_time);
+	mpi_request.TimeStamp = cpu_to_le64((u64)current_time.tv_sec * 1000 +
+	    (current_time.tv_usec / 1000));
+#endif
 
 	if (ioc->logging_level & MPT_DEBUG_INIT) {
 		__le32 *mfp;
 		int i;
 
 		mfp = (__le32 *)&mpi_request;
-		pr_info("\toffset:data\n");
+		printk(KERN_INFO "\toffset:data\n");
 		for (i = 0; i < sizeof(Mpi2IOCInitRequest_t)/4; i++)
-			pr_info("\t[0x%02x]:%08x\n", i*4,
+			printk(KERN_INFO "\t[0x%02x]:%08x\n", i*4,
 			    le32_to_cpu(mfp[i]));
 	}
 
@@ -6218,14 +8199,15 @@ _base_send_ioc_init(struct MPT3SAS_ADAPTER *ioc)
 	    sizeof(Mpi2IOCInitReply_t), (u16 *)&mpi_reply, 10);
 
 	if (r != 0) {
-		ioc_err(ioc, "%s: handshake failed (r=%d)\n", __func__, r);
+		printk(MPT3SAS_ERR_FMT "%s: handshake failed (r=%d)\n",
+		    ioc->name, __func__, r);
 		return r;
 	}
 
 	ioc_status = le16_to_cpu(mpi_reply.IOCStatus) & MPI2_IOCSTATUS_MASK;
 	if (ioc_status != MPI2_IOCSTATUS_SUCCESS ||
 	    mpi_reply.IOCLogInfo) {
-		ioc_err(ioc, "%s: failed\n", __func__);
+		printk(MPT3SAS_ERR_FMT "%s: failed\n", ioc->name, __func__);
 		r = -EIO;
 	}
 
@@ -6239,8 +8221,8 @@ _base_send_ioc_init(struct MPT3SAS_ADAPTER *ioc)
  * @msix_index: MSIX table index supplied by the OS
  * @reply: reply message frame(lower 32bit addr)
  *
- * Return: 1 meaning mf should be freed from _base_interrupt
- *          0 means the mf is freed from this function.
+ * Return 1 meaning mf should be freed from _base_interrupt
+ *        0 means the mf is freed from this function.
  */
 u8
 mpt3sas_port_enable_done(struct MPT3SAS_ADAPTER *ioc, u16 smid, u8 msix_index,
@@ -6271,10 +8253,12 @@ mpt3sas_port_enable_done(struct MPT3SAS_ADAPTER *ioc, u16 smid, u8 msix_index,
 		if (ioc_status == MPI2_IOCSTATUS_SUCCESS) {
 			mpt3sas_port_enable_complete(ioc);
 			return 1;
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,20))
 		} else {
 			ioc->start_scan_failed = ioc_status;
 			ioc->start_scan = 0;
 			return 1;
+#endif
 		}
 	}
 	complete(&ioc->port_enable_cmds.done);
@@ -6285,7 +8269,7 @@ mpt3sas_port_enable_done(struct MPT3SAS_ADAPTER *ioc, u16 smid, u8 msix_index,
  * _base_send_port_enable - send port_enable(discovery stuff) to firmware
  * @ioc: per adapter object
  *
- * Return: 0 for success, non-zero for failure.
+ * Returns 0 for success, non-zero for failure.
  */
 static int
 _base_send_port_enable(struct MPT3SAS_ADAPTER *ioc)
@@ -6296,16 +8280,18 @@ _base_send_port_enable(struct MPT3SAS_ADAPTER *ioc)
 	u16 smid;
 	u16 ioc_status;
 
-	ioc_info(ioc, "sending port enable !!\n");
+	printk(MPT3SAS_INFO_FMT "sending port enable !!\n", ioc->name);
 
 	if (ioc->port_enable_cmds.status & MPT3_CMD_PENDING) {
-		ioc_err(ioc, "%s: internal command already in use\n", __func__);
+		printk(MPT3SAS_ERR_FMT "%s: internal command already in use\n",
+		    ioc->name, __func__);
 		return -EAGAIN;
 	}
 
 	smid = mpt3sas_base_get_smid(ioc, ioc->port_enable_cb_idx);
 	if (!smid) {
-		ioc_err(ioc, "%s: failed obtaining a smid\n", __func__);
+		printk(MPT3SAS_ERR_FMT "%s: failed obtaining a smid\n",
+		    ioc->name, __func__);
 		return -EAGAIN;
 	}
 
@@ -6317,11 +8303,13 @@ _base_send_port_enable(struct MPT3SAS_ADAPTER *ioc)
 
 	init_completion(&ioc->port_enable_cmds.done);
 	ioc->put_smid_default(ioc, smid);
-	wait_for_completion_timeout(&ioc->port_enable_cmds.done, 300*HZ);
+	wait_for_completion_timeout(&ioc->port_enable_cmds.done,
+	    300*HZ);
 	if (!(ioc->port_enable_cmds.status & MPT3_CMD_COMPLETE)) {
-		ioc_err(ioc, "%s: timeout\n", __func__);
+		printk(MPT3SAS_ERR_FMT "%s: timeout\n",
+			ioc->name, __func__);
 		_debug_dump_mf(mpi_request,
-		    sizeof(Mpi2PortEnableRequest_t)/4);
+			sizeof(Mpi2PortEnableRequest_t)/4);
 		if (ioc->port_enable_cmds.status & MPT3_CMD_RESET)
 			r = -EFAULT;
 		else
@@ -6332,23 +8320,25 @@ _base_send_port_enable(struct MPT3SAS_ADAPTER *ioc)
 	mpi_reply = ioc->port_enable_cmds.reply;
 	ioc_status = le16_to_cpu(mpi_reply->IOCStatus) & MPI2_IOCSTATUS_MASK;
 	if (ioc_status != MPI2_IOCSTATUS_SUCCESS) {
-		ioc_err(ioc, "%s: failed with (ioc_status=0x%08x)\n",
-			__func__, ioc_status);
+		printk(MPT3SAS_ERR_FMT "%s: failed with (ioc_status=0x%08x)\n",
+		    ioc->name, __func__, ioc_status);
 		r = -EFAULT;
 		goto out;
 	}
 
  out:
 	ioc->port_enable_cmds.status = MPT3_CMD_NOT_USED;
-	ioc_info(ioc, "port enable: %s\n", r == 0 ? "SUCCESS" : "FAILED");
+	printk(MPT3SAS_INFO_FMT "port enable: %s\n", ioc->name, ((r == 0) ?
+	    "SUCCESS" : "FAILED"));
 	return r;
 }
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,20))
 /**
  * mpt3sas_port_enable - initiate firmware discovery (don't wait for reply)
  * @ioc: per adapter object
  *
- * Return: 0 for success, non-zero for failure.
+ * Returns 0 for success, non-zero for failure.
  */
 int
 mpt3sas_port_enable(struct MPT3SAS_ADAPTER *ioc)
@@ -6356,16 +8346,18 @@ mpt3sas_port_enable(struct MPT3SAS_ADAPTER *ioc)
 	Mpi2PortEnableRequest_t *mpi_request;
 	u16 smid;
 
-	ioc_info(ioc, "sending port enable !!\n");
+	printk(MPT3SAS_INFO_FMT "sending port enable !!\n", ioc->name);
 
 	if (ioc->port_enable_cmds.status & MPT3_CMD_PENDING) {
-		ioc_err(ioc, "%s: internal command already in use\n", __func__);
+		printk(MPT3SAS_ERR_FMT "%s: internal command already in use\n",
+		    ioc->name, __func__);
 		return -EAGAIN;
 	}
 
 	smid = mpt3sas_base_get_smid(ioc, ioc->port_enable_cb_idx);
 	if (!smid) {
-		ioc_err(ioc, "%s: failed obtaining a smid\n", __func__);
+		printk(MPT3SAS_ERR_FMT "%s: failed obtaining a smid\n",
+		    ioc->name, __func__);
 		return -EAGAIN;
 	}
 
@@ -6378,6 +8370,7 @@ mpt3sas_port_enable(struct MPT3SAS_ADAPTER *ioc)
 	ioc->put_smid_default(ioc, smid);
 	return 0;
 }
+#endif
 
 /**
  * _base_determine_wait_on_discovery - desposition
@@ -6386,7 +8379,7 @@ mpt3sas_port_enable(struct MPT3SAS_ADAPTER *ioc)
  * Decide whether to wait on discovery to complete. Used to either
  * locate boot device, or report volumes ahead of physical devices.
  *
- * Return: 1 for wait, 0 for don't wait.
+ * Returns 1 for wait, 0 for don't wait
  */
 static int
 _base_determine_wait_on_discovery(struct MPT3SAS_ADAPTER *ioc)
@@ -6458,7 +8451,7 @@ _base_unmask_events(struct MPT3SAS_ADAPTER *ioc, u16 event)
  * _base_event_notification - send event notification
  * @ioc: per adapter object
  *
- * Return: 0 for success, non-zero for failure.
+ * Returns 0 for success, non-zero for failure.
  */
 static int
 _base_event_notification(struct MPT3SAS_ADAPTER *ioc)
@@ -6468,16 +8461,19 @@ _base_event_notification(struct MPT3SAS_ADAPTER *ioc)
 	int r = 0;
 	int i;
 
-	dinitprintk(ioc, ioc_info(ioc, "%s\n", __func__));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+	    __func__));
 
 	if (ioc->base_cmds.status & MPT3_CMD_PENDING) {
-		ioc_err(ioc, "%s: internal command already in use\n", __func__);
+		printk(MPT3SAS_ERR_FMT "%s: internal command already in use\n",
+		    ioc->name, __func__);
 		return -EAGAIN;
 	}
 
 	smid = mpt3sas_base_get_smid(ioc, ioc->base_cb_idx);
 	if (!smid) {
-		ioc_err(ioc, "%s: failed obtaining a smid\n", __func__);
+		printk(MPT3SAS_ERR_FMT "%s: failed obtaining a smid\n",
+		    ioc->name, __func__);
 		return -EAGAIN;
 	}
 	ioc->base_cmds.status = MPT3_CMD_PENDING;
@@ -6494,15 +8490,17 @@ _base_event_notification(struct MPT3SAS_ADAPTER *ioc)
 	ioc->put_smid_default(ioc, smid);
 	wait_for_completion_timeout(&ioc->base_cmds.done, 30*HZ);
 	if (!(ioc->base_cmds.status & MPT3_CMD_COMPLETE)) {
-		ioc_err(ioc, "%s: timeout\n", __func__);
+		printk(MPT3SAS_ERR_FMT "%s: timeout\n",
+			ioc->name, __func__);
 		_debug_dump_mf(mpi_request,
-		    sizeof(Mpi2EventNotificationRequest_t)/4);
+			sizeof(Mpi2EventNotificationRequest_t)/4);
 		if (ioc->base_cmds.status & MPT3_CMD_RESET)
 			r = -EFAULT;
 		else
 			r = -ETIME;
 	} else
-		dinitprintk(ioc, ioc_info(ioc, "%s: complete\n", __func__));
+		dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "%s: complete\n",
+		    ioc->name, __func__));
 	ioc->base_cmds.status = MPT3_CMD_NOT_USED;
 	return r;
 }
@@ -6510,7 +8508,7 @@ _base_event_notification(struct MPT3SAS_ADAPTER *ioc)
 /**
  * mpt3sas_base_validate_event_type - validating event types
  * @ioc: per adapter object
- * @event_type: firmware event
+ * @event: firmware event
  *
  * This will turn on firmware event notification when application
  * ask for that event. We don't mask events that are already enabled.
@@ -6544,134 +8542,30 @@ mpt3sas_base_validate_event_type(struct MPT3SAS_ADAPTER *ioc, u32 *event_type)
 	mutex_unlock(&ioc->base_cmds.mutex);
 }
 
-/**
- * _base_diag_reset - the "big hammer" start of day reset
- * @ioc: per adapter object
- *
- * Return: 0 for success, non-zero for failure.
- */
-static int
-_base_diag_reset(struct MPT3SAS_ADAPTER *ioc)
-{
-	u32 host_diagnostic;
-	u32 ioc_state;
-	u32 count;
-	u32 hcb_size;
-
-	ioc_info(ioc, "sending diag reset !!\n");
-
-	drsprintk(ioc, ioc_info(ioc, "clear interrupts\n"));
-
-	count = 0;
-	do {
-		/* Write magic sequence to WriteSequence register
-		 * Loop until in diagnostic mode
-		 */
-		drsprintk(ioc, ioc_info(ioc, "write magic sequence\n"));
-		writel(MPI2_WRSEQ_FLUSH_KEY_VALUE, &ioc->chip->WriteSequence);
-		writel(MPI2_WRSEQ_1ST_KEY_VALUE, &ioc->chip->WriteSequence);
-		writel(MPI2_WRSEQ_2ND_KEY_VALUE, &ioc->chip->WriteSequence);
-		writel(MPI2_WRSEQ_3RD_KEY_VALUE, &ioc->chip->WriteSequence);
-		writel(MPI2_WRSEQ_4TH_KEY_VALUE, &ioc->chip->WriteSequence);
-		writel(MPI2_WRSEQ_5TH_KEY_VALUE, &ioc->chip->WriteSequence);
-		writel(MPI2_WRSEQ_6TH_KEY_VALUE, &ioc->chip->WriteSequence);
-
-		/* wait 100 msec */
-		msleep(100);
-
-		if (count++ > 20)
-			goto out;
-
-		host_diagnostic = ioc->base_readl(&ioc->chip->HostDiagnostic);
-		drsprintk(ioc,
-			  ioc_info(ioc, "wrote magic sequence: count(%d), host_diagnostic(0x%08x)\n",
-				   count, host_diagnostic));
-
-	} while ((host_diagnostic & MPI2_DIAG_DIAG_WRITE_ENABLE) == 0);
-
-	hcb_size = ioc->base_readl(&ioc->chip->HCBSize);
-
-	drsprintk(ioc, ioc_info(ioc, "diag reset: issued\n"));
-	writel(host_diagnostic | MPI2_DIAG_RESET_ADAPTER,
-	     &ioc->chip->HostDiagnostic);
-
-	/*This delay allows the chip PCIe hardware time to finish reset tasks*/
-	msleep(MPI2_HARD_RESET_PCIE_FIRST_READ_DELAY_MICRO_SEC/1000);
-
-	/* Approximately 300 second max wait */
-	for (count = 0; count < (300000000 /
-		MPI2_HARD_RESET_PCIE_SECOND_READ_DELAY_MICRO_SEC); count++) {
-
-		host_diagnostic = ioc->base_readl(&ioc->chip->HostDiagnostic);
-
-		if (host_diagnostic == 0xFFFFFFFF)
-			goto out;
-		if (!(host_diagnostic & MPI2_DIAG_RESET_ADAPTER))
-			break;
-
-		msleep(MPI2_HARD_RESET_PCIE_SECOND_READ_DELAY_MICRO_SEC / 1000);
-	}
-
-	if (host_diagnostic & MPI2_DIAG_HCB_MODE) {
-
-		drsprintk(ioc,
-			  ioc_info(ioc, "restart the adapter assuming the HCB Address points to good F/W\n"));
-		host_diagnostic &= ~MPI2_DIAG_BOOT_DEVICE_SELECT_MASK;
-		host_diagnostic |= MPI2_DIAG_BOOT_DEVICE_SELECT_HCDW;
-		writel(host_diagnostic, &ioc->chip->HostDiagnostic);
-
-		drsprintk(ioc, ioc_info(ioc, "re-enable the HCDW\n"));
-		writel(hcb_size | MPI2_HCB_SIZE_HCB_ENABLE,
-		    &ioc->chip->HCBSize);
-	}
-
-	drsprintk(ioc, ioc_info(ioc, "restart the adapter\n"));
-	writel(host_diagnostic & ~MPI2_DIAG_HOLD_IOC_RESET,
-	    &ioc->chip->HostDiagnostic);
-
-	drsprintk(ioc,
-		  ioc_info(ioc, "disable writes to the diagnostic register\n"));
-	writel(MPI2_WRSEQ_FLUSH_KEY_VALUE, &ioc->chip->WriteSequence);
-
-	drsprintk(ioc, ioc_info(ioc, "Wait for FW to go to the READY state\n"));
-	ioc_state = _base_wait_on_iocstate(ioc, MPI2_IOC_STATE_READY, 20);
-	if (ioc_state) {
-		ioc_err(ioc, "%s: failed going to ready state (ioc_state=0x%x)\n",
-			__func__, ioc_state);
-		goto out;
-	}
-
-	ioc_info(ioc, "diag reset: SUCCESS\n");
-	return 0;
-
- out:
-	ioc_err(ioc, "diag reset: FAILED\n");
-	return -EFAULT;
-}
 
 /**
- * _base_make_ioc_ready - put controller in READY state
+ * mpt3sas_base_make_ioc_ready - put controller in READY state
  * @ioc: per adapter object
  * @type: FORCE_BIG_HAMMER or SOFT_RESET
  *
- * Return: 0 for success, non-zero for failure.
+ * Returns 0 for success, non-zero for failure.
  */
-static int
-_base_make_ioc_ready(struct MPT3SAS_ADAPTER *ioc, enum reset_type type)
+int
+mpt3sas_base_make_ioc_ready(struct MPT3SAS_ADAPTER *ioc, enum reset_type type)
 {
 	u32 ioc_state;
 	int rc;
 	int count;
 
-	dinitprintk(ioc, ioc_info(ioc, "%s\n", __func__));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+	    __func__));
 
-	if (ioc->pci_error_recovery)
+	if (!mpt3sas_base_pci_device_is_available(ioc))
 		return 0;
 
 	ioc_state = mpt3sas_base_get_iocstate(ioc, 0);
-	dhsprintk(ioc,
-		  ioc_info(ioc, "%s: ioc_state(0x%08x)\n",
-			   __func__, ioc_state));
+	dhsprintk(ioc, printk(MPT3SAS_INFO_FMT "%s: ioc_state(0x%08x)\n",
+	    ioc->name, __func__, ioc_state));
 
 	/* if in RESET state, it should move to READY state shortly */
 	count = 0;
@@ -6679,8 +8573,9 @@ _base_make_ioc_ready(struct MPT3SAS_ADAPTER *ioc, enum reset_type type)
 		while ((ioc_state & MPI2_IOC_STATE_MASK) !=
 		    MPI2_IOC_STATE_READY) {
 			if (count++ == 10) {
-				ioc_err(ioc, "%s: failed going to ready state (ioc_state=0x%x)\n",
-					__func__, ioc_state);
+				printk(MPT3SAS_ERR_FMT "%s: failed going to "
+				    " ready state (ioc_state=0x%x)\n",
+				    ioc->name, __func__, ioc_state);
 				return -EFAULT;
 			}
 			ssleep(1);
@@ -6692,7 +8587,8 @@ _base_make_ioc_ready(struct MPT3SAS_ADAPTER *ioc, enum reset_type type)
 		return 0;
 
 	if (ioc_state & MPI2_DOORBELL_USED) {
-		dhsprintk(ioc, ioc_info(ioc, "unexpected doorbell active!\n"));
+		dhsprintk(ioc, printk(MPT3SAS_INFO_FMT "unexpected doorbell "
+		    "active!\n", ioc->name));
 		goto issue_diag_reset;
 	}
 
@@ -6720,23 +8616,24 @@ _base_make_ioc_ready(struct MPT3SAS_ADAPTER *ioc, enum reset_type type)
  * _base_make_ioc_operational - put controller in OPERATIONAL state
  * @ioc: per adapter object
  *
- * Return: 0 for success, non-zero for failure.
+ * Returns 0 for success, non-zero for failure.
  */
 static int
 _base_make_ioc_operational(struct MPT3SAS_ADAPTER *ioc)
 {
-	int r, i, index, rc;
-	unsigned long	flags;
+	int r, rc, i, index;
+	unsigned long flags;
 	u32 reply_address;
 	u16 smid;
 	struct _tr_list *delayed_tr, *delayed_tr_next;
 	struct _sc_list *delayed_sc, *delayed_sc_next;
 	struct _event_ack_list *delayed_event_ack, *delayed_event_ack_next;
-	u8 hide_flag;
 	struct adapter_reply_queue *reply_q;
 	Mpi2ReplyDescriptorsUnion_t *reply_post_free_contig;
+	u8 hide_flag;
 
-	dinitprintk(ioc, ioc_info(ioc, "%s\n", __func__));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+	    __func__));
 
 	/* clean the delayed target reset list */
 	list_for_each_entry_safe(delayed_tr, delayed_tr_next,
@@ -6745,9 +8642,14 @@ _base_make_ioc_operational(struct MPT3SAS_ADAPTER *ioc)
 		kfree(delayed_tr);
 	}
 
-
 	list_for_each_entry_safe(delayed_tr, delayed_tr_next,
 	    &ioc->delayed_tr_volume_list, list) {
+		list_del(&delayed_tr->list);
+		kfree(delayed_tr);
+	}
+
+	list_for_each_entry_safe(delayed_tr, delayed_tr_next,
+	    &ioc->delayed_internal_tm_list, list) {
 		list_del(&delayed_tr->list);
 		kfree(delayed_tr);
 	}
@@ -6764,8 +8666,17 @@ _base_make_ioc_operational(struct MPT3SAS_ADAPTER *ioc)
 		kfree(delayed_event_ack);
 	}
 
+	/* initialize the scsi lookup free list */
 	spin_lock_irqsave(&ioc->scsi_lookup_lock, flags);
-
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(3,16,0))
+	smid = 1;
+	for (i = 0; i < ioc->scsiio_depth; i++, smid++) {
+		ioc->scsi_lookup[i].cb_idx = 0xFF;
+		ioc->scsi_lookup[i].smid = smid;
+		ioc->scsi_lookup[i].scmd = NULL;
+		ioc->scsi_lookup[i].direct_io = 0;
+	}
+#endif
 	/* hi-priority queue */
 	INIT_LIST_HEAD(&ioc->hpr_free_list);
 	smid = ioc->hi_priority_smid;
@@ -6785,7 +8696,6 @@ _base_make_ioc_operational(struct MPT3SAS_ADAPTER *ioc)
 		list_add_tail(&ioc->internal_lookup[i].tracker_list,
 		    &ioc->internal_free_list);
 	}
-
 	spin_unlock_irqrestore(&ioc->scsi_lookup_lock, flags);
 
 	/* initialize Reply Free Queue */
@@ -6794,8 +8704,7 @@ _base_make_ioc_operational(struct MPT3SAS_ADAPTER *ioc)
 	    ioc->reply_sz) {
 		ioc->reply_free[i] = cpu_to_le32(reply_address);
 		if (ioc->is_mcpu_endpoint)
-			_base_clone_reply_to_sys_mem(ioc,
-					reply_address, i);
+			_base_clone_reply_to_sys_mem(ioc, reply_address, i);
 	}
 
 	/* initialize reply queues */
@@ -6818,10 +8727,11 @@ _base_make_ioc_operational(struct MPT3SAS_ADAPTER *ioc)
 			reply_post_free_contig += ioc->reply_post_queue_depth;
 		}
 
-		reply_q->reply_post_host_index = 0;
+		reply_q->reply_post_host_index = 0;	
+
 		for (i = 0; i < ioc->reply_post_queue_depth; i++)
 			reply_q->reply_post_free[i].Words =
-			    cpu_to_le64(ULLONG_MAX);
+				cpu_to_le64(ULLONG_MAX);
 		if (!_base_is_controller_msix_enabled(ioc))
 			goto skip_init_reply_post_free_queue;
 	}
@@ -6831,14 +8741,14 @@ _base_make_ioc_operational(struct MPT3SAS_ADAPTER *ioc)
 	if (r) {
 		/*
 		 * No need to check IOC state for fault state & issue
-		 * diag reset during host reset. This check is need
+		 * diag reset during host reset. This check is need 
 		 * only during driver load time.
 		 */
 		if (!ioc->is_driver_loading)
 			return r;
 
 		rc = _base_check_for_fault_and_issue_reset(ioc);
-		if (rc || (_base_send_ioc_init(ioc)))
+		if (rc || (r = _base_send_ioc_init(ioc)))
 			return r;
 	}
 
@@ -6848,23 +8758,22 @@ _base_make_ioc_operational(struct MPT3SAS_ADAPTER *ioc)
 
 	/* initialize reply post host index */
 	list_for_each_entry(reply_q, &ioc->reply_queue_list, list) {
-		if (ioc->combined_reply_queue)
-			writel((reply_q->msix_index & 7)<<
-			   MPI2_RPHI_MSIX_INDEX_SHIFT,
-			   ioc->replyPostRegisterIndex[reply_q->msix_index/8]);
-		else
-			writel(reply_q->msix_index <<
-				MPI2_RPHI_MSIX_INDEX_SHIFT,
-				&ioc->chip->ReplyPostHostIndex);
+		if (ioc->combined_reply_queue) {
+			for ( i = 0; i < ioc->nc_reply_index_count; i++ )
+				writel((reply_q->msix_index & 7)<< MPI2_RPHI_MSIX_INDEX_SHIFT,
+					ioc->replyPostRegisterIndex[i]);
+		} else {
+			writel(reply_q->msix_index << MPI2_RPHI_MSIX_INDEX_SHIFT,
+			    &ioc->chip->ReplyPostHostIndex);
+		}
 
 		if (!_base_is_controller_msix_enabled(ioc))
 			goto skip_init_reply_post_host_index;
 	}
 
  skip_init_reply_post_host_index:
-
+	mpt3sas_base_start_hba_unplug_watchdog(ioc);
 	_base_unmask_interrupts(ioc);
-
 	if (ioc->hba_mpi_version_belonged != MPI2_VERSION) {
 		r = _base_display_fwpkg_version(ioc);
 		if (r)
@@ -6872,25 +8781,38 @@ _base_make_ioc_operational(struct MPT3SAS_ADAPTER *ioc)
 	}
 
 	_base_static_config_pages(ioc);
+	
+	/* event_unmask and port_enable must be issued without any/very less window */
 	r = _base_event_notification(ioc);
 	if (r)
 		return r;
 
 	if (ioc->is_driver_loading) {
-
-		if (ioc->is_warpdrive && ioc->manu_pg10.OEMIdentifier
-		    == 0x80) {
+		if (ioc->is_warpdrive &&
+		    ioc->manu_pg10.OEMIdentifier == 0x80) {
 			hide_flag = (u8) (
-			    le32_to_cpu(ioc->manu_pg10.OEMSpecificFlags0) &
-			    MFG_PAGE10_HIDE_SSDS_MASK);
+			 le32_to_cpu(ioc->manu_pg10.OEMSpecificFlags0) &
+			 MFG_PAGE10_HIDE_SSDS_MASK);
 			if (hide_flag != MFG_PAGE10_HIDE_SSDS_MASK)
 				ioc->mfg_pg10_hide_flag = hide_flag;
-		}
+                }
 
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(2,6,20))
+		if (ioc->is_warpdrive)
+                        mpt3sas_enable_diag_buffer(ioc, 1);
+		else if (diag_buffer_enable != -1 && diag_buffer_enable != 0)
+			mpt3sas_enable_diag_buffer(ioc, diag_buffer_enable);
+		else if (ioc->manu_pg11.HostTraceBufferMaxSizeKB != 0)
+			mpt3sas_enable_diag_buffer(ioc, 1);
+		if (disable_discovery > 0)
+			return r;
+#endif
 		ioc->wait_for_discovery_to_complete =
 		    _base_determine_wait_on_discovery(ioc);
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,20))
 		return r; /* scan_start and scan_finished support */
+#endif
 	}
 
 	r = _base_send_port_enable(ioc);
@@ -6903,23 +8825,23 @@ _base_make_ioc_operational(struct MPT3SAS_ADAPTER *ioc)
 /**
  * mpt3sas_base_free_resources - free resources controller resources
  * @ioc: per adapter object
+ *
+ * Return nothing.
  */
 void
 mpt3sas_base_free_resources(struct MPT3SAS_ADAPTER *ioc)
 {
-	dexitprintk(ioc, ioc_info(ioc, "%s\n", __func__));
+	dexitprintk(ioc, printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+	    __func__));
 
-	/* synchronizing freeing resource with pci_access_mutex lock */
-	mutex_lock(&ioc->pci_access_mutex);
-	if (ioc->chip_phys && ioc->chip) {
-		_base_mask_interrupts(ioc);
-		ioc->shost_recovery = 1;
-		_base_make_ioc_ready(ioc, SOFT_RESET);
-		ioc->shost_recovery = 0;
-	}
+	if (!ioc->chip_phys)
+		return;
 
-	mpt3sas_base_unmap_resources(ioc);
-	mutex_unlock(&ioc->pci_access_mutex);
+	mpt3sas_base_mask_interrupts(ioc);
+	ioc->shost_recovery = 1;
+	mpt3sas_base_make_ioc_ready(ioc, SOFT_RESET);
+	ioc->shost_recovery = 0;
+	_base_unmap_resources(ioc);
 	return;
 }
 
@@ -6927,15 +8849,16 @@ mpt3sas_base_free_resources(struct MPT3SAS_ADAPTER *ioc)
  * mpt3sas_base_attach - attach controller instance
  * @ioc: per adapter object
  *
- * Return: 0 for success, non-zero for failure.
+ * Returns 0 for success, non-zero for failure.
  */
 int
 mpt3sas_base_attach(struct MPT3SAS_ADAPTER *ioc)
 {
-	int r, i, rc;
+	int r, rc, i;
 	int cpu_id, last_cpu_id = 0;
 
-	dinitprintk(ioc, ioc_info(ioc, "%s\n", __func__));
+	dinitprintk(ioc, printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+	    __func__));
 
 	/* setup cpu_msix_table */
 	ioc->cpu_count = num_online_cpus();
@@ -6945,44 +8868,69 @@ mpt3sas_base_attach(struct MPT3SAS_ADAPTER *ioc)
 	ioc->cpu_msix_table = kzalloc(ioc->cpu_msix_table_sz, GFP_KERNEL);
 	ioc->reply_queue_count = 1;
 	if (!ioc->cpu_msix_table) {
-		dfailprintk(ioc,
-			    ioc_info(ioc, "allocation for cpu_msix_table failed!!!\n"));
+		dfailprintk(ioc, printk(MPT3SAS_INFO_FMT "allocation for "
+		    "cpu_msix_table failed!!!\n", ioc->name));
 		r = -ENOMEM;
 		goto out_free_resources;
 	}
 
 	if (ioc->is_warpdrive) {
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,18))
 		ioc->reply_post_host_index = kcalloc(ioc->cpu_msix_table_sz,
 		    sizeof(resource_size_t *), GFP_KERNEL);
+#else
+		ioc->reply_post_host_index = kcalloc(ioc->cpu_msix_table_sz,
+		    sizeof(u64 *), GFP_KERNEL);
+#endif
 		if (!ioc->reply_post_host_index) {
-			dfailprintk(ioc,
-				    ioc_info(ioc, "allocation for reply_post_host_index failed!!!\n"));
+			dfailprintk(ioc, printk(MPT3SAS_INFO_FMT "allocation "
+				"for reply_post_host_index failed!!!\n",
+				ioc->name));
 			r = -ENOMEM;
 			goto out_free_resources;
 		}
 	}
-
-	ioc->smp_affinity_enable = smp_affinity_enable;
-
 	ioc->rdpq_array_enable_assigned = 0;
-	ioc->dma_mask = 0;
+
 	if (ioc->is_aero_ioc)
 		ioc->base_readl = &_base_readl_aero;
 	else
 		ioc->base_readl = &_base_readl;
+
+	ioc->smp_affinity_enable = smp_affinity_enable;
+
 	r = mpt3sas_base_map_resources(ioc);
 	if (r)
 		goto out_free_resources;
+
+	if (ioc->is_warpdrive) {
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,18))
+		ioc->reply_post_host_index[0] =
+		    (resource_size_t *)&ioc->chip->ReplyPostHostIndex;
+
+		for (i = 1; i < ioc->cpu_msix_table_sz; i++)
+			ioc->reply_post_host_index[i] = (resource_size_t *)
+			    ((u8 *)&ioc->chip->Doorbell + (0x4000 + ((i - 1)
+				* 4)));
+#else
+		ioc->reply_post_host_index[0] =
+		    (u64 *)&ioc->chip->ReplyPostHostIndex;
+
+		for (i = 1; i < ioc->cpu_msix_table_sz; i++)
+			ioc->reply_post_host_index[i] = (u64 *)
+			    ((u8 *)&ioc->chip->Doorbell + (0x4000 + ((i - 1)
+				* 4)));
+#endif
+	}
 
 	pci_set_drvdata(ioc->pdev, ioc->shost);
 	r = _base_get_ioc_facts(ioc);
 	if (r) {
 		rc = _base_check_for_fault_and_issue_reset(ioc);
-		if (rc || (_base_get_ioc_facts(ioc)))
+		if (rc || (r =_base_get_ioc_facts(ioc)))
 			goto out_free_resources;
 	}
-
-	switch (ioc->hba_mpi_version_belonged) {
+	switch(ioc->hba_mpi_version_belonged) {
 	case MPI2_VERSION:
 		ioc->build_sg_scmd = &_base_build_sg_scmd;
 		ioc->build_sg = &_base_build_sg;
@@ -6992,50 +8940,59 @@ mpt3sas_base_attach(struct MPT3SAS_ADAPTER *ioc)
 	case MPI25_VERSION:
 	case MPI26_VERSION:
 		/*
-		 * In SAS3.0,
+		 * SAS3.0 support
+		 *
 		 * SCSI_IO, SMP_PASSTHRU, SATA_PASSTHRU, Target Assist, and
 		 * Target Status - all require the IEEE formated scatter gather
 		 * elements.
+		 *
 		 */
 		ioc->build_sg_scmd = &_base_build_sg_scmd_ieee;
 		ioc->build_sg = &_base_build_sg_ieee;
 		ioc->build_nvme_prp = &_base_build_nvme_prp;
 		ioc->build_zero_len_sge = &_base_build_zero_len_sge_ieee;
 		ioc->sge_size_ieee = sizeof(Mpi2IeeeSgeSimple64_t);
+	
 		if (ioc->high_iops_queues)
-			ioc->get_msix_index_for_smlio =
-					&_base_get_high_iops_msix_index;
-		else
+			ioc->get_msix_index_for_smlio = &_base_get_high_iops_msix_index;
+		else	
 			ioc->get_msix_index_for_smlio = &_base_get_msix_index;
+
 		break;
 	}
+
 	if (ioc->atomic_desc_capable) {
 		ioc->put_smid_default = &_base_put_smid_default_atomic;
 		ioc->put_smid_scsi_io = &_base_put_smid_scsi_io_atomic;
-		ioc->put_smid_fast_path =
-				&_base_put_smid_fast_path_atomic;
-		ioc->put_smid_hi_priority =
-				&_base_put_smid_hi_priority_atomic;
+		ioc->put_smid_fast_path = &_base_put_smid_fast_path_atomic;
+		ioc->put_smid_hi_priority = &_base_put_smid_hi_priority_atomic;
+		ioc->put_smid_nvme_encap= &_base_put_smid_nvme_encap_atomic;
+#if defined(TARGET_MODE)
+		ioc->put_smid_target_assist = &_base_put_smid_target_assist_atomic;
+#endif
 	} else {
 		ioc->put_smid_default = &_base_put_smid_default;
-		ioc->put_smid_fast_path = &_base_put_smid_fast_path;
-		ioc->put_smid_hi_priority = &_base_put_smid_hi_priority;
 		if (ioc->is_mcpu_endpoint)
-			ioc->put_smid_scsi_io =
-				&_base_put_smid_mpi_ep_scsi_io;
+			ioc->put_smid_scsi_io = &_base_put_smid_mpi_ep_scsi_io;
 		else
 			ioc->put_smid_scsi_io = &_base_put_smid_scsi_io;
+		ioc->put_smid_fast_path = &_base_put_smid_fast_path;
+		ioc->put_smid_hi_priority = &_base_put_smid_hi_priority;
+		ioc->put_smid_nvme_encap= &_base_put_smid_nvme_encap;
+#if defined(TARGET_MODE)
+		ioc->put_smid_target_assist = &_base_put_smid_target_assist;
+#endif
 	}
 	/*
 	 * These function pointers for other requests that don't
-	 * the require IEEE scatter gather elements.
+	 * require IEEE scatter gather elements.
 	 *
 	 * For example Configuration Pages and SAS IOUNIT Control don't.
 	 */
 	ioc->build_sg_mpi = &_base_build_sg;
 	ioc->build_zero_len_sge_mpi = &_base_build_zero_len_sge;
 
-	r = _base_make_ioc_ready(ioc, SOFT_RESET);
+	r = mpt3sas_base_make_ioc_ready(ioc, SOFT_RESET);
 	if (r)
 		goto out_free_resources;
 
@@ -7050,7 +9007,7 @@ mpt3sas_base_attach(struct MPT3SAS_ADAPTER *ioc)
 		r = _base_get_port_facts(ioc, i);
 		if (r) {
 			rc = _base_check_for_fault_and_issue_reset(ioc);
-			if (rc || (_base_get_port_facts(ioc, i)))
+			if (rc || (r = _base_get_port_facts(ioc, i)))
 				goto out_free_resources;
 		}
 	}
@@ -7059,12 +9016,14 @@ mpt3sas_base_attach(struct MPT3SAS_ADAPTER *ioc)
 	if (r)
 		goto out_free_resources;
 
-	if (irqpoll_weight > 0)
+	if (irqpoll_weight > 0)	
 		ioc->thresh_hold = irqpoll_weight;
 	else
 		ioc->thresh_hold = ioc->hba_queue_depth/4;
 
+#if defined(MPT3SAS_ENABLE_IRQ_POLL)
 	_base_init_irqpolls(ioc);
+#endif
 	init_waitqueue_head(&ioc->reset_wq);
 
 	/* allocate memory pd handle bitmask list */
@@ -7094,9 +9053,14 @@ mpt3sas_base_attach(struct MPT3SAS_ADAPTER *ioc)
 		goto out_free_resources;
 
 	ioc->device_remove_in_progress_sz = ioc->pend_os_device_add_sz;
-	ioc->device_remove_in_progress =
-		kzalloc(ioc->device_remove_in_progress_sz, GFP_KERNEL);
+	ioc->device_remove_in_progress = kzalloc(ioc->device_remove_in_progress_sz,
+	    GFP_KERNEL);
 	if (!ioc->device_remove_in_progress)
+		goto out_free_resources;
+
+	ioc->tm_tr_retry_sz = ioc->facts.MaxDevHandle * sizeof(u8);
+	ioc->tm_tr_retry = kzalloc(ioc->tm_tr_retry_sz, GFP_KERNEL);
+	if (!ioc->tm_tr_retry)
 		goto out_free_resources;
 
 	ioc->fwfault_debug = mpt3sas_fwfault_debug;
@@ -7136,10 +9100,16 @@ mpt3sas_base_attach(struct MPT3SAS_ADAPTER *ioc)
 	ioc->ctl_cmds.status = MPT3_CMD_NOT_USED;
 	mutex_init(&ioc->ctl_cmds.mutex);
 
+	/* ctl module diag_buffer internal command bits */
+	ioc->ctl_diag_cmds.reply = kzalloc(ioc->reply_sz, GFP_KERNEL);
+	ioc->ctl_diag_cmds.status = MPT3_CMD_NOT_USED;
+	mutex_init(&ioc->ctl_diag_cmds.mutex);
+
 	if (!ioc->base_cmds.reply || !ioc->port_enable_cmds.reply ||
 	    !ioc->transport_cmds.reply || !ioc->scsih_cmds.reply ||
 	    !ioc->tm_cmds.reply || !ioc->config_cmds.reply ||
-	    !ioc->ctl_cmds.reply || !ioc->ctl_cmds.sense) {
+	    !ioc->ctl_cmds.reply || !ioc->ctl_cmds.sense ||
+	    !ioc->ctl_diag_cmds.reply) {
 		r = -ENOMEM;
 		goto out_free_resources;
 	}
@@ -7163,13 +9133,18 @@ mpt3sas_base_attach(struct MPT3SAS_ADAPTER *ioc)
 	_base_unmask_events(ioc, MPI2_EVENT_SAS_DEVICE_DISCOVERY_ERROR);
 	if (ioc->hba_mpi_version_belonged == MPI26_VERSION) {
 		if (ioc->is_gen35_ioc) {
-			_base_unmask_events(ioc,
-				MPI2_EVENT_PCIE_DEVICE_STATUS_CHANGE);
+			_base_unmask_events(ioc, MPI2_EVENT_PCIE_DEVICE_STATUS_CHANGE);
 			_base_unmask_events(ioc, MPI2_EVENT_PCIE_ENUMERATION);
-			_base_unmask_events(ioc,
-				MPI2_EVENT_PCIE_TOPOLOGY_CHANGE_LIST);
+			_base_unmask_events(ioc, MPI2_EVENT_PCIE_TOPOLOGY_CHANGE_LIST);
 		}
 	}
+	
+#if defined(TARGET_MODE)
+	_base_unmask_events(ioc, MPI2_EVENT_SAS_INIT_DEVICE_STATUS_CHANGE);
+	_base_unmask_events(ioc, MPI2_EVENT_SAS_INIT_TABLE_OVERFLOW);
+	_base_unmask_events(ioc, MPI2_EVENT_HARD_RESET_RECEIVED);
+#endif
+
 	r = _base_make_ioc_operational(ioc);
 	if (r)
 		goto out_free_resources;
@@ -7183,6 +9158,7 @@ mpt3sas_base_attach(struct MPT3SAS_ADAPTER *ioc)
 
 	ioc->non_operational_loop = 0;
 	ioc->got_task_abort_from_ioctl = 0;
+	ioc->got_task_abort_from_sysfs = 0;
 	return 0;
 
  out_free_resources:
@@ -7197,6 +9173,7 @@ mpt3sas_base_attach(struct MPT3SAS_ADAPTER *ioc)
 		kfree(ioc->reply_post_host_index);
 	kfree(ioc->pd_handles);
 	kfree(ioc->blocking_handles);
+	kfree(ioc->tm_tr_retry);
 	kfree(ioc->device_remove_in_progress);
 	kfree(ioc->pend_os_device_add);
 	kfree(ioc->tm_cmds.reply);
@@ -7207,6 +9184,7 @@ mpt3sas_base_attach(struct MPT3SAS_ADAPTER *ioc)
 	kfree(ioc->port_enable_cmds.reply);
 	kfree(ioc->ctl_cmds.reply);
 	kfree(ioc->ctl_cmds.sense);
+	kfree(ioc->ctl_diag_cmds.reply);
 	kfree(ioc->pfacts);
 	ioc->ctl_cmds.reply = NULL;
 	ioc->base_cmds.reply = NULL;
@@ -7222,13 +9200,17 @@ mpt3sas_base_attach(struct MPT3SAS_ADAPTER *ioc)
 /**
  * mpt3sas_base_detach - remove controller instance
  * @ioc: per adapter object
+ *
+ * Return nothing.
  */
 void
 mpt3sas_base_detach(struct MPT3SAS_ADAPTER *ioc)
 {
-	dexitprintk(ioc, ioc_info(ioc, "%s\n", __func__));
+	dexitprintk(ioc, printk(MPT3SAS_INFO_FMT "%s\n", ioc->name,
+	    __func__));
 
 	mpt3sas_base_stop_watchdog(ioc);
+	mpt3sas_base_stop_hba_unplug_watchdog(ioc);
 	mpt3sas_base_free_resources(ioc);
 	_base_release_memory_pools(ioc);
 	mpt3sas_free_enclosure_list(ioc);
@@ -7238,9 +9220,11 @@ mpt3sas_base_detach(struct MPT3SAS_ADAPTER *ioc)
 		kfree(ioc->reply_post_host_index);
 	kfree(ioc->pd_handles);
 	kfree(ioc->blocking_handles);
+	kfree(ioc->tm_tr_retry);
 	kfree(ioc->device_remove_in_progress);
 	kfree(ioc->pend_os_device_add);
 	kfree(ioc->pfacts);
+	kfree(ioc->ctl_diag_cmds.reply);
 	kfree(ioc->ctl_cmds.reply);
 	kfree(ioc->ctl_cmds.sense);
 	kfree(ioc->base_cmds.reply);
@@ -7251,26 +9235,12 @@ mpt3sas_base_detach(struct MPT3SAS_ADAPTER *ioc)
 	kfree(ioc->config_cmds.reply);
 }
 
-/**
- * _base_pre_reset_handler - pre reset handler
- * @ioc: per adapter object
- */
-static void _base_pre_reset_handler(struct MPT3SAS_ADAPTER *ioc)
+static void
+_base_clear_outstanding_mpt_commands(struct MPT3SAS_ADAPTER *ioc)
 {
-	mpt3sas_scsih_pre_reset_handler(ioc);
-	mpt3sas_ctl_pre_reset_handler(ioc);
-	dtmprintk(ioc, ioc_info(ioc, "%s: MPT3_IOC_PRE_RESET\n", __func__));
-}
+	struct _internal_qcmd *scsih_qcmd, *scsih_qcmd_next;
+	unsigned long flags;
 
-/**
- * _base_after_reset_handler - after reset handler
- * @ioc: per adapter object
- */
-static void _base_after_reset_handler(struct MPT3SAS_ADAPTER *ioc)
-{
-	mpt3sas_scsih_after_reset_handler(ioc);
-	mpt3sas_ctl_after_reset_handler(ioc);
-	dtmprintk(ioc, ioc_info(ioc, "%s: MPT3_IOC_AFTER_RESET\n", __func__));
 	if (ioc->transport_cmds.status & MPT3_CMD_PENDING) {
 		ioc->transport_cmds.status |= MPT3_CMD_RESET;
 		mpt3sas_base_free_smid(ioc, ioc->transport_cmds.smid);
@@ -7285,55 +9255,115 @@ static void _base_after_reset_handler(struct MPT3SAS_ADAPTER *ioc)
 		ioc->port_enable_failed = 1;
 		ioc->port_enable_cmds.status |= MPT3_CMD_RESET;
 		mpt3sas_base_free_smid(ioc, ioc->port_enable_cmds.smid);
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(2,6,20))
 		if (ioc->is_driver_loading) {
 			ioc->start_scan_failed =
-				MPI2_IOCSTATUS_INTERNAL_ERROR;
+			    MPI2_IOCSTATUS_INTERNAL_ERROR;
 			ioc->start_scan = 0;
 			ioc->port_enable_cmds.status =
-				MPT3_CMD_NOT_USED;
-		} else {
+			    MPT3_CMD_NOT_USED;
+		} else
 			complete(&ioc->port_enable_cmds.done);
-		}
+#else
+		complete(&ioc->port_enable_cmds.done);
+#endif
 	}
 	if (ioc->config_cmds.status & MPT3_CMD_PENDING) {
 		ioc->config_cmds.status |= MPT3_CMD_RESET;
 		mpt3sas_base_free_smid(ioc, ioc->config_cmds.smid);
-		ioc->config_cmds.smid = USHRT_MAX;
+		ioc->config_cmds.smid = USHORT_MAX;
 		complete(&ioc->config_cmds.done);
 	}
+
+	spin_lock_irqsave(&ioc->scsih_q_internal_lock, flags);
+	list_for_each_entry_safe(scsih_qcmd, scsih_qcmd_next,
+	    &ioc->scsih_q_intenal_cmds, list) {
+		if ((scsih_qcmd->status) & MPT3_CMD_PENDING) {
+			scsih_qcmd->status |= MPT3_CMD_RESET;
+			mpt3sas_base_free_smid(ioc, scsih_qcmd->smid);
+		}
+	}
+	spin_unlock_irqrestore(&ioc->scsih_q_internal_lock, flags);
 }
 
 /**
- * _base_reset_done_handler - reset done handler
+ * _base_reset_handler - reset callback handler (for base)
  * @ioc: per adapter object
+ * @reset_phase: phase
+ *
+ * The handler for doing any required cleanup or initialization.
+ *
+ * The reset phase can be MPT3_IOC_PRE_RESET, MPT3_IOC_AFTER_RESET,
+ * MPT3_IOC_DONE_RESET
+ *
+ * Return nothing.
  */
-static void _base_reset_done_handler(struct MPT3SAS_ADAPTER *ioc)
+static void
+_base_reset_handler(struct MPT3SAS_ADAPTER *ioc, int reset_phase)
 {
-	mpt3sas_scsih_reset_done_handler(ioc);
-	mpt3sas_ctl_reset_done_handler(ioc);
-	dtmprintk(ioc, ioc_info(ioc, "%s: MPT3_IOC_DONE_RESET\n", __func__));
+	mpt3sas_scsih_reset_handler(ioc, reset_phase);
+	mpt3sas_ctl_reset_handler(ioc, reset_phase);
+#if defined(TARGET_MODE)
+	if (stm_callbacks.reset_handler)
+		stm_callbacks.reset_handler(ioc, reset_phase);
+#endif
+
+	switch (reset_phase) {
+	case MPT3_IOC_PRE_RESET:
+		dtmprintk(ioc, printk(MPT3SAS_INFO_FMT "%s: "
+		    "MPT3_IOC_PRE_RESET\n", ioc->name, __func__));
+		break;
+	case MPT3_IOC_AFTER_RESET:
+		dtmprintk(ioc, printk(MPT3SAS_INFO_FMT "%s: "
+		    "MPT3_IOC_AFTER_RESET\n", ioc->name, __func__));
+		_base_clear_outstanding_mpt_commands(ioc);
+		break;
+	case MPT3_IOC_DONE_RESET:
+		dtmprintk(ioc, printk(MPT3SAS_INFO_FMT "%s: "
+		    "MPT3_IOC_DONE_RESET\n", ioc->name, __func__));
+		break;
+	}
 }
 
 /**
  * mpt3sas_wait_for_commands_to_complete - reset controller
  * @ioc: Pointer to MPT_ADAPTER structure
  *
- * This function is waiting 10s for all pending commands to complete
+ * This function waiting(3s) for all pending commands to complete
  * prior to putting controller in reset.
  */
 void
 mpt3sas_wait_for_commands_to_complete(struct MPT3SAS_ADAPTER *ioc)
 {
 	u32 ioc_state;
+	unsigned long flags;
+	u16 i;
+	struct scsiio_tracker *st;
 
 	ioc->pending_io_count = 0;
+	
+	if (!mpt3sas_base_pci_device_is_available(ioc)) {
+		printk(MPT3SAS_ERR_FMT
+				"%s: pci error recovery reset or"
+				" pci device unplug occured\n",
+				ioc->name, __func__);
+		return;
+	}
 
 	ioc_state = mpt3sas_base_get_iocstate(ioc, 0);
 	if ((ioc_state & MPI2_IOC_STATE_MASK) != MPI2_IOC_STATE_OPERATIONAL)
 		return;
 
 	/* pending command count */
-	ioc->pending_io_count = scsi_host_busy(ioc->shost);
+	spin_lock_irqsave(&ioc->scsi_lookup_lock, flags);
+	for (i = 1; i <= ioc->scsiio_depth; i++) {
+		st = mpt3sas_get_st_from_smid(ioc, i);
+		if (st && st->smid !=0) {
+			if (st->cb_idx != 0xFF)
+				ioc->pending_io_count++;
+		}
+	}
+	spin_unlock_irqrestore(&ioc->scsi_lookup_lock, flags);
 
 	if (!ioc->pending_io_count)
 		return;
@@ -7348,16 +9378,19 @@ mpt3sas_wait_for_commands_to_complete(struct MPT3SAS_ADAPTER *ioc)
  *     IOC variables accordingly.
  *
  * @ioc: Pointer to MPT_ADAPTER structure
+ * @old_facts: IOCFacts object before firmware upgrade
  */
 static int
 _base_check_ioc_facts_changes(struct MPT3SAS_ADAPTER *ioc)
 {
-	u16 pd_handles_sz;
+	u16 pd_handles_sz, tm_tr_retry_sz;
 	void *pd_handles = NULL, *blocking_handles = NULL;
 	void *pend_os_device_add = NULL, *device_remove_in_progress = NULL;
+	u8 *tm_tr_retry = NULL;
 	struct mpt3sas_facts *old_facts = &ioc->prev_fw_facts;
 
-	if (ioc->facts.MaxDevHandle > old_facts->MaxDevHandle) {
+	if (ioc->facts.MaxDevHandle > old_facts->MaxDevHandle)
+	{
 		pd_handles_sz = (ioc->facts.MaxDevHandle / 8);
 		if (ioc->facts.MaxDevHandle % 8)
 			pd_handles_sz++;
@@ -7365,22 +9398,21 @@ _base_check_ioc_facts_changes(struct MPT3SAS_ADAPTER *ioc)
 		pd_handles = krealloc(ioc->pd_handles, pd_handles_sz,
 		    GFP_KERNEL);
 		if (!pd_handles) {
-			ioc_info(ioc,
+			printk(MPT3SAS_ERR_FMT
 			    "Unable to allocate the memory for pd_handles of sz: %d\n",
-			    pd_handles_sz);
+			    ioc->name, pd_handles_sz );
 			return -ENOMEM;
 		}
 		memset(pd_handles + ioc->pd_handles_sz, 0,
 		    (pd_handles_sz - ioc->pd_handles_sz));
 		ioc->pd_handles = pd_handles;
 
-		blocking_handles = krealloc(ioc->blocking_handles,
-		    pd_handles_sz, GFP_KERNEL);
+		blocking_handles = krealloc(ioc->blocking_handles, pd_handles_sz,
+		    GFP_KERNEL);
 		if (!blocking_handles) {
-			ioc_info(ioc,
-			    "Unable to allocate the memory for "
-			    "blocking_handles of sz: %d\n",
-			    pd_handles_sz);
+			printk(MPT3SAS_ERR_FMT
+			    "Unable to allocate the memory for blocking_handles of sz: %d\n",
+			    ioc->name, pd_handles_sz );
 			return -ENOMEM;
 		}
 		memset(blocking_handles + ioc->pd_handles_sz, 0,
@@ -7388,12 +9420,12 @@ _base_check_ioc_facts_changes(struct MPT3SAS_ADAPTER *ioc)
 		ioc->blocking_handles = blocking_handles;
 		ioc->pd_handles_sz = pd_handles_sz;
 
-		pend_os_device_add = krealloc(ioc->pend_os_device_add,
-		    pd_handles_sz, GFP_KERNEL);
+		pend_os_device_add = krealloc(ioc->pend_os_device_add, pd_handles_sz,
+		    GFP_KERNEL);
 		if (!pend_os_device_add) {
-			ioc_info(ioc,
+			printk(MPT3SAS_ERR_FMT
 			    "Unable to allocate the memory for pend_os_device_add of sz: %d\n",
-			    pd_handles_sz);
+			    ioc->name, pd_handles_sz);
 			return -ENOMEM;
 		}
 		memset(pend_os_device_add + ioc->pend_os_device_add_sz, 0,
@@ -7401,13 +9433,12 @@ _base_check_ioc_facts_changes(struct MPT3SAS_ADAPTER *ioc)
 		ioc->pend_os_device_add = pend_os_device_add;
 		ioc->pend_os_device_add_sz = pd_handles_sz;
 
-		device_remove_in_progress = krealloc(
-		    ioc->device_remove_in_progress, pd_handles_sz, GFP_KERNEL);
+		device_remove_in_progress = krealloc(ioc->device_remove_in_progress,
+		    pd_handles_sz, GFP_KERNEL);
 		if (!device_remove_in_progress) {
-			ioc_info(ioc,
-			    "Unable to allocate the memory for "
-			    "device_remove_in_progress of sz: %d\n "
-			    , pd_handles_sz);
+			printk(MPT3SAS_ERR_FMT
+			    "Unable to allocate the memory for device_remove_in_progress of sz: %d\n",
+			    ioc->name, pd_handles_sz);
 			return -ENOMEM;
 		}
 		memset(device_remove_in_progress +
@@ -7415,8 +9446,24 @@ _base_check_ioc_facts_changes(struct MPT3SAS_ADAPTER *ioc)
 		    (pd_handles_sz - ioc->device_remove_in_progress_sz));
 		ioc->device_remove_in_progress = device_remove_in_progress;
 		ioc->device_remove_in_progress_sz = pd_handles_sz;
+
+		tm_tr_retry_sz = ioc->facts.MaxDevHandle * sizeof(u8);
+		tm_tr_retry = krealloc(ioc->tm_tr_retry, tm_tr_retry_sz,
+		    GFP_KERNEL);
+		if (!tm_tr_retry) {
+			printk(MPT3SAS_ERR_FMT
+			    "Unable to allocate the memory for tm_tr_retry of sz: %d\n",
+			    ioc->name,  tm_tr_retry_sz);
+			return -ENOMEM;
+		}
+		memset(tm_tr_retry + ioc->tm_tr_retry_sz, 0,
+		    (tm_tr_retry_sz - ioc->tm_tr_retry_sz));
+		ioc->tm_tr_retry = tm_tr_retry;
+		ioc->tm_tr_retry_sz = tm_tr_retry_sz;
 	}
 
+	// TODO - Check for other IOCFacts attributies also.
+	
 	memcpy(&ioc->prev_fw_facts, &ioc->facts, sizeof(struct mpt3sas_facts));
 	return 0;
 }
@@ -7426,51 +9473,62 @@ _base_check_ioc_facts_changes(struct MPT3SAS_ADAPTER *ioc)
  * @ioc: Pointer to MPT_ADAPTER structure
  * @type: FORCE_BIG_HAMMER or SOFT_RESET
  *
- * Return: 0 for success, non-zero for failure.
+ * Returns 0 for success, non-zero for failure.
  */
 int
-mpt3sas_base_hard_reset_handler(struct MPT3SAS_ADAPTER *ioc,
-	enum reset_type type)
+mpt3sas_base_hard_reset_handler(struct MPT3SAS_ADAPTER *ioc, enum reset_type type)
 {
 	int r;
 	unsigned long flags;
 	u32 ioc_state;
 	u8 is_fault = 0, is_trigger = 0;
 
-	dtmprintk(ioc, ioc_info(ioc, "%s: enter\n", __func__));
+	dtmprintk(ioc, printk(MPT3SAS_INFO_FMT "%s: enter\n", ioc->name,
+	    __func__));
 
-	if (ioc->pci_error_recovery) {
-		ioc_err(ioc, "%s: pci error recovery reset\n", __func__);
+	/* wait for an active reset in progress to complete */
+	if (!mutex_trylock(&ioc->reset_in_progress_mutex)) {
+		do {
+			ssleep(1);
+		} while (ioc->shost_recovery == 1);
+		dtmprintk(ioc, printk(MPT3SAS_INFO_FMT "%s: exit\n", ioc->name,
+		    __func__));
+		return ioc->ioc_reset_status;
+	}
+
+	if (!mpt3sas_base_pci_device_is_available(ioc)) {
+		printk(MPT3SAS_ERR_FMT
+		    "%s: pci error recovery reset or"
+		    " pci device unplug occured\n",
+		    ioc->name, __func__);
+		if (mpt3sas_base_pci_device_is_unplugged(ioc))
+			ioc->schedule_dead_ioc_flush_running_cmds(ioc);
 		r = 0;
 		goto out_unlocked;
 	}
-
-	if (mpt3sas_fwfault_debug)
-		mpt3sas_halt_firmware(ioc);
-
-	/* wait for an active reset in progress to complete */
-	mutex_lock(&ioc->reset_in_progress_mutex);
+	
+	mpt3sas_halt_firmware(ioc, 0);
 
 	spin_lock_irqsave(&ioc->ioc_reset_in_progress_lock, flags);
 	ioc->shost_recovery = 1;
 	spin_unlock_irqrestore(&ioc->ioc_reset_in_progress_lock, flags);
 
+	ioc_state = mpt3sas_base_get_iocstate(ioc, 0);
 	if ((ioc->diag_buffer_status[MPI2_DIAG_BUF_TYPE_TRACE] &
 	    MPT3_DIAG_BUFFER_IS_REGISTERED) &&
 	    (!(ioc->diag_buffer_status[MPI2_DIAG_BUF_TYPE_TRACE] &
 	    MPT3_DIAG_BUFFER_IS_RELEASED))) {
 		is_trigger = 1;
-		ioc_state = mpt3sas_base_get_iocstate(ioc, 0);
 		if ((ioc_state & MPI2_IOC_STATE_MASK) == MPI2_IOC_STATE_FAULT)
 			is_fault = 1;
 	}
-	_base_pre_reset_handler(ioc);
+	_base_reset_handler(ioc, MPT3_IOC_PRE_RESET);
 	mpt3sas_wait_for_commands_to_complete(ioc);
-	_base_mask_interrupts(ioc);
-	r = _base_make_ioc_ready(ioc, type);
+	mpt3sas_base_mask_interrupts(ioc);
+	r = mpt3sas_base_make_ioc_ready(ioc, type);
 	if (r)
 		goto out;
-	_base_after_reset_handler(ioc);
+	_base_reset_handler(ioc, MPT3_IOC_AFTER_RESET);
 
 	/* If this hard reset is called while port enable is active, then
 	 * there is no reason to call make_ioc_operational
@@ -7480,45 +9538,75 @@ mpt3sas_base_hard_reset_handler(struct MPT3SAS_ADAPTER *ioc,
 		r = -EFAULT;
 		goto out;
 	}
+
 	r = _base_get_ioc_facts(ioc);
 	if (r)
 		goto out;
 
 	r = _base_check_ioc_facts_changes(ioc);
 	if (r) {
-		ioc_info(ioc,
+		printk(MPT3SAS_ERR_FMT
 		    "Some of the parameters got changed in this new firmware"
-		    " image and it requires system reboot\n");
+		    " image and it requires system reboot\n", ioc->name);
 		goto out;
 	}
+
 	if (ioc->rdpq_array_enable && !ioc->rdpq_array_capable)
-		panic("%s: Issue occurred with flashing controller firmware."
-		      "Please reboot the system and ensure that the correct"
-		      " firmware version is running\n", ioc->name);
+		panic("%s: Issue occurred with flashing controller firmware. "
+			"Please reboot the system and ensure that the correct"
+			" firmware version is running\n", ioc->name);
 
 	r = _base_make_ioc_operational(ioc);
 	if (!r)
-		_base_reset_done_handler(ioc);
+		_base_reset_handler(ioc, MPT3_IOC_DONE_RESET);
 
  out:
-	dtmprintk(ioc,
-		  ioc_info(ioc, "%s: %s\n",
-			   __func__, r == 0 ? "SUCCESS" : "FAILED"));
+	dtmprintk(ioc, printk(MPT3SAS_INFO_FMT "%s: %s\n",
+	    ioc->name, __func__, ((r == 0) ? "SUCCESS" : "FAILED")));
 
 	spin_lock_irqsave(&ioc->ioc_reset_in_progress_lock, flags);
+	ioc->ioc_reset_status = r;
 	ioc->shost_recovery = 0;
 	spin_unlock_irqrestore(&ioc->ioc_reset_in_progress_lock, flags);
 	ioc->ioc_reset_count++;
 	mutex_unlock(&ioc->reset_in_progress_mutex);
 
+#if defined(DISABLE_RESET_SUPPORT)
+	if (r != 0) {
+		struct task_struct *p;
+
+		ioc->remove_host = 1;
+		ioc->schedule_dead_ioc_flush_running_cmds(ioc);
+		p = kthread_run(mpt3sas_remove_dead_ioc_func, ioc,
+		    "mpt3sas_dead_ioc_%d", ioc->id);
+		if (IS_ERR(p))
+			printk(MPT3SAS_ERR_FMT "%s: Running"
+			    " mpt3sas_dead_ioc thread failed !!!!\n",
+			    ioc->name, __func__);
+		else
+			printk(MPT3SAS_ERR_FMT "%s: Running"
+			    " mpt3sas_dead_ioc thread success !!!!\n",
+			    ioc->name, __func__);
+	}
+#else
+	/* Flush all the outstanding IOs even when diag reset fails*/
+	if (r != 0)
+		ioc->schedule_dead_ioc_flush_running_cmds(ioc);
+#endif
+
  out_unlocked:
-	if ((r == 0) && is_trigger) {
+ 	if ((r == 0) && is_trigger) {
 		if (is_fault)
 			mpt3sas_trigger_master(ioc, MASTER_TRIGGER_FW_FAULT);
 		else
 			mpt3sas_trigger_master(ioc,
 			    MASTER_TRIGGER_ADAPTER_RESET);
 	}
-	dtmprintk(ioc, ioc_info(ioc, "%s: exit\n", __func__));
+	dtmprintk(ioc, printk(MPT3SAS_INFO_FMT "%s: exit\n", ioc->name,
+	    __func__));
 	return r;
 }
+#if defined(TARGET_MODE)
+EXPORT_SYMBOL(mpt3sas_base_hard_reset_handler);
+#endif
+

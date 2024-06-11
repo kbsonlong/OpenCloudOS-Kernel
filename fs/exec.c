@@ -78,6 +78,24 @@ int suid_dumpable = 0;
 static LIST_HEAD(formats);
 static DEFINE_RWLOCK(binfmt_lock);
 
+static DEFINE_PER_CPU(long, execve_count) = { 0 };
+
+extern int hook_info_flag;
+extern int execve_info_flag;
+
+long nr_execve_count(void)
+{
+	int cpu;
+	long total = 0;
+
+	for_each_possible_cpu(cpu)
+	{
+		total += per_cpu(execve_count, cpu);
+	}
+	return total;
+}
+EXPORT_SYMBOL(nr_execve_count);
+
 void __register_binfmt(struct linux_binfmt * fmt, int insert)
 {
 	BUG_ON(!fmt);
@@ -491,6 +509,18 @@ static int prepare_arg_pages(struct linux_binprm *bprm,
 	bprm->argmin = bprm->p - limit;
 	return 0;
 }
+
+typedef void (*GET_EXECVE_INFO)(int argc, struct user_arg_ptr argv, const char *filename);
+static GET_EXECVE_INFO get_execve_info_func;
+
+int set_get_execve_info_func(GET_EXECVE_INFO func_addr)
+{
+	if (hook_info_flag != 0 || nr_execve_count() != 0)
+		return -EINVAL;
+	get_execve_info_func = func_addr;
+	return 0;
+}
+EXPORT_SYMBOL(set_get_execve_info_func);
 
 /*
  * 'copy_strings()' copies argument/environment strings from the old
@@ -1015,7 +1045,7 @@ static int exec_mmap(struct mm_struct *mm)
 	/* Notify parent that we're no longer interested in the old VM */
 	tsk = current;
 	old_mm = current->mm;
-	mm_release(tsk, old_mm);
+	exec_mm_release(tsk, old_mm);
 
 	if (old_mm) {
 		sync_mm_rss(old_mm);
@@ -1799,6 +1829,13 @@ static int __do_execve_file(int fd, struct filename *filename,
 	retval = prepare_arg_pages(bprm, argv, envp);
 	if (retval < 0)
 		goto out;
+
+	if (execve_info_flag && hook_info_flag) {
+		__this_cpu_inc(execve_count);
+		if (get_execve_info_func != NULL)
+			get_execve_info_func(bprm->argc, argv, filename->name);
+		__this_cpu_dec(execve_count);
+	}
 
 	retval = prepare_binprm(bprm);
 	if (retval < 0)

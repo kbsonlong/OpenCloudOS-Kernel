@@ -422,6 +422,22 @@ retry:
 			case -EACCES:
 			case -EINVAL:
 				continue;
+#ifdef CONFIG_BLOCK
+			case -ENXIO:
+#define OLD_NAME "cciss/c0d0p"
+#define OLD_SIZE (sizeof(OLD_NAME)-1)
+				if( MAJOR(ROOT_DEV) != SCSI_DISK0_MAJOR &&
+						root_device_name != NULL &&
+						!strncmp(root_device_name, OLD_NAME, OLD_SIZE) &&
+						isdigit(root_device_name[OLD_SIZE]))
+				{
+					ROOT_DEV = MKDEV(SCSI_DISK0_MAJOR, root_device_name[OLD_SIZE] - '0');
+					create_dev(name, ROOT_DEV);
+					printk(KERN_INFO "hpsa: change root device %s to sda%c\n",
+							root_device_name, root_device_name[OLD_SIZE]);
+					goto retry;
+				}
+#endif
 		}
 	        /*
 		 * Allow the user to distinguish between failed sys_open

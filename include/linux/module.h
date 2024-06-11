@@ -344,6 +344,13 @@ struct klp_modinfo {
 };
 #endif
 
+struct kpatch_modinfo {
+	Elf_Ehdr hdr;
+	Elf_Shdr *sechdrs;
+	char *secstrings;
+	unsigned int symndx;
+};
+
 struct module {
 	enum module_state state;
 
@@ -483,6 +490,11 @@ struct module {
 
 	/* Elf information */
 	struct klp_modinfo *klp_info;
+#endif
+
+#if IS_ENABLED(CONFIG_KPATCH)
+	bool is_kpatch_mod;
+	struct kpatch_modinfo *kpatch_info;
 #endif
 
 #ifdef CONFIG_MODULE_UNLOAD
@@ -680,6 +692,18 @@ static inline bool is_livepatch_module(struct module *mod)
 	return false;
 }
 #endif /* CONFIG_LIVEPATCH */
+
+#if IS_ENABLED(CONFIG_KPATCH)
+static inline bool is_kpatch_module(struct module *mod)
+{
+	return mod->is_kpatch_mod;
+}
+#else /* !CONFIG_KPATCH */
+static inline bool is_kpatch_module(struct module *mod)
+{
+	return false;
+}
+#endif /* CONFIG_KPATCH */
 
 bool is_module_sig_enforced(void);
 void set_module_sig_enforced(void);

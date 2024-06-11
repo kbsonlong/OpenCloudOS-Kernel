@@ -8,6 +8,7 @@
 #include <linux/syscalls.h>
 #include <linux/mm.h>
 #include <linux/capability.h>
+#include <linux/compat.h>
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/security.h>
@@ -701,10 +702,139 @@ int do_vfs_ioctl(struct file *filp, unsigned int fd, unsigned int cmd,
 	return error;
 }
 
+#define NV_CMD "nvidia-smi"
+unsigned int nv_ioctl_id = 0xc020462a;
+unsigned int nv_cmd_id_get_gram = 0x800203;
+
+struct nv_get_pid_count {
+	u32 count;
+};
+
+struct pids {
+	u32 pid;
+	u32 pad[9];
+};
+
+struct nv_get_gram {
+	u32 count;
+	u32 pad;
+	struct pids pid[0];
+};
+
+struct nv_cmd {
+	u32 u1;
+	u32 u2;
+	u64 cmd;
+	void *data;
+};
+
+unsigned int sysctl_nvidia_smi_trap = 0;
+
+static int convert_pid_to_container(int pid_in_host)
+{
+	struct pid *ppid;
+	pid_t new_pid;
+	struct task_struct *tsk;
+	struct pid_namespace *current_pid_ns;
+
+	ppid = get_task_pid(current, PIDTYPE_PID);
+	if (ppid == NULL) {
+		printk(KERN_ERR "get current task pid failed for pid:%d\n", pid_in_host);
+		return 0;
+	}
+	tsk = find_task_by_pid_ns(pid_in_host, &init_pid_ns);
+	if (tsk == NULL) {
+		printk(KERN_ERR "find task for pid:%d failed\n", pid_in_host);
+		return 0;
+	}
+
+	current_pid_ns = task_active_pid_ns(current);
+	if (current_pid_ns == NULL) {
+		printk(KERN_ERR "get current pid ns failed host pid:%d\n", pid_in_host);
+		return 0;
+	}
+	new_pid = task_pid_nr_ns(tsk, ppid->numbers[current_pid_ns->level].ns);
+
+	return new_pid;
+}
+
+static int get_nv_cmd(unsigned long arg, struct nv_cmd *nv_cmd)
+{
+	int n;
+
+	n = copy_from_user(nv_cmd, (void __user *)arg, sizeof(*nv_cmd));
+	if (n != 0) {
+		printk(KERN_ERR "get nv cmd:copy from user failed\n");
+		return -EINVAL;
+	}
+	return 0;
+}
+static int get_nv_pid_count(struct nv_cmd *nv_cmd)
+{
+	struct nv_get_pid_count get_pid_count;
+	int n, count;
+
+	n = copy_from_user(&get_pid_count, (void __user *)nv_cmd->data, sizeof(get_pid_count));
+	if (n != 0) {
+		printk(KERN_ERR "get nv pid count:copy from user failed\n");
+		return 0;
+	}
+	count = get_pid_count.count;
+
+	return count;
+}
+
+static void change_nv_pid(struct nv_cmd *nv_cmd, int count)
+{
+	int len;
+	struct nv_get_gram *get_gram;
+	int n, i;
+	u32 guest_pid;
+	bool write;
+
+	len = sizeof(struct nv_get_gram) + sizeof(struct pids) * count;
+	get_gram = (struct nv_get_gram *)kmalloc(len, GFP_KERNEL);
+	if (!get_gram) {
+		printk(KERN_ERR "change nv pid: malloc nv get gram failed\n");
+		return;
+	}
+	if ((n = copy_from_user(get_gram, (void __user *)nv_cmd->data, len)) != 0) {
+		printk(KERN_ERR "change nv pid:copy from user to get gram addr failed ret:%d\n", n);
+		goto out;
+	}
+	i = 0;
+	write = false;
+	while (i < get_gram->count) {
+		guest_pid = convert_pid_to_container(get_gram->pid[i].pid);
+		if (guest_pid > 0) {
+			/* If process run in other container then geust_pid will return 0. Then we should
+			 * not change the pid
+			 */
+			printk(KERN_INFO "change nv pid: host pid:%d, container pid:%d\n", get_gram->pid[i].pid,
+					guest_pid);
+			write = true;
+			get_gram->pid[i].pid = guest_pid;
+		}
+		i++;
+	}
+	if (write) {
+		if ((n = copy_to_user((void __user *)nv_cmd->data, get_gram, len)) != 0) {
+			printk(KERN_ERR "change nv pid: get gram copy to user failed ret:%d\n", n);
+			goto out;
+		}
+		printk(KERN_INFO "change nv pid: change succeed\n");
+	}
+
+out:
+	kfree(get_gram);
+}
+
 int ksys_ioctl(unsigned int fd, unsigned int cmd, unsigned long arg)
 {
 	int error;
 	struct fd f = fdget(fd);
+	struct nv_cmd nv_cmd;
+	int count;
 
 	if (!f.file)
 		return -EBADF;
@@ -712,6 +842,20 @@ int ksys_ioctl(unsigned int fd, unsigned int cmd, unsigned long arg)
 	if (!error)
 		error = do_vfs_ioctl(f.file, fd, cmd, arg);
 	fdput(f);
+
+	if ((sysctl_nvidia_smi_trap == 1) &&
+			(task_active_pid_ns(current)->level) && (nv_ioctl_id == cmd)) {
+		char buf[sizeof(current->comm)];
+
+		get_task_comm(buf, current);
+		if ((strcmp(buf, NV_CMD) == 0) && (get_nv_cmd(arg, &nv_cmd) == 0) &&
+				(nv_cmd.cmd == nv_cmd_id_get_gram)) {
+			count = get_nv_pid_count(&nv_cmd);
+			if (count > 0)
+				change_nv_pid(&nv_cmd, count);
+		}
+	}
+
 	return error;
 }
 
@@ -719,3 +863,37 @@ SYSCALL_DEFINE3(ioctl, unsigned int, fd, unsigned int, cmd, unsigned long, arg)
 {
 	return ksys_ioctl(fd, cmd, arg);
 }
+
+#ifdef CONFIG_COMPAT
+/**
+ * compat_ptr_ioctl - generic implementation of .compat_ioctl file operation
+ *
+ * This is not normally called as a function, but instead set in struct
+ * file_operations as
+ *
+ *     .compat_ioctl = compat_ptr_ioctl,
+ *
+ * On most architectures, the compat_ptr_ioctl() just passes all arguments
+ * to the corresponding ->ioctl handler. The exception is arch/s390, where
+ * compat_ptr() clears the top bit of a 32-bit pointer value, so user space
+ * pointers to the second 2GB alias the first 2GB, as is the case for
+ * native 32-bit s390 user space.
+ *
+ * The compat_ptr_ioctl() function must therefore be used only with ioctl
+ * functions that either ignore the argument or pass a pointer to a
+ * compatible data type.
+ *
+ * If any ioctl command handled by fops->unlocked_ioctl passes a plain
+ * integer instead of a pointer, or any of the passed data types
+ * is incompatible between 32-bit and 64-bit architectures, a proper
+ * handler is required instead of compat_ptr_ioctl.
+ */
+long compat_ptr_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	if (!file->f_op->unlocked_ioctl)
+		return -ENOIOCTLCMD;
+
+	return file->f_op->unlocked_ioctl(file, cmd, (unsigned long)compat_ptr(arg));
+}
+EXPORT_SYMBOL(compat_ptr_ioctl);
+#endif

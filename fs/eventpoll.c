@@ -1881,9 +1881,9 @@ fetch_events:
 		waiter = true;
 		init_waitqueue_entry(&wait, current);
 
-		spin_lock_irq(&ep->wq.lock);
+		write_lock_irq(&ep->lock);
 		__add_wait_queue_exclusive(&ep->wq, &wait);
-		spin_unlock_irq(&ep->wq.lock);
+		write_unlock_irq(&ep->lock);
 	}
 
 	for (;;) {
@@ -1931,9 +1931,9 @@ send_events:
 		goto fetch_events;
 
 	if (waiter) {
-		spin_lock_irq(&ep->wq.lock);
+		write_lock_irq(&ep->lock);
 		__remove_wait_queue(&ep->wq, &wait);
-		spin_unlock_irq(&ep->wq.lock);
+		write_unlock_irq(&ep->lock);
 	}
 
 	return res;
@@ -2252,6 +2252,9 @@ error_return:
 	return error;
 }
 
+/* limit minimal timeout to 1 HZ */
+int sysctl_min_epoll_wait_time = 1000/HZ;
+
 /*
  * Implement the event wait interface for the eventpoll file. It is the kernel
  * part of the user space epoll_wait(2).
@@ -2283,6 +2286,10 @@ static int do_epoll_wait(int epfd, struct epoll_event __user *events,
 	error = -EINVAL;
 	if (!is_file_epoll(f.file))
 		goto error_fput;
+
+	if (timeout > 0 && sysctl_min_epoll_wait_time > 0 &&
+			timeout < sysctl_min_epoll_wait_time)
+		timeout = sysctl_min_epoll_wait_time;
 
 	/*
 	 * At this point it is safe to assume that the "private_data" contains

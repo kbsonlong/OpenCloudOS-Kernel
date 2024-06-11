@@ -57,6 +57,7 @@
 /* Whether we react on sysrq keys or just ignore them */
 static int __read_mostly sysrq_enabled = CONFIG_MAGIC_SYSRQ_DEFAULT_ENABLE;
 static bool __read_mostly sysrq_always_enabled;
+static int __read_mostly sysrq_use_leftctrl = 1;
 
 static bool sysrq_on(void)
 {
@@ -749,18 +750,21 @@ static void sysrq_reinject_alt_sysrq(struct work_struct *work)
 			container_of(work, struct sysrq_state, reinject_work);
 	struct input_handle *handle = &sysrq->handle;
 	unsigned int alt_code = sysrq->alt_use;
+	unsigned int sysrq_code;
 
 	if (sysrq->need_reinject) {
 		/* we do not want the assignment to be reordered */
 		sysrq->reinjecting = true;
 		mb();
 
+		sysrq_code = sysrq_use_leftctrl ? KEY_LEFTCTRL : KEY_SYSRQ;
+
 		/* Simulate press and release of Alt + SysRq */
 		input_inject_event(handle, EV_KEY, alt_code, 1);
-		input_inject_event(handle, EV_KEY, KEY_SYSRQ, 1);
+		input_inject_event(handle, EV_KEY, sysrq_code, 1);
 		input_inject_event(handle, EV_SYN, SYN_REPORT, 1);
 
-		input_inject_event(handle, EV_KEY, KEY_SYSRQ, 0);
+		input_inject_event(handle, EV_KEY, sysrq_code, 0);
 		input_inject_event(handle, EV_KEY, alt_code, 0);
 		input_inject_event(handle, EV_SYN, SYN_REPORT, 1);
 
@@ -815,7 +819,23 @@ static bool sysrq_handle_keypress(struct sysrq_state *sysrq,
 			clear_bit(KEY_SYSRQ, sysrq->handle.dev->key);
 
 		break;
+	case KEY_LEFTCTRL:
+		if (sysrq_use_leftctrl && !sysrq->active) {
+			if (value == 1 && sysrq->alt != KEY_RESERVED) {
+				sysrq->active = true;
+				sysrq->alt_use = sysrq->alt;
+				/*
+				 * If nothing else will be pressed we'll need
+				 * to re-inject Alt-SysRq keysroke.
+				 */
+				sysrq->need_reinject = true;
+			}
 
+			if (sysrq->active)
+				clear_bit(KEY_LEFTCTRL, sysrq->handle.dev->key);
+
+			break;
+		}
 	default:
 		if (sysrq->active && value && value != 2) {
 			sysrq->need_reinject = false;
@@ -1051,6 +1071,12 @@ int sysrq_toggle_support(int enable_mask)
 			sysrq_unregister_handler();
 	}
 
+	return 0;
+}
+
+int sysrq_toggle_sysrq_key(int __sysrq_use_leftctrl)
+{
+	sysrq_use_leftctrl = !!__sysrq_use_leftctrl;
 	return 0;
 }
 

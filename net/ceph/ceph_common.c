@@ -29,6 +29,9 @@
 #include <linux/ceph/auth.h>
 #include "crypto.h"
 
+static struct ctl_table_header *ceph_table_header;
+int sysctl_ceph_ignore_epoch_barrier;
+unsigned int sysctl_ceph_epoch_barrier_ceiling;
 
 /*
  * Module compatibility interface.  For now it doesn't do anything,
@@ -274,6 +277,8 @@ enum {
 	Opt_tcp_nodelay,
 	Opt_notcp_nodelay,
 	Opt_abort_on_full,
+	Opt_req_resend,
+	Opt_noreq_resend,
 };
 
 static match_table_t opt_tokens = {
@@ -300,6 +305,8 @@ static match_table_t opt_tokens = {
 	{Opt_tcp_nodelay, "tcp_nodelay"},
 	{Opt_notcp_nodelay, "notcp_nodelay"},
 	{Opt_abort_on_full, "abort_on_full"},
+	{Opt_req_resend, "req_resend"},
+	{Opt_noreq_resend, "noreq_resend"},
 	{-1, NULL}
 };
 
@@ -559,6 +566,13 @@ ceph_parse_options(char *options, const char *dev_name,
 			opt->flags |= CEPH_OPT_ABORT_ON_FULL;
 			break;
 
+		case Opt_req_resend:
+			opt->flags |= CEPH_OPT_REQ_RESEND;
+			break;
+		case Opt_noreq_resend:
+			opt->flags &= ~CEPH_OPT_REQ_RESEND;
+			break;
+
 		default:
 			BUG_ON(token);
 		}
@@ -601,6 +615,8 @@ int ceph_print_client_options(struct seq_file *m, struct ceph_client *client,
 		seq_puts(m, "notcp_nodelay,");
 	if (show_all && (opt->flags & CEPH_OPT_ABORT_ON_FULL))
 		seq_puts(m, "abort_on_full,");
+	if ((opt->flags & CEPH_OPT_REQ_RESEND) == 0)
+		seq_puts(m, "noreq_resend,");
 
 	if (opt->mount_timeout != CEPH_MOUNT_TIMEOUT_DEFAULT)
 		seq_printf(m, "mount_timeout=%d,",
@@ -779,6 +795,54 @@ int ceph_open_session(struct ceph_client *client)
 }
 EXPORT_SYMBOL(ceph_open_session);
 
+static struct ctl_table ceph_table[] = {
+	{
+		.procname	= "ceph_ignore_epoch_barrier",
+		.data		= &sysctl_ceph_ignore_epoch_barrier,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax
+	},
+	{
+		.procname	= "ceph_epoch_barrier_ceiling",
+		.data		= &sysctl_ceph_epoch_barrier_ceiling,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_douintvec_minmax,
+	},
+};
+
+static struct ctl_table ceph_dir_table[] = {
+	{
+		.procname	= "ceph",
+		.mode		= 0555,
+		.child		= ceph_table
+	},
+	{}
+};
+
+static struct ctl_table ceph_root_table[] = {
+	{
+		.procname	= "net",
+		.mode		= 0555,
+		.child		= ceph_dir_table
+	},
+	{}
+};
+
+int cephfs_sysctl_register(void)
+{
+	ceph_table_header = register_sysctl_table(ceph_root_table);
+	if (!ceph_table_header)
+		return -ENOMEM;
+	return 0;
+}
+
+void cephfs_sysctl_unregister(void)
+{
+	unregister_sysctl_table(ceph_table_header);
+}
+
 int ceph_wait_for_latest_osdmap(struct ceph_client *client,
 				unsigned long timeout)
 {
@@ -800,6 +864,10 @@ EXPORT_SYMBOL(ceph_wait_for_latest_osdmap);
 static int __init init_ceph_lib(void)
 {
 	int ret = 0;
+
+	ret = cephfs_sysctl_register();
+	if (ret)
+		goto out;
 
 	ceph_debugfs_init();
 
@@ -826,6 +894,8 @@ out_crypto:
 	ceph_crypto_shutdown();
 out_debugfs:
 	ceph_debugfs_cleanup();
+	cephfs_sysctl_unregister();
+out:
 	return ret;
 }
 
@@ -834,6 +904,7 @@ static void __exit exit_ceph_lib(void)
 	dout("exit_ceph_lib\n");
 	WARN_ON(!ceph_strings_empty());
 
+	cephfs_sysctl_unregister();
 	ceph_osdc_cleanup();
 	ceph_msgr_exit();
 	ceph_crypto_shutdown();

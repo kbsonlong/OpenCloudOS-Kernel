@@ -298,4 +298,14 @@ config ARCH_ZYNQMP
 	help
 	  This enables support for Xilinx ZynqMP Family
 
+config ARCH_PHYTIUM
+	bool "Phytium SOC Family"
+	select ARCH_MIGHT_HAVE_PC_SERIO
+	help
+	  This enables support for Xilinx ZynqMP Family
+
+config FIX_OPTION_ROM
+	bool "FIX_OPTION_ROM"
+	help
+	 This enables support for class storage
 endmenu

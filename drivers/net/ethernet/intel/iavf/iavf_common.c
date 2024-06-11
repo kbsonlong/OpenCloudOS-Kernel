@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2013 - 2018 Intel Corporation. */
+/* Copyright (c) 2013, Intel Corporation. */
 
 #include "iavf_type.h"
 #include "iavf_adminq.h"
 #include "iavf_prototype.h"
-#include <linux/avf/virtchnl.h>
+#include "virtchnl.h"
 
 /**
  * iavf_set_mac_type - Sets MAC type
@@ -35,7 +35,8 @@ enum iavf_status iavf_set_mac_type(struct iavf_hw *hw)
 		status = IAVF_ERR_DEVICE_NOT_SUPPORTED;
 	}
 
-	hw_dbg(hw, "found mac: %d, returns: %d\n", hw->mac.type, status);
+	hw_dbg(hw, "iavf_set_mac_type found mac: %d, returns: %d\n",
+		  hw->mac.type, status);
 	return status;
 }
 
@@ -107,7 +108,7 @@ const char *iavf_aq_str(struct iavf_hw *hw, enum iavf_admin_queue_err aq_err)
 const char *iavf_stat_str(struct iavf_hw *hw, enum iavf_status stat_err)
 {
 	switch (stat_err) {
-	case 0:
+	case IAVF_SUCCESS:
 		return "OK";
 	case IAVF_ERR_NVM:
 		return "IAVF_ERR_NVM";
@@ -262,9 +263,12 @@ void iavf_debug_aq(struct iavf_hw *hw, enum iavf_debug_mask mask, void *desc,
 {
 	struct iavf_aq_desc *aq_desc = (struct iavf_aq_desc *)desc;
 	u8 *buf = (u8 *)buffer;
+	u16 len;
 
-	if ((!(mask & hw->debug_mask)) || !desc)
+	if ((!(mask & hw->debug_mask)) || (desc == NULL))
 		return;
+
+	len = le16_to_cpu(aq_desc->datalen);
 
 	iavf_debug(hw, mask,
 		   "AQ CMD: opcode 0x%04X, flags 0x%04X, datalen 0x%04X, retval 0x%04X\n",
@@ -282,9 +286,7 @@ void iavf_debug_aq(struct iavf_hw *hw, enum iavf_debug_mask mask, void *desc,
 		   le32_to_cpu(aq_desc->params.external.addr_high),
 		   le32_to_cpu(aq_desc->params.external.addr_low));
 
-	if (buffer && aq_desc->datalen) {
-		u16 len = le16_to_cpu(aq_desc->datalen);
-
+	if ((buffer != NULL) && (aq_desc->datalen != 0)) {
 		iavf_debug(hw, mask, "AQ CMD Buffer:\n");
 		if (buf_len < len)
 			len = buf_len;
@@ -314,7 +316,7 @@ bool iavf_check_asq_alive(struct iavf_hw *hw)
 {
 	if (hw->aq.asq.len)
 		return !!(rd32(hw, hw->aq.asq.len) &
-			  IAVF_VF_ATQLEN1_ATQENABLE_MASK);
+			IAVF_VF_ATQLEN1_ATQENABLE_MASK);
 	else
 		return false;
 }
@@ -327,14 +329,16 @@ bool iavf_check_asq_alive(struct iavf_hw *hw)
  * Tell the Firmware that we're shutting down the AdminQ and whether
  * or not the driver is unloading as well.
  **/
-enum iavf_status iavf_aq_queue_shutdown(struct iavf_hw *hw, bool unloading)
+enum iavf_status iavf_aq_queue_shutdown(struct iavf_hw *hw,
+					bool unloading)
 {
 	struct iavf_aq_desc desc;
 	struct iavf_aqc_queue_shutdown *cmd =
 		(struct iavf_aqc_queue_shutdown *)&desc.params.raw;
 	enum iavf_status status;
 
-	iavf_fill_default_direct_cmd_desc(&desc, iavf_aqc_opc_queue_shutdown);
+	iavf_fill_default_direct_cmd_desc(&desc,
+					  iavf_aqc_opc_queue_shutdown);
 
 	if (unloading)
 		cmd->driver_unloading = cpu_to_le32(IAVF_AQ_DRIVER_UNLOADING);
@@ -439,10 +443,10 @@ enum iavf_status iavf_aq_set_rss_lut(struct iavf_hw *hw, u16 vsi_id,
  *
  * get the RSS key per VSI
  **/
-static enum
-iavf_status iavf_aq_get_set_rss_key(struct iavf_hw *hw, u16 vsi_id,
-				    struct iavf_aqc_get_set_rss_key_data *key,
-				    bool set)
+static enum iavf_status iavf_aq_get_set_rss_key(struct iavf_hw *hw,
+				      u16 vsi_id,
+				      struct iavf_aqc_get_set_rss_key_data *key,
+				      bool set)
 {
 	enum iavf_status status;
 	struct iavf_aq_desc desc;
@@ -479,7 +483,8 @@ iavf_status iavf_aq_get_set_rss_key(struct iavf_hw *hw, u16 vsi_id,
  * @key: pointer to key info struct
  *
  **/
-enum iavf_status iavf_aq_get_rss_key(struct iavf_hw *hw, u16 vsi_id,
+enum iavf_status iavf_aq_get_rss_key(struct iavf_hw *hw,
+				     u16 vsi_id,
 				     struct iavf_aqc_get_set_rss_key_data *key)
 {
 	return iavf_aq_get_set_rss_key(hw, vsi_id, key, false);
@@ -493,7 +498,8 @@ enum iavf_status iavf_aq_get_rss_key(struct iavf_hw *hw, u16 vsi_id,
  *
  * set the RSS key per VSI
  **/
-enum iavf_status iavf_aq_set_rss_key(struct iavf_hw *hw, u16 vsi_id,
+enum iavf_status iavf_aq_set_rss_key(struct iavf_hw *hw,
+				     u16 vsi_id,
 				     struct iavf_aqc_get_set_rss_key_data *key)
 {
 	return iavf_aq_get_set_rss_key(hw, vsi_id, key, true);
@@ -662,7 +668,7 @@ struct iavf_rx_ptype_decoded iavf_ptype_lookup[] = {
 	/* Non Tunneled IPv6 */
 	IAVF_PTT(88, IP, IPV6, FRG, NONE, NONE, NOF, NONE, PAY3),
 	IAVF_PTT(89, IP, IPV6, NOF, NONE, NONE, NOF, NONE, PAY3),
-	IAVF_PTT(90, IP, IPV6, NOF, NONE, NONE, NOF, UDP,  PAY3),
+	IAVF_PTT(90, IP, IPV6, NOF, NONE, NONE, NOF, UDP,  PAY4),
 	IAVF_PTT_UNUSED_ENTRY(91),
 	IAVF_PTT(92, IP, IPV6, NOF, NONE, NONE, NOF, TCP,  PAY4),
 	IAVF_PTT(93, IP, IPV6, NOF, NONE, NONE, NOF, SCTP, PAY4),
@@ -878,13 +884,13 @@ struct iavf_rx_ptype_decoded iavf_ptype_lookup[] = {
  * completion before returning.
  **/
 enum iavf_status iavf_aq_send_msg_to_pf(struct iavf_hw *hw,
-					enum virtchnl_ops v_opcode,
-					enum iavf_status v_retval,
-					u8 *msg, u16 msglen,
-					struct iavf_asq_cmd_details *cmd_details)
+				enum virtchnl_ops v_opcode,
+				enum iavf_status v_retval,
+				u8 *msg, u16 msglen,
+				struct iavf_asq_cmd_details *cmd_details)
 {
-	struct iavf_asq_cmd_details details;
 	struct iavf_aq_desc desc;
+	struct iavf_asq_cmd_details details;
 	enum iavf_status status;
 
 	iavf_fill_default_direct_cmd_desc(&desc, iavf_aqc_opc_send_msg_to_pf);
@@ -903,7 +909,8 @@ enum iavf_status iavf_aq_send_msg_to_pf(struct iavf_hw *hw,
 		details.async = true;
 		cmd_details = &details;
 	}
-	status = iavf_asq_send_command(hw, &desc, msg, msglen, cmd_details);
+	status = iavf_asq_send_command(hw, (struct iavf_aq_desc *)&desc, msg,
+				       msglen, cmd_details);
 	return status;
 }
 
@@ -929,7 +936,6 @@ void iavf_vf_parse_hw_config(struct iavf_hw *hw,
 	hw->dev_caps.num_msix_vectors_vf = msg->max_vectors;
 	hw->dev_caps.dcb = msg->vf_cap_flags &
 			   VIRTCHNL_VF_OFFLOAD_L2;
-	hw->dev_caps.fcoe = 0;
 	for (i = 0; i < msg->num_vsis; i++) {
 		if (vsi_res->vsi_type == VIRTCHNL_VSI_SRIOV) {
 			ether_addr_copy(hw->mac.perm_addr,
@@ -952,5 +958,26 @@ void iavf_vf_parse_hw_config(struct iavf_hw *hw,
 enum iavf_status iavf_vf_reset(struct iavf_hw *hw)
 {
 	return iavf_aq_send_msg_to_pf(hw, VIRTCHNL_OP_RESET_VF,
-				      0, NULL, 0, NULL);
+				      IAVF_SUCCESS, NULL, 0, NULL);
+}
+
+/**
+* iavf_aq_clear_all_wol_filters
+* @hw: pointer to the hw struct
+* @cmd_details: pointer to command details structure or NULL
+*
+* Get information for the reason of a Wake Up event
+**/
+enum iavf_status iavf_aq_clear_all_wol_filters(struct iavf_hw *hw,
+			struct iavf_asq_cmd_details *cmd_details)
+{
+	struct iavf_aq_desc desc;
+	enum iavf_status status;
+
+	iavf_fill_default_direct_cmd_desc(&desc,
+					  iavf_aqc_opc_clear_all_wol_filters);
+
+	status = iavf_asq_send_command(hw, &desc, NULL, 0, cmd_details);
+
+	return status;
 }

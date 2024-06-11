@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2013 - 2018 Intel Corporation. */
+/* Copyright (c) 2013, Intel Corporation. */
 
 #include <linux/list.h>
 #include <linux/errno.h>
@@ -13,6 +13,7 @@ const char iavf_client_interface_version_str[] = IAVF_CLIENT_VERSION_STR;
 static struct iavf_client *vf_registered_client;
 static LIST_HEAD(iavf_devices);
 static DEFINE_MUTEX(iavf_device_mutex);
+
 
 static u32 iavf_client_virtchnl_send(struct iavf_info *ldev,
 				     struct iavf_client *client,
@@ -59,9 +60,6 @@ void iavf_notify_client_message(struct iavf_vsi *vsi, u8 *msg, u16 len)
 {
 	struct iavf_client_instance *cinst;
 
-	if (!vsi)
-		return;
-
 	cinst = vsi->back->cinst;
 	if (!cinst || !cinst->client || !cinst->client->ops ||
 	    !cinst->client->ops->virtchnl_receive) {
@@ -84,17 +82,14 @@ void iavf_notify_client_l2_params(struct iavf_vsi *vsi)
 	struct iavf_client_instance *cinst;
 	struct iavf_params params;
 
-	if (!vsi)
-		return;
-
 	cinst = vsi->back->cinst;
-
 	if (!cinst || !cinst->client || !cinst->client->ops ||
 	    !cinst->client->ops->l2_param_change) {
 		dev_dbg(&vsi->back->pdev->dev,
 			"Cannot locate client instance l2_param_change function\n");
 		return;
 	}
+
 	iavf_client_get_params(vsi, &params);
 	cinst->lan_info.params = params;
 	cinst->client->ops->l2_param_change(&cinst->lan_info, cinst->client,
@@ -220,7 +215,7 @@ iavf_client_add_instance(struct iavf_adapter *adapter)
 			&adapter->msix_entries[adapter->iwarp_base_vector];
 
 	mac = list_first_entry(&cinst->lan_info.netdev->dev_addrs.list,
-			       struct netdev_hw_addr, list);
+				struct netdev_hw_addr, list);
 	if (mac)
 		ether_addr_copy(cinst->lan_info.lanmac, mac->addr);
 	else
@@ -247,12 +242,14 @@ void iavf_client_del_instance(struct iavf_adapter *adapter)
 /**
  * iavf_client_subtask - client maintenance work
  * @adapter: board private structure
+ * Called under client lock
  **/
 void iavf_client_subtask(struct iavf_adapter *adapter)
 {
 	struct iavf_client *client = vf_registered_client;
 	struct iavf_client_instance *cinst;
 	int ret = 0;
+
 
 	if (adapter->state < __IAVF_DOWN)
 		return;
@@ -262,7 +259,7 @@ void iavf_client_subtask(struct iavf_adapter *adapter)
 		return;
 
 	/* Add the client instance to the instance list */
-	cinst = iavf_client_add_instance(adapter);
+	cinst = adapter->cinst;
 	if (!cinst)
 		return;
 
@@ -369,6 +366,14 @@ static void iavf_client_release(struct iavf_client *client)
 		cinst = adapter->cinst;
 		if (!cinst)
 			continue;
+		adapter->flags &= ~(IAVF_FLAG_CLIENT_NEEDS_OPEN |
+				    IAVF_FLAG_CLIENT_NEEDS_CLOSE |
+				    IAVF_FLAG_CLIENT_NEEDS_L2_PARAMS |
+				    IAVF_FLAG_SERVICE_CLIENT_REQUESTED);
+		cancel_delayed_work_sync(&adapter->client_task);
+		while (test_and_set_bit(__IAVF_IN_CLIENT_TASK,
+					&adapter->crit_section))
+			usleep_range(500, 1000);
 		if (test_bit(__IAVF_CLIENT_INSTANCE_OPENED, &cinst->state)) {
 			if (client->ops && client->ops->close)
 				client->ops->close(&cinst->lan_info, client,
@@ -383,10 +388,10 @@ static void iavf_client_release(struct iavf_client *client)
 		iavf_client_del_instance(adapter);
 		dev_info(&adapter->pdev->dev, "Deleted client instance of Client %s\n",
 			 client->name);
+		clear_bit(__IAVF_IN_CLIENT_TASK, &adapter->crit_section);
 	}
 	mutex_unlock(&iavf_device_mutex);
 }
-
 /**
  * iavf_client_prepare - prepare client specific resources
  * @client: pointer to the registered client
@@ -400,6 +405,7 @@ static void iavf_client_prepare(struct iavf_client *client)
 	mutex_lock(&iavf_device_mutex);
 	list_for_each_entry(ldev, &iavf_devices, list) {
 		adapter = ldev->vf;
+		iavf_client_add_instance(adapter);
 		/* Signal the watchdog to service the client */
 		adapter->flags |= IAVF_FLAG_SERVICE_CLIENT_REQUESTED;
 	}
@@ -451,7 +457,7 @@ static int iavf_client_setup_qvlist(struct iavf_info *ldev,
 	struct iavf_qv_info *qv_info;
 	enum iavf_status err;
 	u32 v_idx, i;
-	size_t msg_size;
+	u32 msg_size;
 
 	if (adapter->aq_required)
 		return -EAGAIN;
@@ -469,8 +475,9 @@ static int iavf_client_setup_qvlist(struct iavf_info *ldev,
 	}
 
 	v_qvlist_info = (struct virtchnl_iwarp_qvlist_info *)qvlist_info;
-	msg_size = struct_size(v_qvlist_info, qv_info,
-			       v_qvlist_info->num_vectors - 1);
+	msg_size = sizeof(struct virtchnl_iwarp_qvlist_info) +
+			(sizeof(struct virtchnl_iwarp_qv_info) *
+			(v_qvlist_info->num_vectors - 1));
 
 	adapter->client_pending |= BIT(VIRTCHNL_OP_CONFIG_IWARP_IRQ_MAP);
 	err = iavf_aq_send_msg_to_pf(&adapter->hw,
@@ -558,12 +565,6 @@ int iavf_unregister_client(struct iavf_client *client)
 {
 	int ret = 0;
 
-	/* When a unregister request comes through we would have to send
-	 * a close for each of the client instances that were opened.
-	 * client_release function is called to handle this.
-	 */
-	iavf_client_release(client);
-
 	if (vf_registered_client != client) {
 		pr_info("iavf: Client %s has not been registered\n",
 			client->name);
@@ -571,6 +572,12 @@ int iavf_unregister_client(struct iavf_client *client)
 		goto out;
 	}
 	vf_registered_client = NULL;
+	/* When a unregister request comes through we would have to send
+	 * a close for each of the client instances that were opened.
+	 * client_release function is called to handle this.
+	 */
+	iavf_client_release(client);
+
 	pr_info("iavf: Unregistered client %s\n", client->name);
 out:
 	return ret;

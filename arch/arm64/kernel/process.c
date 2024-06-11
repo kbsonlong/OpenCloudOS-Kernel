@@ -41,6 +41,7 @@
 #include <linux/percpu.h>
 #include <linux/thread_info.h>
 #include <linux/prctl.h>
+#include <linux/processor-type.h>
 
 #include <asm/alternative.h>
 #include <asm/arch_gicv3.h>
@@ -65,6 +66,30 @@ EXPORT_SYMBOL(__stack_chk_guard);
  */
 void (*pm_power_off)(void);
 EXPORT_SYMBOL_GPL(pm_power_off);
+
+void _pm_power_off(void)
+{
+	if (is_phytium2000()) {
+		unsigned long gpio_ctl_base;
+		unsigned long value;
+
+		gpio_ctl_base = (unsigned long)ioremap(0x80028006000, 0x10000);
+		gpio_ctl_base += 0x24;
+
+		value = 0;
+		value = readl((void __iomem *)(gpio_ctl_base)+0x4);        //GPIO_DDR
+		value = value&(~0x18);
+		value = value | 0x18;
+		writel(value, ((void __iomem *)(gpio_ctl_base)+0x4)); //GPIO_DDR
+
+		pr_info("---system restart by gpio---\n");
+		value = readl((void __iomem *)(gpio_ctl_base)+0x0);        //GPIO_DR
+		value = value & (~0x18);
+		value = value | 0x8;
+		writel(value, ((void __iomem *)(gpio_ctl_base)+0x0)); //GPIO_DR
+	} else if (pm_power_off)
+		pm_power_off();
+}
 
 void (*arm_pm_restart)(enum reboot_mode reboot_mode, const char *cmd);
 
@@ -170,8 +195,7 @@ void machine_power_off(void)
 {
 	local_irq_disable();
 	smp_send_stop();
-	if (pm_power_off)
-		pm_power_off();
+	_pm_power_off();
 }
 
 /*
@@ -360,8 +384,8 @@ int arch_dup_task_struct(struct task_struct *dst, struct task_struct *src)
 
 asmlinkage void ret_from_fork(void) asm("ret_from_fork");
 
-int copy_thread(unsigned long clone_flags, unsigned long stack_start,
-		unsigned long stk_sz, struct task_struct *p)
+int copy_thread_tls(unsigned long clone_flags, unsigned long stack_start,
+		unsigned long stk_sz, struct task_struct *p, unsigned long tls)
 {
 	struct pt_regs *childregs = task_pt_regs(p);
 
@@ -394,11 +418,11 @@ int copy_thread(unsigned long clone_flags, unsigned long stack_start,
 		}
 
 		/*
-		 * If a TLS pointer was passed to clone (4th argument), use it
-		 * for the new thread.
+		 * If a TLS pointer was passed to clone, use it for the new
+		 * thread.
 		 */
 		if (clone_flags & CLONE_SETTLS)
-			p->thread.uw.tp_value = childregs->regs[3];
+			p->thread.uw.tp_value = tls;
 	} else {
 		memset(childregs, 0, sizeof(struct pt_regs));
 		childregs->pstate = PSR_MODE_EL1h;
@@ -464,6 +488,13 @@ static void ssbs_thread_switch(struct task_struct *next)
 	 * (e.g. idle task) so check the flags and bail early.
 	 */
 	if (unlikely(next->flags & PF_KTHREAD))
+		return;
+
+	/*
+	 * If all CPUs implement the SSBS extension, then we just need to
+	 * context-switch the PSTATE field.
+	 */
+	if (cpu_have_feature(cpu_feature(SSBS)))
 		return;
 
 	/* If the mitigation is enabled, then we leave SSBS clear. */

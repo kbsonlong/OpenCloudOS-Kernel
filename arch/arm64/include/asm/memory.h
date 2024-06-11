@@ -21,7 +21,11 @@
  * Size of the PCI I/O space. This must remain a power of two so that
  * IO_SPACE_LIMIT acts as a mask for the low bits of I/O addresses.
  */
+#ifdef CONFIG_ARCH_PHYTIUM
+#define PCI_IO_SIZE		SZ_256M
+#else
 #define PCI_IO_SIZE		SZ_16M
+#endif
 
 /*
  * VMEMMAP_SIZE - allows the whole linear region to be covered by
@@ -52,9 +56,13 @@
 #define BPF_JIT_REGION_END	(BPF_JIT_REGION_START + BPF_JIT_REGION_SIZE)
 #define MODULES_END		(MODULES_VADDR + MODULES_VSIZE)
 #define MODULES_VADDR		(BPF_JIT_REGION_END)
-#define MODULES_VSIZE		(SZ_128M)
+#define MODULES_VSIZE		(SZ_1G)
 #define VMEMMAP_START		(-VMEMMAP_SIZE - SZ_2M)
+#ifdef CONFIG_ARCH_PHYTIUM
+#define PCI_IO_END		(VMEMMAP_START - SZ_2G)
+#else
 #define PCI_IO_END		(VMEMMAP_START - SZ_2M)
+#endif
 #define PCI_IO_START		(PCI_IO_END - PCI_IO_SIZE)
 #define FIXADDR_TOP		(PCI_IO_START - SZ_2M)
 
@@ -219,7 +227,7 @@ static inline unsigned long kaslr_offset(void)
 	((__force __typeof__(addr))sign_extend64((__force u64)(addr), 55))
 
 #define untagged_addr(addr)	({					\
-	u64 __addr = (__force u64)addr;					\
+	u64 __addr = (__force u64)(addr);					\
 	__addr &= __untagged_addr(__addr);				\
 	(__force __typeof__(addr))__addr;				\
 })

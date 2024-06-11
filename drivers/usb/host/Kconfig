@@ -4,6 +4,12 @@
 #
 comment "USB Host Controller Drivers"
 
+# tuzhi added begin
+config ARCH_PHYTIUM_1500A_USB_RESET_PROBE_REMOVE
+       bool "ft1500a remove the usbcard reset in probe"
+# tuzhi added end
+
+
 config USB_C67X00_HCD
 	tristate "Cypress C67x00 HCD support"
 	depends on HAS_IOMEM

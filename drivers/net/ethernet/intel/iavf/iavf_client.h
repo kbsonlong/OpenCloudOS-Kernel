@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright(c) 2013 - 2018 Intel Corporation. */
+/* Copyright (c) 2013, Intel Corporation. */
 
 #ifndef _IAVF_CLIENT_H_
 #define _IAVF_CLIENT_H_
@@ -41,7 +41,7 @@ struct iavf_client;
  * In order for us to keep the interface simple, SW will define a
  * unique type value for AEQ.
  */
-#define IAVF_QUEUE_TYPE_PE_AEQ	0x80
+#define IAVF_QUEUE_TYPE_PE_AEQ  0x80
 #define IAVF_QUEUE_INVALID_IDX	0xFFFF
 
 struct iavf_qv_info {
@@ -67,7 +67,7 @@ struct iavf_prio_qos_params {
 	u8 reserved;
 };
 
-#define IAVF_CLIENT_MAX_USER_PRIORITY	8
+#define IAVF_CLIENT_MAX_USER_PRIORITY        8
 /* Struct to hold Client QoS */
 struct iavf_qos_params {
 	struct iavf_prio_qos_params prio_qos[IAVF_CLIENT_MAX_USER_PRIORITY];

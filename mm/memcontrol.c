@@ -418,8 +418,10 @@ int memcg_expand_shrinker_maps(int new_id)
 		if (mem_cgroup_is_root(memcg))
 			continue;
 		ret = memcg_expand_one_shrinker_map(memcg, size, old_size);
-		if (ret)
+		if (ret) {
+			mem_cgroup_iter_break(NULL, memcg);
 			goto unlock;
+		}
 	}
 unlock:
 	if (!ret)
@@ -781,6 +783,17 @@ void __mod_lruvec_slab_state(void *p, enum node_stat_item idx, int val)
 		lruvec = mem_cgroup_lruvec(pgdat, memcg);
 		__mod_lruvec_state(lruvec, idx, val);
 	}
+	rcu_read_unlock();
+}
+
+void mod_memcg_obj_state(void *p, int idx, int val)
+{
+	struct mem_cgroup *memcg;
+
+	rcu_read_lock();
+	memcg = mem_cgroup_from_obj(p);
+	if (memcg)
+		mod_memcg_state(memcg, idx, val);
 	rcu_read_unlock();
 }
 
@@ -2412,28 +2425,41 @@ static void high_work_func(struct work_struct *work)
  #define MEMCG_DELAY_SCALING_SHIFT 14
 
 /*
- * Scheduled by try_charge() to be executed from the userland return path
- * and reclaims memory over the high limit.
+ * Get the number of jiffies that we should penalise a mischievous cgroup which
+ * is exceeding its memory.high by checking both it and its ancestors.
  */
-void mem_cgroup_handle_over_high(void)
+static unsigned long calculate_high_delay(struct mem_cgroup *memcg,
+					  unsigned int nr_pages)
 {
-	unsigned long usage, high, clamped_high;
-	unsigned long pflags;
-	unsigned long penalty_jiffies, overage;
-	unsigned int nr_pages = current->memcg_nr_pages_over_high;
-	struct mem_cgroup *memcg;
+	unsigned long penalty_jiffies;
+	u64 max_overage = 0;
 
-	if (likely(!nr_pages))
-		return;
+	do {
+		unsigned long usage, high;
+		u64 overage;
 
-	memcg = get_mem_cgroup_from_mm(current->mm);
-	reclaim_high(memcg, nr_pages, GFP_KERNEL);
-	current->memcg_nr_pages_over_high = 0;
+		usage = page_counter_read(&memcg->memory);
+		high = READ_ONCE(memcg->high);
+
+		/*
+		 * Prevent division by 0 in overage calculation by acting as if
+		 * it was a threshold of 1 page
+		 */
+		high = max(high, 1UL);
+
+		overage = usage - high;
+		overage <<= MEMCG_DELAY_PRECISION_SHIFT;
+		overage = div64_u64(overage, high);
+
+		if (overage > max_overage)
+			max_overage = overage;
+	} while ((memcg = parent_mem_cgroup(memcg)) &&
+		 !mem_cgroup_is_root(memcg));
+
+	if (!max_overage)
+		return 0;
 
 	/*
-	 * memory.high is breached and reclaim is unable to keep up. Throttle
-	 * allocators proactively to slow down excessive growth.
-	 *
 	 * We use overage compared to memory.high to calculate the number of
 	 * jiffies to sleep (penalty_jiffies). Ideally this value should be
 	 * fairly lenient on small overages, and increasingly harsh when the
@@ -2441,24 +2467,9 @@ void mem_cgroup_handle_over_high(void)
 	 * its crazy behaviour, so we exponentially increase the delay based on
 	 * overage amount.
 	 */
-
-	usage = page_counter_read(&memcg->memory);
-	high = READ_ONCE(memcg->high);
-
-	if (usage <= high)
-		goto out;
-
-	/*
-	 * Prevent division by 0 in overage calculation by acting as if it was a
-	 * threshold of 1 page
-	 */
-	clamped_high = max(high, 1UL);
-
-	overage = div_u64((u64)(usage - high) << MEMCG_DELAY_PRECISION_SHIFT,
-			  clamped_high);
-
-	penalty_jiffies = ((u64)overage * overage * HZ)
-		>> (MEMCG_DELAY_PRECISION_SHIFT + MEMCG_DELAY_SCALING_SHIFT);
+	penalty_jiffies = max_overage * max_overage * HZ;
+	penalty_jiffies >>= MEMCG_DELAY_PRECISION_SHIFT;
+	penalty_jiffies >>= MEMCG_DELAY_SCALING_SHIFT;
 
 	/*
 	 * Factor in the task's own contribution to the overage, such that four
@@ -2475,7 +2486,32 @@ void mem_cgroup_handle_over_high(void)
 	 * application moving forwards and also permit diagnostics, albeit
 	 * extremely slowly.
 	 */
-	penalty_jiffies = min(penalty_jiffies, MEMCG_MAX_HIGH_DELAY_JIFFIES);
+	return min(penalty_jiffies, MEMCG_MAX_HIGH_DELAY_JIFFIES);
+}
+
+/*
+ * Scheduled by try_charge() to be executed from the userland return path
+ * and reclaims memory over the high limit.
+ */
+void mem_cgroup_handle_over_high(void)
+{
+	unsigned long penalty_jiffies;
+	unsigned long pflags;
+	unsigned int nr_pages = current->memcg_nr_pages_over_high;
+	struct mem_cgroup *memcg;
+
+	if (likely(!nr_pages))
+		return;
+
+	memcg = get_mem_cgroup_from_mm(current->mm);
+	reclaim_high(memcg, nr_pages, GFP_KERNEL);
+	current->memcg_nr_pages_over_high = 0;
+
+	/*
+	 * memory.high is breached and reclaim is unable to keep up. Throttle
+	 * allocators proactively to slow down excessive growth.
+	 */
+	penalty_jiffies = calculate_high_delay(memcg, nr_pages);
 
 	/*
 	 * Don't sleep if the amount of jiffies this memcg owes us is so low
@@ -2753,6 +2789,33 @@ static void commit_charge(struct page *page, struct mem_cgroup *memcg,
 }
 
 #ifdef CONFIG_MEMCG_KMEM
+/*
+ * Returns a pointer to the memory cgroup to which the kernel object is charged.
+ *
+ * The caller must ensure the memcg lifetime, e.g. by taking rcu_read_lock(),
+ * cgroup_mutex, etc.
+ */
+struct mem_cgroup *mem_cgroup_from_obj(void *p)
+{
+	struct page *page;
+
+	if (mem_cgroup_disabled())
+		return NULL;
+
+	page = virt_to_head_page(p);
+
+	/*
+	 * Slab pages don't have page->mem_cgroup set because corresponding
+	 * kmem caches can be reparented during the lifetime. That's why
+	 * memcg_from_slab_page() should be used instead.
+	 */
+	if (PageSlab(page))
+		return memcg_from_slab_page(page);
+
+	/* All other pages use page->mem_cgroup */
+	return page->mem_cgroup;
+}
+
 static int memcg_alloc_cache_id(void)
 {
 	int id, size;
@@ -3404,49 +3467,34 @@ static u64 mem_cgroup_read_u64(struct cgroup_subsys_state *css,
 	}
 }
 
-static void memcg_flush_percpu_vmstats(struct mem_cgroup *memcg, bool slab_only)
+static void memcg_flush_percpu_vmstats(struct mem_cgroup *memcg)
 {
-	unsigned long stat[MEMCG_NR_STAT];
+	unsigned long stat[MEMCG_NR_STAT] = {0};
 	struct mem_cgroup *mi;
 	int node, cpu, i;
-	int min_idx, max_idx;
-
-	if (slab_only) {
-		min_idx = NR_SLAB_RECLAIMABLE;
-		max_idx = NR_SLAB_UNRECLAIMABLE;
-	} else {
-		min_idx = 0;
-		max_idx = MEMCG_NR_STAT;
-	}
-
-	for (i = min_idx; i < max_idx; i++)
-		stat[i] = 0;
 
 	for_each_online_cpu(cpu)
-		for (i = min_idx; i < max_idx; i++)
+		for (i = 0; i < MEMCG_NR_STAT; i++)
 			stat[i] += per_cpu(memcg->vmstats_percpu->stat[i], cpu);
 
 	for (mi = memcg; mi; mi = parent_mem_cgroup(mi))
-		for (i = min_idx; i < max_idx; i++)
+		for (i = 0; i < MEMCG_NR_STAT; i++)
 			atomic_long_add(stat[i], &mi->vmstats[i]);
-
-	if (!slab_only)
-		max_idx = NR_VM_NODE_STAT_ITEMS;
 
 	for_each_node(node) {
 		struct mem_cgroup_per_node *pn = memcg->nodeinfo[node];
 		struct mem_cgroup_per_node *pi;
 
-		for (i = min_idx; i < max_idx; i++)
+		for (i = 0; i < NR_VM_NODE_STAT_ITEMS; i++)
 			stat[i] = 0;
 
 		for_each_online_cpu(cpu)
-			for (i = min_idx; i < max_idx; i++)
+			for (i = 0; i < NR_VM_NODE_STAT_ITEMS; i++)
 				stat[i] += per_cpu(
 					pn->lruvec_stat_cpu->count[i], cpu);
 
 		for (pi = pn; pi; pi = parent_nodeinfo(pi, node))
-			for (i = min_idx; i < max_idx; i++)
+			for (i = 0; i < NR_VM_NODE_STAT_ITEMS; i++)
 				atomic_long_add(stat[i], &pi->lruvec_stat[i]);
 	}
 }
@@ -3520,13 +3568,9 @@ static void memcg_offline_kmem(struct mem_cgroup *memcg)
 		parent = root_mem_cgroup;
 
 	/*
-	 * Deactivate and reparent kmem_caches. Then flush percpu
-	 * slab statistics to have precise values at the parent and
-	 * all ancestor levels. It's required to keep slab stats
-	 * accurate after the reparenting of kmem_caches.
+	 * Deactivate and reparent kmem_caches.
 	 */
 	memcg_deactivate_kmem_caches(memcg, parent);
-	memcg_flush_percpu_vmstats(memcg, true);
 
 	kmemcg_id = memcg->kmemcg_id;
 	BUG_ON(kmemcg_id < 0);
@@ -4168,7 +4212,7 @@ static void __mem_cgroup_usage_unregister_event(struct mem_cgroup *memcg,
 	struct mem_cgroup_thresholds *thresholds;
 	struct mem_cgroup_threshold_ary *new;
 	unsigned long usage;
-	int i, j, size;
+	int i, j, size, entries;
 
 	mutex_lock(&memcg->thresholds_lock);
 
@@ -4188,13 +4232,19 @@ static void __mem_cgroup_usage_unregister_event(struct mem_cgroup *memcg,
 	__mem_cgroup_threshold(memcg, type == _MEMSWAP);
 
 	/* Calculate new number of threshold */
-	size = 0;
+	size = entries = 0;
 	for (i = 0; i < thresholds->primary->size; i++) {
 		if (thresholds->primary->entries[i].eventfd != eventfd)
 			size++;
+		else
+			entries++;
 	}
 
 	new = thresholds->spare;
+
+	/* If no items related to eventfd have been cleared, nothing to do */
+	if (!entries)
+		goto unlock;
 
 	/* Set thresholds array to NULL if we don't have thresholds */
 	if (!size) {
@@ -4770,6 +4820,308 @@ out_kfree:
 	return ret;
 }
 
+static u64 memcg_meminfo_recursive_read(struct cgroup_subsys_state *css,
+				     struct cftype *cft)
+{
+	return mem_cgroup_from_css(css)->meminfo_recursive;
+}
+
+static int memcg_meminfo_recursive_write(struct cgroup_subsys_state *css,
+				      struct cftype *cft, u64 val)
+{
+	int retval = 0;
+	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+
+	if (memcg->meminfo_recursive == val)
+		return 0;
+
+	if (val == 1 || val == 0) 
+		memcg->meminfo_recursive = val;
+	else
+		retval = -EINVAL;
+
+	return retval;
+}
+
+static inline unsigned long memcg_read_stat(struct mem_cgroup *memcg,
+					     int idx)
+{
+	unsigned long val = 0;
+	struct mem_cgroup *iter;
+
+	for_each_mem_cgroup_tree(iter, memcg)
+		val += memcg_page_state(iter, idx);
+
+	return val;
+}
+
+static unsigned long memcg_nr_lru_pages(struct mem_cgroup *memcg,
+			unsigned int lru_mask)
+{
+	unsigned long nr = 0;
+	struct mem_cgroup *iter;
+
+	for_each_mem_cgroup_tree(iter, memcg)
+		nr += mem_cgroup_nr_lru_pages(iter, lru_mask);
+
+	return nr;
+}
+
+static int mem_cgroup_meminfo_read(struct seq_file *m, void *v)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(seq_css(m));
+	u64 mem_limit, mem_usage;
+	u64 mem_swap, mem_swap_usage;
+	unsigned long mem_cache, mem_swap_cache;
+	unsigned long mem_active, mem_inactive;
+	unsigned long mem_active_anon, mem_inactive_anon;
+	unsigned long mem_active_file, mem_inactive_file;
+	unsigned long mem_unevictable;
+	unsigned long mem_rss, mem_rss_huge;
+	unsigned long mem_file_map, mem_shmem;
+
+	mem_limit = memcg->memory.max;
+	/* if limit not set, use host ram total size*/
+	if (mem_limit == PAGE_COUNTER_MAX)
+		mem_limit = totalram_pages() * PAGE_SIZE;
+	else
+		mem_limit = mem_limit * PAGE_SIZE;
+	mem_usage = (u64)mem_cgroup_usage(memcg, false) * PAGE_SIZE;
+	mem_swap = memcg->memsw.max;
+
+	if (mem_swap == PAGE_COUNTER_MAX)
+		mem_swap = total_swap_pages * PAGE_SIZE;
+	else
+		mem_swap = mem_swap * PAGE_SIZE;
+	mem_swap_usage = (u64)mem_cgroup_usage(memcg, true) * PAGE_SIZE - mem_usage;
+
+	if (!memcg->meminfo_recursive) {
+		mem_cache = memcg_page_state(memcg, MEMCG_CACHE);
+		mem_swap_cache = memcg_page_state(memcg, MEMCG_SWAP);
+		mem_active = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_ACTIVE_ANON)) +
+				mem_cgroup_nr_lru_pages(memcg, BIT(LRU_ACTIVE_FILE));
+		mem_inactive = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_INACTIVE_ANON)) +
+				mem_cgroup_nr_lru_pages(memcg, BIT(LRU_INACTIVE_FILE));
+		mem_active_anon = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_ACTIVE_ANON));
+		mem_inactive_anon = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_INACTIVE_ANON));
+		mem_active_file = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_ACTIVE_FILE));
+		mem_inactive_file = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_INACTIVE_FILE));
+		mem_unevictable = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_UNEVICTABLE));
+		mem_rss = memcg_page_state(memcg, MEMCG_RSS);
+		mem_rss_huge = memcg_page_state(memcg, MEMCG_RSS_HUGE) * HPAGE_PMD_NR;
+		mem_file_map = memcg_page_state(memcg, NR_FILE_MAPPED);
+		mem_shmem = 0;
+	} else {
+		mem_cache = memcg_read_stat(memcg, MEMCG_CACHE);
+		mem_swap_cache = memcg_read_stat(memcg, MEMCG_SWAP);
+		mem_active = memcg_nr_lru_pages(memcg, BIT(LRU_ACTIVE_ANON)) +
+				memcg_nr_lru_pages(memcg, BIT(LRU_ACTIVE_FILE));
+		mem_inactive = memcg_nr_lru_pages(memcg, BIT(LRU_INACTIVE_ANON)) +
+				memcg_nr_lru_pages(memcg, BIT(LRU_INACTIVE_FILE));
+		mem_active_anon = memcg_nr_lru_pages(memcg, BIT(LRU_ACTIVE_ANON));
+		mem_inactive_anon = memcg_nr_lru_pages(memcg, BIT(LRU_INACTIVE_ANON));
+		mem_active_file = memcg_nr_lru_pages(memcg, BIT(LRU_ACTIVE_FILE));
+		mem_inactive_file = memcg_nr_lru_pages(memcg, BIT(LRU_INACTIVE_FILE));
+		mem_unevictable = memcg_nr_lru_pages(memcg, BIT(LRU_UNEVICTABLE));
+		mem_rss = memcg_read_stat(memcg, MEMCG_RSS);
+		mem_rss_huge = memcg_read_stat(memcg, MEMCG_RSS_HUGE) * HPAGE_PMD_NR;
+		mem_file_map = memcg_read_stat(memcg, NR_FILE_MAPPED);
+		mem_shmem = memcg_read_stat(memcg, NR_SHMEM);
+	}
+
+	/*
+	 * Tagged format, for easy grepping and expansion.
+	 */
+	seq_printf(m,
+		"MemTotal:       %8lu kB\n"
+		"MemFree:        %8lu kB\n"
+		"Buffers:        %8lu kB\n"
+		"Cached:         %8lu kB\n"
+		"SwapCached:     %8lu kB\n"
+		"Active:         %8lu kB\n"
+		"Inactive:       %8lu kB\n"
+		"Active(anon):   %8lu kB\n"
+		"Inactive(anon): %8lu kB\n"
+		"Active(file):   %8lu kB\n"
+		"Inactive(file): %8lu kB\n"
+		"Unevictable:    %8lu kB\n"
+		"Mlocked:        %8lu kB\n"
+#ifdef CONFIG_HIGHMEM
+		"HighTotal:      %8lu kB\n"
+		"HighFree:       %8lu kB\n"
+		"LowTotal:       %8lu kB\n"
+		"LowFree:        %8lu kB\n"
+#endif
+#ifndef CONFIG_MMU
+		"MmapCopy:       %8lu kB\n"
+#endif
+		"SwapTotal:      %8lu kB\n"
+		"SwapFree:       %8lu kB\n"
+		"Dirty:          %8lu kB\n"
+		"Writeback:      %8lu kB\n"
+		"AnonPages:      %8lu kB\n"
+		"Mapped:         %8lu kB\n"
+		"Shmem:          %8lu kB\n"
+		"Slab:           %8lu kB\n"
+		"SReclaimable:   %8lu kB\n"
+		"SUnreclaim:     %8lu kB\n"
+		"KernelStack:    %8lu kB\n"
+		"PageTables:     %8lu kB\n"
+#ifdef CONFIG_QUICKLIST
+		"Quicklists:     %8lu kB\n"
+#endif
+		"NFS_Unstable:   %8lu kB\n"
+		"Bounce:         %8lu kB\n"
+		"WritebackTmp:   %8lu kB\n"
+		"CommitLimit:    %8lu kB\n"
+		"Committed_AS:   %8lu kB\n"
+		"VmallocTotal:   %8lu kB\n"
+		"VmallocUsed:    %8lu kB\n"
+		"VmallocChunk:   %8lu kB\n"
+#ifdef CONFIG_MEMORY_FAILURE
+		"HardwareCorrupted: %5lu kB\n"
+#endif
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+		"AnonHugePages:  %8lu kB\n"
+#endif
+		,
+		(unsigned long)(mem_limit / 1024),
+		(unsigned long)((mem_limit - mem_usage) / 1024),
+		(unsigned long)0,
+		K(mem_cache),
+		K(mem_swap_cache),
+		K(mem_active),//K(pages[LRU_ACTIVE_ANON]   + pages[LRU_ACTIVE_FILE]),
+		K(mem_inactive),//K(pages[LRU_INACTIVE_ANON] + pages[LRU_INACTIVE_FILE]),
+		K(mem_active_anon),//K(pages[LRU_ACTIVE_ANON]),
+		K(mem_inactive_anon),//K(pages[LRU_INACTIVE_ANON]),
+		K(mem_active_file),//K(pages[LRU_ACTIVE_FILE]),
+		K(mem_inactive_file),//K(pages[LRU_INACTIVE_FILE]),
+		K(mem_unevictable),//K(pages[LRU_UNEVICTABLE]),
+		(unsigned long)0,//K(global_page_state(NR_MLOCK)),
+#ifdef CONFIG_HIGHMEM
+		(unsigned long)0,//K(i.totalhigh),
+		(unsigned long)0,//K(i.freehigh),
+		(unsigned long)0,//K(i.totalram-i.totalhigh),
+		(unsigned long)0,//K(i.freeram-i.freehigh),
+#endif
+#ifndef CONFIG_MMU
+		(unsigned long)0,//K((unsigned long) atomic_long_read(&mmap_pages_allocated)),
+#endif
+		(unsigned long)(mem_swap / 1024),
+		(unsigned long)((mem_swap - mem_swap_usage) / 1024),
+		(unsigned long)0,//K(global_page_state(NR_FILE_DIRTY)),
+		(unsigned long)0,//K(global_page_state(NR_WRITEBACK)),
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+		K(mem_rss + mem_rss_huge),
+		//K(global_page_state(NR_ANON_PAGES)
+		 // + global_page_state(NR_ANON_TRANSPARENT_HUGEPAGES) *
+		  //HPAGE_PMD_NR),
+#else
+		K(mem_rss), //K(global_page_state(NR_ANON_PAGES)),
+#endif
+		K(mem_file_map),//K(global_page_state(NR_FILE_MAPPED)),
+		K(mem_shmem), //K(global_page_state(NR_SHMEM)),
+		(unsigned long)0, //K(global_page_state(NR_SLAB_RECLAIMABLE) +
+				//global_page_state(NR_SLAB_UNRECLAIMABLE)),
+		(unsigned long)0, //K(global_page_state(NR_SLAB_RECLAIMABLE)),
+		(unsigned long)0, //K(global_page_state(NR_SLAB_UNRECLAIMABLE)),
+		(unsigned long)0, //global_page_state(NR_KERNEL_STACK) * THREAD_SIZE / 1024,
+		(unsigned long)0, //K(global_page_state(NR_PAGETABLE)),
+#ifdef CONFIG_QUICKLIST
+		(unsigned long)0, //K(quicklist_total_size()),
+#endif
+		(unsigned long)0, //K(global_page_state(NR_UNSTABLE_NFS)),
+		(unsigned long)0, //K(global_page_state(NR_BOUNCE)),
+		(unsigned long)0, //K(global_page_state(NR_WRITEBACK_TEMP)),
+		(unsigned long)0, //K(vm_commit_limit()),
+		(unsigned long)0, //K(committed),
+		(unsigned long)0, //(unsigned long)VMALLOC_TOTAL >> 10,
+		(unsigned long)0, //vmi.used >> 10,
+		(unsigned long)0, //vmi.largest_chunk >> 10
+#ifdef CONFIG_MEMORY_FAILURE
+		(unsigned long)0, //,atomic_long_read(&num_poisoned_pages) << (PAGE_SHIFT - 10)
+#endif
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+		K(mem_rss_huge)
+#endif
+		);
+
+	//hugetlb_report_meminfo(m);
+
+	//arch_report_meminfo(m);
+
+	return 0;
+}
+
+#define NR_VM_WRITEBACK_STAT_ITEMS	2
+extern const char * const vmstat_text[];
+extern unsigned int vmstat_text_size;
+
+static int mem_cgroup_vmstat_read(struct seq_file *m, void *vv)
+{
+	unsigned long *v1, *v;
+	int i, stat_items_size;
+	struct mem_cgroup *memcg = mem_cgroup_from_css(seq_css(m));
+	u64 mem_limit, mem_usage;
+
+	mem_limit = memcg->memory.max;
+	if (mem_limit == PAGE_COUNTER_MAX)
+		mem_limit = totalram_pages() *PAGE_SIZE;
+	else
+		mem_limit = mem_limit * PAGE_SIZE;
+	mem_usage = (u64)mem_cgroup_usage(memcg, false) * PAGE_SIZE;
+
+	stat_items_size = vmstat_text_size * sizeof(unsigned long);
+
+#ifdef CONFIG_VM_EVENT_COUNTERS
+	stat_items_size += sizeof(struct vm_event_state);
+#endif
+
+	v1 = v = kzalloc(stat_items_size, GFP_KERNEL);
+	if (!v)
+		return -ENOMEM;
+
+	v[NR_FREE_PAGES] = (mem_limit - mem_usage) >> PAGE_SHIFT;
+	v[NR_ZONE_INACTIVE_ANON] = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_INACTIVE_ANON));
+	v[NR_ZONE_ACTIVE_ANON] = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_ACTIVE_ANON));
+	v[NR_ZONE_INACTIVE_FILE] = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_INACTIVE_FILE));
+	v[NR_ZONE_ACTIVE_FILE] = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_ACTIVE_FILE));
+	v[NR_ZONE_UNEVICTABLE] = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_UNEVICTABLE));
+	v[NR_MLOCK] = 0;
+#if 0
+	v[NR_ANON_PAGES] = v[NR_INACTIVE_ANON] + v[NR_ACTIVE_ANON];
+	v[NR_FILE_MAPPED] = memcg_page_state(memcg, memcg1_stats[4]);
+	v[NR_FILE_PAGES] = memcg_page_state(memcg, memcg1_stats[0]);
+	v[NR_FILE_DIRTY] = 0;
+	v[NR_WRITEBACK] = 0;
+	v[NR_SLAB_RECLAIMABLE] = 0;
+	v[NR_SLAB_UNRECLAIMABLE] = 0;
+	v[NR_PAGETABLE] = 0;
+	v[NR_KERNEL_STACK] = 0;
+	v[NR_UNSTABLE_NFS] = 0;
+#endif
+
+	v += NR_VM_ZONE_STAT_ITEMS;
+#if IS_ENABLED(CONFIG_ZSMALLOC)
+	v += 1;
+#endif
+	v += NR_VM_NUMA_STAT_ITEMS;
+	v += NR_VM_NODE_STAT_ITEMS;
+	v += NR_VM_WRITEBACK_STAT_ITEMS;
+
+#ifdef CONFIG_VM_EVENT_COUNTERS
+	//all_vm_events(v);
+	v[PGPGIN] = memcg_events_local(memcg, memcg1_events[0]) * (PAGE_SIZE / 1024);		/* sectors -> kbytes */
+	v[PGPGOUT] = memcg_events_local(memcg, memcg1_events[1]) * (PAGE_SIZE / 1024);
+#endif
+	for ( i = 0; i < vmstat_text_size; i++ )
+	{
+		seq_printf(m, "%s %lu\n", vmstat_text[i], v1[i]);
+	}
+	kfree(v1);
+	return 0;
+}
+
 static struct cftype mem_cgroup_legacy_files[] = {
 	{
 		.name = "usage_in_bytes",
@@ -4843,6 +5195,19 @@ static struct cftype mem_cgroup_legacy_files[] = {
 		.seq_show = memcg_numa_stat_show,
 	},
 #endif
+	{
+		.name = "meminfo",
+		.seq_show = mem_cgroup_meminfo_read,
+	},
+	{
+		.name = "meminfo_recursive",
+		.write_u64 = memcg_meminfo_recursive_write,
+		.read_u64 = memcg_meminfo_recursive_read,
+	},
+	{
+		.name = "vmstat",
+		.seq_show = mem_cgroup_vmstat_read,
+	},
 	{
 		.name = "kmem.limit_in_bytes",
 		.private = MEMFILE_PRIVATE(_KMEM, RES_LIMIT),
@@ -5037,7 +5402,7 @@ static void mem_cgroup_free(struct mem_cgroup *memcg)
 	 * Flush percpu vmstats and vmevents to guarantee the value correctness
 	 * on parent's and all ancestor levels.
 	 */
-	memcg_flush_percpu_vmstats(memcg, false);
+	memcg_flush_percpu_vmstats(memcg);
 	memcg_flush_percpu_vmevents(memcg);
 	__mem_cgroup_free(memcg);
 }
@@ -5484,14 +5849,6 @@ static int mem_cgroup_move_account(struct page *page,
 		__mod_lruvec_state(to_vec, NR_WRITEBACK, nr_pages);
 	}
 
-#ifdef CONFIG_TRANSPARENT_HUGEPAGE
-	if (compound && !list_empty(page_deferred_list(page))) {
-		spin_lock(&from->deferred_split_queue.split_queue_lock);
-		list_del_init(page_deferred_list(page));
-		from->deferred_split_queue.split_queue_len--;
-		spin_unlock(&from->deferred_split_queue.split_queue_lock);
-	}
-#endif
 	/*
 	 * It is safe to change page->mem_cgroup here because the page
 	 * is referenced, charged, and isolated - we can't race with
@@ -5500,16 +5857,6 @@ static int mem_cgroup_move_account(struct page *page,
 
 	/* caller should have done css_get */
 	page->mem_cgroup = to;
-
-#ifdef CONFIG_TRANSPARENT_HUGEPAGE
-	if (compound && list_empty(page_deferred_list(page))) {
-		spin_lock(&to->deferred_split_queue.split_queue_lock);
-		list_add_tail(page_deferred_list(page),
-			      &to->deferred_split_queue.split_queue);
-		to->deferred_split_queue.split_queue_len++;
-		spin_unlock(&to->deferred_split_queue.split_queue_lock);
-	}
-#endif
 
 	spin_unlock_irqrestore(&from->move_lock, flags);
 
@@ -6827,19 +7174,9 @@ void mem_cgroup_sk_alloc(struct sock *sk)
 	if (!mem_cgroup_sockets_enabled)
 		return;
 
-	/*
-	 * Socket cloning can throw us here with sk_memcg already
-	 * filled. It won't however, necessarily happen from
-	 * process context. So the test for root memcg given
-	 * the current task's memcg won't help us in this case.
-	 *
-	 * Respecting the original socket's memcg is a better
-	 * decision in this case.
-	 */
-	if (sk->sk_memcg) {
-		css_get(&sk->sk_memcg->css);
+	/* Do not associate the sock with unrelated interrupted task's memcg. */
+	if (in_interrupt())
 		return;
-	}
 
 	rcu_read_lock();
 	memcg = mem_cgroup_from_task(current);

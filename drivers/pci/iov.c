@@ -187,10 +187,10 @@ int pci_iov_add_virtfn(struct pci_dev *dev, int id)
 	sprintf(buf, "virtfn%u", id);
 	rc = sysfs_create_link(&dev->dev.kobj, &virtfn->dev.kobj, buf);
 	if (rc)
-		goto failed2;
+		goto failed1;
 	rc = sysfs_create_link(&virtfn->dev.kobj, &dev->dev.kobj, "physfn");
 	if (rc)
-		goto failed3;
+		goto failed2;
 
 	kobject_uevent(&virtfn->dev.kobj, KOBJ_CHANGE);
 
@@ -198,11 +198,10 @@ int pci_iov_add_virtfn(struct pci_dev *dev, int id)
 
 	return 0;
 
-failed3:
-	sysfs_remove_link(&dev->dev.kobj, buf);
 failed2:
-	pci_stop_and_remove_bus_device(virtfn);
+	sysfs_remove_link(&dev->dev.kobj, buf);
 failed1:
+	pci_stop_and_remove_bus_device(virtfn);
 	pci_dev_put(dev);
 failed0:
 	virtfn_remove_bus(dev->bus, bus);
@@ -294,6 +293,8 @@ static ssize_t sriov_numvfs_store(struct device *dev,
 
 	if (num_vfs == 0) {
 		/* disable VFs */
+		dev_info(&pdev->dev, "disable vfs. old vfs %d, new vfs %d\n",
+			 pdev->sriov->num_VFs, num_vfs);
 		ret = pdev->driver->sriov_configure(pdev, 0);
 		goto exit;
 	}
@@ -305,6 +306,9 @@ static ssize_t sriov_numvfs_store(struct device *dev,
 		ret = -EBUSY;
 		goto exit;
 	}
+
+	dev_info(&pdev->dev, "enable vfs. old vfs %d, new vfs %d\n",
+		 pdev->sriov->num_VFs, num_vfs);
 
 	ret = pdev->driver->sriov_configure(pdev, num_vfs);
 	if (ret < 0)
@@ -566,6 +570,8 @@ static void sriov_disable(struct pci_dev *dev)
 
 	if (!iov->num_VFs)
 		return;
+
+	pr_info("disable %d sriov vfs\n", iov->num_VFs);
 
 	sriov_del_vfs(dev);
 	iov->ctrl &= ~(PCI_SRIOV_CTRL_VFE | PCI_SRIOV_CTRL_MSE);
