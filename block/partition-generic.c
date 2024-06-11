@@ -123,6 +123,7 @@ ssize_t part_stat_show(struct device *dev,
 	unsigned int inflight;
 
 	inflight = part_in_flight(q, p);
+	sync_io_ticks(p, inflight > 0 || blk_queue_quiesced(q));
 	return sprintf(buf,
 		"%8lu %8lu %8llu %8u "
 		"%8lu %8lu %8llu %8u "
@@ -378,6 +379,9 @@ struct hd_struct *add_partition(struct gendisk *disk, int partno,
 	err = device_add(pdev);
 	if (err)
 		goto out_put;
+
+	if (device_is_hidden(ddev))
+		device_hide(pdev);
 
 	err = -ENOMEM;
 	p->holder_dir = kobject_create_and_add("holders", &pdev->kobj);

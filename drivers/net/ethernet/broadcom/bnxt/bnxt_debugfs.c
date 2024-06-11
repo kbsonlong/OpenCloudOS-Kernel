@@ -11,9 +11,15 @@
 #include <linux/module.h>
 #include <linux/pci.h>
 #include "bnxt_hsi.h"
+#include "bnxt_compat.h"
+#ifdef HAVE_DIM
 #include <linux/dim.h>
+#else
+#include "bnxt_dim.h"
+#endif
 #include "bnxt.h"
-#include "bnxt_debugfs.h"
+
+#ifdef CONFIG_DEBUG_FS
 
 static struct dentry *bnxt_debug_mnt;
 
@@ -105,3 +111,5 @@ void bnxt_debug_exit(void)
 {
 	debugfs_remove_recursive(bnxt_debug_mnt);
 }
+
+#endif /* CONFIG_DEBUG_FS */

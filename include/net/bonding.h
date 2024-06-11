@@ -25,6 +25,7 @@
 #include <linux/etherdevice.h>
 #include <linux/reciprocal_div.h>
 #include <linux/if_link.h>
+#include <linux/kabi.h>
 
 #include <net/bond_3ad.h>
 #include <net/bond_alb.h>
@@ -147,6 +148,9 @@ struct bond_params {
 
 	/* 2 bytes of padding : see ether_addr_equal_64bits() */
 	u8 ad_actor_system[ETH_ALEN + 2];
+
+	KABI_RESERVE(1);
+	KABI_RESERVE(2);
 };
 
 struct bond_parm_tbl {
@@ -184,6 +188,11 @@ struct slave {
 	struct kobject kobj;
 	struct rtnl_link_stats64 slave_stats;
 };
+
+static inline struct slave *to_slave(struct kobject *kobj)
+{
+	return container_of(kobj, struct slave, kobj);
+}
 
 struct bond_up_slave {
 	unsigned int	count;
@@ -747,6 +756,9 @@ extern struct bond_parm_tbl ad_select_tbl[];
 
 /* exported from bond_netlink.c */
 extern struct rtnl_link_ops bond_link_ops;
+
+/* exported from bond_sysfs_slave.c */
+extern const struct sysfs_ops slave_sysfs_ops;
 
 static inline void bond_tx_drop(struct net_device *dev, struct sk_buff *skb)
 {

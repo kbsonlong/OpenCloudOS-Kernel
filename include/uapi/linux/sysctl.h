@@ -23,7 +23,7 @@
 #ifndef _UAPI_LINUX_SYSCTL_H
 #define _UAPI_LINUX_SYSCTL_H
 
-#include <linux/kernel.h>
+#include <linux/const.h>
 #include <linux/types.h>
 #include <linux/compiler.h>
 
@@ -429,6 +429,7 @@ enum
 	NET_TCP_TW_IGNORE_SYN_TSVAL_ZERO=126,
 	NET_IPV4_TCP_RTO_MIN=127,
 	NET_IPV4_TCP_RTO_MAX=128,
+	NET_IPV4_TCP_TW_TIMEOUT=129,
 };
 
 enum {

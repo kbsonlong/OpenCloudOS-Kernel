@@ -5,8 +5,10 @@
 #include <linux/sched.h>
 #include <linux/vtime.h>
 #include <linux/context_tracking_state.h>
-#include <asm/ptrace.h>
+#include <linux/instrumentation.h>
 
+#include <asm/ptrace.h>
+#include <linux/sli.h>
 
 #ifdef CONFIG_CONTEXT_TRACKING
 extern void context_tracking_cpu_set(int cpu);
@@ -24,7 +26,6 @@ static inline void user_enter(void)
 {
 	if (context_tracking_is_enabled())
 		context_tracking_enter(CONTEXT_USER);
-
 }
 static inline void user_exit(void)
 {
@@ -37,7 +38,6 @@ static inline void user_enter_irqoff(void)
 {
 	if (context_tracking_is_enabled())
 		__context_tracking_enter(CONTEXT_USER);
-
 }
 static inline void user_exit_irqoff(void)
 {
@@ -85,6 +85,7 @@ static inline void user_enter(void) { }
 static inline void user_exit(void) { }
 static inline void user_enter_irqoff(void) { }
 static inline void user_exit_irqoff(void) { }
+
 static inline enum ctx_state exception_enter(void) { return 0; }
 static inline void exception_exit(enum ctx_state prev_ctx) { }
 static inline enum ctx_state ct_state(void) { return CONTEXT_DISABLED; }

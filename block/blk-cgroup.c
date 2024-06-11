@@ -721,7 +721,9 @@ static void blkcg_dkstats_seqf_print(struct blkcg *blkcg, struct hd_struct *hd,
 	char buf[BDEVNAME_SIZE];
 	unsigned long rd_nsecs = blkcg_part_stat_read(blkcg, hd, nsecs[READ]);
 	unsigned long wr_nsecs = blkcg_part_stat_read(blkcg, hd, nsecs[WRITE]);
+	struct request_queue *q = part_to_disk(hd)->queue;
 
+	sync_io_ticks(hd, blk_queue_quiesced(q) || part_in_flight(q, hd) > 0);
 	seq_printf(seqf, "%4d %7d %s %lu %lu %lu "
 		   "%u %lu %lu %lu %u %u %u %u %u %u\n",
 		   MAJOR(part_devt(hd)), MINOR(part_devt(hd)),
@@ -801,9 +803,8 @@ static int blkcg_dkstats_enable(struct cgroup_subsys_state *css,
 	return 0;
 }
 
-static int blkcg_dkstats_show(struct seq_file *sf, void *v)
+static int blkcg_dkstats_show_comm(struct seq_file *sf, void *v, struct blkcg *blkcg)
 {
-	struct blkcg *blkcg = css_to_blkcg(seq_css(sf));
 	struct class_dev_iter iter;
 	struct device *dev;
 
@@ -822,6 +823,18 @@ static int blkcg_dkstats_show(struct seq_file *sf, void *v)
  out:
 	mutex_unlock(&blkcg_pol_mutex);
 	return 0;
+}
+
+int blkcg_cgroupfs_dkstats_show(struct seq_file *m, void *v)
+{
+	struct blkcg *blkcg = css_to_blkcg(task_css(current, io_cgrp_id));
+	return blkcg_dkstats_show_comm(m, v, blkcg);
+}
+
+static int blkcg_dkstats_show(struct seq_file *sf, void *v)
+{
+	struct blkcg *blkcg = css_to_blkcg(seq_css(sf));
+	return blkcg_dkstats_show_comm(sf, v, blkcg);
 }
 
 const char *blkg_dev_name(struct blkcg_gq *blkg)
@@ -1188,13 +1201,20 @@ int blkg_conf_prep(struct blkcg *blkcg, const struct blkcg_policy *pol,
 			goto fail;
 		}
 
+		if (radix_tree_preload(GFP_KERNEL)) {
+			blkg_free(new_blkg);
+			ret = -ENOMEM;
+			goto fail;
+		}
+
 		rcu_read_lock();
 		spin_lock_irq(&q->queue_lock);
 
 		blkg = blkg_lookup_check(pos, pol, q);
 		if (IS_ERR(blkg)) {
 			ret = PTR_ERR(blkg);
-			goto fail_unlock;
+			blkg_free(new_blkg);
+			goto fail_preloaded;
 		}
 
 		if (blkg) {
@@ -1203,9 +1223,11 @@ int blkg_conf_prep(struct blkcg *blkcg, const struct blkcg_policy *pol,
 			blkg = blkg_create(pos, q, new_blkg);
 			if (IS_ERR(blkg)) {
 				ret = PTR_ERR(blkg);
-				goto fail_unlock;
+				goto fail_preloaded;
 			}
 		}
+
+		radix_tree_preload_end();
 
 		if (pos == blkcg)
 			goto success;
@@ -1216,6 +1238,8 @@ success:
 	ctx->body = input;
 	return 0;
 
+fail_preloaded:
+	radix_tree_preload_end();
 fail_unlock:
 	spin_unlock_irq(&q->queue_lock);
 	rcu_read_unlock();
@@ -1423,6 +1447,8 @@ static void blkcg_css_offline(struct cgroup_subsys_state *css)
  */
 void blkcg_destroy_blkgs(struct blkcg *blkcg)
 {
+	might_sleep();
+
 	spin_lock_irq(&blkcg->lock);
 
 	while (!hlist_empty(&blkcg->blkg_list)) {
@@ -1430,14 +1456,20 @@ void blkcg_destroy_blkgs(struct blkcg *blkcg)
 						struct blkcg_gq, blkcg_node);
 		struct request_queue *q = blkg->q;
 
-		if (spin_trylock(&q->queue_lock)) {
-			blkg_destroy(blkg);
-			spin_unlock(&q->queue_lock);
-		} else {
+		if (need_resched() || !spin_trylock(&q->queue_lock)) {
+			/*
+			 * Given that the system can accumulate a huge number
+			 * of blkgs in pathological cases, check to see if we
+			 * need to rescheduling to avoid softlockup.
+			 */
 			spin_unlock_irq(&blkcg->lock);
-			cpu_relax();
+			cond_resched();
 			spin_lock_irq(&blkcg->lock);
+			continue;
 		}
+
+		blkg_destroy(blkg);
+		spin_unlock(&q->queue_lock);
 	}
 
 	spin_unlock_irq(&blkcg->lock);
@@ -1565,13 +1597,15 @@ int blkcg_init_queue(struct request_queue *q)
 	if (preloaded)
 		radix_tree_preload_end();
 
-	ret = blk_iolatency_init(q);
-	if (ret)
-		goto err_destroy_all;
-
 	ret = blk_throtl_init(q);
 	if (ret)
 		goto err_destroy_all;
+
+	ret = blk_iolatency_init(q);
+	if (ret) {
+		blk_throtl_exit(q);
+		goto err_destroy_all;
+	}
 	return 0;
 
 err_destroy_all:

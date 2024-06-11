@@ -119,6 +119,8 @@
 
 #define SO_DETACH_REUSEPORT_BPF 68
 
+#define SO_NETNS_COOKIE		71
+
 #if !defined(__KERNEL__)
 
 #if __BITS_PER_LONG == 64 || (defined(__x86_64__) && defined(__ILP32__))
@@ -143,5 +145,9 @@
 #define SCM_TIMESTAMPING        SO_TIMESTAMPING
 
 #endif
+/* get the MARK of a flow which have been set by iptables*/
+#define SO_MARK2		1000
 
+/* get the tvpcinfo which have been set by tcp_v4_syn_recv_sock_toa*/
+#define SO_TVPC_INFO		5000
 #endif /* __ASM_GENERIC_SOCKET_H */

@@ -22,6 +22,7 @@
 #include <linux/error-injection.h>
 #include <linux/tracepoint-defs.h>
 #include <linux/srcu.h>
+#include <linux/kabi.h>
 
 #include <linux/percpu.h>
 #include <asm/module.h>
@@ -446,6 +447,11 @@ struct module {
 	/* The command line arguments (may be mangled).  People like
 	   keeping pointers to this stuff */
 	char *args;
+
+	KABI_RESERVE(1);
+	KABI_RESERVE(2);
+	KABI_RESERVE(3);
+	KABI_RESERVE(4);
 
 #ifdef CONFIG_SMP
 	/* Per-cpu data. */

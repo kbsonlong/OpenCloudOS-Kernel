@@ -13,6 +13,7 @@
 #include <linux/atomic.h>
 #include <linux/page-flags.h>
 #include <asm/page.h>
+#include <linux/kabi.h>
 
 struct notifier_block;
 
@@ -275,6 +276,10 @@ struct swap_info_struct {
 					 */
 	struct work_struct discard_work; /* discard worker */
 	struct swap_cluster_list discard_clusters; /* discard clusters list */
+
+	KABI_RESERVE(1);
+	KABI_RESERVE(2);
+
 	struct plist_node avail_lists[0]; /*
 					   * entries in swap_avail_heads, one
 					   * entry per node.
@@ -365,6 +370,7 @@ extern int vm_swappiness;
 #define ADDITIONAL_RECLAIM_RATIO 2
 extern unsigned long pagecache_over_limit(void);
 extern void shrink_page_cache(gfp_t mask, struct page *page);
+extern unsigned long shrink_page_cache_memcg(gfp_t mask, struct mem_cgroup *memcg, unsigned long nr_pages);
 extern unsigned long vm_pagecache_limit_pages;
 extern unsigned long vm_pagecache_limit_reclaim_pages;
 extern int vm_pagecache_limit_ratio;
@@ -374,6 +380,7 @@ extern unsigned int vm_pagecache_limit_async;
 extern unsigned int vm_pagecache_ignore_slab;
 extern int kpagecache_limitd_run(void);
 extern void kpagecache_limitd_stop(void);
+extern unsigned int vm_pagecache_limit_global;
 extern int remove_mapping(struct address_space *mapping, struct page *page);
 extern unsigned long vm_total_pages;
 
@@ -485,6 +492,7 @@ struct backing_dev_info;
 extern int init_swap_address_space(unsigned int type, unsigned long nr_pages);
 extern void exit_swap_address_space(unsigned int type);
 extern struct swap_info_struct *get_swap_device(swp_entry_t entry);
+sector_t swap_page_sector(struct page *page);
 
 static inline void put_swap_device(struct swap_info_struct *si)
 {

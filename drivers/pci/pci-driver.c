@@ -26,8 +26,6 @@ struct pci_dynid {
 	struct pci_device_id id;
 };
 
-static int network_strict_sort;
-
 /**
  * pci_add_dynid - add a new PCI device ID to this driver and re-probe devices
  * @drv: target pci driver
@@ -366,32 +364,6 @@ static int pci_call_probe(struct pci_driver *drv, struct pci_dev *dev,
 	return error;
 }
 
-#define STORAGE_PROBE_DELAY	(5*HZ)
-static void
-storage_probe_delay(struct device *dev) {
-	static long lastprobe = 0;
-	long delta = lastprobe + STORAGE_PROBE_DELAY - jiffies;
-	if(lastprobe && delta > 0 && delta < STORAGE_PROBE_DELAY) {
-		dev_info(dev, "probe delay %ld ms\n", delta * 1000 / HZ);
-		while(delta > 0)
-			delta = schedule_timeout_interruptible(delta);
-	}
-	lastprobe = jiffies;
-}
-
-#define NETWORK_PROBE_DELAY	(5*HZ)
-static void
-network_probe_delay(struct device *dev) {
-	static long lastprobe = 0;
-	long delta = lastprobe + NETWORK_PROBE_DELAY - jiffies;
-	if(lastprobe && delta > 0 && delta < NETWORK_PROBE_DELAY) {
-		dev_info(dev, "probe delay %ld ms\n", delta * 1000 / HZ);
-		while(delta > 0)
-			delta = schedule_timeout_interruptible(delta);
-	}
-	lastprobe = jiffies;
-}
-
 /**
  * __pci_device_probe - check if a driver wants to claim a specific PCI device
  * @drv: driver to call to check if it wants the PCI device
@@ -409,13 +381,8 @@ static int __pci_device_probe(struct pci_driver *drv, struct pci_dev *pci_dev)
 		error = -ENODEV;
 
 		id = pci_match_device(drv, pci_dev);
-		if (id) {
-			if((pci_dev->class>>16) == PCI_BASE_CLASS_STORAGE && pci_dev->vendor != 0x1af4)
-				storage_probe_delay(&pci_dev->dev);
-			if((pci_dev->class>>16) == PCI_BASE_CLASS_NETWORK && network_strict_sort)
-				network_probe_delay(&pci_dev->dev);
+		if (id)
 			error = pci_call_probe(drv, pci_dev, id);
-		}
 	}
 	return error;
 }
@@ -952,6 +919,8 @@ static int pci_pm_resume_noirq(struct device *dev)
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	struct device_driver *drv = dev->driver;
 	int error = 0;
+	pci_power_t prev_state = pci_dev->current_state;
+	bool skip_bus_pm = pci_dev->skip_bus_pm;
 
 	if (dev_pm_may_skip_resume(dev))
 		return 0;
@@ -970,11 +939,14 @@ static int pci_pm_resume_noirq(struct device *dev)
 	 * configuration here and attempting to put them into D0 again is
 	 * pointless, so avoid doing that.
 	 */
-	if (!(pci_dev->skip_bus_pm && pm_suspend_no_platform()))
+	if (!(skip_bus_pm && pm_suspend_no_platform()))
 		pci_pm_default_resume_early(pci_dev);
 
 	pci_fixup_device(pci_fixup_resume_early, pci_dev);
 	pcie_pme_root_status_cleanup(pci_dev);
+
+	if (!skip_bus_pm && prev_state == PCI_D3cold)
+		pci_bridge_wait_for_secondary_bus(pci_dev);
 
 	if (pci_has_legacy_pm_support(pci_dev))
 		return pci_legacy_resume_early(dev);
@@ -1366,6 +1338,7 @@ static int pci_pm_runtime_resume(struct device *dev)
 	int rc = 0;
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	const struct dev_pm_ops *pm = dev->driver ? dev->driver->pm : NULL;
+	pci_power_t prev_state = pci_dev->current_state;
 
 	/*
 	 * Restoring config space is necessary even if the device is not bound
@@ -1380,6 +1353,9 @@ static int pci_pm_runtime_resume(struct device *dev)
 	pci_fixup_device(pci_fixup_resume_early, pci_dev);
 	pci_enable_wake(pci_dev, PCI_D0, false);
 	pci_fixup_device(pci_fixup_resume, pci_dev);
+
+	if (prev_state == PCI_D3cold)
+		pci_bridge_wait_for_secondary_bus(pci_dev);
 
 	if (pm && pm->runtime_resume)
 		rc = pm->runtime_resume(dev);
@@ -1738,10 +1714,3 @@ static int __init pci_driver_init(void)
 	return 0;
 }
 postcore_initcall(pci_driver_init);
-
-static int parse_network_strict_sort(char *arg)
-{
-	network_strict_sort = 1;
-	return 0;
-}
-early_param("network-strict-sort", parse_network_strict_sort);
