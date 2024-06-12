@@ -33,6 +33,11 @@ struct cpuacct {
 	struct kernel_cpustat __percpu	*cpustat;
 	struct timespec64 uptime;
 	u64 idletime;
+
+	KABI_RESERVE(1);
+	KABI_RESERVE(2);
+	KABI_RESERVE(3);
+	KABI_RESERVE(4);
 };
 
 static inline struct cpuacct *css_ca(struct cgroup_subsys_state *css)
@@ -119,7 +124,7 @@ static u64 cpuacct_cpuusage_read(struct cpuacct *ca, int cpu,
 	/*
 	 * Take rq->lock to make 64-bit read safe on 32-bit platforms.
 	 */
-	raw_spin_lock_irq(&cpu_rq(cpu)->lock);
+	raw_spin_rq_lock_irq(cpu_rq(cpu));
 #endif
 
 	if (index == CPUACCT_STAT_NSTATS) {
@@ -133,7 +138,7 @@ static u64 cpuacct_cpuusage_read(struct cpuacct *ca, int cpu,
 	}
 
 #ifndef CONFIG_64BIT
-	raw_spin_unlock_irq(&cpu_rq(cpu)->lock);
+	raw_spin_rq_unlock_irq(cpu_rq(cpu));
 #endif
 
 	return data;
@@ -148,14 +153,14 @@ static void cpuacct_cpuusage_write(struct cpuacct *ca, int cpu, u64 val)
 	/*
 	 * Take rq->lock to make 64-bit write safe on 32-bit platforms.
 	 */
-	raw_spin_lock_irq(&cpu_rq(cpu)->lock);
+	raw_spin_rq_lock_irq(cpu_rq(cpu));
 #endif
 
 	for (i = 0; i < CPUACCT_STAT_NSTATS; i++)
 		cpuusage->usages[i] = val;
 
 #ifndef CONFIG_64BIT
-	raw_spin_unlock_irq(&cpu_rq(cpu)->lock);
+	raw_spin_rq_unlock_irq(cpu_rq(cpu));
 #endif
 }
 
@@ -260,13 +265,13 @@ static int cpuacct_all_seq_show(struct seq_file *m, void *V)
 			 * Take rq->lock to make 64-bit read safe on 32-bit
 			 * platforms.
 			 */
-			raw_spin_lock_irq(&cpu_rq(cpu)->lock);
+			raw_spin_rq_lock_irq(cpu_rq(cpu));
 #endif
 
 			seq_printf(m, " %llu", cpuusage->usages[index]);
 
 #ifndef CONFIG_64BIT
-			raw_spin_unlock_irq(&cpu_rq(cpu)->lock);
+			raw_spin_rq_unlock_irq(cpu_rq(cpu));
 #endif
 		}
 		seq_puts(m, "\n");
@@ -323,6 +328,7 @@ static int cpuacct_uptime_show_comm(struct seq_file *sf, void *v, struct cpuacct
 	return 0;
 }
 
+#ifdef CONFIG_CGROUP_SLI
 static int cpuacct_sli_show(struct seq_file *sf, void *v)
 {
 	struct cgroup *cgrp = seq_css(sf)->cgroup;
@@ -336,11 +342,29 @@ static int cpuacct_sli_max_show(struct seq_file *sf, void *v)
 
 	return sli_schedlat_max_show(sf, cgrp);
 }
+#endif
 
 int cpuacct_cgroupfs_uptime_show(struct seq_file *m, void *v)
 {
-	struct cpuacct *ca = task_ca(current);
-	return cpuacct_uptime_show_comm(m, v, ca);
+	int ret;
+	struct cgroup_subsys_state *css;
+	struct cpuacct *ca;
+
+	css = cgroupfs_get_parent_role_cgroup(current,
+			CGROUPFS_CGROUP_ROLE_POD_GROUPS, cpuacct_cgrp_id);
+	ca = css_ca(css);
+	ret = cpuacct_uptime_show_comm(m, v, ca);
+	css_put(css);
+
+	return ret;
+}
+
+int cpuacct_cgroupfs_cpu_usage(struct cgroup_subsys_state *css, int cpu, u64 *sys, u64 *user)
+{
+	struct cpuacct *ca = css_ca(css);
+	*user = cpuacct_cpuusage_read(ca, cpu, CPUACCT_STAT_USER);
+	*sys = cpuacct_cpuusage_read(ca, cpu, CPUACCT_STAT_SYSTEM);
+	return 0;
 }
 
 static int cpuacct_uptime_show(struct seq_file *sf, void *v)
@@ -395,6 +419,17 @@ static struct cftype files[] = {
 		.seq_next = cgroup_mbuf_next,
 		.seq_stop = cgroup_mbuf_stop,
 	},
+#ifdef CONFIG_PSI
+        {
+                .name = "cpu.pressure",
+                .flags = CFTYPE_NO_PREFIX,
+                .seq_show = cgroup_cpu_pressure_show,
+                .write = cgroup_cpu_pressure_write,
+                .poll = cgroup_pressure_poll,
+                .release = cgroup_pressure_release,
+        },
+#endif /* CONFIG_PSI */
+#ifdef CONFIG_CGROUP_SLI
 	{
 		.name = "sli",
 		.flags = CFTYPE_NOT_ON_ROOT,
@@ -405,6 +440,22 @@ static struct cftype files[] = {
 		.flags = CFTYPE_NOT_ON_ROOT,
 		.seq_show = cpuacct_sli_max_show,
 	},
+	{
+		.name = "sli.control",
+		.write = cgroup_sli_control_write,
+		.seq_show = cgroup_sli_control_show,
+	},
+	{
+		.name = "sli.monitor",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.open = cgroup_sli_monitor_open,
+		.seq_show = cgroup_sli_monitor_show,
+		.seq_start = cgroup_sli_monitor_start,
+		.seq_next = cgroup_sli_monitor_next,
+		.seq_stop = cgroup_sli_monitor_stop,
+		.poll = cgroup_sli_monitor_poll,
+	},
+#endif
 	{ }	/* terminate */
 };
 

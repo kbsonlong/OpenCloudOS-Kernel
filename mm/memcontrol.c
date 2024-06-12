@@ -20,6 +20,9 @@
  * Lockless page tracking & accounting
  * Unified hierarchy configuration model
  * Copyright (C) 2015 Red Hat, Inc., Johannes Weiner
+ *
+ * Per memcg lru locking
+ * Copyright (C) 2020 Alibaba, Inc, Alex Shi
  */
 
 #include <linux/page_counter.h>
@@ -27,6 +30,7 @@
 #include <linux/cgroup.h>
 #include <linux/pagewalk.h>
 #include <linux/sched/mm.h>
+#include <linux/psi.h>
 #include <linux/shmem_fs.h>
 #include <linux/hugetlb.h>
 #include <linux/pagemap.h>
@@ -59,6 +63,7 @@
 #include <linux/tracehook.h>
 #include <linux/psi.h>
 #include <linux/seq_buf.h>
+#include <linux/namei.h>
 #include "internal.h"
 #include <net/sock.h>
 #include <net/ip.h>
@@ -74,8 +79,11 @@ EXPORT_SYMBOL(memory_cgrp_subsys);
 
 struct mem_cgroup *root_mem_cgroup __read_mostly;
 
+#define MEMCG_PAGECACHE_RETRIES		20
 #define MEM_CGROUP_RECLAIM_RETRIES	5
+#ifdef CONFIG_MEM_QOS
 #define DEFAULT_PAGE_RECLAIM_RATIO	5
+#endif
 #define PAGECACHE_MAX_RATIO_MIN 5
 #define PAGECACHE_MAX_RATIO_MAX 100
 
@@ -83,32 +91,52 @@ struct mem_cgroup *root_mem_cgroup __read_mostly;
 static bool cgroup_memory_nosocket;
 
 /* Kernel memory accounting disabled? */
-static bool cgroup_memory_nokmem;
+bool cgroup_memory_nokmem = IS_ENABLED(CONFIG_MEMCG_KMEM_DEFAULT_OFF);
 
 /* Whether the swap controller is active */
 #ifdef CONFIG_MEMCG_SWAP
-int do_swap_account __read_mostly;
+bool cgroup_memory_noswap __read_mostly;
 #else
-#define do_swap_account		0
+#define cgroup_memory_noswap		1
 #endif
 
 #ifdef CONFIG_CGROUP_WRITEBACK
 static DECLARE_WAIT_QUEUE_HEAD(memcg_cgwb_frn_waitq);
 #endif
 
+#ifdef CONFIG_MEM_QOS
+unsigned int sysctl_clean_dying_memcg_async;
+unsigned int sysctl_clean_dying_memcg_threshold = 100;
+static struct task_struct *kclean_dying_memcg;
+DECLARE_WAIT_QUEUE_HEAD(kclean_dying_memcg_wq);
+
+int sysctl_vm_memory_qos;
+/* default has none reclaim priority */
+int sysctl_vm_qos_highest_reclaim_prio = CGROUP_PRIORITY_MAX;
+
+static unsigned long rmem_wmark_limit;
+static unsigned long rmem_wmark_setpoint;
+static unsigned long rmem_wmark_freerun;
+static long memcg_pos_ratio;
+static atomic_long_t memcg_allocated_count;
+static atomic_long_t memcg_reclaimed_count;
+static unsigned long memcg_reclaim_goal;
+static int memcg_cur_reclaim_prio = CGROUP_PRIORITY_MAX;
+static DEFINE_SPINLOCK(memcg_reclaim_prio_lock);
+/* workqueue for async reclaim */
+struct workqueue_struct *memcg_async_reclaim_wq;
+#define ASYNC_DISTANCE_DIV	1000000
+#define ASYNC_RATIO_DIV		100
+#define ASYNC_DISTANCE_DEF	1
+#else
+#define sysctl_vm_memory_qos	false
+#endif
+
 /* Whether legacy memory+swap accounting is active */
 static bool do_memsw_account(void)
 {
-	return !cgroup_subsys_on_dfl(memory_cgrp_subsys) && do_swap_account;
+	return !cgroup_subsys_on_dfl(memory_cgrp_subsys) && !cgroup_memory_noswap;
 }
-
-static const char *const mem_cgroup_lru_names[] = {
-	"inactive_anon",
-	"active_anon",
-	"inactive_file",
-	"active_file",
-	"unevictable",
-};
 
 #define THRESHOLDS_EVENTS_TARGET 128
 #define SOFTLIMIT_EVENTS_TARGET 1024
@@ -212,14 +240,6 @@ static struct move_charge_struct {
 #define	MEM_CGROUP_MAX_RECLAIM_LOOPS		100
 #define	MEM_CGROUP_MAX_SOFT_LIMIT_RECLAIM_LOOPS	2
 
-enum charge_type {
-	MEM_CGROUP_CHARGE_TYPE_CACHE = 0,
-	MEM_CGROUP_CHARGE_TYPE_ANON,
-	MEM_CGROUP_CHARGE_TYPE_SWAPOUT,	/* for accounting swapcache */
-	MEM_CGROUP_CHARGE_TYPE_DROP,	/* a page was unused swap cache */
-	NR_CHARGE_TYPE,
-};
-
 /* for encoding cft->private value on file */
 enum res_type {
 	_MEM,
@@ -234,6 +254,23 @@ enum res_type {
 #define MEMFILE_ATTR(val)	((val) & 0xffff)
 /* Used for OOM nofiier */
 #define OOM_CONTROL		(0)
+
+#ifndef CONFIG_MEM_QOS
+/*
+ * Iteration constructs for visiting all cgroups (under a tree).  If
+ * loops are exited prematurely (break), mem_cgroup_iter_break() must
+ * be used for reference counting.
+ */
+#define for_each_mem_cgroup_tree(iter, root)           \
+	for (iter = mem_cgroup_iter(root, NULL, NULL);  \
+		iter != NULL;                              \
+		iter = mem_cgroup_iter(root, iter, NULL))
+
+#define for_each_mem_cgroup(iter)                      \
+	for (iter = mem_cgroup_iter(NULL, NULL, NULL);  \
+		iter != NULL;                              \
+		iter = mem_cgroup_iter(NULL, iter, NULL))
+#endif
 
 static inline bool should_force_charge(void)
 {
@@ -255,8 +292,101 @@ struct cgroup_subsys_state *vmpressure_to_css(struct vmpressure *vmpr)
 }
 
 #ifdef CONFIG_MEMCG_KMEM
+static DEFINE_SPINLOCK(objcg_lock);
+
+static void obj_cgroup_release(struct percpu_ref *ref)
+{
+	struct obj_cgroup *objcg = container_of(ref, struct obj_cgroup, refcnt);
+	struct mem_cgroup *memcg;
+	unsigned int nr_bytes;
+	unsigned int nr_pages;
+	unsigned long flags;
+
+	/*
+	 * At this point all allocated objects are freed, and
+	 * objcg->nr_charged_bytes can't have an arbitrary byte value.
+	 * However, it can be PAGE_SIZE or (x * PAGE_SIZE).
+	 *
+	 * The following sequence can lead to it:
+	 * 1) CPU0: objcg == stock->cached_objcg
+	 * 2) CPU1: we do a small allocation (e.g. 92 bytes),
+	 *          PAGE_SIZE bytes are charged
+	 * 3) CPU1: a process from another memcg is allocating something,
+	 *          the stock if flushed,
+	 *          objcg->nr_charged_bytes = PAGE_SIZE - 92
+	 * 5) CPU0: we do release this object,
+	 *          92 bytes are added to stock->nr_bytes
+	 * 6) CPU0: stock is flushed,
+	 *          92 bytes are added to objcg->nr_charged_bytes
+	 *
+	 * In the result, nr_charged_bytes == PAGE_SIZE.
+	 * This page will be uncharged in obj_cgroup_release().
+	 */
+	nr_bytes = atomic_read(&objcg->nr_charged_bytes);
+	WARN_ON_ONCE(nr_bytes & (PAGE_SIZE - 1));
+	nr_pages = nr_bytes >> PAGE_SHIFT;
+
+	spin_lock_irqsave(&objcg_lock, flags);
+	memcg = obj_cgroup_memcg(objcg);
+	if (nr_pages)
+		__memcg_kmem_uncharge(memcg, nr_pages);
+
+	list_del(&objcg->list);
+	spin_unlock_irqrestore(&objcg_lock, flags);
+	mem_cgroup_put(memcg);
+
+	percpu_ref_exit(ref);
+	kfree_rcu(objcg, rcu);
+}
+
+static struct obj_cgroup *obj_cgroup_alloc(void)
+{
+	struct obj_cgroup *objcg;
+	int ret;
+
+	objcg = kzalloc(sizeof(struct obj_cgroup), GFP_KERNEL);
+	if (!objcg)
+		return NULL;
+
+	ret = percpu_ref_init(&objcg->refcnt, obj_cgroup_release, 0,
+			      GFP_KERNEL);
+	if (ret) {
+		kfree(objcg);
+		return NULL;
+	}
+	INIT_LIST_HEAD(&objcg->list);
+	return objcg;
+}
+
+static void memcg_reparent_objcgs(struct mem_cgroup *memcg,
+				  struct mem_cgroup *parent)
+{
+	struct obj_cgroup *objcg, *iter;
+
+	objcg = rcu_replace_pointer(memcg->objcg, NULL, true);
+
+	spin_lock_irq(&objcg_lock);
+
+	/* Move active objcg to the parent's list */
+	xchg(&objcg->memcg, parent);
+	css_get(&parent->css);
+	list_add(&objcg->list, &parent->objcg_list);
+
+	/* Move already reparented objcgs to the parent's list */
+	list_for_each_entry(iter, &memcg->objcg_list, list) {
+		css_get(&parent->css);
+		xchg(&iter->memcg, parent);
+		css_put(&memcg->css);
+	}
+	list_splice(&memcg->objcg_list, &parent->objcg_list);
+
+	spin_unlock_irq(&objcg_lock);
+
+	percpu_ref_kill(&objcg->refcnt);
+}
+
 /*
- * This will be the memcg's index in each cache's ->memcg_params.memcg_caches.
+ * This will be used as a shrinker list's index.
  * The main reason for not using cgroup id for this:
  *  this works better in sparse environments, where we have a lot of memcgs,
  *  but only a few kmem-limited. Or also, if we have, for instance, 200
@@ -299,14 +429,12 @@ void memcg_put_cache_ids(void)
 
 /*
  * A lot of the calls to the cache allocation functions are expected to be
- * inlined by the compiler. Since the calls to memcg_kmem_get_cache are
+ * inlined by the compiler. Since the calls to memcg_slab_pre_alloc_hook() are
  * conditional to this static branch, we'll have to allow modules that does
  * kmem_cache_alloc and the such to see this symbol as well
  */
 DEFINE_STATIC_KEY_FALSE(memcg_kmem_enabled_key);
 EXPORT_SYMBOL(memcg_kmem_enabled_key);
-
-struct workqueue_struct *memcg_kmem_cache_wq;
 #endif
 
 static int memcg_shrinker_map_size;
@@ -450,7 +578,7 @@ struct cgroup_subsys_state *mem_cgroup_css_from_page(struct page *page)
 
 	memcg = page->mem_cgroup;
 
-	if (!memcg || !cgroup_subsys_on_dfl(memory_cgrp_subsys))
+	if (!memcg)
 		memcg = root_mem_cgroup;
 
 	return &memcg->css;
@@ -475,10 +603,17 @@ ino_t page_cgroup_ino(struct page *page)
 	unsigned long ino = 0;
 
 	rcu_read_lock();
-	if (PageSlab(page) && !PageTail(page))
-		memcg = memcg_from_slab_page(page);
-	else
-		memcg = READ_ONCE(page->mem_cgroup);
+	memcg = page->mem_cgroup;
+
+	/*
+	 * The lowest bit set means that memcg isn't a valid
+	 * memcg pointer, but a obj_cgroups pointer.
+	 * In this case the page is shared and doesn't belong
+	 * to any specific memory cgroup.
+	 */
+	if ((unsigned long) memcg & 0x1UL)
+		memcg = NULL;
+
 	while (memcg && !(memcg->css.flags & CSS_ONLINE))
 		memcg = parent_mem_cgroup(memcg);
 	if (memcg)
@@ -679,13 +814,16 @@ mem_cgroup_largest_soft_limit_node(struct mem_cgroup_tree_per_node *mctz)
  */
 void __mod_memcg_state(struct mem_cgroup *memcg, int idx, int val)
 {
-	long x;
+	long x, threshold = MEMCG_CHARGE_BATCH;
 
 	if (mem_cgroup_disabled())
 		return;
 
+	if (vmstat_item_in_bytes(idx))
+		threshold <<= PAGE_SHIFT;
+
 	x = val + __this_cpu_read(memcg->vmstats_percpu->stat[idx]);
-	if (unlikely(abs(x) > MEMCG_CHARGE_BATCH)) {
+	if (unlikely(abs(x) > threshold)) {
 		struct mem_cgroup *mi;
 
 		/*
@@ -699,12 +837,14 @@ void __mod_memcg_state(struct mem_cgroup *memcg, int idx, int val)
 	}
 	__this_cpu_write(memcg->vmstats_percpu->stat[idx], x);
 
-	if (idx == MEMCG_CACHE) {
+#ifdef CONFIG_MEM_QOS
+	if (idx == NR_FILE_PAGES) {
 		if (val > 0)
 			page_counter_charge(&memcg->pagecache, val);
 		else
 			page_counter_uncharge(&memcg->pagecache, -val);
 	}
+#endif
 }
 
 static struct mem_cgroup_per_node *
@@ -716,6 +856,37 @@ parent_nodeinfo(struct mem_cgroup_per_node *pn, int nid)
 	if (!parent)
 		return NULL;
 	return mem_cgroup_nodeinfo(parent, nid);
+}
+
+void __mod_memcg_lruvec_state(struct lruvec *lruvec, enum node_stat_item idx,
+			      int val)
+{
+	struct mem_cgroup_per_node *pn;
+	struct mem_cgroup *memcg;
+	long x, threshold = MEMCG_CHARGE_BATCH;
+
+	pn = container_of(lruvec, struct mem_cgroup_per_node, lruvec);
+	memcg = pn->memcg;
+
+	/* Update memcg */
+	__mod_memcg_state(memcg, idx, val);
+
+	/* Update lruvec */
+	__this_cpu_add(pn->lruvec_stat_local->count[idx], val);
+
+	if (vmstat_item_in_bytes(idx))
+		threshold <<= PAGE_SHIFT;
+
+	x = val + __this_cpu_read(pn->lruvec_stat_cpu->count[idx]);
+	if (unlikely(abs(x) > threshold)) {
+		pg_data_t *pgdat = lruvec_pgdat(lruvec);
+		struct mem_cgroup_per_node *pi;
+
+		for (pi = pn; pi; pi = parent_nodeinfo(pi, pgdat->node_id))
+			atomic_long_add(x, &pi->lruvec_stat[idx]);
+		x = 0;
+	}
+	__this_cpu_write(pn->lruvec_stat_cpu->count[idx], x);
 }
 
 /**
@@ -731,46 +902,22 @@ parent_nodeinfo(struct mem_cgroup_per_node *pn, int nid)
 void __mod_lruvec_state(struct lruvec *lruvec, enum node_stat_item idx,
 			int val)
 {
-	pg_data_t *pgdat = lruvec_pgdat(lruvec);
-	struct mem_cgroup_per_node *pn;
-	struct mem_cgroup *memcg;
-	long x;
-
 	/* Update node */
-	__mod_node_page_state(pgdat, idx, val);
+	__mod_node_page_state(lruvec_pgdat(lruvec), idx, val);
 
-	if (mem_cgroup_disabled())
-		return;
-
-	pn = container_of(lruvec, struct mem_cgroup_per_node, lruvec);
-	memcg = pn->memcg;
-
-	/* Update memcg */
-	__mod_memcg_state(memcg, idx, val);
-
-	/* Update lruvec */
-	__this_cpu_add(pn->lruvec_stat_local->count[idx], val);
-
-	x = val + __this_cpu_read(pn->lruvec_stat_cpu->count[idx]);
-	if (unlikely(abs(x) > MEMCG_CHARGE_BATCH)) {
-		struct mem_cgroup_per_node *pi;
-
-		for (pi = pn; pi; pi = parent_nodeinfo(pi, pgdat->node_id))
-			atomic_long_add(x, &pi->lruvec_stat[idx]);
-		x = 0;
-	}
-	__this_cpu_write(pn->lruvec_stat_cpu->count[idx], x);
+	/* Update memcg and lruvec */
+	if (!mem_cgroup_disabled())
+		__mod_memcg_lruvec_state(lruvec, idx, val);
 }
 
 void __mod_lruvec_slab_state(void *p, enum node_stat_item idx, int val)
 {
-	struct page *page = virt_to_head_page(p);
-	pg_data_t *pgdat = page_pgdat(page);
+	pg_data_t *pgdat = page_pgdat(virt_to_page(p));
 	struct mem_cgroup *memcg;
 	struct lruvec *lruvec;
 
 	rcu_read_lock();
-	memcg = memcg_from_slab_page(page);
+	memcg = mem_cgroup_from_obj(p);
 
 	/*
 	 * Untracked pages have no memcg, no lruvec. Update only the
@@ -781,7 +928,7 @@ void __mod_lruvec_slab_state(void *p, enum node_stat_item idx, int val)
 	if (!memcg) {
 		__mod_node_page_state(pgdat, idx, val);
 	} else {
-		lruvec = mem_cgroup_lruvec(pgdat, memcg);
+		lruvec = mem_cgroup_lruvec(memcg, pgdat);
 		__mod_lruvec_state(lruvec, idx, val);
 	}
 	rcu_read_unlock();
@@ -795,6 +942,24 @@ void mod_memcg_obj_state(void *p, int idx, int val)
 	memcg = mem_cgroup_from_obj(p);
 	if (memcg)
 		mod_memcg_state(memcg, idx, val);
+	rcu_read_unlock();
+}
+
+/*
+ * mod_objcg_mlstate() may be called with irq enabled, so
+ * mod_memcg_lruvec_state() should be used.
+ */
+static inline void mod_objcg_mlstate(struct obj_cgroup *objcg,
+				     struct pglist_data *pgdat,
+				     enum node_stat_item idx, int nr)
+{
+	struct mem_cgroup *memcg;
+	struct lruvec *lruvec;
+
+	rcu_read_lock();
+	memcg = obj_cgroup_memcg(objcg);
+	lruvec = mem_cgroup_lruvec(memcg, pgdat);
+	mod_memcg_lruvec_state(lruvec, idx, nr);
 	rcu_read_unlock();
 }
 
@@ -844,26 +1009,8 @@ static unsigned long memcg_events_local(struct mem_cgroup *memcg, int event)
 }
 
 static void mem_cgroup_charge_statistics(struct mem_cgroup *memcg,
-					 struct page *page,
-					 bool compound, int nr_pages)
+					 int nr_pages)
 {
-	/*
-	 * Here, RSS means 'mapped anon' and anon's SwapCache. Shmem/tmpfs is
-	 * counted as CACHE even if it's on ANON LRU.
-	 */
-	if (PageAnon(page))
-		__mod_memcg_state(memcg, MEMCG_RSS, nr_pages);
-	else {
-		__mod_memcg_state(memcg, MEMCG_CACHE, nr_pages);
-		if (PageSwapBacked(page))
-			__mod_memcg_state(memcg, NR_SHMEM, nr_pages);
-	}
-
-	if (compound) {
-		VM_BUG_ON_PAGE(!PageTransHuge(page), page);
-		__mod_memcg_state(memcg, MEMCG_RSS_HUGE, nr_pages);
-	}
-
 	/* pagein of a big page is an event. So, ignore page size */
 	if (nr_pages > 0)
 		__count_memcg_events(memcg, PGPGIN, 1);
@@ -1199,6 +1346,171 @@ static void invalidate_reclaim_iterators(struct mem_cgroup *dead_memcg)
 						dead_memcg);
 }
 
+/*
+ * Test whether @memcg has children, dead or alive.  Note that this
+ * function doesn't care whether @memcg has use_hierarchy enabled and
+ * returns %true if there are child csses according to the cgroup
+ * hierarchy.  Testing use_hierarchy is the caller's responsiblity.
+ */
+static inline bool memcg_has_children(struct mem_cgroup *memcg)
+{
+	bool ret;
+
+	rcu_read_lock();
+	ret = css_next_child(NULL, &memcg->css);
+	rcu_read_unlock();
+	return ret;
+}
+
+#ifdef CONFIG_MEM_QOS
+/* memcg oom priority */
+/*
+ * do_mem_cgroup_account_oom_skip - account the memcg with OOM-unkillable task
+ * @memcg: mem_cgroup struct with OOM-unkillable task
+ * @oc: oom_control struct
+ *
+ * Account OOM-unkillable task to its cgroup and up to the OOMing cgroup's
+ * @num_oom_skip, if any one of the tasks of one cgroup hierarchy are OOM-unkillable
+ * we skip this cgroup hierarchy when select the victim cgroup.
+ *
+ * The @num_oom_skip must be reset when bad process selection has finished,
+ * since before the next round bad process selection, these OOM-unkillable
+ * tasks might become killable.
+ *
+ */
+static void do_mem_cgroup_account_oom_skip(struct mem_cgroup *memcg,
+                                           struct oom_control *oc)
+{
+        struct mem_cgroup *root;
+        struct cgroup_subsys_state *css;
+
+        if (!oc->priority_select)
+                return;
+        if (unlikely(!memcg))
+                return;
+        root = oc->memcg;
+        if (!root)
+                root = root_mem_cgroup;
+
+        css = &memcg->css;
+        while (css) {
+                struct mem_cgroup *tmp;
+
+                tmp = mem_cgroup_from_css(css);
+                tmp->num_oom_skip++;
+                /*
+                 * Put these cgroups into a list to
+                 * reduce the iteration time when reset
+                 * the @num_oom_skip.
+                 */
+                if (!tmp->next_reset) {
+                        css_get(&tmp->css);
+                        tmp->next_reset = oc->reset_list;
+                        oc->reset_list = tmp;
+                }
+
+                if (mem_cgroup_from_css(css) == root)
+                        break;
+
+                css = css->parent;
+        }
+}
+
+void mem_cgroup_account_oom_skip(struct task_struct *task,
+				 struct oom_control *oc)
+{
+        do_mem_cgroup_account_oom_skip(mem_cgroup_from_task(task), oc);
+}
+
+/*
+ * __mem_cgroup_select_victim - select the victim memcg based on the base_prio
+ * @parent: corresponding cgroup_subsys_state struct of memcg
+ * @base_prio: lowest priority.
+ *
+ * Note:
+ * a. Rules of comparison: priority first, then page counter
+ * b. The smaller the number, the higher the priority
+ *
+ */
+static struct cgroup_subsys_state *
+__mem_cgroup_select_victim(struct cgroup_subsys_state *parent,
+			   int base_prio)
+{
+	struct cgroup_subsys_state *chosen = NULL;
+	int chosen_priority;
+	struct mem_cgroup *iter, *memcg, *chosen_memcg;
+
+	/* no proc or all unkillable */
+	if (!parent->nr_procs ||
+	    parent->nr_procs <= mem_cgroup_from_css(parent)->num_oom_skip)
+		return NULL;
+
+	chosen_priority = base_prio;
+	/* chosen = parent when all tasks are in parent */
+	if (cgroup_priority(parent) >= chosen_priority)
+		chosen = parent;
+	memcg = mem_cgroup_from_css(parent);
+	for_each_mem_cgroup_tree(iter, memcg) {
+		struct cgroup_subsys_state *css = &iter->css;
+		int prio = cgroup_priority(css);
+
+		if (css->nr_procs <= iter->num_oom_skip)
+			continue;
+		if (prio < chosen_priority)
+			continue;
+		else if (prio > chosen_priority || !chosen) {
+			chosen_priority = prio;
+			chosen = css;
+			continue;
+		}
+		chosen_memcg = mem_cgroup_from_css(chosen);
+		/* equal priority check memory usage */
+		if (do_memsw_account()) {
+			if (page_counter_read(&iter->memsw) >
+				page_counter_read(&chosen_memcg->memsw))
+				chosen = css;
+		} else if (page_counter_read(&iter->memory) >
+			page_counter_read(&chosen_memcg->memory)) {
+			chosen = css;
+		}
+	}
+
+	return chosen;
+}
+
+static struct mem_cgroup *
+mem_cgroup_select_victim_cgroup(struct mem_cgroup *memcg, int base_prio)
+{
+	struct cgroup_subsys_state *parent, *victim;
+
+	/* if priority reclaim's target priority larger than max return null */
+	if (base_prio >= CGROUP_PRIORITY_MAX)
+		return NULL;
+
+	if (!memcg->use_hierarchy) {
+		/* memcg higher priority, return NULL */
+		if (cgroup_priority(&memcg->css) < base_prio)
+			return NULL;
+		css_get(&memcg->css);
+		return memcg;
+	}
+
+again:
+	rcu_read_lock();
+	parent = &memcg->css;
+	victim = __mem_cgroup_select_victim(parent, base_prio);
+
+	if (likely(victim)) {
+		rcu_read_unlock();
+		if (!css_tryget(victim))
+			goto again;
+		return mem_cgroup_from_css(victim);
+	}
+	rcu_read_unlock();
+	return NULL;
+}
+#endif /* CONFIG_MEM_QOS */
+
 /**
  * mem_cgroup_scan_tasks - iterate over tasks of a memory cgroup hierarchy
  * @memcg: hierarchy root
@@ -1210,15 +1522,15 @@ static void invalidate_reclaim_iterators(struct mem_cgroup *dead_memcg)
  * value, the function breaks the iteration loop and returns the value.
  * Otherwise, it will iterate over all tasks and return 0.
  *
- * This function must not be called for the root memory cgroup.
  */
 int mem_cgroup_scan_tasks(struct mem_cgroup *memcg,
 			  int (*fn)(struct task_struct *, void *), void *arg)
 {
 	struct mem_cgroup *iter;
 	int ret = 0;
-
+#ifndef CONFIG_MEM_QOS
 	BUG_ON(memcg == root_mem_cgroup);
+#endif
 
 	for_each_mem_cgroup_tree(iter, memcg) {
 		struct css_task_iter it;
@@ -1236,6 +1548,194 @@ int mem_cgroup_scan_tasks(struct mem_cgroup *memcg,
 	return ret;
 }
 
+#ifdef CONFIG_MEM_QOS
+void mem_cgroup_select_bad_process(struct oom_control *oc)
+{
+	struct mem_cgroup *memcg, *victim, *iter;
+
+	memcg = oc->memcg;
+	if (!memcg)
+		memcg = root_mem_cgroup;
+
+	victim = memcg;
+
+retry:
+	if (oc->priority_select) {
+		victim = mem_cgroup_select_victim_cgroup(memcg,
+							 oc->base_priority);
+		if (!victim) {
+			/* root_memcg and being killed with MMF_OOM_SKIP */
+			if (mem_cgroup_is_root(memcg) && oc->num_skip)
+				oc->chosen = (void *)-1UL;
+			goto out;
+		}
+	}
+
+	mem_cgroup_scan_tasks(victim, oom_evaluate_task, oc);
+	if (oc->priority_select) {
+		css_put(&victim->css);
+		if (oc->chosen == (void *)-1UL)
+			goto out;
+		if (!oc->chosen && victim != memcg) {
+			do_mem_cgroup_account_oom_skip(victim, oc);
+			goto retry;
+		}
+	}
+out:
+	/* See comments in mem_cgroup_account_oom_skip() */
+	while (oc->reset_list) {
+		iter = oc->reset_list;
+		iter->num_oom_skip = 0;
+		oc->reset_list = iter->next_reset;
+		iter->next_reset = NULL;
+		css_put(&iter->css);
+	}
+}
+
+static int memcg_get_prio(struct mem_cgroup *memcg);
+
+void mem_cgroup_oom_select_bad_process(struct oom_control *oc)
+{
+	struct mem_cgroup *memcg;
+	memcg = oc->memcg;
+
+	if (!memcg)
+		memcg = root_mem_cgroup;
+
+	if (!sysctl_vm_memory_qos)
+		oc->priority_select = false;
+	else
+		oc->priority_select = memcg->use_priority_oom;
+
+	oc->base_priority = memcg_get_prio(memcg);
+	mem_cgroup_select_bad_process(oc);
+}
+
+static void priority_kill_process(struct task_struct *victim,
+				  struct oom_control *oc)
+{
+	struct task_struct *p;
+	struct mm_struct *mm;
+	struct mem_cgroup *memcg;
+
+	p = find_lock_task_mm(victim);
+	if (!p) {
+		put_task_struct(victim);
+		return;
+	} else if (victim != p) {
+		get_task_struct(p);
+		put_task_struct(victim);
+		victim = p;
+	}
+
+	if ((victim->signal->flags & SIGNAL_GROUP_EXIT) || (thread_group_empty(victim) &&
+	    (victim->flags & PF_EXITING))) {
+		task_unlock(victim);
+		put_task_struct(victim);
+		return;
+	}
+
+	/* Now we select [ victim ] to kill, just record it to mbuf */
+	memcg = mem_cgroup_from_task(victim);
+	mbuf_print(memcg->css.cgroup, "memqos: Killing process [ %s ] pid [ %d ] for memory reclaim",
+               victim->comm, victim->pid);
+
+	/* Get a reference to safely compare mm after task_unlock(victim) */
+	mm = victim->mm;
+	mmgrab(mm);
+
+	do_send_sig_info(SIGKILL, SEND_SIG_PRIV, victim, PIDTYPE_TGID);
+	victim->exit_timestamp = ktime_to_ns(ktime_get());
+
+	task_unlock(victim);
+	mmdrop(mm);
+
+	exp_thread_group_exit(victim);
+
+	put_task_struct(victim);
+}
+
+static int priority_kill_memcg_member(struct task_struct *task, void *arg)
+{
+	get_task_struct(task);
+	priority_kill_process(task, (struct oom_control *)arg);
+
+	return 0;
+}
+
+void mem_cgroup_priority_reclaim(struct oom_control *oc)
+{
+	struct mem_cgroup *memcg;
+
+	/* memcg priority is only used in non-root memory cgroup */
+	if (!oc->memcg || oc->memcg == root_mem_cgroup)
+		return;
+
+	/*
+	 * Atomic memory allocation may be used in the interrupt context,
+	 * the priority reclaim may take a long time. Therefore we skip
+	 * this case.
+	 */
+	if (!(oc->gfp_mask & __GFP_DIRECT_RECLAIM))
+		return;
+
+	if (!mutex_trylock(&oom_lock))
+		return;
+
+	oc->priority_select = true;
+	oc->base_priority = oc->memcg->css.cgroup->priority + 1;
+	oc->memcg = root_mem_cgroup;
+	oc->chosen = NULL;
+
+	/* Select the bad process */
+	mem_cgroup_select_bad_process(oc);
+
+	if (oc->chosen && oc->chosen != (void *)-1UL) {
+		rcu_read_lock();
+
+		memcg = mem_cgroup_from_task(oc->chosen);
+		if (memcg == root_mem_cgroup || !memcg) {
+			put_task_struct(oc->chosen);
+			rcu_read_unlock();
+			mutex_unlock(&oom_lock);
+			return;
+		}
+
+		css_get(&memcg->css);
+		rcu_read_unlock();
+
+		if (memcg->oom_group) {
+			mem_cgroup_scan_tasks(memcg,
+					      priority_kill_memcg_member, oc);
+			put_task_struct(oc->chosen);
+		} else {
+			priority_kill_process(oc->chosen, oc);
+		}
+
+		mem_cgroup_put(memcg);
+	}
+
+	mutex_unlock(&oom_lock);
+}
+#endif
+
+#ifdef CONFIG_DEBUG_VM
+void lruvec_memcg_debug(struct lruvec *lruvec, struct page *page)
+{
+	struct mem_cgroup *memcg;
+
+	if (mem_cgroup_disabled())
+		return;
+
+	memcg = page_memcg(page);
+
+	if (!memcg)
+		VM_BUG_ON_PAGE(lruvec_memcg(lruvec) != root_mem_cgroup, page);
+	else
+		VM_BUG_ON_PAGE(lruvec_memcg(lruvec) != memcg, page);
+}
+#endif
+
 /**
  * mem_cgroup_page_lruvec - return lruvec for isolating/putting an LRU page
  * @page: the page
@@ -1252,11 +1752,11 @@ struct lruvec *mem_cgroup_page_lruvec(struct page *page, struct pglist_data *pgd
 	struct lruvec *lruvec;
 
 	if (mem_cgroup_disabled()) {
-		lruvec = &pgdat->lruvec;
+		lruvec = &pgdat->__lruvec;
 		goto out;
 	}
 
-	memcg = page->mem_cgroup;
+	memcg = page_memcg(page);
 	VM_WARN_ON_ONCE_PAGE(!memcg, page);
 	if (!memcg)
 		memcg = root_mem_cgroup;
@@ -1271,6 +1771,60 @@ out:
 	 */
 	if (unlikely(lruvec->pgdat != pgdat))
 		lruvec->pgdat = pgdat;
+	return lruvec;
+}
+
+/**
+ * lock_page_lruvec - lock and return lruvec for a given page.
+ * @page: the page
+ *
+ * This series functions should be used in either conditions:
+ * PageLRU is cleared or unset
+ * or page->_refcount is zero
+ * or page is locked.
+ */
+struct lruvec *lock_page_lruvec(struct page *page)
+{
+	struct lruvec *lruvec;
+	struct pglist_data *pgdat = page_pgdat(page);
+
+	rcu_read_lock();
+	lruvec = mem_cgroup_page_lruvec(page, pgdat);
+	spin_lock(&lruvec->lru_lock);
+	rcu_read_unlock();
+
+	lruvec_memcg_debug(lruvec, page);
+
+	return lruvec;
+}
+
+struct lruvec *lock_page_lruvec_irq(struct page *page)
+{
+	struct lruvec *lruvec;
+	struct pglist_data *pgdat = page_pgdat(page);
+
+	rcu_read_lock();
+	lruvec = mem_cgroup_page_lruvec(page, pgdat);
+	spin_lock_irq(&lruvec->lru_lock);
+	rcu_read_unlock();
+
+	lruvec_memcg_debug(lruvec, page);
+
+	return lruvec;
+}
+
+struct lruvec *lock_page_lruvec_irqsave(struct page *page, unsigned long *flags)
+{
+	struct lruvec *lruvec;
+	struct pglist_data *pgdat = page_pgdat(page);
+
+	rcu_read_lock();
+	lruvec = mem_cgroup_page_lruvec(page, pgdat);
+	spin_lock_irqsave(&lruvec->lru_lock, *flags);
+	rcu_read_unlock();
+
+	lruvec_memcg_debug(lruvec, page);
+
 	return lruvec;
 }
 
@@ -1388,6 +1942,270 @@ static bool mem_cgroup_wait_acct_move(struct mem_cgroup *memcg)
 	return false;
 }
 
+#ifdef CONFIG_MEM_SPEED_THROTTLE
+static void mem_cgroup_mst_msc_reset(struct mem_cgroup *memcg)
+{
+	struct mem_spd_ctl *msc;
+
+	if (mem_cgroup_is_root(memcg))
+		return;
+
+	msc = &memcg->msc;
+
+	/* Make sure reset succeed */
+	while (msc->prev_thl_jifs ||
+	    msc->prev_chg ||
+	    msc->slice_lmt ||
+	    msc->mem_spd_lmt ||
+	    memcg->has_msc_lmt ||
+	    atomic_long_read(&msc->nr_throttled)) {
+		atomic_long_set(&msc->nr_throttled, 0);
+		memcg->has_msc_lmt = 0;
+		msc->mem_spd_lmt = 0;
+		msc->slice_lmt = 0;
+		msc->prev_chg = 0;
+		msc->prev_thl_jifs = 0;
+	}
+}
+
+static void mem_cgroup_mst_has_lmt_init(struct mem_cgroup *memcg)
+{
+	struct mem_cgroup *iter = memcg;
+	struct cgroup_subsys_state *css = &memcg->css;
+
+	rcu_read_lock();
+	while (!mem_cgroup_is_root(iter)) {
+		if (iter->msc.mem_spd_lmt != 0) {
+			memcg->has_msc_lmt = 1;
+			return;
+		}
+		css = css->parent;
+		iter = mem_cgroup_from_css(css);
+	}
+	rcu_read_unlock();
+}
+
+static u64 mem_cgroup_mem_spd_lmt_read(struct cgroup_subsys_state *css,
+				       struct cftype *cft)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+
+	return (u64)(memcg->msc.mem_spd_lmt << PAGE_SHIFT);
+}
+
+static int mem_cgroup_mem_spd_lmt_write(struct cgroup_subsys_state *css,
+					struct cftype *cft, u64 val)
+{
+	struct mem_cgroup *memcg, *iter;
+	unsigned long lmt;
+
+	memcg = mem_cgroup_from_css(css);
+	lmt = val >> PAGE_SHIFT;
+
+	memcg->msc.mem_spd_lmt = lmt;
+	memcg->msc.slice_lmt = lmt * MST_SLICE / HZ;
+
+	/* Sync with mst_has_lmt_init and mem_cgroup_mst_overlmt_tree */
+	synchronize_rcu();
+
+	if (lmt) {
+		for_each_mem_cgroup_tree(iter, memcg)
+			iter->has_msc_lmt = 1;
+	}
+
+	return 0;
+}
+
+/*
+ * Update the memory speed throttle slice window.
+ * Return 0 when we still in the previous slice window
+ * Return 1 when we start a new slice window
+ */
+static int mem_cgroup_update_mst_slice(struct mem_cgroup *memcg)
+{
+	unsigned long total_charge;
+	struct mem_spd_ctl *msc = &memcg->msc;
+
+	if (msc->prev_thl_jifs &&
+	    time_before(jiffies, (msc->prev_thl_jifs + MST_SLICE)))
+		return 0;
+
+	/* Bail out if other's updating */
+	if (atomic_cmpxchg(&msc->updating, 0, 1) != 0)
+		return 0;
+
+	total_charge = atomic_long_read(&memcg->memory.total_chg);
+	msc->prev_chg = total_charge;
+	msc->prev_thl_jifs = jiffies;
+	atomic_set(&msc->updating, 0);
+
+	return 1;
+}
+
+/*
+ * Check if the memory allocate speed is exceed the limits.
+ * Return 0 when it is within the limits.
+ * Return the value of actual time frame should be used for the
+ * allocation when it exceeds the limits.
+ */
+static int mem_cgroup_mst_overspd(struct mem_cgroup *memcg)
+{
+	struct mem_spd_ctl *msc = &memcg->msc;
+	unsigned long total_charge;
+	unsigned long usage = 0;
+
+	if (mem_cgroup_update_mst_slice(memcg))
+		return 0;
+
+	total_charge = atomic_long_read(&memcg->memory.total_chg);
+	usage = total_charge <= msc->prev_chg ?
+		      0 : total_charge - msc->prev_chg;
+
+	if (usage < msc->slice_lmt)
+		return 0;
+	else
+		return (usage * MST_SLICE) / msc->slice_lmt;
+}
+
+static int mem_cgroup_mst_overspd_tree(struct mem_cgroup *memcg)
+{
+	struct cgroup_subsys_state *css = &memcg->css;
+	struct mem_cgroup *iter = memcg;
+	int no_lmt = 1;
+	int ret = 0;
+
+	rcu_read_lock();
+	while (!mem_cgroup_is_root(iter)) {
+		if (iter->msc.mem_spd_lmt) {
+			no_lmt = 0;
+			ret = mem_cgroup_mst_overspd(iter);
+			if (ret) {
+				rcu_read_unlock();
+				return ret;
+			}
+		}
+		css = css->parent;
+		iter = mem_cgroup_from_css(css);
+	}
+
+	/* Mst has been disabled */
+	if (no_lmt)
+		mem_cgroup_mst_msc_reset(memcg);
+
+	rcu_read_unlock();
+	return ret;
+}
+
+static enum mst_wmark_stat mem_cgroup_mst_wmark_ok(struct mem_cgroup *memcg)
+{
+	int nid;
+
+	for_each_online_node(nid) {
+		unsigned long free, low, min;
+		struct zone *zone;
+
+		zone = &NODE_DATA(nid)->node_zones[ZONE_NORMAL];
+		free = zone_page_state(zone, NR_FREE_PAGES);
+		low = low_wmark_pages(zone);
+		min = min_wmark_pages(zone);
+		min += (low - min) >> 2;
+
+		if (free <= min)
+			return WMARK_REACH_MIN;
+
+		if (free <= low)
+			return WMARK_REACH_LOW;
+
+	}
+	return WMARK_OK;
+}
+
+static void mem_cgroup_mst_spd_throttle(struct mem_cgroup *memcg)
+{
+	struct mem_spd_ctl *msc = &memcg->msc;
+	long timeout;
+	int ret = 0;
+	enum mst_wmark_stat stat;
+
+	if (!memcg->has_msc_lmt || in_interrupt() || in_atomic() ||
+		irqs_disabled() || oops_in_progress)
+		return;
+
+	stat = mem_cgroup_mst_wmark_ok(memcg);
+	if (stat == WMARK_OK)
+		return;
+
+	ret = mem_cgroup_mst_overspd_tree(memcg);
+	if (stat == WMARK_REACH_LOW && !ret)
+		return;
+
+	atomic_long_inc(&msc->nr_throttled);
+
+	/*
+	 * Throttle the allocation for amount of jiffies according to
+	 * the fraction between the actual memory usage and allowed
+	 * allocation speed
+	 */
+	timeout = ret - (jiffies - msc->prev_thl_jifs);
+
+	if (timeout > 0)
+		schedule_timeout_interruptible(timeout);
+}
+
+static unsigned long mem_cgroup_mst_get_mem_spd_max(struct mem_cgroup *memcg)
+{
+	struct page_counter *c = &memcg->memory;
+	unsigned long deadline;
+
+	/* Reset speed if it is too old */
+	deadline = atomic_long_read(&c->prev_spd_jifs) + 5 * HZ;
+	if (time_after(jiffies, deadline))
+		atomic_long_set(&c->mem_spd_max, 0);
+
+	/* Clear after read */
+	return atomic_long_xchg(&c->mem_spd_max, 0) << PAGE_SHIFT;
+}
+
+static void mem_cgroup_mst_show_mem_spd_max(struct mem_cgroup *memcg,
+					    struct seq_file *m)
+{
+	if (mem_cgroup_is_root(memcg))
+		return;
+
+	seq_printf(m, "mst_mem_spd_max %lu\n",
+		   mem_cgroup_mst_get_mem_spd_max(memcg));
+}
+
+static void mem_cgroup_mst_show_nr_throttled(struct mem_cgroup *memcg,
+					     struct seq_file *m)
+{
+	seq_printf(m, "mst_nr_throttled %lu\n",
+		   atomic_long_read(&memcg->msc.nr_throttled));
+}
+#else /* CONFIG_MEM_SPEED_THROTTLE */
+static void mem_cgroup_mst_has_lmt_init(struct mem_cgroup *memcg)
+{
+}
+
+static void mem_cgroup_mst_spd_throttle(struct mem_cgroup *memcg)
+{
+}
+
+static void mem_cgroup_mst_msc_reset(struct mem_cgroup *memcg)
+{
+}
+
+static void mem_cgroup_mst_show_nr_throttled(struct mem_cgroup *memcg,
+					     struct seq_file *m)
+{
+}
+
+static void mem_cgroup_mst_show_mem_spd_max(struct mem_cgroup *memcg,
+					    struct seq_file *m)
+{
+}
+#endif
+
 static char *memory_stat_format(struct mem_cgroup *memcg)
 {
 	struct seq_buf s;
@@ -1409,18 +2227,17 @@ static char *memory_stat_format(struct mem_cgroup *memcg)
 	 */
 
 	seq_buf_printf(&s, "anon %llu\n",
-		       (u64)memcg_page_state(memcg, MEMCG_RSS) *
+		       (u64)memcg_page_state(memcg, NR_ANON_MAPPED) *
 		       PAGE_SIZE);
 	seq_buf_printf(&s, "file %llu\n",
-		       (u64)memcg_page_state(memcg, MEMCG_CACHE) *
+		       (u64)memcg_page_state(memcg, NR_FILE_PAGES) *
 		       PAGE_SIZE);
 	seq_buf_printf(&s, "kernel_stack %llu\n",
 		       (u64)memcg_page_state(memcg, MEMCG_KERNEL_STACK_KB) *
 		       1024);
 	seq_buf_printf(&s, "slab %llu\n",
-		       (u64)(memcg_page_state(memcg, NR_SLAB_RECLAIMABLE) +
-			     memcg_page_state(memcg, NR_SLAB_UNRECLAIMABLE)) *
-		       PAGE_SIZE);
+		       (u64)(memcg_page_state(memcg, NR_SLAB_RECLAIMABLE_B) +
+			     memcg_page_state(memcg, NR_SLAB_UNRECLAIMABLE_B)));
 	seq_buf_printf(&s, "sock %llu\n",
 		       (u64)memcg_page_state(memcg, MEMCG_SOCK) *
 		       PAGE_SIZE);
@@ -1428,6 +2245,12 @@ static char *memory_stat_format(struct mem_cgroup *memcg)
 	seq_buf_printf(&s, "shmem %llu\n",
 		       (u64)memcg_page_state(memcg, NR_SHMEM) *
 		       PAGE_SIZE);
+#if defined(CONFIG_NEED_MEMCG_ZRAM)
+	seq_buf_printf(&s, "zram %llu\n",
+		       (u64)memcg_page_state(memcg, MEMCG_ZRAM_B));
+	seq_buf_printf(&s, "zrammed %llu\n",
+		       (u64)memcg_page_state(memcg, MEMCG_ZRAMED) * PAGE_SIZE);
+#endif
 	seq_buf_printf(&s, "file_mapped %llu\n",
 		       (u64)memcg_page_state(memcg, NR_FILE_MAPPED) *
 		       PAGE_SIZE);
@@ -1438,58 +2261,80 @@ static char *memory_stat_format(struct mem_cgroup *memcg)
 		       (u64)memcg_page_state(memcg, NR_WRITEBACK) *
 		       PAGE_SIZE);
 
-	/*
-	 * TODO: We should eventually replace our own MEMCG_RSS_HUGE counter
-	 * with the NR_ANON_THP vm counter, but right now it's a pain in the
-	 * arse because it requires migrating the work out of rmap to a place
-	 * where the page->mem_cgroup is set up and stable.
-	 */
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
 	seq_buf_printf(&s, "anon_thp %llu\n",
-		       (u64)memcg_page_state(memcg, MEMCG_RSS_HUGE) *
-		       PAGE_SIZE);
+		       (u64)memcg_page_state(memcg, NR_ANON_THPS) *
+		       HPAGE_PMD_SIZE);
+#endif
 
 	for (i = 0; i < NR_LRU_LISTS; i++)
-		seq_buf_printf(&s, "%s %llu\n", mem_cgroup_lru_names[i],
+		seq_buf_printf(&s, "%s %llu\n", lru_list_name(i),
 			       (u64)memcg_page_state(memcg, NR_LRU_BASE + i) *
 			       PAGE_SIZE);
 
 	seq_buf_printf(&s, "slab_reclaimable %llu\n",
-		       (u64)memcg_page_state(memcg, NR_SLAB_RECLAIMABLE) *
-		       PAGE_SIZE);
+		       (u64)memcg_page_state(memcg, NR_SLAB_RECLAIMABLE_B));
 	seq_buf_printf(&s, "slab_unreclaimable %llu\n",
-		       (u64)memcg_page_state(memcg, NR_SLAB_UNRECLAIMABLE) *
-		       PAGE_SIZE);
+		       (u64)memcg_page_state(memcg, NR_SLAB_UNRECLAIMABLE_B));
 
 	/* Accumulated memory events */
 
-	seq_buf_printf(&s, "pgfault %lu\n", memcg_events(memcg, PGFAULT));
-	seq_buf_printf(&s, "pgmajfault %lu\n", memcg_events(memcg, PGMAJFAULT));
+	seq_buf_printf(&s, "%s %lu\n", vm_event_name(PGFAULT),
+		       memcg_events(memcg, PGFAULT));
+	seq_buf_printf(&s, "%s %lu\n", vm_event_name(PGMAJFAULT),
+		       memcg_events(memcg, PGMAJFAULT));
 
-	seq_buf_printf(&s, "workingset_refault %lu\n",
-		       memcg_page_state(memcg, WORKINGSET_REFAULT));
-	seq_buf_printf(&s, "workingset_activate %lu\n",
-		       memcg_page_state(memcg, WORKINGSET_ACTIVATE));
+	seq_buf_printf(&s, "workingset_refault_anon %lu\n",
+		       memcg_page_state(memcg, WORKINGSET_REFAULT_ANON));
+	seq_buf_printf(&s, "workingset_refault_file %lu\n",
+		       memcg_page_state(memcg, WORKINGSET_REFAULT_FILE));
+	seq_buf_printf(&s, "workingset_activate_anon %lu\n",
+		       memcg_page_state(memcg, WORKINGSET_ACTIVATE_ANON));
+	seq_buf_printf(&s, "workingset_activate_file %lu\n",
+		       memcg_page_state(memcg, WORKINGSET_ACTIVATE_FILE));
+	seq_buf_printf(&s, "workingset_restore %lu\n",
+		       memcg_page_state(memcg, WORKINGSET_RESTORE_ANON));
+	seq_buf_printf(&s, "workingset_restore %lu\n",
+		       memcg_page_state(memcg, WORKINGSET_RESTORE_FILE));
 	seq_buf_printf(&s, "workingset_nodereclaim %lu\n",
 		       memcg_page_state(memcg, WORKINGSET_NODERECLAIM));
 
-	seq_buf_printf(&s, "pgrefill %lu\n", memcg_events(memcg, PGREFILL));
+	seq_buf_printf(&s, "%s %lu\n",  vm_event_name(PGREFILL),
+		       memcg_events(memcg, PGREFILL));
 	seq_buf_printf(&s, "pgscan %lu\n",
 		       memcg_events(memcg, PGSCAN_KSWAPD) +
 		       memcg_events(memcg, PGSCAN_DIRECT));
 	seq_buf_printf(&s, "pgsteal %lu\n",
 		       memcg_events(memcg, PGSTEAL_KSWAPD) +
 		       memcg_events(memcg, PGSTEAL_DIRECT));
-	seq_buf_printf(&s, "pgactivate %lu\n", memcg_events(memcg, PGACTIVATE));
-	seq_buf_printf(&s, "pgdeactivate %lu\n", memcg_events(memcg, PGDEACTIVATE));
-	seq_buf_printf(&s, "pglazyfree %lu\n", memcg_events(memcg, PGLAZYFREE));
-	seq_buf_printf(&s, "pglazyfreed %lu\n", memcg_events(memcg, PGLAZYFREED));
+#ifdef CONFIG_MEM_QOS
+	seq_buf_printf(&s, "pgscan_in_background %lu\n",
+		       memcg_events(memcg, PGSCAN_KSWAPD));
+	seq_buf_printf(&s, "pgsteal_in_background %lu\n",
+		       memcg_events(memcg, PGSTEAL_KSWAPD));
+#endif
+	seq_buf_printf(&s, "%s %lu\n", vm_event_name(PGACTIVATE),
+		       memcg_events(memcg, PGACTIVATE));
+	seq_buf_printf(&s, "%s %lu\n", vm_event_name(PGDEACTIVATE),
+		       memcg_events(memcg, PGDEACTIVATE));
+	seq_buf_printf(&s, "%s %lu\n", vm_event_name(PGLAZYFREE),
+		       memcg_events(memcg, PGLAZYFREE));
+	seq_buf_printf(&s, "%s %lu\n", vm_event_name(PGLAZYFREED),
+		       memcg_events(memcg, PGLAZYFREED));
 
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
-	seq_buf_printf(&s, "thp_fault_alloc %lu\n",
+	seq_buf_printf(&s, "%s %lu\n", vm_event_name(THP_FAULT_ALLOC),
 		       memcg_events(memcg, THP_FAULT_ALLOC));
-	seq_buf_printf(&s, "thp_collapse_alloc %lu\n",
+	seq_buf_printf(&s, "%s %lu\n", vm_event_name(THP_COLLAPSE_ALLOC),
 		       memcg_events(memcg, THP_COLLAPSE_ALLOC));
 #endif /* CONFIG_TRANSPARENT_HUGEPAGE */
+
+#ifdef CONFIG_MEM_SPEED_THROTTLE
+	seq_buf_printf(&s, "mst_mem_spd_max %lu\n",
+		mem_cgroup_mst_get_mem_spd_max(memcg));
+	seq_buf_printf(&s, "mst_nr_throttled %lu\n",
+		atomic_long_read(&memcg->msc.nr_throttled));
+#endif
 
 	/* The above should easily fit into one page */
 	WARN_ON_ONCE(seq_buf_has_overflowed(&s));
@@ -1534,11 +2379,11 @@ void mem_cgroup_print_oom_meminfo(struct mem_cgroup *memcg)
 
 	pr_info("memory: usage %llukB, limit %llukB, failcnt %lu\n",
 		K((u64)page_counter_read(&memcg->memory)),
-		K((u64)memcg->memory.max), memcg->memory.failcnt);
+		K((u64)READ_ONCE(memcg->memory.max)), memcg->memory.failcnt);
 	if (cgroup_subsys_on_dfl(memory_cgrp_subsys))
 		pr_info("swap: usage %llukB, limit %llukB, failcnt %lu\n",
 			K((u64)page_counter_read(&memcg->swap)),
-			K((u64)memcg->swap.max), memcg->swap.failcnt);
+			K((u64)READ_ONCE(memcg->swap.max)), memcg->swap.failcnt);
 	else {
 		pr_info("memory+swap: usage %llukB, limit %llukB, failcnt %lu\n",
 			K((u64)page_counter_read(&memcg->memsw)),
@@ -1563,17 +2408,19 @@ void mem_cgroup_print_oom_meminfo(struct mem_cgroup *memcg)
  */
 unsigned long mem_cgroup_get_max(struct mem_cgroup *memcg)
 {
-	unsigned long max;
+	unsigned long max = READ_ONCE(memcg->memory.max);
 
-	max = memcg->memory.max;
-	if (mem_cgroup_swappiness(memcg)) {
-		unsigned long memsw_max;
-		unsigned long swap_max;
+	if (cgroup_subsys_on_dfl(memory_cgrp_subsys)) {
+		if (mem_cgroup_swappiness(memcg))
+			max += min(READ_ONCE(memcg->swap.max),
+				   (unsigned long)total_swap_pages);
+	} else { /* v1 */
+		if (mem_cgroup_swappiness(memcg)) {
+			/* Calculate swap excess capacity from memsw limit */
+			unsigned long swap = READ_ONCE(memcg->memsw.max) - max;
 
-		memsw_max = memcg->memsw.max;
-		swap_max = memcg->swap.max;
-		swap_max = min(swap_max, (unsigned long)total_swap_pages);
-		max = min(max + swap_max, memsw_max);
+			max += min(swap, (unsigned long)total_swap_pages);
+		}
 	}
 	return max;
 }
@@ -1621,7 +2468,7 @@ static bool mem_cgroup_out_of_memory(struct mem_cgroup *memcg, gfp_t gfp_mask,
 static bool test_mem_cgroup_node_reclaimable(struct mem_cgroup *memcg,
 		int nid, bool noswap)
 {
-	struct lruvec *lruvec = mem_cgroup_lruvec(NODE_DATA(nid), memcg);
+	struct lruvec *lruvec = mem_cgroup_lruvec(memcg, NODE_DATA(nid));
 
 	if (lruvec_page_state(lruvec, NR_INACTIVE_FILE) ||
 	    lruvec_page_state(lruvec, NR_ACTIVE_FILE))
@@ -2030,8 +2877,10 @@ struct mem_cgroup *mem_cgroup_get_oom_group(struct task_struct *victim,
 	struct mem_cgroup *oom_group = NULL;
 	struct mem_cgroup *memcg;
 
+#ifndef CONFIG_MEM_QOS
 	if (!cgroup_subsys_on_dfl(memory_cgrp_subsys))
 		return NULL;
+#endif
 
 	if (!oom_domain)
 		oom_domain = root_mem_cgroup;
@@ -2083,6 +2932,7 @@ void mem_cgroup_print_oom_group(struct mem_cgroup *memcg)
  */
 struct mem_cgroup *lock_page_memcg(struct page *page)
 {
+	struct page *head = compound_head(page); /* rmap on tail pages */
 	struct mem_cgroup *memcg;
 	unsigned long flags;
 
@@ -2102,7 +2952,7 @@ struct mem_cgroup *lock_page_memcg(struct page *page)
 	if (mem_cgroup_disabled())
 		return NULL;
 again:
-	memcg = page->mem_cgroup;
+	memcg = head->mem_cgroup;
 	if (unlikely(!memcg))
 		return NULL;
 
@@ -2116,7 +2966,7 @@ again:
 		return memcg;
 
 	spin_lock_irqsave(&memcg->move_lock, flags);
-	if (memcg != page->mem_cgroup) {
+	if (memcg != head->mem_cgroup) {
 		spin_unlock_irqrestore(&memcg->move_lock, flags);
 		goto again;
 	}
@@ -2159,19 +3009,87 @@ void __unlock_page_memcg(struct mem_cgroup *memcg)
  */
 void unlock_page_memcg(struct page *page)
 {
-	__unlock_page_memcg(page->mem_cgroup);
+	struct page *head = compound_head(page);
+
+	__unlock_page_memcg(head->mem_cgroup);
 }
 EXPORT_SYMBOL(unlock_page_memcg);
+
+struct obj_stock {
+#ifdef CONFIG_MEMCG_KMEM
+	struct obj_cgroup *cached_objcg;
+	struct pglist_data *cached_pgdat;
+	unsigned int nr_bytes;
+	int nr_slab_reclaimable_b;
+	int nr_slab_unreclaimable_b;
+#else
+	int dummy[0];
+#endif
+};
 
 struct memcg_stock_pcp {
 	struct mem_cgroup *cached; /* this never be root cgroup */
 	unsigned int nr_pages;
+	struct obj_stock task_obj;
+	struct obj_stock irq_obj;
+
 	struct work_struct work;
 	unsigned long flags;
 #define FLUSHING_CACHED_CHARGE	0
 };
 static DEFINE_PER_CPU(struct memcg_stock_pcp, memcg_stock);
 static DEFINE_MUTEX(percpu_charge_mutex);
+
+#ifdef CONFIG_MEMCG_KMEM
+static void drain_obj_stock(struct obj_stock *stock);
+static bool obj_stock_flush_required(struct memcg_stock_pcp *stock,
+				     struct mem_cgroup *root_memcg);
+
+#else
+static inline void drain_obj_stock(struct obj_stock *stock)
+{
+}
+static bool obj_stock_flush_required(struct memcg_stock_pcp *stock,
+				     struct mem_cgroup *root_memcg)
+{
+	return false;
+}
+#endif
+
+/*
+ * Most kmem_cache_alloc() calls are from user context. The irq disable/enable
+ * sequence used in this case to access content from object stock is slow.
+ * To optimize for user context access, there are now two object stocks for
+ * task context and interrupt context access respectively.
+ *
+ * The task context object stock can be accessed by disabling preemption only
+ * which is cheap in non-preempt kernel. The interrupt context object stock
+ * can only be accessed after disabling interrupt. User context code can
+ * access interrupt object stock, but not vice versa.
+ */
+static inline struct obj_stock *get_obj_stock(unsigned long *pflags)
+{
+	struct memcg_stock_pcp *stock;
+
+	if (likely(in_task())) {
+		*pflags = 0UL;
+		preempt_disable();
+		stock = this_cpu_ptr(&memcg_stock);
+		return &stock->task_obj;
+	}
+
+	local_irq_save(*pflags);
+	stock = this_cpu_ptr(&memcg_stock);
+	return &stock->irq_obj;
+}
+
+static inline void put_obj_stock(unsigned long flags)
+{
+	if (likely(in_task()))
+		preempt_enable();
+	else
+		local_irq_restore(flags);
+}
 
 /**
  * consume_stock: Try to consume stocked charge on this cpu.
@@ -2213,13 +3131,17 @@ static void drain_stock(struct memcg_stock_pcp *stock)
 {
 	struct mem_cgroup *old = stock->cached;
 
+	if (!old)
+		return;
+
 	if (stock->nr_pages) {
 		page_counter_uncharge(&old->memory, stock->nr_pages);
 		if (do_memsw_account())
 			page_counter_uncharge(&old->memsw, stock->nr_pages);
-		css_put_many(&old->css, stock->nr_pages);
 		stock->nr_pages = 0;
 	}
+
+	css_put(&old->css);
 	stock->cached = NULL;
 }
 
@@ -2235,6 +3157,9 @@ static void drain_local_stock(struct work_struct *dummy)
 	local_irq_save(flags);
 
 	stock = this_cpu_ptr(&memcg_stock);
+	drain_obj_stock(&stock->irq_obj);
+	if (in_task())
+		drain_obj_stock(&stock->task_obj);
 	drain_stock(stock);
 	clear_bit(FLUSHING_CACHED_CHARGE, &stock->flags);
 
@@ -2255,6 +3180,7 @@ static void refill_stock(struct mem_cgroup *memcg, unsigned int nr_pages)
 	stock = this_cpu_ptr(&memcg_stock);
 	if (stock->cached != memcg) { /* reset if necessary */
 		drain_stock(stock);
+		css_get(&memcg->css);
 		stock->cached = memcg;
 	}
 	stock->nr_pages += nr_pages;
@@ -2269,7 +3195,7 @@ static void refill_stock(struct mem_cgroup *memcg, unsigned int nr_pages)
  * Drains all per-CPU charge caches for given root_memcg resp. subtree
  * of the hierarchy under it.
  */
-static void drain_all_stock(struct mem_cgroup *root_memcg)
+void drain_all_stock(struct mem_cgroup *root_memcg)
 {
 	int cpu, curcpu;
 
@@ -2292,6 +3218,8 @@ static void drain_all_stock(struct mem_cgroup *root_memcg)
 		memcg = stock->cached;
 		if (memcg && stock->nr_pages &&
 		    mem_cgroup_is_descendant(memcg, root_memcg))
+			flush = true;
+		if (obj_stock_flush_required(stock, root_memcg))
 			flush = true;
 		rcu_read_unlock();
 
@@ -2355,12 +3283,39 @@ static int memcg_hotplug_cpu_dead(unsigned int cpu)
 	return 0;
 }
 
+#ifdef CONFIG_MEM_QOS
+static bool need_memcg_async_reclaim(struct mem_cgroup *memcg)
+{
+	if (!sysctl_vm_memory_qos)
+		return false;
+
+	return page_counter_read(&memcg->memory) > memcg->memory.async_high;
+}
+
+static void async_reclaim_func(struct work_struct *work)
+{
+	struct mem_cgroup *memcg;
+	unsigned long nr_pages;
+
+	memcg = container_of(work, struct mem_cgroup, async_work);
+	nr_pages = page_counter_read(&memcg->memory) - memcg->memory.async_low;
+
+	if (nr_pages <= 0)
+		return;
+
+	nr_pages = min(nr_pages, (memcg->memory.async_high - memcg->memory.async_low));
+	memcg_memory_event(memcg, MEMCG_HIGH);
+	try_to_free_mem_cgroup_pages(memcg, nr_pages, GFP_KERNEL, true);
+
+}
+#endif
+
 static void reclaim_high(struct mem_cgroup *memcg,
 			 unsigned int nr_pages,
 			 gfp_t gfp_mask)
 {
 	do {
-		if (page_counter_read(&memcg->memory) <= memcg->high)
+		if (page_counter_read(&memcg->memory) <= READ_ONCE(memcg->high))
 			continue;
 		memcg_memory_event(memcg, MEMCG_HIGH);
 		try_to_free_mem_cgroup_pages(memcg, nr_pages, gfp_mask, true);
@@ -2506,12 +3461,16 @@ void mem_cgroup_handle_over_high(void)
 	unsigned long pflags;
 	unsigned int nr_pages = current->memcg_nr_pages_over_high;
 	struct mem_cgroup *memcg;
+#ifdef CONFIG_CGROUP_SLI
 	u64 start;
+#endif
 
 	if (likely(!nr_pages))
 		return;
 
+#ifdef CONFIG_CGROUP_SLI
 	sli_memlat_stat_start(&start);
+#endif
 	memcg = get_mem_cgroup_from_mm(current->mm);
 	reclaim_high(memcg, nr_pages, GFP_KERNEL);
 	current->memcg_nr_pages_over_high = 0;
@@ -2541,9 +3500,217 @@ void mem_cgroup_handle_over_high(void)
 	psi_memstall_leave(&pflags);
 
 out:
+#ifdef CONFIG_CGROUP_SLI
 	sli_memlat_stat_end(MEM_LAT_MEMCG_DIRECT_RECLAIM, start);
+#endif
 	css_put(&memcg->css);
 }
+
+#if defined(CONFIG_MEM_QOS)
+static void setup_async_wmark(struct mem_cgroup *memcg)
+{
+	unsigned long high_throttle, low_throttle, distance;
+	unsigned long high = cgroup_subsys_on_dfl(memory_cgrp_subsys) ?
+				memcg->high : memcg->memory.max;
+
+	if (memcg->async_wmark) {
+		high_throttle = (memcg->async_wmark * high) / ASYNC_RATIO_DIV;
+		distance = mult_frac(high,
+			memcg->async_distance_factor, ASYNC_DISTANCE_DIV);
+		if (distance >= high_throttle)
+			low_throttle = memcg->memory.low;
+		else
+			low_throttle = high_throttle - distance;
+	} else {
+		high_throttle = PAGE_COUNTER_MAX;
+		low_throttle = PAGE_COUNTER_MAX;
+	}
+	page_counter_set_async_high(&memcg->memory, high_throttle);
+	page_counter_set_async_low(&memcg->memory, low_throttle);
+}
+
+static void async_reclaim_reset_factor(struct mem_cgroup *memcg,
+					unsigned int new_prio)
+{
+	unsigned int wmark, distance;
+
+	if (memcg->async_wmark_delta < 0)
+		return;
+
+	wmark = ASYNC_RATIO_DIV -
+		(CGROUP_PRIORITY_MAX - new_prio) * memcg->async_wmark_delta;
+	xchg(&memcg->async_wmark, wmark);
+	distance = memcg->async_distance_delta * (new_prio + 1);
+	xchg(&memcg->async_distance_factor, distance);
+
+	setup_async_wmark(memcg);
+	if (need_memcg_async_reclaim(memcg))
+		queue_work(memcg_async_reclaim_wq, &memcg->async_work);
+}
+
+static struct task_struct *memcg_priod = NULL;
+static struct task_struct *memcg_priod_async = NULL;
+static DECLARE_WAIT_QUEUE_HEAD(memcg_prio_reclaim_wq);
+
+static void wakeup_memcg_priod(void)
+{
+	if (!waitqueue_active(&memcg_prio_reclaim_wq)) // XXX check if neccessary
+		return;
+	wake_up_interruptible(&memcg_prio_reclaim_wq);
+}
+
+void memory_qos_update(void)
+{
+	spin_lock(&memcg_reclaim_prio_lock);
+	if (memcg_cur_reclaim_prio > CGROUP_PRIORITY_MAX - 1)
+		memcg_cur_reclaim_prio = CGROUP_PRIORITY_MAX - 1;
+	if (memcg_cur_reclaim_prio < sysctl_vm_qos_highest_reclaim_prio)
+		memcg_cur_reclaim_prio = sysctl_vm_qos_highest_reclaim_prio;
+	spin_unlock(&memcg_reclaim_prio_lock);
+
+	wakeup_memcg_priod();
+}
+
+#define MEM_128M 128 * 1024 * 1024
+#define MEM_128M_PAGES MEM_128M / PAGE_SIZE
+unsigned long prio_reclaim_bytes = MEM_128M * 8;
+unsigned int sysctl_vm_qos_prio_reclaim_ratio = 0;
+
+int memory_qos_prio_reclaim_ratio_update(void)
+{
+	u64 mem_total = totalram_pages() * PAGE_SIZE;
+	unsigned long new;
+
+	new = (mem_total * sysctl_vm_qos_prio_reclaim_ratio) / 100;
+	if (new < MEM_128M) {
+		printk(KERN_WARNING "mem qos: reserve mem too small\n");
+		return -EINVAL;
+	}
+	prio_reclaim_bytes = new;
+	wakeup_memcg_priod();
+
+	return 0;
+}
+
+static struct memcg_priority {
+	struct list_head head;
+	spinlock_t lock;
+	atomic_long_t count;
+} memcg_prios[CGROUP_PRIORITY_MAX];
+
+static struct memcg_global_reclaim {
+	struct list_head list;
+	struct mutex mutex;
+} memcg_global_reclaim_list;
+
+static int memcg_prio_hierarchy_count[CGROUP_PRIORITY_MAX + 1];
+static DEFINE_RWLOCK(memcg_prio_hierarchy_lock);
+
+static int memcg_get_prio(struct mem_cgroup *memcg)
+{
+	return cgroup_priority(&memcg->css);
+}
+
+static bool mem_cgroup_prio_need_reclaim(struct mem_cgroup *);
+static void mem_cgroup_notify_alloc(struct mem_cgroup *memcg, unsigned int nr_pages);
+static bool mem_cgroup_notify_reclaim(struct mem_cgroup *memcg, unsigned int nr_pages);
+static int mem_cgroup_resize_max(struct mem_cgroup *memcg,
+				 unsigned long max, bool memsw);
+
+static int memcg_prio_reclaimd_run(void);
+
+static int memcg_get_prio_hierarchy_count(int prio)
+{
+	int ret;
+
+	read_lock(&memcg_prio_hierarchy_lock);
+	ret = memcg_prio_hierarchy_count[prio];
+	read_unlock(&memcg_prio_hierarchy_lock);
+
+	return ret;
+}
+
+static bool memcg_reclaim_prio_exist(void)
+{
+	return !!memcg_get_prio_hierarchy_count(sysctl_vm_qos_highest_reclaim_prio);
+}
+
+static int memcg_notify_prio_change(struct mem_cgroup *memcg,
+                                    unsigned int old_prio, unsigned int new_prio)
+{
+	struct memcg_priority *p;
+	int i;
+
+	if (!memcg)
+		return 0;
+
+	if (old_prio) {
+		p = &memcg_prios[old_prio];
+		spin_lock(&p->lock);
+		list_del(&memcg->prio_list);
+		spin_unlock(&p->lock);
+
+		atomic_long_dec(&p->count);
+		write_lock(&memcg_prio_hierarchy_lock);
+		for (i = 1; i <= old_prio; i++)
+			memcg_prio_hierarchy_count[i]--;
+		write_unlock(&memcg_prio_hierarchy_lock);
+	}
+
+	if (new_prio) {
+		p = &memcg_prios[new_prio];
+		spin_lock(&p->lock);
+		list_add(&memcg->prio_list, &p->head);
+		spin_unlock(&p->lock);
+
+		atomic_long_inc(&p->count);
+		write_lock(&memcg_prio_hierarchy_lock);
+		for (i = 1; i <= new_prio; i++)
+			memcg_prio_hierarchy_count[i]++;
+		write_unlock(&memcg_prio_hierarchy_lock);
+
+		wakeup_memcg_priod();
+	}
+
+	if (old_prio == 0 && new_prio > 0) {
+		mutex_lock(&memcg_global_reclaim_list.mutex);
+		list_add_tail_rcu(&memcg->prio_list_async, &memcg_global_reclaim_list.list);
+		mutex_unlock(&memcg_global_reclaim_list.mutex);
+	} else if (old_prio > 0 && new_prio == 0) {
+		mutex_lock(&memcg_global_reclaim_list.mutex);
+		list_del_rcu(&memcg->prio_list_async);
+		mutex_unlock(&memcg_global_reclaim_list.mutex);
+	}
+
+	return 0;
+}
+
+int mem_cgroup_notify_prio_change(struct cgroup_subsys_state *css,
+                                  u16 old_prio, u16 new_prio)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+
+	async_reclaim_reset_factor(memcg, new_prio);
+	return memcg_notify_prio_change(memcg, old_prio, new_prio);
+}
+#else
+static inline bool memcg_reclaim_prio_exist(void)
+{
+	return false;
+}
+static inline bool mem_cgroup_notify_reclaim(struct mem_cgroup *memcg, unsigned int nr_pages)
+{
+	return false;
+}
+static inline void mem_cgroup_notify_alloc(struct mem_cgroup *memcg, unsigned int nr_pages)
+{
+	return;
+}
+static inline bool mem_cgroup_prio_need_reclaim(struct mem_cgroup *memcg)
+{
+	return false;
+}
+#endif
 
 static int try_charge(struct mem_cgroup *memcg, gfp_t gfp_mask,
 		      unsigned int nr_pages)
@@ -2556,7 +3723,10 @@ static int try_charge(struct mem_cgroup *memcg, gfp_t gfp_mask,
 	bool may_swap = true;
 	bool drained = false;
 	enum oom_status oom_status;
+#ifdef CONFIG_CGROUP_SLI
 	u64 start;
+#endif
+	bool need_reclaim = sysctl_vm_memory_qos && memcg_reclaim_prio_exist();
 
 	if (mem_cgroup_is_root(memcg))
 		return 0;
@@ -2576,6 +3746,7 @@ retry:
 		may_swap = false;
 	}
 
+retry_failed_reclaim:
 	if (batch > nr_pages) {
 		batch = nr_pages;
 		goto retry;
@@ -2616,11 +3787,16 @@ retry:
 
 	memcg_memory_event(mem_over_limit, MEMCG_MAX);
 
+#ifdef CONFIG_CGROUP_SLI
 	sli_memlat_stat_start(&start);
+#endif
 	nr_reclaimed = try_to_free_mem_cgroup_pages(mem_over_limit, nr_pages,
 						    gfp_mask, may_swap);
 
+	need_reclaim = need_reclaim && mem_cgroup_notify_reclaim(mem_over_limit, nr_reclaimed);
+#ifdef CONFIG_CGROUP_SLI
 	sli_memlat_stat_end(MEM_LAT_MEMCG_DIRECT_RECLAIM, start);
+#endif
 	if (mem_cgroup_margin(mem_over_limit) >= nr_pages)
 		goto retry;
 
@@ -2690,14 +3866,30 @@ force:
 	page_counter_charge(&memcg->memory, nr_pages);
 	if (do_memsw_account())
 		page_counter_charge(&memcg->memsw, nr_pages);
-	css_get_many(&memcg->css, nr_pages);
+	if (sysctl_vm_memory_qos && memcg_reclaim_prio_exist())
+		mem_cgroup_notify_alloc(mem_over_limit, nr_pages);
 
 	return 0;
 
 done_restock:
-	css_get_many(&memcg->css, batch);
+	if (need_reclaim) {
+		need_reclaim = mem_cgroup_prio_need_reclaim(memcg);
+		if (need_reclaim) {
+			mem_over_limit = memcg;
+			page_counter_uncharge(&memcg->memory, batch);
+			if (do_memsw_account())
+				page_counter_uncharge(&memcg->memsw, batch);
+			goto retry_failed_reclaim;
+		}
+	}
+
+	/* Try to throttle allocation speed if needed */
+	mem_cgroup_mst_spd_throttle(memcg);
+
 	if (batch > nr_pages)
 		refill_stock(memcg, batch - nr_pages);
+	if (sysctl_vm_memory_qos && memcg_reclaim_prio_exist())
+		mem_cgroup_notify_alloc(memcg, batch);
 
 	/*
 	 * If the hierarchy is above the normal consumption range, schedule
@@ -2709,7 +3901,14 @@ done_restock:
 	 * reclaim, the cost of mismatch is negligible.
 	 */
 	do {
-		if (page_counter_read(&memcg->memory) > memcg->high) {
+#if defined(CONFIG_MEM_QOS)
+		if (need_memcg_async_reclaim(memcg)) {
+			/* Kick off per memory cgroup async reclaim */
+			queue_work(memcg_async_reclaim_wq, &memcg->async_work);
+			break;
+		}
+#endif
+		if (page_counter_read(&memcg->memory) > READ_ONCE(memcg->high)) {
 			/* Don't bother a random interrupted task */
 			if (in_interrupt()) {
 				schedule_work(&memcg->high_work);
@@ -2724,6 +3923,7 @@ done_restock:
 	return 0;
 }
 
+#if defined(CONFIG_MEMCG_KMEM) || defined(CONFIG_MMU)
 static void cancel_charge(struct mem_cgroup *memcg, unsigned int nr_pages)
 {
 	if (mem_cgroup_is_root(memcg))
@@ -2732,55 +3932,12 @@ static void cancel_charge(struct mem_cgroup *memcg, unsigned int nr_pages)
 	page_counter_uncharge(&memcg->memory, nr_pages);
 	if (do_memsw_account())
 		page_counter_uncharge(&memcg->memsw, nr_pages);
-
-	css_put_many(&memcg->css, nr_pages);
 }
+#endif
 
-static void lock_page_lru(struct page *page, int *isolated)
+static void commit_charge(struct page *page, struct mem_cgroup *memcg)
 {
-	pg_data_t *pgdat = page_pgdat(page);
-
-	spin_lock_irq(&pgdat->lru_lock);
-	if (PageLRU(page)) {
-		struct lruvec *lruvec;
-
-		lruvec = mem_cgroup_page_lruvec(page, pgdat);
-		ClearPageLRU(page);
-		del_page_from_lru_list(page, lruvec, page_lru(page));
-		*isolated = 1;
-	} else
-		*isolated = 0;
-}
-
-static void unlock_page_lru(struct page *page, int isolated)
-{
-	pg_data_t *pgdat = page_pgdat(page);
-
-	if (isolated) {
-		struct lruvec *lruvec;
-
-		lruvec = mem_cgroup_page_lruvec(page, pgdat);
-		VM_BUG_ON_PAGE(PageLRU(page), page);
-		SetPageLRU(page);
-		add_page_to_lru_list(page, lruvec, page_lru(page));
-	}
-	spin_unlock_irq(&pgdat->lru_lock);
-}
-
-static void commit_charge(struct page *page, struct mem_cgroup *memcg,
-			  bool lrucare)
-{
-	int isolated;
-
 	VM_BUG_ON_PAGE(page->mem_cgroup, page);
-
-	/*
-	 * In some cases, SwapCache and FUSE(splice_buf->radixtree), the page
-	 * may already be on some other mem_cgroup's LRU.  Take care of it.
-	 */
-	if (lrucare)
-		lock_page_lru(page, &isolated);
-
 	/*
 	 * Nobody should be changing or seriously looking at
 	 * page->mem_cgroup at this point:
@@ -2794,14 +3951,56 @@ static void commit_charge(struct page *page, struct mem_cgroup *memcg,
 	 *
 	 * - a page cache insertion, a swapin fault, or a migration
 	 *   have the page locked
+	 *
+	 * mem_cgroup_trylock_pages() memcg binding stability since
+	 * MGLRU series, this should be noticed for further backporting.
 	 */
 	page->mem_cgroup = memcg;
+}
 
-	if (lrucare)
-		unlock_page_lru(page, isolated);
+static struct mem_cgroup *get_mem_cgroup_from_objcg(struct obj_cgroup *objcg)
+{
+	struct mem_cgroup *memcg;
+
+	rcu_read_lock();
+retry:
+	memcg = obj_cgroup_memcg(objcg);
+	if (unlikely(!css_tryget(&memcg->css)))
+		goto retry;
+	rcu_read_unlock();
+
+	return memcg;
 }
 
 #ifdef CONFIG_MEMCG_KMEM
+/*
+ * The allocated objcg pointers array is not accounted directly.
+ * Moreover, it should not come from DMA buffer and is not readily
+ * reclaimable. So those GFP bits should be masked off.
+ */
+#define OBJCGS_CLEAR_MASK	(__GFP_DMA | __GFP_RECLAIMABLE | __GFP_ACCOUNT)
+
+int memcg_alloc_page_obj_cgroups(struct page *page, struct kmem_cache *s,
+				 gfp_t gfp)
+{
+	unsigned int objects = objs_per_slab_page(s, page);
+	void *vec;
+
+	gfp &= ~OBJCGS_CLEAR_MASK;
+	vec = kcalloc_node(objects, sizeof(struct obj_cgroup *), gfp,
+			   page_to_nid(page));
+	if (!vec)
+		return -ENOMEM;
+
+	if (cmpxchg(&page->obj_cgroups, NULL,
+		    (struct obj_cgroup **) ((unsigned long)vec | 0x1UL)))
+		kfree(vec);
+	else
+		kmemleak_not_leak(vec);
+
+	return 0;
+}
+
 /*
  * Returns a pointer to the memory cgroup to which the kernel object is charged.
  *
@@ -2818,15 +4017,60 @@ struct mem_cgroup *mem_cgroup_from_obj(void *p)
 	page = virt_to_head_page(p);
 
 	/*
-	 * Slab pages don't have page->mem_cgroup set because corresponding
-	 * kmem caches can be reparented during the lifetime. That's why
-	 * memcg_from_slab_page() should be used instead.
+	 * If page->mem_cgroup is set, it's either a simple mem_cgroup pointer
+	 * or a pointer to obj_cgroup vector. In the latter case the lowest
+	 * bit of the pointer is set.
+	 * The page->mem_cgroup pointer can be asynchronously changed
+	 * from NULL to (obj_cgroup_vec | 0x1UL), but can't be changed
+	 * from a valid memcg pointer to objcg vector or back.
 	 */
-	if (PageSlab(page))
-		return memcg_from_slab_page(page);
+	if (!page->mem_cgroup)
+		return NULL;
+
+	/*
+	 * Slab objects are accounted individually, not per-page.
+	 * Memcg membership data for each individual object is saved in
+	 * the page->obj_cgroups.
+	 */
+	if (page_has_obj_cgroups(page)) {
+		struct obj_cgroup *objcg;
+		unsigned int off;
+
+		off = obj_to_index(page->slab_cache, page, p);
+		objcg = page_obj_cgroups(page)[off];
+		if (objcg)
+			return obj_cgroup_memcg(objcg);
+
+		return NULL;
+	}
 
 	/* All other pages use page->mem_cgroup */
 	return page->mem_cgroup;
+}
+
+__always_inline struct obj_cgroup *get_obj_cgroup_from_current(void)
+{
+	struct obj_cgroup *objcg = NULL;
+	struct mem_cgroup *memcg;
+
+	if (unlikely(!current->mm && !current->active_memcg))
+		return NULL;
+
+	rcu_read_lock();
+	if (unlikely(current->active_memcg))
+		memcg = rcu_dereference(current->active_memcg);
+	else
+		memcg = mem_cgroup_from_task(current);
+
+	for (; memcg != root_mem_cgroup; memcg = parent_mem_cgroup(memcg)) {
+		objcg = rcu_dereference(memcg->objcg);
+		if (objcg && obj_cgroup_tryget(objcg))
+			break;
+		objcg = NULL;
+	}
+	rcu_read_unlock();
+
+	return objcg;
 }
 
 static int memcg_alloc_cache_id(void)
@@ -2854,9 +4098,7 @@ static int memcg_alloc_cache_id(void)
 	else if (size > MEMCG_CACHES_MAX_SIZE)
 		size = MEMCG_CACHES_MAX_SIZE;
 
-	err = memcg_update_all_caches(size);
-	if (!err)
-		err = memcg_update_all_list_lrus(size);
+	err = memcg_update_all_list_lrus(size);
 	if (!err)
 		memcg_nr_cache_ids = size;
 
@@ -2874,158 +4116,40 @@ static void memcg_free_cache_id(int id)
 	ida_simple_remove(&memcg_cache_ida, id);
 }
 
-struct memcg_kmem_cache_create_work {
-	struct mem_cgroup *memcg;
-	struct kmem_cache *cachep;
-	struct work_struct work;
-};
-
-static void memcg_kmem_cache_create_func(struct work_struct *w)
+static void obj_cgroup_uncharge_pages(struct obj_cgroup *objcg,
+				      unsigned int nr_pages)
 {
-	struct memcg_kmem_cache_create_work *cw =
-		container_of(w, struct memcg_kmem_cache_create_work, work);
-	struct mem_cgroup *memcg = cw->memcg;
-	struct kmem_cache *cachep = cw->cachep;
+	struct mem_cgroup *memcg;
 
-	memcg_create_kmem_cache(memcg, cachep);
-
+	memcg = get_mem_cgroup_from_objcg(objcg);
+	__memcg_kmem_uncharge(memcg, nr_pages);
 	css_put(&memcg->css);
-	kfree(cw);
 }
 
-/*
- * Enqueue the creation of a per-memcg kmem_cache.
- */
-static void memcg_schedule_kmem_cache_create(struct mem_cgroup *memcg,
-					       struct kmem_cache *cachep)
-{
-	struct memcg_kmem_cache_create_work *cw;
-
-	if (!css_tryget_online(&memcg->css))
-		return;
-
-	cw = kmalloc(sizeof(*cw), GFP_NOWAIT | __GFP_NOWARN);
-	if (!cw) {
-		css_put(&memcg->css);
-		return;
-	}
-
-	cw->memcg = memcg;
-	cw->cachep = cachep;
-	INIT_WORK(&cw->work, memcg_kmem_cache_create_func);
-
-	queue_work(memcg_kmem_cache_wq, &cw->work);
-}
-
-static inline bool memcg_kmem_bypass(void)
-{
-	if (in_interrupt() || !current->mm || (current->flags & PF_KTHREAD))
-		return true;
-	return false;
-}
-
-/**
- * memcg_kmem_get_cache: select the correct per-memcg cache for allocation
- * @cachep: the original global kmem cache
- *
- * Return the kmem_cache we're supposed to use for a slab allocation.
- * We try to use the current memcg's version of the cache.
- *
- * If the cache does not exist yet, if we are the first user of it, we
- * create it asynchronously in a workqueue and let the current allocation
- * go through with the original cache.
- *
- * This function takes a reference to the cache it returns to assure it
- * won't get destroyed while we are working with it. Once the caller is
- * done with it, memcg_kmem_put_cache() must be called to release the
- * reference.
- */
-struct kmem_cache *memcg_kmem_get_cache(struct kmem_cache *cachep)
+static int obj_cgroup_charge_pages(struct obj_cgroup *objcg, gfp_t gfp,
+				   unsigned int nr_pages)
 {
 	struct mem_cgroup *memcg;
-	struct kmem_cache *memcg_cachep;
-	struct memcg_cache_array *arr;
-	int kmemcg_id;
+	int ret;
 
-	VM_BUG_ON(!is_root_cache(cachep));
+	memcg = get_mem_cgroup_from_objcg(objcg);
+	ret = __memcg_kmem_charge(memcg, gfp, nr_pages);
+	css_put(&memcg->css);
 
-	if (memcg_kmem_bypass())
-		return cachep;
-
-	rcu_read_lock();
-
-	if (unlikely(current->active_memcg))
-		memcg = current->active_memcg;
-	else
-		memcg = mem_cgroup_from_task(current);
-
-	if (!memcg || memcg == root_mem_cgroup)
-		goto out_unlock;
-
-	kmemcg_id = READ_ONCE(memcg->kmemcg_id);
-	if (kmemcg_id < 0)
-		goto out_unlock;
-
-	arr = rcu_dereference(cachep->memcg_params.memcg_caches);
-
-	/*
-	 * Make sure we will access the up-to-date value. The code updating
-	 * memcg_caches issues a write barrier to match the data dependency
-	 * barrier inside READ_ONCE() (see memcg_create_kmem_cache()).
-	 */
-	memcg_cachep = READ_ONCE(arr->entries[kmemcg_id]);
-
-	/*
-	 * If we are in a safe context (can wait, and not in interrupt
-	 * context), we could be be predictable and return right away.
-	 * This would guarantee that the allocation being performed
-	 * already belongs in the new cache.
-	 *
-	 * However, there are some clashes that can arrive from locking.
-	 * For instance, because we acquire the slab_mutex while doing
-	 * memcg_create_kmem_cache, this means no further allocation
-	 * could happen with the slab_mutex held. So it's better to
-	 * defer everything.
-	 *
-	 * If the memcg is dying or memcg_cache is about to be released,
-	 * don't bother creating new kmem_caches. Because memcg_cachep
-	 * is ZEROed as the fist step of kmem offlining, we don't need
-	 * percpu_ref_tryget_live() here. css_tryget_online() check in
-	 * memcg_schedule_kmem_cache_create() will prevent us from
-	 * creation of a new kmem_cache.
-	 */
-	if (unlikely(!memcg_cachep))
-		memcg_schedule_kmem_cache_create(memcg, cachep);
-	else if (percpu_ref_tryget(&memcg_cachep->memcg_params.refcnt))
-		cachep = memcg_cachep;
-out_unlock:
-	rcu_read_unlock();
-	return cachep;
+	return ret;
 }
 
 /**
- * memcg_kmem_put_cache: drop reference taken by memcg_kmem_get_cache
- * @cachep: the cache returned by memcg_kmem_get_cache
- */
-void memcg_kmem_put_cache(struct kmem_cache *cachep)
-{
-	if (!is_root_cache(cachep))
-		percpu_ref_put(&cachep->memcg_params.refcnt);
-}
-
-/**
- * __memcg_kmem_charge_memcg: charge a kmem page
- * @page: page to charge
- * @gfp: reclaim mode
- * @order: allocation order
+ * __memcg_kmem_charge: charge a number of kernel pages to a memcg
  * @memcg: memory cgroup to charge
+ * @gfp: reclaim mode
+ * @nr_pages: number of pages to charge
  *
  * Returns 0 on success, an error code on failure.
  */
-int __memcg_kmem_charge_memcg(struct page *page, gfp_t gfp, int order,
-			    struct mem_cgroup *memcg)
+int __memcg_kmem_charge(struct mem_cgroup *memcg, gfp_t gfp,
+			unsigned int nr_pages)
 {
-	unsigned int nr_pages = 1 << order;
 	struct page_counter *counter;
 	int ret;
 
@@ -3052,14 +4176,27 @@ int __memcg_kmem_charge_memcg(struct page *page, gfp_t gfp, int order,
 }
 
 /**
- * __memcg_kmem_charge: charge a kmem page to the current memory cgroup
+ * __memcg_kmem_uncharge: uncharge a number of kernel pages from a memcg
+ * @memcg: memcg to uncharge
+ * @nr_pages: number of pages to uncharge
+ */
+void __memcg_kmem_uncharge(struct mem_cgroup *memcg, unsigned int nr_pages)
+{
+	if (!cgroup_subsys_on_dfl(memory_cgrp_subsys))
+		page_counter_uncharge(&memcg->kmem, nr_pages);
+
+	refill_stock(memcg, nr_pages);
+}
+
+/**
+ * __memcg_kmem_charge_page: charge a kmem page to the current memory cgroup
  * @page: page to charge
  * @gfp: reclaim mode
  * @order: allocation order
  *
  * Returns 0 on success, an error code on failure.
  */
-int __memcg_kmem_charge(struct page *page, gfp_t gfp, int order)
+int __memcg_kmem_charge_page(struct page *page, gfp_t gfp, int order)
 {
 	struct mem_cgroup *memcg;
 	int ret = 0;
@@ -3069,10 +4206,11 @@ int __memcg_kmem_charge(struct page *page, gfp_t gfp, int order)
 
 	memcg = get_mem_cgroup_from_current();
 	if (!mem_cgroup_is_root(memcg)) {
-		ret = __memcg_kmem_charge_memcg(page, gfp, order, memcg);
+		ret = __memcg_kmem_charge(memcg, gfp, 1 << order);
 		if (!ret) {
 			page->mem_cgroup = memcg;
 			__SetPageKmemcg(page);
+			return 0;
 		}
 	}
 	css_put(&memcg->css);
@@ -3080,26 +4218,11 @@ int __memcg_kmem_charge(struct page *page, gfp_t gfp, int order)
 }
 
 /**
- * __memcg_kmem_uncharge_memcg: uncharge a kmem page
- * @memcg: memcg to uncharge
- * @nr_pages: number of pages to uncharge
- */
-void __memcg_kmem_uncharge_memcg(struct mem_cgroup *memcg,
-				 unsigned int nr_pages)
-{
-	if (!cgroup_subsys_on_dfl(memory_cgrp_subsys))
-		page_counter_uncharge(&memcg->kmem, nr_pages);
-
-	page_counter_uncharge(&memcg->memory, nr_pages);
-	if (do_memsw_account())
-		page_counter_uncharge(&memcg->memsw, nr_pages);
-}
-/**
- * __memcg_kmem_uncharge: uncharge a kmem page
+ * __memcg_kmem_uncharge_page: uncharge a kmem page
  * @page: page to uncharge
  * @order: allocation order
  */
-void __memcg_kmem_uncharge(struct page *page, int order)
+void __memcg_kmem_uncharge_page(struct page *page, int order)
 {
 	struct mem_cgroup *memcg = page->mem_cgroup;
 	unsigned int nr_pages = 1 << order;
@@ -3108,34 +4231,256 @@ void __memcg_kmem_uncharge(struct page *page, int order)
 		return;
 
 	VM_BUG_ON_PAGE(mem_cgroup_is_root(memcg), page);
-	__memcg_kmem_uncharge_memcg(memcg, nr_pages);
+	__memcg_kmem_uncharge(memcg, nr_pages);
 	page->mem_cgroup = NULL;
+	css_put(&memcg->css);
 
 	/* slab pages do not have PageKmemcg flag set */
 	if (PageKmemcg(page))
 		__ClearPageKmemcg(page);
-
-	css_put_many(&memcg->css, nr_pages);
 }
+
+void mod_objcg_state(struct obj_cgroup *objcg, struct pglist_data *pgdat,
+		     enum node_stat_item idx, int nr)
+{
+	unsigned long flags;
+	struct obj_stock *stock = get_obj_stock(&flags);
+	int *bytes;
+
+	/*
+	 * Save vmstat data in stock and skip vmstat array update unless
+	 * accumulating over a page of vmstat data or when pgdat or idx
+	 * changes.
+	 */
+	if (stock->cached_objcg != objcg) {
+		drain_obj_stock(stock);
+		obj_cgroup_get(objcg);
+		stock->nr_bytes = atomic_read(&objcg->nr_charged_bytes)
+				? atomic_xchg(&objcg->nr_charged_bytes, 0) : 0;
+		stock->cached_objcg = objcg;
+		stock->cached_pgdat = pgdat;
+	} else if (stock->cached_pgdat != pgdat) {
+		/* Flush the existing cached vmstat data */
+		struct pglist_data *oldpg = stock->cached_pgdat;
+
+		if (stock->nr_slab_reclaimable_b) {
+			mod_objcg_mlstate(objcg, oldpg, NR_SLAB_RECLAIMABLE_B,
+					  stock->nr_slab_reclaimable_b);
+			stock->nr_slab_reclaimable_b = 0;
+		}
+		if (stock->nr_slab_unreclaimable_b) {
+			mod_objcg_mlstate(objcg, oldpg, NR_SLAB_UNRECLAIMABLE_B,
+					  stock->nr_slab_unreclaimable_b);
+			stock->nr_slab_unreclaimable_b = 0;
+		}
+		stock->cached_pgdat = pgdat;
+	}
+
+	bytes = (idx == NR_SLAB_RECLAIMABLE_B) ? &stock->nr_slab_reclaimable_b
+					       : &stock->nr_slab_unreclaimable_b;
+	/*
+	 * Even for large object >= PAGE_SIZE, the vmstat data will still be
+	 * cached locally at least once before pushing it out.
+	 */
+	if (!*bytes) {
+		*bytes = nr;
+		nr = 0;
+	} else {
+		*bytes += nr;
+		if (abs(*bytes) > PAGE_SIZE) {
+			nr = *bytes;
+			*bytes = 0;
+		} else {
+			nr = 0;
+		}
+	}
+	if (nr)
+		mod_objcg_mlstate(objcg, pgdat, idx, nr);
+
+	put_obj_stock(flags);
+}
+
+static bool consume_obj_stock(struct obj_cgroup *objcg, unsigned int nr_bytes)
+{
+	unsigned long flags;
+	struct obj_stock *stock = get_obj_stock(&flags);
+	bool ret = false;
+
+	if (objcg == stock->cached_objcg && stock->nr_bytes >= nr_bytes) {
+		stock->nr_bytes -= nr_bytes;
+		ret = true;
+	}
+
+	put_obj_stock(flags);
+
+	return ret;
+}
+
+static void drain_obj_stock(struct obj_stock *stock)
+{
+	struct obj_cgroup *old = stock->cached_objcg;
+
+	if (!old)
+		return;
+
+	if (stock->nr_bytes) {
+		unsigned int nr_pages = stock->nr_bytes >> PAGE_SHIFT;
+		unsigned int nr_bytes = stock->nr_bytes & (PAGE_SIZE - 1);
+
+		if (nr_pages)
+			obj_cgroup_uncharge_pages(old, nr_pages);
+
+		/*
+		 * The leftover is flushed to the centralized per-memcg value.
+		 * On the next attempt to refill obj stock it will be moved
+		 * to a per-cpu stock (probably, on an other CPU), see
+		 * refill_obj_stock().
+		 *
+		 * How often it's flushed is a trade-off between the memory
+		 * limit enforcement accuracy and potential CPU contention,
+		 * so it might be changed in the future.
+		 */
+		atomic_add(nr_bytes, &old->nr_charged_bytes);
+		stock->nr_bytes = 0;
+	}
+
+	/*
+	 * Flush the vmstat data in current stock
+	 */
+	if (stock->nr_slab_reclaimable_b || stock->nr_slab_unreclaimable_b) {
+		if (stock->nr_slab_reclaimable_b) {
+			mod_objcg_mlstate(old, stock->cached_pgdat,
+					  NR_SLAB_RECLAIMABLE_B,
+					  stock->nr_slab_reclaimable_b);
+			stock->nr_slab_reclaimable_b = 0;
+		}
+		if (stock->nr_slab_unreclaimable_b) {
+			mod_objcg_mlstate(old, stock->cached_pgdat,
+					  NR_SLAB_UNRECLAIMABLE_B,
+					  stock->nr_slab_unreclaimable_b);
+			stock->nr_slab_unreclaimable_b = 0;
+		}
+		stock->cached_pgdat = NULL;
+	}
+
+	obj_cgroup_put(old);
+	stock->cached_objcg = NULL;
+}
+
+static bool obj_stock_flush_required(struct memcg_stock_pcp *stock,
+				     struct mem_cgroup *root_memcg)
+{
+	struct mem_cgroup *memcg;
+
+	if (in_task() && stock->task_obj.cached_objcg) {
+		memcg = obj_cgroup_memcg(stock->task_obj.cached_objcg);
+		if (memcg && mem_cgroup_is_descendant(memcg, root_memcg))
+			return true;
+	}
+	if (stock->irq_obj.cached_objcg) {
+		memcg = obj_cgroup_memcg(stock->irq_obj.cached_objcg);
+		if (memcg && mem_cgroup_is_descendant(memcg, root_memcg))
+			return true;
+	}
+
+	return false;
+}
+
+static void refill_obj_stock(struct obj_cgroup *objcg, unsigned int nr_bytes,
+			     bool allow_uncharge)
+{
+	unsigned long flags;
+	struct obj_stock *stock = get_obj_stock(&flags);
+	unsigned int nr_pages = 0;
+
+	if (stock->cached_objcg != objcg) { /* reset if necessary */
+		drain_obj_stock(stock);
+		obj_cgroup_get(objcg);
+		stock->cached_objcg = objcg;
+		stock->nr_bytes = atomic_read(&objcg->nr_charged_bytes)
+				? atomic_xchg(&objcg->nr_charged_bytes, 0) : 0;
+		allow_uncharge = true;	/* Allow uncharge when objcg changes */
+	}
+	stock->nr_bytes += nr_bytes;
+
+	if (allow_uncharge && (stock->nr_bytes > PAGE_SIZE)) {
+		nr_pages = stock->nr_bytes >> PAGE_SHIFT;
+		stock->nr_bytes &= (PAGE_SIZE - 1);
+	}
+
+	put_obj_stock(flags);
+
+	if (nr_pages)
+		obj_cgroup_uncharge_pages(objcg, nr_pages);
+}
+
+int obj_cgroup_charge(struct obj_cgroup *objcg, gfp_t gfp, size_t size)
+{
+	unsigned int nr_pages, nr_bytes;
+	int ret;
+
+	if (consume_obj_stock(objcg, size))
+		return 0;
+
+	/*
+	 * In theory, objcg->nr_charged_bytes can have enough
+	 * pre-charged bytes to satisfy the allocation. However,
+	 * flushing objcg->nr_charged_bytes requires two atomic
+	 * operations, and objcg->nr_charged_bytes can't be big.
+	 * The shared objcg->nr_charged_bytes can also become a
+	 * performance bottleneck if all tasks of the same memcg are
+	 * trying to update it. So it's better to ignore it and try
+	 * grab some new pages. The stock's nr_bytes will be flushed to
+	 * objcg->nr_charged_bytes later on when objcg changes.
+	 *
+	 * The stock's nr_bytes may contain enough pre-charged bytes
+	 * to allow one less page from being charged, but we can't rely
+	 * on the pre-charged bytes not being changed outside of
+	 * consume_obj_stock() or refill_obj_stock(). So ignore those
+	 * pre-charged bytes as well when charging pages. To avoid a
+	 * page uncharge right after a page charge, we set the
+	 * allow_uncharge flag to false when calling refill_obj_stock()
+	 * to temporarily allow the pre-charged bytes to exceed the page
+	 * size limit. The maximum reachable value of the pre-charged
+	 * bytes is (sizeof(object) + PAGE_SIZE - 2) if there is no data
+	 * race.
+	 */
+	nr_pages = size >> PAGE_SHIFT;
+	nr_bytes = size & (PAGE_SIZE - 1);
+
+	if (nr_bytes)
+		nr_pages += 1;
+
+	ret = obj_cgroup_charge_pages(objcg, gfp, nr_pages);
+	if (!ret && nr_bytes)
+		refill_obj_stock(objcg, PAGE_SIZE - nr_bytes, false);
+
+	return ret;
+}
+
+void obj_cgroup_uncharge(struct obj_cgroup *objcg, size_t size)
+{
+	refill_obj_stock(objcg, size, true);
+}
+
 #endif /* CONFIG_MEMCG_KMEM */
 
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
-
 /*
- * Because tail pages are not marked as "used", set it. We're under
- * pgdat->lru_lock and migration entries setup in all page mappings.
+ * Because page_memcg(head) is not set on compound tails, set it now.
  */
 void mem_cgroup_split_huge_fixup(struct page *head)
 {
+	struct mem_cgroup *memcg = head->mem_cgroup;
 	int i;
 
 	if (mem_cgroup_disabled())
 		return;
 
-	for (i = 1; i < HPAGE_PMD_NR; i++)
-		head[i].mem_cgroup = head->mem_cgroup;
-
-	__mod_memcg_state(head->mem_cgroup, MEMCG_RSS_HUGE, -HPAGE_PMD_NR);
+	for (i = 1; i < HPAGE_PMD_NR; i++) {
+		css_get(&memcg->css);
+		head[i].mem_cgroup = memcg;
+	}
 }
 #endif /* CONFIG_TRANSPARENT_HUGEPAGE */
 
@@ -3177,7 +4522,9 @@ static inline int mem_cgroup_move_swap_account(swp_entry_t entry,
 }
 #endif
 
+#ifdef CONFIG_MEM_QOS
 static void pagecache_set_limit(struct mem_cgroup *memcg);
+#endif
 
 static DEFINE_MUTEX(memcg_max_mutex);
 
@@ -3201,7 +4548,7 @@ static int mem_cgroup_resize_max(struct mem_cgroup *memcg,
 		 * Make sure that the new limit (memsw or memory limit) doesn't
 		 * break our basic invariant rule memory.max <= memsw.max.
 		 */
-		limits_invariant = memsw ? max >= memcg->memory.max :
+		limits_invariant = memsw ? max >= READ_ONCE(memcg->memory.max) :
 					   max <= memcg->memsw.max;
 		if (!limits_invariant) {
 			mutex_unlock(&memcg_max_mutex);
@@ -3229,11 +4576,20 @@ static int mem_cgroup_resize_max(struct mem_cgroup *memcg,
 		}
 	} while (true);
 
+#ifdef CONFIG_MEM_QOS
 	if (!ret) {
+		setup_async_wmark(memcg);
+		if (need_memcg_async_reclaim(memcg))
+			queue_work(memcg_async_reclaim_wq, &memcg->async_work);
+
 		if (enlarge)
 			memcg_oom_recover(memcg);
 		pagecache_set_limit(memcg);
 	}
+#else
+	if (!ret && enlarge)
+		memcg_oom_recover(memcg);
+#endif
 
 	return ret;
 }
@@ -3322,22 +4678,6 @@ unsigned long mem_cgroup_soft_limit_reclaim(pg_data_t *pgdat, int order,
 }
 
 /*
- * Test whether @memcg has children, dead or alive.  Note that this
- * function doesn't care whether @memcg has use_hierarchy enabled and
- * returns %true if there are child csses according to the cgroup
- * hierarchy.  Testing use_hierarchy is the caller's responsiblity.
- */
-static inline bool memcg_has_children(struct mem_cgroup *memcg)
-{
-	bool ret;
-
-	rcu_read_lock();
-	ret = css_next_child(NULL, &memcg->css);
-	rcu_read_unlock();
-	return ret;
-}
-
-/*
  * Reclaims as many pages from the given memcg as possible.
  *
  * Caller is responsible for holding css reference for memcg.
@@ -3418,12 +4758,14 @@ static int mem_cgroup_hierarchy_write(struct cgroup_subsys_state *css,
 	return retval;
 }
 
+#ifdef CONFIG_MEM_QOS
 #define MIN_PAGECACHE_PAGES 16
 
-unsigned int vm_pagecache_limit_retry_times __read_mostly = MEM_CGROUP_RECLAIM_RETRIES;
+unsigned int vm_pagecache_limit_retry_times __read_mostly = MEMCG_PAGECACHE_RETRIES;
 void mem_cgroup_shrink_pagecache(struct mem_cgroup *memcg, gfp_t gfp_mask)
 {
-	unsigned long pages_used, pages_max, pages_reclaimed, goal_pages_used, pre_used;
+	long pages_reclaimed;
+	unsigned long pages_used, pages_max, goal_pages_used, pre_used;
 	unsigned int retry_times = 0;
 	unsigned int limit_retry_times;
 	u32 max_ratio;
@@ -3436,7 +4778,7 @@ void mem_cgroup_shrink_pagecache(struct mem_cgroup *memcg, gfp_t gfp_mask)
 		return;
 
 	pages_max = READ_ONCE(memcg->pagecache.max);
-	if (pages_max == PAGE_COUNTER_MAX || vm_pagecache_limit_global)
+	if (pages_max == PAGE_COUNTER_MAX || vm_pagecache_limit_global || !sysctl_vm_memory_qos)
 		return;
 
 	if (gfp_mask & __GFP_ATOMIC)
@@ -3469,6 +4811,12 @@ void mem_cgroup_shrink_pagecache(struct mem_cgroup *memcg, gfp_t gfp_mask)
 		pre_used = pages_used;
 		pages_reclaimed = shrink_page_cache_memcg(gfp_mask, memcg, pages_used - goal_pages_used);
 
+		if (pages_reclaimed == -EINVAL)
+			return;
+
+		if (limit_retry_times == 0)
+			goto next_shrink;
+
 		if (pages_reclaimed == 0) {
 			congestion_wait(BLK_RW_ASYNC, HZ/10);
 			retry_times++;
@@ -3476,11 +4824,11 @@ void mem_cgroup_shrink_pagecache(struct mem_cgroup *memcg, gfp_t gfp_mask)
 			retry_times = 0;
 
 		if (retry_times > limit_retry_times) {
-			memcg_memory_event(memcg, MEMCG_PAGECACHE_OOM);
-			mem_cgroup_out_of_memory(memcg, GFP_KERNEL, 0);
+			printk(KERN_WARNING "Attempts to recycle many times have not recovered enough pages.\n");
 			break;
 		}
 
+next_shrink:
 		pages_used = page_counter_read(&memcg->pagecache);
 		cond_resched();
 	}
@@ -3501,6 +4849,16 @@ static ssize_t pagecache_reclaim_ratio_write(struct kernfs_open_file *of,
 	u64 reclaim_ratio;
 	int ret;
 	unsigned long nr_pages;
+
+	if (!sysctl_vm_memory_qos) {
+		printk(KERN_WARNING "you should open vm.memory_qos.\n");
+		return -EINVAL;
+	}
+
+	if (vm_pagecache_limit_global) {
+		printk(KERN_WARNING "you should clear vm_pagecache_limit_global.\n");
+		return -EINVAL;
+	}
 
 	buf = strstrip(buf);
 	if (!buf)
@@ -3523,6 +4881,26 @@ static ssize_t pagecache_reclaim_ratio_write(struct kernfs_open_file *of,
 	}
 
 	return -EINVAL;
+}
+
+static u64 mem_cgroup_priority_oom_read(struct cgroup_subsys_state *css,
+					struct cftype *cft)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+
+	return memcg->use_priority_oom;
+}
+
+static int mem_cgroup_priority_oom_write(struct cgroup_subsys_state *css,
+                                         struct cftype *cft, u64 val)
+{
+        struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+
+        if (val >1)
+                return -EINVAL;
+
+        memcg->use_priority_oom = val;
+        return 0;
 }
 
 static u64 pagecache_current_read(struct cgroup_subsys_state *css,
@@ -3561,7 +4939,7 @@ unsigned long mem_cgroup_pagecache_get_reclaim_pages(struct mem_cgroup *memcg)
 
 static void pagecache_set_limit(struct mem_cgroup *memcg)
 {
-	unsigned long max, pre, pages_max;
+	unsigned long max, pages_max;
 	u32 max_ratio;
 
 	pages_max = READ_ONCE(memcg->memory.max);
@@ -3574,10 +4952,21 @@ static ssize_t memory_pagecache_max_write(struct kernfs_open_file *of,
 				char *buf, size_t nbytes, loff_t off)
 {
 	struct mem_cgroup *memcg = mem_cgroup_from_css(of_css(of));
-	unsigned int nr_reclaims = MEM_CGROUP_RECLAIM_RETRIES;
-	unsigned long max, pages_reclaimed;
-	int err, ret = 0;
-	u64 max_ratio;
+	unsigned int nr_reclaims = vm_pagecache_limit_retry_times;
+	unsigned long max;
+	long pages_reclaimed;
+	int ret = 0;
+	u64 max_ratio, old;
+
+	if (!sysctl_vm_memory_qos) {
+		printk(KERN_WARNING "you should open vm.memory_qos.\n");
+		return -EINVAL;
+	}
+
+	if (vm_pagecache_limit_global) {
+		printk(KERN_WARNING "you should clear vm_pagecache_limit_global.\n");
+		return -EINVAL;
+	}
 
 	if (!buf)
 		return -EINVAL;
@@ -3595,6 +4984,7 @@ static ssize_t memory_pagecache_max_write(struct kernfs_open_file *of,
 		return -EPERM;
 	}
 
+	old = READ_ONCE(memcg->pagecache_max_ratio);
 	memcg->pagecache_max_ratio = max_ratio;
 	pagecache_set_limit(memcg);
 	max = READ_ONCE(memcg->pagecache.max);
@@ -3612,30 +5002,45 @@ static ssize_t memory_pagecache_max_write(struct kernfs_open_file *of,
 
 		if (nr_reclaims) {
 			pages_reclaimed = shrink_page_cache_memcg(GFP_KERNEL, memcg, mem_cgroup_pagecache_get_reclaim_pages(memcg));
+			
+			if (pages_reclaimed == -EINVAL) {
+				printk(KERN_WARNING "you should clear vm_pagecache_limit_global.\n");
+				return -EINVAL;
+			}
+
 			if (pages_reclaimed == 0) {
 				congestion_wait(BLK_RW_ASYNC, HZ/10);
 				nr_reclaims--;
-			}
+				cond_resched();
+			} else
+				nr_reclaims = vm_pagecache_limit_retry_times;
+
 			continue;
 		}
 
-		memcg_memory_event(memcg, MEMCG_OOM);
-		if (!mem_cgroup_out_of_memory(memcg, GFP_KERNEL, 0))
-			return -EINVAL;
+		memcg->pagecache_max_ratio = old;
+		pagecache_set_limit(memcg);
+		printk(KERN_WARNING "Attempts to recycle many times have not recovered enough pages.\n");
+		return -EINVAL;
 	}
 
 	return ret ? : nbytes;
 }
+#endif
 
 static unsigned long mem_cgroup_usage(struct mem_cgroup *memcg, bool swap)
 {
 	unsigned long val;
 
 	if (mem_cgroup_is_root(memcg)) {
-		val = memcg_page_state(memcg, MEMCG_CACHE) +
-			memcg_page_state(memcg, MEMCG_RSS);
+		val = memcg_page_state(memcg, NR_FILE_PAGES) +
+			memcg_page_state(memcg, NR_ANON_MAPPED);
 		if (swap)
 			val += memcg_page_state(memcg, MEMCG_SWAP);
+#if defined(CONFIG_NEED_MEMCG_ZRAM)
+		else
+			val += memcg_page_state(memcg, MEMCG_ZRAM_B) / PAGE_SIZE;
+#endif
 	} else {
 		if (!swap)
 			val = page_counter_read(&memcg->memory);
@@ -3651,6 +5056,10 @@ enum {
 	RES_MAX_USAGE,
 	RES_FAILCNT,
 	RES_SOFT_LIMIT,
+#ifdef CONFIG_MEM_QOS
+	ASYNC_HIGH_LIMIT,
+	ASYNC_LOW_LIMIT,
+#endif
 };
 
 static u64 mem_cgroup_read_u64(struct cgroup_subsys_state *css,
@@ -3691,6 +5100,12 @@ static u64 mem_cgroup_read_u64(struct cgroup_subsys_state *css,
 		return counter->failcnt;
 	case RES_SOFT_LIMIT:
 		return (u64)memcg->soft_limit * PAGE_SIZE;
+#ifdef CONFIG_MEM_QOS
+	case ASYNC_HIGH_LIMIT:
+		return (u64)counter->async_high * PAGE_SIZE;
+	case ASYNC_LOW_LIMIT:
+		return (u64)counter->async_low * PAGE_SIZE;
+#endif
 	default:
 		BUG();
 	}
@@ -3750,6 +5165,7 @@ static void memcg_flush_percpu_vmevents(struct mem_cgroup *memcg)
 #ifdef CONFIG_MEMCG_KMEM
 static int memcg_online_kmem(struct mem_cgroup *memcg)
 {
+	struct obj_cgroup *objcg;
 	int memcg_id;
 
 	if (cgroup_memory_nokmem)
@@ -3762,7 +5178,16 @@ static int memcg_online_kmem(struct mem_cgroup *memcg)
 	if (memcg_id < 0)
 		return memcg_id;
 
-	static_branch_inc(&memcg_kmem_enabled_key);
+	objcg = obj_cgroup_alloc();
+	if (!objcg) {
+		memcg_free_cache_id(memcg_id);
+		return -ENOMEM;
+	}
+	objcg->memcg = memcg;
+	rcu_assign_pointer(memcg->objcg, objcg);
+
+	static_branch_enable(&memcg_kmem_enabled_key);
+
 	/*
 	 * A memory cgroup is considered kmem-online as soon as it gets
 	 * kmemcg_id. Setting the id after enabling static branching will
@@ -3771,7 +5196,6 @@ static int memcg_online_kmem(struct mem_cgroup *memcg)
 	 */
 	memcg->kmemcg_id = memcg_id;
 	memcg->kmem_state = KMEM_ONLINE;
-	INIT_LIST_HEAD(&memcg->kmem_caches);
 
 	return 0;
 }
@@ -3784,22 +5208,14 @@ static void memcg_offline_kmem(struct mem_cgroup *memcg)
 
 	if (memcg->kmem_state != KMEM_ONLINE)
 		return;
-	/*
-	 * Clear the online state before clearing memcg_caches array
-	 * entries. The slab_mutex in memcg_deactivate_kmem_caches()
-	 * guarantees that no cache will be created for this cgroup
-	 * after we are done (see memcg_create_kmem_cache()).
-	 */
+
 	memcg->kmem_state = KMEM_ALLOCATED;
 
 	parent = parent_mem_cgroup(memcg);
 	if (!parent)
 		parent = root_mem_cgroup;
 
-	/*
-	 * Deactivate and reparent kmem_caches.
-	 */
-	memcg_deactivate_kmem_caches(memcg, parent);
+	memcg_reparent_objcgs(memcg, parent);
 
 	kmemcg_id = memcg->kmemcg_id;
 	BUG_ON(kmemcg_id < 0);
@@ -3832,11 +5248,6 @@ static void memcg_free_kmem(struct mem_cgroup *memcg)
 	/* css_alloc() failed, offlining didn't happen */
 	if (unlikely(memcg->kmem_state == KMEM_ONLINE))
 		memcg_offline_kmem(memcg);
-
-	if (memcg->kmem_state == KMEM_ALLOCATED) {
-		WARN_ON(!list_empty(&memcg->kmem_caches));
-		static_branch_dec(&memcg_kmem_enabled_key);
-	}
 }
 #else
 static int memcg_online_kmem(struct mem_cgroup *memcg)
@@ -3994,6 +5405,10 @@ static int mem_cgroup_move_charge_write(struct cgroup_subsys_state *css,
 {
 	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
 
+	pr_warn_once("Cgroup memory moving (move_charge_at_immigrate) is deprecated. "
+		     "Please report your usecase to linux-mm@kvack.org if you "
+		     "depend on this functionality.\n");
+
 	if (val & ~MOVE_MASK)
 		return -EINVAL;
 
@@ -4023,7 +5438,7 @@ static int mem_cgroup_move_charge_write(struct cgroup_subsys_state *css,
 static unsigned long mem_cgroup_node_nr_lru_pages(struct mem_cgroup *memcg,
 					   int nid, unsigned int lru_mask)
 {
-	struct lruvec *lruvec = mem_cgroup_lruvec(NODE_DATA(nid), memcg);
+	struct lruvec *lruvec = mem_cgroup_lruvec(memcg, NODE_DATA(nid));
 	unsigned long nr = 0;
 	enum lru_list lru;
 
@@ -4108,9 +5523,11 @@ static int memcg_numa_stat_show(struct seq_file *m, void *v)
 #endif /* CONFIG_NUMA */
 
 static const unsigned int memcg1_stats[] = {
-	MEMCG_CACHE,
-	MEMCG_RSS,
-	MEMCG_RSS_HUGE,
+	NR_FILE_PAGES,
+	NR_ANON_MAPPED,
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+	NR_ANON_THPS,
+#endif
 	NR_SHMEM,
 	NR_FILE_MAPPED,
 	NR_FILE_DIRTY,
@@ -4121,7 +5538,9 @@ static const unsigned int memcg1_stats[] = {
 static const char *const memcg1_stat_names[] = {
 	"cache",
 	"rss",
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
 	"rss_huge",
+#endif
 	"shmem",
 	"mapped_file",
 	"dirty",
@@ -4137,13 +5556,6 @@ static const unsigned int memcg1_events[] = {
 	PGMAJFAULT,
 };
 
-static const char *const memcg1_event_names[] = {
-	"pgpgin",
-	"pgpgout",
-	"pgfault",
-	"pgmajfault",
-};
-
 static int memcg_stat_show(struct seq_file *m, void *v)
 {
 	struct mem_cgroup *memcg = mem_cgroup_from_seq(m);
@@ -4152,30 +5564,34 @@ static int memcg_stat_show(struct seq_file *m, void *v)
 	unsigned int i;
 
 	BUILD_BUG_ON(ARRAY_SIZE(memcg1_stat_names) != ARRAY_SIZE(memcg1_stats));
-	BUILD_BUG_ON(ARRAY_SIZE(mem_cgroup_lru_names) != NR_LRU_LISTS);
 
 	for (i = 0; i < ARRAY_SIZE(memcg1_stats); i++) {
+		unsigned long nr;
+
 		if (memcg1_stats[i] == MEMCG_SWAP && !do_memsw_account())
 			continue;
-		seq_printf(m, "%s %lu\n", memcg1_stat_names[i],
-			   memcg_page_state_local(memcg, memcg1_stats[i]) *
-			   PAGE_SIZE);
+		nr = memcg_page_state_local(memcg, memcg1_stats[i]);
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+		if (memcg1_stats[i] == NR_ANON_THPS)
+			nr *= HPAGE_PMD_NR;
+#endif
+		seq_printf(m, "%s %lu\n", memcg1_stat_names[i], nr * PAGE_SIZE);
 	}
 
 	for (i = 0; i < ARRAY_SIZE(memcg1_events); i++)
-		seq_printf(m, "%s %lu\n", memcg1_event_names[i],
+		seq_printf(m, "%s %lu\n", vm_event_name(memcg1_events[i]),
 			   memcg_events_local(memcg, memcg1_events[i]));
 
 	for (i = 0; i < NR_LRU_LISTS; i++)
-		seq_printf(m, "%s %lu\n", mem_cgroup_lru_names[i],
+		seq_printf(m, "%s %lu\n", lru_list_name(i),
 			   memcg_page_state_local(memcg, NR_LRU_BASE + i) *
 			   PAGE_SIZE);
 
 	/* Hierarchical information */
 	memory = memsw = PAGE_COUNTER_MAX;
 	for (mi = memcg; mi; mi = parent_mem_cgroup(mi)) {
-		memory = min(memory, mi->memory.max);
-		memsw = min(memsw, mi->memsw.max);
+		memory = min(memory, READ_ONCE(mi->memory.max));
+		memsw = min(memsw, READ_ONCE(mi->memsw.max));
 	}
 	seq_printf(m, "hierarchical_memory_limit %llu\n",
 		   (u64)memory * PAGE_SIZE);
@@ -4184,19 +5600,26 @@ static int memcg_stat_show(struct seq_file *m, void *v)
 			   (u64)memsw * PAGE_SIZE);
 
 	for (i = 0; i < ARRAY_SIZE(memcg1_stats); i++) {
+		unsigned long nr;
+
 		if (memcg1_stats[i] == MEMCG_SWAP && !do_memsw_account())
 			continue;
+		nr = memcg_page_state(memcg, memcg1_stats[i]);
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+		if (memcg1_stats[i] == NR_ANON_THPS)
+			nr *= HPAGE_PMD_NR;
+#endif
 		seq_printf(m, "total_%s %llu\n", memcg1_stat_names[i],
-			   (u64)memcg_page_state(memcg, memcg1_stats[i]) *
-			   PAGE_SIZE);
+						(u64)nr * PAGE_SIZE);
 	}
 
 	for (i = 0; i < ARRAY_SIZE(memcg1_events); i++)
-		seq_printf(m, "total_%s %llu\n", memcg1_event_names[i],
+		seq_printf(m, "total_%s %llu\n",
+			   vm_event_name(memcg1_events[i]),
 			   (u64)memcg_events(memcg, memcg1_events[i]));
 
 	for (i = 0; i < NR_LRU_LISTS; i++)
-		seq_printf(m, "total_%s %llu\n", mem_cgroup_lru_names[i],
+		seq_printf(m, "total_%s %llu\n", lru_list_name(i),
 			   (u64)memcg_page_state(memcg, NR_LRU_BASE + i) *
 			   PAGE_SIZE);
 
@@ -4204,25 +5627,93 @@ static int memcg_stat_show(struct seq_file *m, void *v)
 	{
 		pg_data_t *pgdat;
 		struct mem_cgroup_per_node *mz;
-		struct zone_reclaim_stat *rstat;
-		unsigned long recent_rotated[2] = {0, 0};
-		unsigned long recent_scanned[2] = {0, 0};
+		unsigned long anon_cost = 0;
+		unsigned long file_cost = 0;
 
 		for_each_online_pgdat(pgdat) {
 			mz = mem_cgroup_nodeinfo(memcg, pgdat->node_id);
-			rstat = &mz->lruvec.reclaim_stat;
 
-			recent_rotated[0] += rstat->recent_rotated[0];
-			recent_rotated[1] += rstat->recent_rotated[1];
-			recent_scanned[0] += rstat->recent_scanned[0];
-			recent_scanned[1] += rstat->recent_scanned[1];
+			anon_cost += mz->lruvec.anon_cost;
+			file_cost += mz->lruvec.file_cost;
 		}
-		seq_printf(m, "recent_rotated_anon %lu\n", recent_rotated[0]);
-		seq_printf(m, "recent_rotated_file %lu\n", recent_rotated[1]);
-		seq_printf(m, "recent_scanned_anon %lu\n", recent_scanned[0]);
-		seq_printf(m, "recent_scanned_file %lu\n", recent_scanned[1]);
+		seq_printf(m, "anon_cost %lu\n", anon_cost);
+		seq_printf(m, "file_cost %lu\n", file_cost);
 	}
 #endif
+
+#ifdef CONFIG_MEM_QOS
+	seq_printf(m, "pgscan_in_background %lu\n",
+		       memcg_events(memcg, PGSCAN_KSWAPD));
+	seq_printf(m, "pgsteal_in_background %lu\n",
+		       memcg_events(memcg, PGSTEAL_KSWAPD));
+#endif
+	seq_printf(m, "workingset_refault_anon %lu\n",
+			memcg_page_state(memcg, WORKINGSET_REFAULT_ANON));
+	seq_printf(m, "workingset_refault_file %lu\n",
+			memcg_page_state(memcg, WORKINGSET_REFAULT_FILE));
+	seq_printf(m, "workingset_activate_anon %lu\n",
+			memcg_page_state(memcg, WORKINGSET_ACTIVATE_ANON));
+	seq_printf(m, "workingset_activate_file %lu\n",
+			memcg_page_state(memcg, WORKINGSET_ACTIVATE_FILE));
+	seq_printf(m, "workingset_restore_anon %lu\n",
+			memcg_page_state(memcg, WORKINGSET_RESTORE_ANON));
+	seq_printf(m, "workingset_restore_file %lu\n",
+			memcg_page_state(memcg, WORKINGSET_RESTORE_FILE));
+	seq_printf(m, "workingset_nodereclaim %lu\n",
+			memcg_page_state(memcg, WORKINGSET_NODERECLAIM));
+
+#ifdef CONFIG_WORKINGSET_EVICT_EVAL
+	{
+		int nid;
+		long workingset_distance_last = 0;
+		long workingset_distance_avg[3] = {0};
+		long workingset_watermark_last = 0;
+		long workingset_watermark_avg[3] = {0};
+
+		for_each_node_state(nid, N_MEMORY) {
+			struct lruvec *lruvec = &memcg->nodeinfo[nid]->lruvec;
+			workingset_distance_last += READ_ONCE(lruvec->workingset_refault_distance_last);
+			workingset_distance_avg[0] += READ_ONCE(lruvec->workingset_refault_distance_avg[0]);
+			workingset_distance_avg[1] += READ_ONCE(lruvec->workingset_refault_distance_avg[1]);
+			workingset_distance_avg[2] += READ_ONCE(lruvec->workingset_refault_distance_avg[2]);
+			workingset_watermark_last += READ_ONCE(lruvec->workingset_watermark_last);
+			workingset_watermark_avg[0] += READ_ONCE(lruvec->workingset_watermark_avg[0]);
+			workingset_watermark_avg[1] += READ_ONCE(lruvec->workingset_watermark_avg[1]);
+			workingset_watermark_avg[2] += READ_ONCE(lruvec->workingset_watermark_avg[2]);
+		}
+
+		seq_printf(m, "workingset_refault_distance_last %lu\n",
+				workingset_distance_last);
+		seq_printf(m, "workingset_refault_distance_avg_1m %lu\n",
+				workingset_distance_avg[0]);
+		seq_printf(m, "workingset_refault_distance_avg_10m %lu\n",
+				workingset_distance_avg[1]);
+		seq_printf(m, "workingset_refault_distance_avg_30m %lu\n",
+				workingset_distance_avg[2]);
+
+		seq_printf(m, "workingset_watermark_last %lu\n",
+				workingset_watermark_last);
+		seq_printf(m, "workingset_watermark_avg_1m %lu\n",
+				workingset_watermark_avg[0]);
+		seq_printf(m, "workingset_watermark_avg_10m %lu\n",
+				workingset_watermark_avg[1]);
+		seq_printf(m, "workingset_watermark_avg_30m %lu\n",
+				workingset_watermark_avg[2]);
+	}
+
+	seq_printf(m, "workingset_valid_eviction_last %lu\n",
+			READ_ONCE(memcg->workingset_valid_eviction_last));
+	seq_printf(m, "workingset_valid_eviction_avg_1m %lu\n",
+			READ_ONCE(memcg->workingset_valid_eviction_avg[0]));
+	seq_printf(m, "workingset_valid_eviction_avg_10m %lu\n",
+			READ_ONCE(memcg->workingset_valid_eviction_avg[1]));
+	seq_printf(m, "workingset_valid_eviction_avg_30m %lu\n",
+			READ_ONCE(memcg->workingset_valid_eviction_avg[2]));
+
+#endif
+
+	mem_cgroup_mst_show_mem_spd_max(memcg, m);
+	mem_cgroup_mst_show_nr_throttled(memcg, m);
 
 	return 0;
 }
@@ -4240,7 +5731,7 @@ static int mem_cgroup_swappiness_write(struct cgroup_subsys_state *css,
 {
 	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
 
-	if (val > 100)
+	if (val > 200)
 		return -EINVAL;
 
 	if (css->parent)
@@ -4250,6 +5741,180 @@ static int mem_cgroup_swappiness_write(struct cgroup_subsys_state *css,
 
 	return 0;
 }
+
+static int mem_cgroup_swappiness_traverse_write(struct cgroup_subsys_state *css,
+						struct cftype *cft, u64 val)
+{
+	struct mem_cgroup *target_memcg = mem_cgroup_from_css(css);
+	struct mem_cgroup *memcg;
+
+	if (val > 200)
+		return -EINVAL;
+
+	memcg = mem_cgroup_iter(target_memcg, NULL, NULL);
+	do {
+		if (mem_cgroup_is_root(memcg))
+			vm_swappiness = val;
+		else
+			memcg->swappiness = val;
+	} while ((memcg = mem_cgroup_iter(target_memcg, memcg, NULL)));
+
+	return 0;
+}
+
+#ifdef CONFIG_MEM_QOS
+static u64 mem_cgroup_latency_read(struct cgroup_subsys_state *css,
+				    struct cftype *cft)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+
+	return memcg->latency;
+}
+
+static int mem_cgroup_latency_write(struct cgroup_subsys_state *css,
+				     struct cftype *cft, u64 val)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+
+	/* zero means that the latency QOS is not enabled. */
+	memcg->latency = val;
+	return 0;
+}
+#endif
+
+#ifdef CONFIG_MEM_QOS
+/* Print the latency histogram of task exit */
+static void memory_latency_hist_print(struct seq_file *m, struct mem_cgroup *memcg)
+{
+	unsigned int step =0;
+
+#define PTITLE(m, n) seq_printf(m, "  2^%2d(ms)", n)
+	for (step = 0; step < MEM_LATENCY_HIST_MAX; step++)
+		PTITLE(m, step);
+	seq_printf(m, "\n");
+#undef PTITLE
+
+	for (step = 0; step < MEM_LATENCY_HIST_MAX; step++) {
+		seq_printf(m, "%10u", memcg->exit_latency_hist[step]);
+		memcg->exit_latency_hist[step] = 0;
+	}
+	seq_printf(m, "\n");
+	seq_printf(m, "max latency(ns): %lu\n", memcg->max_exit_latency);
+	memcg->max_exit_latency = 0;
+}
+
+static int memory_exit_latency_stat_show(struct seq_file *m, void *v)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_seq(m);
+
+	memory_latency_hist_print(m, memcg);
+	return 0;
+}
+
+/* In ms*/
+unsigned int total_throttle_time = 100;
+
+void memcg_throttle(void)
+{
+	unsigned int ms = current->mem_throttle_ms;
+	unsigned long flags;
+
+	if (likely(!ms))
+		return;
+
+	psi_memstall_enter(&flags);
+	msleep_interruptible(ms);
+	psi_memstall_leave(&flags);
+	current->mem_throttle_ms = 0;
+}
+
+extern struct mutex cgroup_mutex;
+static void memcg_update_tree_ratio(struct mem_cgroup *memcg, int val)
+{
+	struct mem_cgroup *pmemcg, *cmemcg;
+
+	mutex_lock(&cgroup_mutex);
+	memcg->wmark_ratio = val;
+	for_each_mem_cgroup_tree(cmemcg, memcg) {
+		val = cmemcg->wmark_ratio;
+		pmemcg = parent_mem_cgroup(cmemcg);
+		if (pmemcg && pmemcg->wmark_ratio && val < pmemcg->wmark_ratio) {
+			val = pmemcg->wmark_ratio;
+			cmemcg->wmark_ratio = val;
+		}
+	}
+	mutex_unlock(&cgroup_mutex);
+}
+
+static ssize_t memcg_wmark_ratio_write(struct kernfs_open_file *of,
+			                char *buf, size_t nbytes, loff_t off)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(of_css(of));
+	int wmark_ratio, ret;
+
+	buf = strstrip(buf);
+	if (!buf)
+		return -EINVAL;
+
+	ret = kstrtoint(buf, 0, &wmark_ratio);
+	if (ret)
+		return ret;
+
+	if (wmark_ratio < WMARK_RATIO_MIN || wmark_ratio > WMARK_RATIO_MAX)
+		return -EINVAL;
+
+	/* Guarantee wmark_ratio must higher than its parent */
+	memcg_update_tree_ratio(memcg, wmark_ratio);
+
+	return nbytes;
+}
+
+static int memcg_wmark_ratio_show(struct seq_file *m, void *v)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_seq(m);
+
+	seq_printf(m, "%d\n", memcg->wmark_ratio);
+
+	return 0;
+}
+#endif
+
+#ifdef CONFIG_ASYNC_FORK
+static DEFINE_MUTEX(async_fork_write_lock);
+static u64 mem_cgroup_async_fork_read(struct cgroup_subsys_state *css,
+					struct cftype *cft)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+
+	return memcg->async_fork;
+}
+
+static int mem_cgroup_async_fork_write(struct cgroup_subsys_state *css,
+					 struct cftype *cft, u64 val)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+	u64 enable = !!val;
+
+	mutex_lock(&async_fork_write_lock);
+	if (memcg->async_fork == enable) {
+		mutex_unlock(&async_fork_write_lock);
+		return 0;
+	}
+
+#ifdef CONFIG_XFORK
+	if (memcg->kabi_reserved1)
+		return -EINVAL;
+#endif
+	if (enable)
+		static_branch_inc(&async_fork_enabled_key);
+	else
+		static_branch_dec(&async_fork_enabled_key);
+
+	memcg->async_fork = enable;
+	mutex_unlock(&async_fork_write_lock);
+	return 0;
+}
+#endif
 
 static void __mem_cgroup_threshold(struct mem_cgroup *memcg, bool swap)
 {
@@ -4683,8 +6348,18 @@ void mem_cgroup_wb_stats(struct bdi_writeback *wb, unsigned long *pfilepages,
 	*pheadroom = PAGE_COUNTER_MAX;
 
 	while ((parent = parent_mem_cgroup(memcg))) {
-		unsigned long ceiling = min(memcg->memory.max, memcg->high);
+		unsigned long ceiling = min(READ_ONCE(memcg->memory.max),
+					    READ_ONCE(memcg->high));
 		unsigned long used = page_counter_read(&memcg->memory);
+
+		if (memcg != mem_cgroup_from_css(wb->memcg_css)) {
+			unsigned long file, dirty, writeback;
+
+			file = memcg_exact_page_state(memcg, NR_FILE_PAGES);
+			dirty = memcg_exact_page_state(memcg, NR_FILE_DIRTY);
+			writeback = memcg_exact_page_state(memcg, NR_WRITEBACK);
+			used -= file - dirty - writeback;
+		}
 
 		*pheadroom = min(*pheadroom, ceiling - min(ceiling, used));
 		memcg = parent;
@@ -4934,6 +6609,7 @@ static ssize_t memcg_write_event_control(struct kernfs_open_file *of,
 	unsigned int efd, cfd;
 	struct fd efile;
 	struct fd cfile;
+	struct dentry *cdentry;
 	const char *name;
 	char *endp;
 	int ret;
@@ -4985,6 +6661,16 @@ static ssize_t memcg_write_event_control(struct kernfs_open_file *of,
 		goto out_put_cfile;
 
 	/*
+	 * The control file must be a regular cgroup1 file. As a regular cgroup
+	 * file can't be renamed, it's safe to access its name afterwards.
+	 */
+	cdentry = cfile.file->f_path.dentry;
+	if (cdentry->d_sb->s_type != &cgroup_fs_type || !d_is_reg(cdentry)) {
+		ret = -EINVAL;
+		goto out_put_cfile;
+	}
+
+	/*
 	 * Determine the event callbacks and set them in @event.  This used
 	 * to be done via struct cftype but cgroup core no longer knows
 	 * about these events.  The following is crude but the whole thing
@@ -4992,7 +6678,7 @@ static ssize_t memcg_write_event_control(struct kernfs_open_file *of,
 	 *
 	 * DO NOT ADD NEW FILES.
 	 */
-	name = cfile.file->f_path.dentry->d_name.name;
+	name = cdentry->d_name.name;
 
 	if (!strcmp(name, "memory.usage_in_bytes")) {
 		event->register_event = mem_cgroup_usage_register_event;
@@ -5016,7 +6702,7 @@ static ssize_t memcg_write_event_control(struct kernfs_open_file *of,
 	 * automatically removed on cgroup destruction but the removal is
 	 * asynchronous, so take an extra ref on @css.
 	 */
-	cfile_css = css_tryget_online_from_dir(cfile.file->f_path.dentry->d_parent,
+	cfile_css = css_tryget_online_from_dir(cdentry->d_parent,
 					       &memory_cgrp_subsys);
 	ret = -EINVAL;
 	if (IS_ERR(cfile_css))
@@ -5130,7 +6816,7 @@ static int mem_cgroup_meminfo_read_comm(struct seq_file *m, void *v, struct mem_
 	mem_swap_usage = (u64)mem_cgroup_usage(memcg, true) * PAGE_SIZE - mem_usage;
 
 	if (!memcg->meminfo_recursive) {
-		mem_cache = memcg_page_state(memcg, MEMCG_CACHE);
+		mem_cache = memcg_page_state(memcg, NR_FILE_PAGES);
 		mem_swap_cache = memcg_page_state(memcg, MEMCG_SWAP);
 		mem_active = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_ACTIVE_ANON)) +
 				mem_cgroup_nr_lru_pages(memcg, BIT(LRU_ACTIVE_FILE));
@@ -5141,12 +6827,12 @@ static int mem_cgroup_meminfo_read_comm(struct seq_file *m, void *v, struct mem_
 		mem_active_file = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_ACTIVE_FILE));
 		mem_inactive_file = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_INACTIVE_FILE));
 		mem_unevictable = mem_cgroup_nr_lru_pages(memcg, BIT(LRU_UNEVICTABLE));
-		mem_rss = memcg_page_state(memcg, MEMCG_RSS);
-		mem_rss_huge = memcg_page_state(memcg, MEMCG_RSS_HUGE) * HPAGE_PMD_NR;
+		mem_rss = memcg_page_state(memcg, NR_ANON_MAPPED);
+		mem_rss_huge = memcg_page_state(memcg, NR_ANON_THPS);
 		mem_file_map = memcg_page_state(memcg, NR_FILE_MAPPED);
 		mem_shmem = 0;
 	} else {
-		mem_cache = memcg_read_stat(memcg, MEMCG_CACHE);
+		mem_cache = memcg_read_stat(memcg, NR_FILE_PAGES);
 		mem_swap_cache = memcg_read_stat(memcg, MEMCG_SWAP);
 		mem_active = memcg_nr_lru_pages(memcg, BIT(LRU_ACTIVE_ANON)) +
 				memcg_nr_lru_pages(memcg, BIT(LRU_ACTIVE_FILE));
@@ -5157,8 +6843,8 @@ static int mem_cgroup_meminfo_read_comm(struct seq_file *m, void *v, struct mem_
 		mem_active_file = memcg_nr_lru_pages(memcg, BIT(LRU_ACTIVE_FILE));
 		mem_inactive_file = memcg_nr_lru_pages(memcg, BIT(LRU_INACTIVE_FILE));
 		mem_unevictable = memcg_nr_lru_pages(memcg, BIT(LRU_UNEVICTABLE));
-		mem_rss = memcg_read_stat(memcg, MEMCG_RSS);
-		mem_rss_huge = memcg_read_stat(memcg, MEMCG_RSS_HUGE) * HPAGE_PMD_NR;
+		mem_rss = memcg_read_stat(memcg, NR_ANON_MAPPED);
+		mem_rss_huge = memcg_read_stat(memcg, NR_ANON_THPS);
 		mem_file_map = memcg_read_stat(memcg, NR_FILE_MAPPED);
 		mem_shmem = memcg_read_stat(memcg, NR_SHMEM);
 	}
@@ -5289,8 +6975,17 @@ static int mem_cgroup_meminfo_read_comm(struct seq_file *m, void *v, struct mem_
 
 int mem_cgroupfs_meminfo_show(struct seq_file *m, void *v)
 {
-	struct mem_cgroup *memcg = mem_cgroup_from_task(current);
-	return mem_cgroup_meminfo_read_comm(m, v, memcg);
+	int ret;
+	struct cgroup_subsys_state *css;
+	struct mem_cgroup *memcg;
+
+	css = cgroupfs_get_parent_role_cgroup(current,
+			CGROUPFS_CGROUP_ROLE_POD_GROUPS, memory_cgrp_id);
+	memcg = mem_cgroup_from_css(css);
+	ret = mem_cgroup_meminfo_read_comm(m, v, memcg);
+	css_put(css);
+
+	return ret;
 }
 
 static int mem_cgroup_meminfo_read(struct seq_file *m, void *v)
@@ -5367,6 +7062,166 @@ static int mem_cgroup_vmstat_read_comm(struct seq_file *m, void *vv, struct mem_
 	return 0;
 }
 
+#ifdef CONFIG_CGROUP_WRITEBACK
+static ssize_t mem_cgroup_bind_blkio_write(struct kernfs_open_file *of,
+				char *buf, size_t nbytes, loff_t off)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(of_css(of));
+	struct cgroup_subsys_state *css;
+	struct path path;
+	char *pbuf;
+	int ret;
+
+	if (!buff_wb_enabled())
+		return -EPERM;
+
+	buf = strstrip(buf);
+
+	/* alloc memory outside mutex */
+	pbuf = kzalloc(PATH_MAX, GFP_KERNEL);
+	if (!pbuf)
+		return -ENOMEM;
+	strncpy(pbuf, buf, PATH_MAX-1);
+
+	mutex_lock(&memcg_max_mutex);
+
+	if (memcg->bind_blkio) {
+		WARN_ON(!memcg->bind_blkio_path);
+		kfree(memcg->bind_blkio_path);
+		memcg->bind_blkio_path = NULL;
+		css_put(memcg->bind_blkio);
+		memcg->bind_blkio = NULL;
+
+		wb_memcg_offline(memcg);
+		INIT_LIST_HEAD(&memcg->cgwb_list);
+	}
+
+	if (!strnlen(buf, PATH_MAX)) {
+		mutex_unlock(&memcg_max_mutex);
+		kfree(pbuf);
+		return nbytes;
+	}
+
+	ret = kern_path(pbuf, LOOKUP_FOLLOW, &path);
+	if (ret)
+		goto err;
+
+	css = css_tryget_online_from_dir(path.dentry, &io_cgrp_subsys);
+	if (IS_ERR(css)) {
+		ret = PTR_ERR(css);
+		path_put(&path);
+		goto err;
+	}
+	path_put(&path);
+
+	memcg->bind_blkio_path = pbuf;
+	memcg->bind_blkio = css;
+	mutex_unlock(&memcg_max_mutex);
+	return nbytes;
+
+ err:
+	if (pbuf)
+		kfree(pbuf);
+	mutex_unlock(&memcg_max_mutex);
+	return ret;
+}
+
+static int mem_cgroup_bind_blkio_show(struct seq_file *m, void *v)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_seq(m);
+
+	if (memcg->bind_blkio_path)
+		seq_printf(m, "%s\n", memcg->bind_blkio_path);
+
+	return 0;
+}
+#endif
+
+static ssize_t mem_cgroup_sync_write(struct kernfs_open_file *of,
+				     char *buf, size_t nbytes,
+				     loff_t off)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(of_css(of));
+
+	if (mem_cgroup_is_root(memcg))
+		return -EINVAL;
+
+	cgroup_sync(memcg);
+	return nbytes;
+}
+
+#ifdef CONFIG_MEM_QOS
+static int memory_async_reclaim_wmark_show(struct seq_file *m, void *v)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_seq(m);
+
+	seq_printf(m, "%d\n", READ_ONCE(memcg->async_wmark));
+
+	return 0;
+}
+
+static ssize_t memory_async_reclaim_wmark_write(struct kernfs_open_file *of,
+				      char *buf, size_t nbytes, loff_t off)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(of_css(of));
+	int ret, wmark;
+
+	buf = strstrip(buf);
+	if (!buf)
+		return -EINVAL;
+
+	ret = kstrtoint(buf, 0, &wmark);
+	if (ret)
+		return ret;
+
+	if (wmark > 100)
+		return -EINVAL;
+
+	xchg(&memcg->async_wmark, wmark);
+
+	setup_async_wmark(memcg);
+	if (need_memcg_async_reclaim(memcg))
+		queue_work(memcg_async_reclaim_wq, &memcg->async_work);
+
+	return nbytes;
+}
+
+static int memory_async_distance_factor_show(struct seq_file *m, void *v)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_seq(m);
+
+	seq_printf(m, "%d\n", READ_ONCE(memcg->async_distance_factor));
+
+	return 0;
+}
+
+static ssize_t memory_async_distance_factor_write(struct kernfs_open_file *of,
+				      char *buf, size_t nbytes, loff_t off)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(of_css(of));
+	int ret, factor;
+
+	buf = strstrip(buf);
+	if (!buf)
+		return -EINVAL;
+
+	ret = kstrtoint(buf, 0, &factor);
+	if (ret)
+		return ret;
+
+	if ((factor > 150000) || (factor < 1))
+		return -EINVAL;
+
+	xchg(&memcg->async_distance_factor, factor);
+
+	setup_async_wmark(memcg);
+
+	return nbytes;
+}
+
+#endif
+
+#ifdef CONFIG_CGROUP_SLI
 static int mem_cgroup_sli_max_show(struct seq_file *m, void *v)
 {
 	struct mem_cgroup *memcg = mem_cgroup_from_seq(m);
@@ -5384,11 +7239,111 @@ static int mem_cgroup_sli_show(struct seq_file *m, void *v)
 
 	return sli_memlat_stat_show(m, cgrp);
 }
+#endif
+
+extern unsigned int vm_memcg_latency_histogram;
+extern unsigned int vm_memcg_page_cache_hit;
+
+#ifdef CONFIG_MEM_QOS
+static int mem_cgroup_lat_seq_show(struct seq_file *m, void *v)
+{
+	u64 sum_lat;
+	int i, cpu;
+	struct mem_cgroup *memcg = mem_cgroup_from_seq(m);
+
+	if (!sysctl_vm_memory_qos) {
+		seq_printf(m, "vm.memory_qos is not enabled.\n");
+		return 0;
+	}
+
+	if (!vm_memcg_latency_histogram) {
+		seq_printf(m, "vm.memcg_latency_histogram is not enabled.\n");
+		return 0;
+	}
+
+	if (sysctl_vm_memory_qos) {
+		for (i = 0; i < MEM_LATENCY_MAX_SLOTS; i++) {
+			sum_lat = 0;
+
+			for_each_possible_cpu(cpu) {
+				sum_lat += *per_cpu_ptr(memcg->latency_histogram[i], cpu);
+				*per_cpu_ptr(memcg->latency_histogram[i], cpu) = 0;
+			}
+			if (i == 0)
+				seq_printf(m, "[%-20llu, %-20llu]ns : %llu.\n", (u64)0, (u64)1, sum_lat);
+			else
+				seq_printf(m, "[%-20llu, %-20llu]ns : %llu.\n", (u64)1 << (i - 1), (u64)1 << i, sum_lat);
+		}
+	}
+
+	return 0;
+}
+
+static int mem_cgroup_page_cache_hit_show(struct seq_file *m, void *v)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_seq(m);
+	long long mpa = 0, mbd = 0, apcl = 0, apd = 0, total = 0, misses = 0, hits = 0;
+	int cpu;
+
+	if (!sysctl_vm_memory_qos) {
+		seq_printf(m, "vm.memory_qos is not enabled.\n");
+		return 0;
+	}
+
+	if (!vm_memcg_page_cache_hit) {
+		seq_printf(m, "vm.memcg_page_cache_hit is not enabled.\n");
+		return 0;
+	}
+
+	if (!memcg->mpa || !memcg->mbd || !memcg->apcl || !memcg->apd)
+		return 0;
+
+	for_each_possible_cpu(cpu) {
+		mpa += (long long)*per_cpu_ptr(memcg->mpa, cpu);
+		*per_cpu_ptr(memcg->mpa, cpu) = 0;
+		mbd += (long long)*per_cpu_ptr(memcg->mbd, cpu);
+		*per_cpu_ptr(memcg->mbd, cpu) = 0;
+		apcl += (long long)*per_cpu_ptr(memcg->apcl, cpu);
+		*per_cpu_ptr(memcg->apcl, cpu) = 0;
+		apd += (long long)*per_cpu_ptr(memcg->apd, cpu);
+		*per_cpu_ptr(memcg->apd, cpu) = 0;
+	}
+
+	total = mpa - mbd;
+	if (total < 0)
+		total = 0;
+	misses = apcl - apd;
+	if (misses < 0)
+		misses = 0;
+	hits = total - misses;
+	if (hits < 0) {
+		misses = total;
+		hits = 0;
+	}
+
+	seq_printf(m, "total: %llu, hits: %llu, misses: %llu.\n", total, hits, misses);
+
+	return 0;
+}
+#endif
+
+static int memory_oom_group_show(struct seq_file *m, void *v);
+static ssize_t memory_oom_group_write(struct kernfs_open_file *of,
+				      char *buf, size_t nbytes, loff_t off);
 
 int mem_cgroupfs_vmstat_show(struct seq_file *m, void *v)
 {
-	struct mem_cgroup *memcg = mem_cgroup_from_task(current);
-	return mem_cgroup_vmstat_read_comm(m, v, memcg);
+	int ret;
+	struct cgroup_subsys_state *css;
+	struct mem_cgroup *memcg;
+
+	css = cgroupfs_get_parent_role_cgroup(current,
+			CGROUPFS_CGROUP_ROLE_POD_GROUPS, memory_cgrp_id);
+	memcg = mem_cgroup_from_css(css);
+	ret = mem_cgroup_vmstat_read_comm(m, v, memcg);
+	css_put(css);
+
+	return ret;
 }
 
 static int mem_cgroup_vmstat_read(struct seq_file *m, void *vv)
@@ -5397,24 +7352,130 @@ static int mem_cgroup_vmstat_read(struct seq_file *m, void *vv)
 	return mem_cgroup_vmstat_read_comm(m, vv, memcg);
 }
 
+#ifdef CONFIG_EMM_MEMORY_RECLAIM
+
+#ifdef CONFIG_LRU_GEN
+extern int memcg_lru_gen_emm_run(struct mem_cgroup *memcg, int mode,
+				     unsigned long nr_to_reclaim, unsigned long swappiness);
+#else
+static inline int memcg_lru_gen_emm_run(struct mem_cgroup *memcg, int mode,
+				     unsigned long nr_to_reclaim, unsigned long swappiness)
+{
+	return -ENOTSUPP;
+}
+#endif
+
+extern int memcg_lru_emm_run(struct mem_cgroup *memcg, int mode,
+				 unsigned long nr_to_reclaim, unsigned long swappiness);
+
+static ssize_t mem_cgroup_emm_run(struct kernfs_open_file *of, char *buf,
+				  size_t nbytes, loff_t off)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(of_css(of));
+	unsigned long nr_pages;
+	char *nr_reclaim_buf, *end;
+	int swappiness;
+	int mode;
+	int err;
+
+	if (!vm_emm) {
+		printk(KERN_WARNING "you should open vm.wujing_enable.\n");
+		return -EINVAL;
+	}
+
+	buf = strstrip(buf);
+	nr_reclaim_buf = strsep(&buf, " ");
+	if (!nr_reclaim_buf || !buf)
+		return -EINVAL;
+
+	swappiness = simple_strtoul(buf, &end, 0);
+	if (*end != '\0' || swappiness > 201)
+		return -EINVAL;
+
+	err = page_counter_memparse(nr_reclaim_buf, "max", &nr_pages);
+	if (err)
+		return err;
+
+	mode = of_cft(of)->private;
+	if (mode != EMM_AGE && mode != EMM_RECLAIM)
+			return -EINVAL;
+
+	if (lru_gen_enabled())
+		err = memcg_lru_gen_emm_run(memcg, mode, nr_pages, swappiness);
+	else
+		err = memcg_lru_emm_run(memcg, mode, nr_pages, swappiness);
+
+	if (err < 0)
+		return err;
+
+	return nbytes;
+}
+
+#ifdef CONFIG_LRU_GEN
+extern int memcg_lru_gen_emm_show(struct seq_file *m, void *v);
+#endif
+
+#endif
+
+static ssize_t memory_reclaim(struct kernfs_open_file *of, char *buf,
+			      size_t nbytes, loff_t off);
+static u64 memory_current_read(struct cgroup_subsys_state *css,
+			       struct cftype *cft);
+static int memory_low_show(struct seq_file *m, void *v);
+static ssize_t memory_low_write(struct kernfs_open_file *of,
+				char *buf, size_t nbytes, loff_t off);
+static int memory_high_show(struct seq_file *m, void *v);
+static ssize_t memory_high_write(struct kernfs_open_file *of,
+				 char *buf, size_t nbytes, loff_t off);
+static ssize_t memory_high_write_cgv1(struct kernfs_open_file *of,
+				char *buf, size_t nbytes, loff_t off);
+static int memory_max_show(struct seq_file *m, void *v);
+static ssize_t memory_max_write(struct kernfs_open_file *of,
+				char *buf, size_t nbytes, loff_t off);
+static int memory_events_show(struct seq_file *m, void *v);
+
+#ifdef CONFIG_XFORK
+static u64 mem_cgroup_xfork_read(struct cgroup_subsys_state *css,
+				 struct cftype *cft)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+
+	return memcg->kabi_reserved1;
+}
+
+static int mem_cgroup_xfork_write(struct cgroup_subsys_state *css,
+				  struct cftype *cft, u64 val)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
+
+	if (val > 1)
+		return -EINVAL;
+
+#ifdef CONFIG_ASYNC_FORK
+	if (memcg->async_fork)
+		return -EINVAL;
+#endif
+
+	if (memcg->kabi_reserved1 == val)
+		return 0;
+
+	memcg->kabi_reserved1 = val;
+
+	return 0;
+}
+#endif
+
 static struct cftype mem_cgroup_legacy_files[] = {
+#ifdef CONFIG_MEM_QOS
 	{
-		.name = "pagecache.reclaim_ratio",
-		.flags = CFTYPE_NOT_ON_ROOT,
-		.read_u64 = pagecache_reclaim_ratio_read,
-		.write = pagecache_reclaim_ratio_write,
-	},
+		.name = "latency_histogram",
+		.seq_show = mem_cgroup_lat_seq_show,
+        },
 	{
-		.name = "pagecache.max_ratio",
-		.flags = CFTYPE_NOT_ON_ROOT,
-		.read_u64 = memory_pagecache_max_read,
-		.write = memory_pagecache_max_write,
+		.name = "page_cache_hit",
+		.seq_show = mem_cgroup_page_cache_hit_show,
 	},
-	{
-		.name = "pagecache.current",
-		.flags = CFTYPE_NOT_ON_ROOT,
-		.read_u64 = pagecache_current_read,
-	},
+#endif
 	{
 		.name = "usage_in_bytes",
 		.private = MEMFILE_PRIVATE(_MEM, RES_USAGE),
@@ -5457,6 +7518,74 @@ static struct cftype mem_cgroup_legacy_files[] = {
 		.write_u64 = mem_cgroup_hierarchy_write,
 		.read_u64 = mem_cgroup_hierarchy_read,
 	},
+#ifdef CONFIG_MEM_QOS
+	{
+		.name = "pagecache.reclaim_ratio",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.read_u64 = pagecache_reclaim_ratio_read,
+		.write = pagecache_reclaim_ratio_write,
+	},
+	{
+		.name = "pagecache.max_ratio",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.read_u64 = memory_pagecache_max_read,
+		.write = memory_pagecache_max_write,
+	},
+	{
+		.name = "pagecache.current",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.read_u64 = pagecache_current_read,
+	},
+	{
+		.name = "use_priority_oom",
+		.write_u64 = mem_cgroup_priority_oom_write,
+		.read_u64 = mem_cgroup_priority_oom_read,
+	},
+	{
+		.name = "oom.group",
+		.flags = CFTYPE_NOT_ON_ROOT | CFTYPE_NS_DELEGATABLE,
+		.seq_show = memory_oom_group_show,
+		.write = memory_oom_group_write,
+	},
+	{
+		.name = "priority_wmark_ratio",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.write = memcg_wmark_ratio_write,
+		.seq_show = memcg_wmark_ratio_show,
+	},
+	{
+		.name = "async_ratio",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = memory_async_reclaim_wmark_show,
+		.write = memory_async_reclaim_wmark_write,
+	},
+	{
+		.name = "async_high",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.private = MEMFILE_PRIVATE(_MEM, ASYNC_HIGH_LIMIT),
+		.read_u64 = mem_cgroup_read_u64,
+	},
+	{
+		.name = "async_low",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.private = MEMFILE_PRIVATE(_MEM, ASYNC_LOW_LIMIT),
+		.read_u64 = mem_cgroup_read_u64,
+	},
+	{
+		.name = "async_distance_factor",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = memory_async_distance_factor_show,
+		.write = memory_async_distance_factor_write,
+	},
+#endif
+#ifdef CONFIG_MEM_SPEED_THROTTLE
+	{
+		.name = "alloc_bps",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.read_u64 = mem_cgroup_mem_spd_lmt_read,
+		.write_u64 = mem_cgroup_mem_spd_lmt_write,
+	},
+#endif
 	{
 		.name = "cgroup.event_control",		/* XXX: for compat */
 		.write = memcg_write_event_control,
@@ -5466,6 +7595,11 @@ static struct cftype mem_cgroup_legacy_files[] = {
 		.name = "swappiness",
 		.read_u64 = mem_cgroup_swappiness_read,
 		.write_u64 = mem_cgroup_swappiness_write,
+	},
+	{
+		.name = "swappiness_traverse",
+		.read_u64 = mem_cgroup_swappiness_read,
+		.write_u64 = mem_cgroup_swappiness_traverse_write,
 	},
 	{
 		.name = "move_charge_at_immigrate",
@@ -5523,12 +7657,10 @@ static struct cftype mem_cgroup_legacy_files[] = {
 		.write = mem_cgroup_reset,
 		.read_u64 = mem_cgroup_read_u64,
 	},
-#if defined(CONFIG_SLAB) || defined(CONFIG_SLUB_DEBUG)
+#if defined(CONFIG_MEMCG_KMEM) && \
+	(defined(CONFIG_SLAB) || defined(CONFIG_SLUB_DEBUG))
 	{
 		.name = "kmem.slabinfo",
-		.seq_start = memcg_slab_start,
-		.seq_next = memcg_slab_next,
-		.seq_stop = memcg_slab_stop,
 		.seq_show = memcg_slab_show,
 	},
 #endif
@@ -5555,6 +7687,30 @@ static struct cftype mem_cgroup_legacy_files[] = {
 		.write = mem_cgroup_reset,
 		.read_u64 = mem_cgroup_read_u64,
 	},
+#ifdef CONFIG_CGROUP_WRITEBACK
+	{
+		.name = "bind_blkio",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.write = mem_cgroup_bind_blkio_write,
+		.seq_show = mem_cgroup_bind_blkio_show,
+	},
+#endif
+	{
+		.name = "sync",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.write = mem_cgroup_sync_write,
+	},
+#ifdef CONFIG_PSI
+	{
+		.name = "memory.pressure",
+		.flags = CFTYPE_NO_PREFIX,
+		.seq_show = cgroup_memory_pressure_show,
+		.write = cgroup_memory_pressure_write,
+		.poll = cgroup_pressure_poll,
+		.release = cgroup_pressure_release,
+        },
+#endif
+#ifdef CONFIG_CGROUP_SLI
 	{
 		.name = "sli",
 		.flags = CFTYPE_NOT_ON_ROOT,
@@ -5565,9 +7721,75 @@ static struct cftype mem_cgroup_legacy_files[] = {
 		.flags = CFTYPE_NOT_ON_ROOT,
 		.seq_show = mem_cgroup_sli_max_show,
 	},
+#endif
+#ifdef CONFIG_EMM_MEMORY_RECLAIM
+	{
+		.name = "emm.age",
+		.private = EMM_AGE,
+		.flags = CFTYPE_NS_DELEGATABLE,
+		.write = mem_cgroup_emm_run,
+	},
+	{
+		.name = "emm.reclaim",
+		.private = EMM_RECLAIM,
+		.flags = CFTYPE_NS_DELEGATABLE,
+		.write = mem_cgroup_emm_run,
+	},
+#ifdef CONFIG_LRU_GEN
+	{
+		.name = "emm.lru_gen",
+		.seq_show = memcg_lru_gen_emm_show,
+	},
+#endif
+#endif
+	{
+		.name = "reclaim",
+		.flags = CFTYPE_NS_DELEGATABLE,
+		.write = memory_reclaim,
+	},
+	{
+		.name = "current",
+		.read_u64 = memory_current_read,
+	},
+	{
+		.name = "low",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = memory_low_show,
+		.write = memory_low_write,
+	},
+	{
+		.name = "high",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = memory_high_show,
+		.write = memory_high_write_cgv1,
+	},
+	{
+		.name = "max",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = memory_max_show,
+		.write = memory_max_write,
+	},
+	{
+		.name = "events",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = memory_events_show,
+	},
+#ifdef CONFIG_ASYNC_FORK
+	{
+		.name = "async_fork",
+		.read_u64 = mem_cgroup_async_fork_read,
+		.write_u64 = mem_cgroup_async_fork_write,
+	},
+#endif
+#ifdef CONFIG_XFORK
+{
+		.name = "allow_xfork",
+		.read_u64 = mem_cgroup_xfork_read,
+		.write_u64 = mem_cgroup_xfork_write,
+},
+#endif
 	{ },	/* terminate */
 };
-
 /*
  * Private memory cgroup IDR
  *
@@ -5689,6 +7911,16 @@ static void free_mem_cgroup_per_node_info(struct mem_cgroup *memcg, int node)
 static void __mem_cgroup_free(struct mem_cgroup *memcg)
 {
 	int node;
+#ifdef CONFIG_MEM_QOS
+	int i;
+
+	for (i = 0; i < MEM_LATENCY_MAX_SLOTS; i++)
+		free_percpu(memcg->latency_histogram[i]);
+	free_percpu(memcg->mpa);
+	free_percpu(memcg->mbd);
+	free_percpu(memcg->apcl);
+	free_percpu(memcg->apd);
+#endif
 
 	for_each_node(node)
 		free_mem_cgroup_per_node_info(memcg, node);
@@ -5699,6 +7931,7 @@ static void __mem_cgroup_free(struct mem_cgroup *memcg)
 
 static void mem_cgroup_free(struct mem_cgroup *memcg)
 {
+	lru_gen_exit_memcg(memcg);
 	memcg_wb_domain_exit(memcg);
 	/*
 	 * Flush percpu vmstats and vmevents to guarantee the value correctness
@@ -5748,6 +7981,9 @@ static struct mem_cgroup *mem_cgroup_alloc(void)
 		goto fail;
 
 	INIT_WORK(&memcg->high_work, high_work_func);
+#ifdef CONFIG_MEM_QOS
+	INIT_WORK(&memcg->async_work, async_reclaim_func);
+#endif
 	memcg->last_scanned_node = MAX_NUMNODES;
 	INIT_LIST_HEAD(&memcg->oom_notify);
 	mutex_init(&memcg->thresholds_lock);
@@ -5758,6 +7994,7 @@ static struct mem_cgroup *mem_cgroup_alloc(void)
 	memcg->socket_pressure = jiffies;
 #ifdef CONFIG_MEMCG_KMEM
 	memcg->kmemcg_id = -1;
+	INIT_LIST_HEAD(&memcg->objcg_list);
 #endif
 #ifdef CONFIG_CGROUP_WRITEBACK
 	INIT_LIST_HEAD(&memcg->cgwb_list);
@@ -5771,6 +8008,7 @@ static struct mem_cgroup *mem_cgroup_alloc(void)
 	memcg->deferred_split_queue.split_queue_len = 0;
 #endif
 	idr_replace(&mem_cgroup_idr, memcg, memcg->id.id);
+	lru_gen_init_memcg(memcg);
 	return memcg;
 fail:
 	mem_cgroup_id_remove(memcg);
@@ -5784,34 +8022,94 @@ mem_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 	struct mem_cgroup *parent = mem_cgroup_from_css(parent_css);
 	struct mem_cgroup *memcg;
 	long error = -ENOMEM;
+#ifdef CONFIG_MEM_QOS
+	int index;
+#endif
 
 	memcg = mem_cgroup_alloc();
 	if (IS_ERR(memcg))
 		return ERR_CAST(memcg);
 
-	memcg->high = PAGE_COUNTER_MAX;
+	WRITE_ONCE(memcg->high, PAGE_COUNTER_MAX);
 	memcg->soft_limit = PAGE_COUNTER_MAX;
+#ifdef CONFIG_MEM_QOS
+	memcg->mpa = alloc_percpu(u64);
+	if (!memcg->mpa)
+		goto fail;
+	memcg->mbd = alloc_percpu(u64);
+	if (!memcg->mbd) {
+		free_percpu(memcg->mpa);
+		goto fail;
+	}
+	memcg->apcl = alloc_percpu(u64);
+	if (!memcg->apcl) {
+		free_percpu(memcg->mpa);
+		free_percpu(memcg->mbd);
+		goto fail;
+	}
+	memcg->apd = alloc_percpu(u64);
+	if (!memcg->apd) {
+		free_percpu(memcg->mpa);
+		free_percpu(memcg->mbd);
+		free_percpu(memcg->apcl);
+		goto fail;
+	}
+	for (index = 0; index < MEM_LATENCY_MAX_SLOTS; index++) {
+		memcg->latency_histogram[index] = alloc_percpu(u64);
+		if (!memcg->latency_histogram[index])
+			goto fail;
+	}
+	memcg->max_exit_latency = 0;
 	memcg->pagecache_reclaim_ratio = DEFAULT_PAGE_RECLAIM_RATIO;
 	memcg->pagecache_max_ratio = PAGECACHE_MAX_RATIO_MAX;
+#endif
+#if defined(CONFIG_NEED_MEMCG_ZRAM)
+	memcg->zram_max = PAGE_COUNTER_MAX;
+#endif
 	if (parent) {
 		memcg->swappiness = mem_cgroup_swappiness(parent);
 		memcg->oom_kill_disable = parent->oom_kill_disable;
+#ifdef CONFIG_MEM_QOS
+		memcg->async_wmark = parent->async_wmark;
+		memcg->async_distance_factor = parent->async_distance_factor ?
+						: ASYNC_DISTANCE_DEF;
+		memcg->async_wmark_delta = parent->async_wmark_delta;
+		memcg->async_distance_delta = parent->async_distance_delta ?
+						: ASYNC_DISTANCE_DEF;
+		memcg->wmark_ratio = parent->wmark_ratio;
+#endif
+#ifdef CONFIG_NEED_MEMCG_ZRAM
+		memcg->zram_prio = parent->zram_prio;
+#endif
+#ifdef CONFIG_XFORK
+	memcg->kabi_reserved1 = parent->kabi_reserved1;
+#endif
+#ifdef CONFIG_ASYNC_FORK
+		memcg->async_fork = parent->async_fork;
+#endif
 	}
-	if (parent && parent->use_hierarchy) {
+	if (!parent) {
+		page_counter_init(&memcg->memory, NULL);
+		page_counter_init(&memcg->swap, NULL);
+		page_counter_init(&memcg->kmem, NULL);
+		page_counter_init(&memcg->tcpmem, NULL);
+	} else if (parent->use_hierarchy) {
 		memcg->use_hierarchy = true;
 		page_counter_init(&memcg->memory, &parent->memory);
 		page_counter_init(&memcg->swap, &parent->swap);
-		page_counter_init(&memcg->memsw, &parent->memsw);
 		page_counter_init(&memcg->kmem, &parent->kmem);
 		page_counter_init(&memcg->tcpmem, &parent->tcpmem);
+#ifdef CONFIG_MEM_QOS
 		page_counter_init(&memcg->pagecache, &parent->pagecache);
+#endif
 	} else {
-		page_counter_init(&memcg->memory, NULL);
-		page_counter_init(&memcg->swap, NULL);
-		page_counter_init(&memcg->memsw, NULL);
-		page_counter_init(&memcg->kmem, NULL);
-		page_counter_init(&memcg->tcpmem, NULL);
-		page_counter_init(&memcg->pagecache, NULL);
+		page_counter_init(&memcg->memory, &root_mem_cgroup->memory);
+		page_counter_init(&memcg->swap, &root_mem_cgroup->swap);
+		page_counter_init(&memcg->kmem, &root_mem_cgroup->kmem);
+		page_counter_init(&memcg->tcpmem, &root_mem_cgroup->tcpmem);
+#ifdef CONFIG_MEM_QOS
+		page_counter_init(&memcg->pagecache, &root_mem_cgroup->pagecache);
+#endif
 		/*
 		 * Deeper hierachy with use_hierarchy == false doesn't make
 		 * much sense so let cgroup subsystem know about this
@@ -5821,10 +8119,14 @@ mem_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 			memory_cgrp_subsys.broken_hierarchy = true;
 	}
 
+#ifdef CONFIG_MEM_QOS
+	setup_async_wmark(memcg);
+#endif
 	/* The following stuff does not apply to the root */
 	if (!parent) {
-#ifdef CONFIG_MEMCG_KMEM
-		INIT_LIST_HEAD(&memcg->kmem_caches);
+#ifdef CONFIG_MEM_QOS
+		memcg->async_wmark_delta = -1;
+		memcg->wmark_ratio = 0;
 #endif
 		root_mem_cgroup = memcg;
 		return &memcg->css;
@@ -5836,7 +8138,10 @@ mem_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 
 	if (cgroup_subsys_on_dfl(memory_cgrp_subsys) && !cgroup_memory_nosocket)
 		static_branch_inc(&memcg_sockets_enabled_key);
-
+#ifdef CONFIG_MEM_QOS
+	INIT_LIST_HEAD(&memcg->prio_list);
+	INIT_LIST_HEAD(&memcg->prio_list_async);
+#endif
 	return &memcg->css;
 fail:
 	mem_cgroup_id_remove(memcg);
@@ -5861,14 +8166,60 @@ static int mem_cgroup_css_online(struct cgroup_subsys_state *css)
 	/* Online state pins memcg ID, memcg ID pins CSS */
 	refcount_set(&memcg->id.ref, 1);
 	css_get(css);
+
+	mem_cgroup_mst_has_lmt_init(memcg);
+
+#ifdef CONFIG_MEM_QOS
+	async_reclaim_reset_factor(memcg, memcg_get_prio(memcg));
+	memcg_notify_prio_change(memcg, 0, memcg_get_prio(memcg));
+#endif
 	return 0;
 }
+
+#ifdef CONFIG_MEM_QOS
+atomic_long_t dying_memcgs_count;
+
+void wakeup_kclean_dying_memcg(void)
+{
+	if (!waitqueue_active(&kclean_dying_memcg_wq)) /* .. */
+		return;
+
+	wake_up_interruptible(&kclean_dying_memcg_wq);
+}
+
+void charge_dying_memcgs(struct mem_cgroup *memcg)
+{
+	if (sysctl_vm_memory_qos == 0)
+		return;
+
+	if (sysctl_clean_dying_memcg_async == 0)
+		return;
+
+	if (sysctl_clean_dying_memcg_threshold == 0)
+		return;
+
+	if (atomic_long_read(&dying_memcgs_count) >=
+			sysctl_clean_dying_memcg_threshold) {
+		atomic_long_set(&dying_memcgs_count, 0);
+		wakeup_kclean_dying_memcg();
+	}
+
+	memcg->offline_times = jiffies;
+	atomic_long_add(1, &dying_memcgs_count);
+}
+#endif
 
 static void mem_cgroup_css_offline(struct cgroup_subsys_state *css)
 {
 	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
 	struct mem_cgroup_event *event, *tmp;
 
+#ifdef CONFIG_MEM_QOS
+	charge_dying_memcgs(memcg);
+
+	/* XXX no direct number */
+	memcg_notify_prio_change(memcg, memcg_get_prio(memcg), 0);
+#endif
 	/*
 	 * Unregister events and notify userspace.
 	 * Notify userspace about cgroup removing only after rmdir of cgroup
@@ -5884,6 +8235,10 @@ static void mem_cgroup_css_offline(struct cgroup_subsys_state *css)
 	page_counter_set_min(&memcg->memory, 0);
 	page_counter_set_low(&memcg->memory, 0);
 
+#ifdef CONFIG_MEM_QOS
+	page_counter_set_async_high(&memcg->memory, PAGE_COUNTER_MAX);
+	page_counter_set_async_low(&memcg->memory, PAGE_COUNTER_MAX);
+#endif
 	memcg_offline_kmem(memcg);
 	wb_memcg_offline(memcg);
 
@@ -5914,8 +8269,17 @@ static void mem_cgroup_css_free(struct cgroup_subsys_state *css)
 	if (!cgroup_subsys_on_dfl(memory_cgrp_subsys) && memcg->tcpmem_active)
 		static_branch_dec(&memcg_sockets_enabled_key);
 
+	if (memcg->bind_blkio) {
+		WARN_ON(!memcg->bind_blkio_path);
+		kfree(memcg->bind_blkio_path);
+		css_put(memcg->bind_blkio);
+	}
+
 	vmpressure_cleanup(&memcg->vmpressure);
 	cancel_work_sync(&memcg->high_work);
+#ifdef config_mem_qos
+	cancel_work_sync(&memcg->async_work);
+#endif
 	mem_cgroup_remove_from_trees(memcg);
 	memcg_free_shrinker_maps(memcg);
 	memcg_free_kmem(memcg);
@@ -5941,15 +8305,21 @@ static void mem_cgroup_css_reset(struct cgroup_subsys_state *css)
 
 	page_counter_set_max(&memcg->memory, PAGE_COUNTER_MAX);
 	page_counter_set_max(&memcg->swap, PAGE_COUNTER_MAX);
-	page_counter_set_max(&memcg->memsw, PAGE_COUNTER_MAX);
 	page_counter_set_max(&memcg->kmem, PAGE_COUNTER_MAX);
 	page_counter_set_max(&memcg->tcpmem, PAGE_COUNTER_MAX);
+#ifdef CONFIG_MEM_QOS
 	page_counter_set_max(&memcg->pagecache, PAGE_COUNTER_MAX);
+#endif
 	page_counter_set_min(&memcg->memory, 0);
 	page_counter_set_low(&memcg->memory, 0);
-	memcg->high = PAGE_COUNTER_MAX;
+#ifdef CONFIG_MEM_QOS
+	page_counter_set_async_high(&memcg->memory, PAGE_COUNTER_MAX);
+	page_counter_set_async_low(&memcg->memory, PAGE_COUNTER_MAX);
+#endif
+	WRITE_ONCE(memcg->high, PAGE_COUNTER_MAX);
 	memcg->soft_limit = PAGE_COUNTER_MAX;
 	memcg_wb_domain_size_changed(memcg);
+	mem_cgroup_mst_msc_reset(memcg);
 }
 
 #ifdef CONFIG_MMU
@@ -6042,8 +8412,7 @@ static struct page *mc_handle_swap_pte(struct vm_area_struct *vma,
 	 * we call find_get_page() with swapper_space directly.
 	 */
 	page = find_get_page(swap_address_space(ent), swp_offset(ent));
-	if (do_memsw_account())
-		entry->val = ent.val;
+	entry->val = ent.val;
 
 	return page;
 }
@@ -6077,8 +8446,7 @@ static struct page *mc_handle_file_pte(struct vm_area_struct *vma,
 		page = find_get_entry(mapping, pgoff);
 		if (xa_is_value(page)) {
 			swp_entry_t swp = radix_to_swp_entry(page);
-			if (do_memsw_account())
-				*entry = swp;
+			*entry = swp;
 			page = find_get_page(swap_address_space(swp),
 					     swp_offset(swp));
 		}
@@ -6109,9 +8477,8 @@ static int mem_cgroup_move_account(struct page *page,
 {
 	struct lruvec *from_vec, *to_vec;
 	struct pglist_data *pgdat;
-	unsigned int nr_pages = compound ? hpage_nr_pages(page) : 1;
+	unsigned int nr_pages = compound ? thp_nr_pages(page) : 1;
 	int ret;
-	bool anon;
 
 	VM_BUG_ON(from == to);
 	VM_BUG_ON_PAGE(PageLRU(page), page);
@@ -6129,25 +8496,45 @@ static int mem_cgroup_move_account(struct page *page,
 	if (page->mem_cgroup != from)
 		goto out_unlock;
 
-	anon = PageAnon(page);
-
 	pgdat = page_pgdat(page);
-	from_vec = mem_cgroup_lruvec(pgdat, from);
-	to_vec = mem_cgroup_lruvec(pgdat, to);
+	from_vec = mem_cgroup_lruvec(from, pgdat);
+	to_vec = mem_cgroup_lruvec(to, pgdat);
 
 	lock_page_memcg(page);
 
-	if (!anon && page_mapped(page)) {
-		__mod_lruvec_state(from_vec, NR_FILE_MAPPED, -nr_pages);
-		__mod_lruvec_state(to_vec, NR_FILE_MAPPED, nr_pages);
-	}
+	if (PageAnon(page)) {
+		if (page_mapped(page)) {
+			__mod_lruvec_state(from_vec, NR_ANON_MAPPED, -nr_pages);
+			__mod_lruvec_state(to_vec, NR_ANON_MAPPED, nr_pages);
+			if (PageTransHuge(page)) {
+				__dec_lruvec_state(from_vec, NR_ANON_THPS);
+				__inc_lruvec_state(to_vec, NR_ANON_THPS);
+			}
 
-	if (!anon && PageDirty(page)) {
-		struct address_space *mapping = page_mapping(page);
+		}
+	} else {
+		__mod_lruvec_state(from_vec, NR_FILE_PAGES, -nr_pages);
+		__mod_lruvec_state(to_vec, NR_FILE_PAGES, nr_pages);
 
-		if (mapping_cap_account_dirty(mapping)) {
-			__mod_lruvec_state(from_vec, NR_FILE_DIRTY, -nr_pages);
-			__mod_lruvec_state(to_vec, NR_FILE_DIRTY, nr_pages);
+		if (PageSwapBacked(page)) {
+			__mod_lruvec_state(from_vec, NR_SHMEM, -nr_pages);
+			__mod_lruvec_state(to_vec, NR_SHMEM, nr_pages);
+		}
+
+		if (page_mapped(page)) {
+			__mod_lruvec_state(from_vec, NR_FILE_MAPPED, -nr_pages);
+			__mod_lruvec_state(to_vec, NR_FILE_MAPPED, nr_pages);
+		}
+
+		if (PageDirty(page)) {
+			struct address_space *mapping = page_mapping(page);
+
+			if (mapping_cap_account_dirty(mapping)) {
+				__mod_lruvec_state(from_vec, NR_FILE_DIRTY,
+						   -nr_pages);
+				__mod_lruvec_state(to_vec, NR_FILE_DIRTY,
+						   nr_pages);
+			}
 		}
 	}
 
@@ -6171,16 +8558,19 @@ static int mem_cgroup_move_account(struct page *page,
 	 */
 	smp_mb();
 
-	page->mem_cgroup = to; 	/* caller should have done css_get */
+	css_get(&to->css);
+	css_put(&from->css);
+
+	page->mem_cgroup = to;
 
 	__unlock_page_memcg(from);
 
 	ret = 0;
 
 	local_irq_disable();
-	mem_cgroup_charge_statistics(to, page, compound, nr_pages);
+	mem_cgroup_charge_statistics(to, nr_pages);
 	memcg_check_events(to, page);
-	mem_cgroup_charge_statistics(from, page, compound, -nr_pages);
+	mem_cgroup_charge_statistics(from, -nr_pages);
 	memcg_check_events(from, page);
 	local_irq_enable();
 out_unlock:
@@ -6391,8 +8781,6 @@ static void __mem_cgroup_clear_mc(void)
 		 */
 		if (!mem_cgroup_is_root(mc.to))
 			page_counter_uncharge(&mc.to->memory, mc.moved_swap);
-
-		css_put_many(&mc.to->css, mc.moved_swap);
 
 		mc.moved_swap = 0;
 	}
@@ -6685,6 +9073,30 @@ static void mem_cgroup_bind(struct cgroup_subsys_state *root_css)
 		root_mem_cgroup->use_hierarchy = false;
 }
 
+#ifdef CONFIG_LRU_GEN
+static void mem_cgroup_attach(struct cgroup_taskset *tset)
+{
+	struct task_struct *task;
+	struct cgroup_subsys_state *css;
+
+	/* find the first leader if there is any */
+	cgroup_taskset_for_each_leader(task, css, tset)
+		break;
+
+	if (!task)
+		return;
+
+	task_lock(task);
+	if (task->mm && READ_ONCE(task->mm->owner) == task)
+		lru_gen_migrate_mm(task->mm);
+	task_unlock(task);
+}
+#else
+static void mem_cgroup_attach(struct cgroup_taskset *tset)
+{
+}
+#endif /* CONFIG_LRU_GEN */
+
 static int seq_puts_memcg_tunable(struct seq_file *m, unsigned long value)
 {
 	if (value == PAGE_COUNTER_MAX)
@@ -6767,15 +9179,32 @@ static ssize_t memory_high_write(struct kernfs_open_file *of,
 	if (err)
 		return err;
 
-	memcg->high = high;
+	WRITE_ONCE(memcg->high, high);
 
 	nr_pages = page_counter_read(&memcg->memory);
 	if (nr_pages > high)
 		try_to_free_mem_cgroup_pages(memcg, nr_pages - high,
 					     GFP_KERNEL, true);
 
+#ifdef CONFIG_MEM_QOS
+	setup_async_wmark(memcg);
+	if (need_memcg_async_reclaim(memcg))
+		queue_work(memcg_async_reclaim_wq, &memcg->async_work);
+#endif
+
 	memcg_wb_domain_size_changed(memcg);
 	return nbytes;
+}
+
+static ssize_t memory_high_write_cgv1(struct kernfs_open_file *of,
+				char *buf, size_t nbytes, loff_t off)
+{
+	if (!vm_emm) {
+		printk(KERN_WARNING "you should open vm.wujing_enable.\n");
+		return -EINVAL;
+	}
+
+	return memory_high_write(of, buf, nbytes, off);
 }
 
 static int memory_max_show(struct seq_file *m, void *v)
@@ -6829,8 +9258,12 @@ static ssize_t memory_max_write(struct kernfs_open_file *of,
 			break;
 	}
 
+#ifdef CONFIG_MEM_QOS
+	setup_async_wmark(memcg);
+	if (need_memcg_async_reclaim(memcg))
+		queue_work(memcg_async_reclaim_wq, &memcg->async_work);
 	pagecache_set_limit(memcg);
-
+#endif
 	memcg_wb_domain_size_changed(memcg);
 	return nbytes;
 }
@@ -6843,8 +9276,10 @@ static void __memory_events_show(struct seq_file *m, atomic_long_t *events)
 	seq_printf(m, "oom %lu\n", atomic_long_read(&events[MEMCG_OOM]));
 	seq_printf(m, "oom_kill %lu\n",
 		   atomic_long_read(&events[MEMCG_OOM_KILL]));
+#ifdef CONFIG_MEM_QOS
 	seq_printf(m, "pagecache_max:%lu\n", atomic_long_read(&events[MEMCG_PAGECACHE_MAX]));
 	seq_printf(m, "pagecache_oom:%lu\n", atomic_long_read(&events[MEMCG_PAGECACHE_OOM]));
+#endif
 }
 
 static int memory_events_show(struct seq_file *m, void *v)
@@ -6907,7 +9342,133 @@ static ssize_t memory_oom_group_write(struct kernfs_open_file *of,
 	return nbytes;
 }
 
+static ssize_t memory_reclaim(struct kernfs_open_file *of, char *buf,
+				size_t nbytes, loff_t off)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(of_css(of));
+	unsigned int nr_retries = MAX_RECLAIM_RETRIES;
+	unsigned long nr_to_reclaim, nr_reclaimed = 0;
+	int err;
+
+	if (!vm_emm) {
+		printk(KERN_WARNING "you should open vm.wujing_enable.\n");
+		return -EINVAL;
+	}
+
+	buf = strstrip(buf);
+	err = page_counter_memparse(buf, "", &nr_to_reclaim);
+	if (err)
+		return err;
+
+	while (nr_reclaimed < nr_to_reclaim) {
+		unsigned long reclaimed;
+
+		if (signal_pending(current))
+			return -EINTR;
+
+		/*
+		 * This is the final attempt, drain percpu lru caches in the
+		 * hope of introducing more evictable pages for
+		 * try_to_free_mem_cgroup_pages().
+		 */
+		if (!nr_retries)
+			lru_add_drain_all();
+
+		reclaimed = try_to_free_mem_cgroup_pages(memcg,
+						nr_to_reclaim - nr_reclaimed,
+						GFP_KERNEL, true);
+
+		if (!reclaimed && !nr_retries--)
+			return -EAGAIN;
+
+		nr_reclaimed += reclaimed;
+	}
+
+	return nbytes;
+}
+
+#ifdef CONFIG_MEM_QOS
+static int memory_async_high_wmark_show(struct seq_file *m, void *v)
+{
+	return seq_puts_memcg_tunable(m,
+		READ_ONCE(mem_cgroup_from_seq(m)->memory.async_high));
+}
+
+static int memory_async_low_wmark_show(struct seq_file *m, void *v)
+{
+	return seq_puts_memcg_tunable(m,
+		READ_ONCE(mem_cgroup_from_seq(m)->memory.async_low));
+}
+
+static int memory_async_distance_delta_show(struct seq_file *m, void *v)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_seq(m);
+
+	seq_printf(m, "%d\n", READ_ONCE(memcg->async_distance_delta));
+
+	return 0;
+}
+
+static ssize_t memory_async_distance_delta_write(struct kernfs_open_file *of,
+				      char *buf, size_t nbytes, loff_t off)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(of_css(of));
+	int ret, delta;
+
+	buf = strstrip(buf);
+	if (!buf)
+		return -EINVAL;
+
+	ret = kstrtoint(buf, 0, &delta);
+	if (ret)
+		return ret;
+
+	if ((delta > 50) || (delta < 1))
+		return -EINVAL;
+
+	xchg(&memcg->async_distance_delta, delta);
+
+	async_reclaim_reset_factor(memcg, memcg_get_prio(memcg));
+
+	return nbytes;
+}
+
+static int memory_async_wmark_delta_show(struct seq_file *m, void *v)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_seq(m);
+
+	seq_printf(m, "%d\n", READ_ONCE(memcg->async_wmark_delta));
+
+	return 0;
+}
+
+static ssize_t memory_async_wmark_delta_write(struct kernfs_open_file *of,
+				      char *buf, size_t nbytes, loff_t off)
+{
+	struct mem_cgroup *memcg = mem_cgroup_from_css(of_css(of));
+	int ret, delta;
+
+	buf = strstrip(buf);
+	if (!buf)
+		return -EINVAL;
+
+	ret = kstrtoint(buf, 0, &delta);
+	if (ret)
+		return ret;
+
+	if (((delta > 10) || (delta < 1)) && (delta != -1))
+		return -EINVAL;
+
+	xchg(&memcg->async_wmark_delta, delta);
+
+	async_reclaim_reset_factor(memcg, memcg_get_prio(memcg));
+
+	return nbytes;
+}
+#endif
+
 static struct cftype memory_files[] = {
+#ifdef CONFIG_MEM_QOS
 	{
 		.name = "pagecache.reclaim_ratio",
 		.flags = CFTYPE_NOT_ON_ROOT,
@@ -6925,6 +9486,7 @@ static struct cftype memory_files[] = {
 		.flags = CFTYPE_NOT_ON_ROOT,
 		.read_u64 = pagecache_current_read,
 	},
+#endif
 	{
 		.name = "current",
 		.flags = CFTYPE_NOT_ON_ROOT,
@@ -6954,6 +9516,30 @@ static struct cftype memory_files[] = {
 		.seq_show = memory_max_show,
 		.write = memory_max_write,
 	},
+#ifdef CONFIG_MEM_QOS
+        {
+                .name = "use_priority_oom",
+                .write_u64 = mem_cgroup_priority_oom_write,
+                .read_u64 = mem_cgroup_priority_oom_read,
+        },
+	{
+		.name = "latency",
+		.read_u64 = mem_cgroup_latency_read,
+		.write_u64 = mem_cgroup_latency_write,
+		.flags = CFTYPE_NOT_ON_ROOT,
+	},
+	{
+		.name = "exit_latency_stat",
+		.flags = CFTYPE_NOT_ON_ROOT | CFTYPE_NS_DELEGATABLE,
+		.seq_show = memory_exit_latency_stat_show,
+	},
+	{
+		.name = "priority_wmark_ratio",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.write = memcg_wmark_ratio_write,
+		.seq_show = memcg_wmark_ratio_show,
+	},
+#endif
 	{
 		.name = "events",
 		.flags = CFTYPE_NOT_ON_ROOT,
@@ -6977,6 +9563,94 @@ static struct cftype memory_files[] = {
 		.seq_show = memory_oom_group_show,
 		.write = memory_oom_group_write,
 	},
+#ifdef CONFIG_MEM_SPEED_THROTTLE
+	{
+		.name = "alloc_bps",
+		.write_u64 = mem_cgroup_mem_spd_lmt_write,
+		.read_u64 = mem_cgroup_mem_spd_lmt_read,
+		.flags = CFTYPE_NOT_ON_ROOT,
+	},
+#endif
+#ifdef CONFIG_MEM_QOS
+	{
+		.name = "async_ratio",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = memory_async_reclaim_wmark_show,
+		.write = memory_async_reclaim_wmark_write,
+	},
+	{
+		.name = "async_high",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = memory_async_high_wmark_show,
+	},
+	{
+		.name = "async_low",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = memory_async_low_wmark_show,
+	},
+	{
+		.name = "async_distance_factor",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = memory_async_distance_factor_show,
+		.write = memory_async_distance_factor_write,
+	},
+	{
+		.name = "async_ratio_delta",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = memory_async_wmark_delta_show,
+		.write = memory_async_wmark_delta_write,
+	},
+	{
+		.name = "async_distance_delta",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = memory_async_distance_delta_show,
+		.write = memory_async_distance_delta_write,
+	},
+#endif
+	{
+		.name = "sync",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.write = mem_cgroup_sync_write,
+	},
+	{
+		.name = "reclaim",
+		.flags = CFTYPE_NS_DELEGATABLE,
+		.write = memory_reclaim,
+	},
+#ifdef CONFIG_EMM_MEMORY_RECLAIM
+	{
+		.name = "emm.age",
+		.private = EMM_AGE,
+		.flags = CFTYPE_NS_DELEGATABLE,
+		.write = mem_cgroup_emm_run,
+	},
+	{
+		.name = "emm.reclaim",
+		.private = EMM_RECLAIM,
+		.flags = CFTYPE_NS_DELEGATABLE,
+		.write = mem_cgroup_emm_run,
+	},
+#ifdef CONFIG_LRU_GEN
+	{
+		.name = "emm.lru_gen",
+		.seq_show = memcg_lru_gen_emm_show,
+	},
+#endif
+#endif
+#ifdef CONFIG_ASYNC_FORK
+	{
+		.name = "async_fork",
+		.read_u64 = mem_cgroup_async_fork_read,
+		.write_u64 = mem_cgroup_async_fork_write,
+	},
+#endif
+#ifdef CONFIG_XFORK
+	{
+		.name = "allow_xfork",
+		.read_u64 = mem_cgroup_xfork_read,
+		.write_u64 = mem_cgroup_xfork_write,
+	},
+#endif
 	{ }	/* terminate */
 };
 
@@ -6988,9 +9662,13 @@ struct cgroup_subsys memory_cgrp_subsys = {
 	.css_free = mem_cgroup_css_free,
 	.css_reset = mem_cgroup_css_reset,
 	.can_attach = mem_cgroup_can_attach,
+	.attach = mem_cgroup_attach,
 	.cancel_attach = mem_cgroup_cancel_attach,
 	.post_attach = mem_cgroup_move_task,
 	.bind = mem_cgroup_bind,
+#ifdef CONFIG_MEM_QOS
+	.css_priority_change = mem_cgroup_notify_prio_change,
+#endif
 	.dfl_cftypes = memory_files,
 	.legacy_cftypes = mem_cgroup_legacy_files,
 	.early_init = 0,
@@ -7079,6 +9757,14 @@ enum mem_cgroup_protection mem_cgroup_protected(struct mem_cgroup *root,
 
 	if (!root)
 		root = root_mem_cgroup;
+
+	/*
+	 * Effective values of the reclaim targets are ignored so they
+	 * can be stale. Have a look at mem_cgroup_protection for more
+	 * details.
+	 * TODO: calculation should be more robust so that we do not need
+	 * that special casing.
+	 */
 	if (memcg == root)
 		return MEMCG_PROT_NONE;
 
@@ -7138,124 +9824,75 @@ exit:
 }
 
 /**
- * mem_cgroup_try_charge - try charging a page
+ * mem_cgroup_charge - charge a newly allocated page to a cgroup
  * @page: page to charge
  * @mm: mm context of the victim
  * @gfp_mask: reclaim mode
- * @memcgp: charged memcg return
- * @compound: charge the page as compound or small page
  *
  * Try to charge @page to the memcg that @mm belongs to, reclaiming
  * pages according to @gfp_mask if necessary.
  *
- * Returns 0 on success, with *@memcgp pointing to the charged memcg.
- * Otherwise, an error code is returned.
- *
- * After page->mapping has been set up, the caller must finalize the
- * charge with mem_cgroup_commit_charge().  Or abort the transaction
- * with mem_cgroup_cancel_charge() in case page instantiation fails.
+ * Returns 0 on success. Otherwise, an error code is returned.
  */
-int mem_cgroup_try_charge(struct page *page, struct mm_struct *mm,
-			  gfp_t gfp_mask, struct mem_cgroup **memcgp,
-			  bool compound)
+int mem_cgroup_charge(struct page *page, struct mm_struct *mm, gfp_t gfp_mask)
 {
+	unsigned int nr_pages = thp_nr_pages(page);
 	struct mem_cgroup *memcg = NULL;
-	unsigned int nr_pages = compound ? hpage_nr_pages(page) : 1;
 	int ret = 0;
 
 	if (mem_cgroup_disabled())
 		goto out;
 
 	if (PageSwapCache(page)) {
+		swp_entry_t ent = { .val = page_private(page), };
+		unsigned short id;
+
 		/*
 		 * Every swap fault against a single page tries to charge the
 		 * page, bail as early as possible.  shmem_unuse() encounters
-		 * already charged pages, too.  The USED bit is protected by
-		 * the page lock, which serializes swap cache removal, which
+		 * already charged pages, too.  page->mem_cgroup is protected
+		 * by the page lock, which serializes swap cache removal, which
 		 * in turn serializes uncharging.
 		 */
 		VM_BUG_ON_PAGE(!PageLocked(page), page);
 		if (compound_head(page)->mem_cgroup)
 			goto out;
 
-		if (do_swap_account) {
-			swp_entry_t ent = { .val = page_private(page), };
-			unsigned short id = lookup_swap_cgroup_id(ent);
-
-			rcu_read_lock();
-			memcg = mem_cgroup_from_id(id);
-			if (memcg && !css_tryget_online(&memcg->css))
-				memcg = NULL;
-			rcu_read_unlock();
-		}
+		id = lookup_swap_cgroup_id(ent);
+		rcu_read_lock();
+		memcg = mem_cgroup_from_id(id);
+		if (memcg && !css_tryget_online(&memcg->css))
+			memcg = NULL;
+		rcu_read_unlock();
 	}
 
 	if (!memcg)
 		memcg = get_mem_cgroup_from_mm(mm);
 
 	ret = try_charge(memcg, gfp_mask, nr_pages);
+	if (ret)
+		goto out_put;
 
-	css_put(&memcg->css);
-out:
-	*memcgp = memcg;
-	return ret;
-}
-
-int mem_cgroup_try_charge_delay(struct page *page, struct mm_struct *mm,
-			  gfp_t gfp_mask, struct mem_cgroup **memcgp,
-			  bool compound)
-{
-	struct mem_cgroup *memcg;
-	int ret;
-
-	ret = mem_cgroup_try_charge(page, mm, gfp_mask, memcgp, compound);
-	memcg = *memcgp;
-	mem_cgroup_throttle_swaprate(memcg, page_to_nid(page), gfp_mask);
-	return ret;
-}
-
-/**
- * mem_cgroup_commit_charge - commit a page charge
- * @page: page to charge
- * @memcg: memcg to charge the page to
- * @lrucare: page might be on LRU already
- * @compound: charge the page as compound or small page
- *
- * Finalize a charge transaction started by mem_cgroup_try_charge(),
- * after page->mapping has been set up.  This must happen atomically
- * as part of the page instantiation, i.e. under the page table lock
- * for anonymous pages, under the page lock for page and swap cache.
- *
- * In addition, the page must not be on the LRU during the commit, to
- * prevent racing with task migration.  If it might be, use @lrucare.
- *
- * Use mem_cgroup_cancel_charge() to cancel the transaction instead.
- */
-void mem_cgroup_commit_charge(struct page *page, struct mem_cgroup *memcg,
-			      bool lrucare, bool compound)
-{
-	unsigned int nr_pages = compound ? hpage_nr_pages(page) : 1;
-
-	VM_BUG_ON_PAGE(!page->mapping, page);
-	VM_BUG_ON_PAGE(PageLRU(page) && !lrucare, page);
-
-	if (mem_cgroup_disabled())
-		return;
-	/*
-	 * Swap faults will attempt to charge the same page multiple
-	 * times.  But reuse_swap_page() might have removed the page
-	 * from swapcache already, so we can't check PageSwapCache().
-	 */
-	if (!memcg)
-		return;
-
-	commit_charge(page, memcg, lrucare);
+	css_get(&memcg->css);
+	commit_charge(page, memcg);
 
 	local_irq_disable();
-	mem_cgroup_charge_statistics(memcg, page, compound, nr_pages);
+	mem_cgroup_charge_statistics(memcg, nr_pages);
 	memcg_check_events(memcg, page);
 	local_irq_enable();
 
+	/*
+	 * Cgroup1's unified memory+swap counter has been charged with the
+	 * new swapcache page, finish the transfer by uncharging the swap
+	 * slot. The swap slot would also get uncharged when it dies, but
+	 * it can stick around indefinitely and we'd count the page twice
+	 * the entire time.
+	 *
+	 * Cgroup2 has separate resource counters for memory and swap,
+	 * so this is a non-issue here. Memory and swap charge lifetimes
+	 * correspond 1:1 to page and swap slot lifetimes: we charge the
+	 * page to memory here, and uncharge swap when the slot is freed.
+	 */
 	if (do_memsw_account() && PageSwapCache(page)) {
 		swp_entry_t entry = { .val = page_private(page) };
 		/*
@@ -7265,42 +9902,18 @@ void mem_cgroup_commit_charge(struct page *page, struct mem_cgroup *memcg,
 		 */
 		mem_cgroup_uncharge_swap(entry, nr_pages);
 	}
-}
 
-/**
- * mem_cgroup_cancel_charge - cancel a page charge
- * @page: page to charge
- * @memcg: memcg to charge the page to
- * @compound: charge the page as compound or small page
- *
- * Cancel a charge transaction started by mem_cgroup_try_charge().
- */
-void mem_cgroup_cancel_charge(struct page *page, struct mem_cgroup *memcg,
-		bool compound)
-{
-	unsigned int nr_pages = compound ? hpage_nr_pages(page) : 1;
-
-	if (mem_cgroup_disabled())
-		return;
-	/*
-	 * Swap faults will attempt to charge the same page multiple
-	 * times.  But reuse_swap_page() might have removed the page
-	 * from swapcache already, so we can't check PageSwapCache().
-	 */
-	if (!memcg)
-		return;
-
-	cancel_charge(memcg, nr_pages);
+out_put:
+	css_put(&memcg->css);
+out:
+	return ret;
 }
 
 struct uncharge_gather {
 	struct mem_cgroup *memcg;
+	unsigned long nr_pages;
 	unsigned long pgpgout;
-	unsigned long nr_anon;
-	unsigned long nr_file;
 	unsigned long nr_kmem;
-	unsigned long nr_huge;
-	unsigned long nr_shmem;
 	struct page *dummy_page;
 };
 
@@ -7311,37 +9924,32 @@ static inline void uncharge_gather_clear(struct uncharge_gather *ug)
 
 static void uncharge_batch(const struct uncharge_gather *ug)
 {
-	unsigned long nr_pages = ug->nr_anon + ug->nr_file + ug->nr_kmem;
 	unsigned long flags;
 
 	if (!mem_cgroup_is_root(ug->memcg)) {
-		page_counter_uncharge(&ug->memcg->memory, nr_pages);
+		page_counter_uncharge(&ug->memcg->memory, ug->nr_pages);
 		if (do_memsw_account())
-			page_counter_uncharge(&ug->memcg->memsw, nr_pages);
+			page_counter_uncharge(&ug->memcg->memsw, ug->nr_pages);
 		if (!cgroup_subsys_on_dfl(memory_cgrp_subsys) && ug->nr_kmem)
 			page_counter_uncharge(&ug->memcg->kmem, ug->nr_kmem);
 		memcg_oom_recover(ug->memcg);
 	}
 
 	local_irq_save(flags);
-	__mod_memcg_state(ug->memcg, MEMCG_RSS, -ug->nr_anon);
-	__mod_memcg_state(ug->memcg, MEMCG_CACHE, -ug->nr_file);
-	__mod_memcg_state(ug->memcg, MEMCG_RSS_HUGE, -ug->nr_huge);
-	__mod_memcg_state(ug->memcg, NR_SHMEM, -ug->nr_shmem);
 	__count_memcg_events(ug->memcg, PGPGOUT, ug->pgpgout);
-	__this_cpu_add(ug->memcg->vmstats_percpu->nr_page_events, nr_pages);
+	__this_cpu_add(ug->memcg->vmstats_percpu->nr_page_events, ug->nr_pages);
 	memcg_check_events(ug->memcg, ug->dummy_page);
 	local_irq_restore(flags);
 
-	if (!mem_cgroup_is_root(ug->memcg))
-		css_put_many(&ug->memcg->css, nr_pages);
+	/* drop reference from uncharge_page */
+	css_put(&ug->memcg->css);
 }
 
 static void uncharge_page(struct page *page, struct uncharge_gather *ug)
 {
+	unsigned long nr_pages;
+
 	VM_BUG_ON_PAGE(PageLRU(page), page);
-	VM_BUG_ON_PAGE(page_count(page) && !is_zone_device_page(page) &&
-			!PageHWPoison(page) , page);
 
 	if (!page->mem_cgroup)
 		return;
@@ -7358,30 +9966,24 @@ static void uncharge_page(struct page *page, struct uncharge_gather *ug)
 			uncharge_gather_clear(ug);
 		}
 		ug->memcg = page->mem_cgroup;
+
+		/* pairs with css_put in uncharge_batch */
+		css_get(&ug->memcg->css);
 	}
 
-	if (!PageKmemcg(page)) {
-		unsigned int nr_pages = 1;
+	nr_pages = compound_nr(page);
+	ug->nr_pages += nr_pages;
 
-		if (PageTransHuge(page)) {
-			nr_pages = compound_nr(page);
-			ug->nr_huge += nr_pages;
-		}
-		if (PageAnon(page))
-			ug->nr_anon += nr_pages;
-		else {
-			ug->nr_file += nr_pages;
-			if (PageSwapBacked(page))
-				ug->nr_shmem += nr_pages;
-		}
+	if (!PageKmemcg(page)) {
 		ug->pgpgout++;
 	} else {
-		ug->nr_kmem += compound_nr(page);
+		ug->nr_kmem += nr_pages;
 		__ClearPageKmemcg(page);
 	}
 
 	ug->dummy_page = page;
 	page->mem_cgroup = NULL;
+	css_put(&ug->memcg->css);
 }
 
 static void uncharge_list(struct list_head *page_list)
@@ -7413,8 +10015,7 @@ static void uncharge_list(struct list_head *page_list)
  * mem_cgroup_uncharge - uncharge a page
  * @page: page to uncharge
  *
- * Uncharge a page previously charged with mem_cgroup_try_charge() and
- * mem_cgroup_commit_charge().
+ * Uncharge a page previously charged with mem_cgroup_charge().
  */
 void mem_cgroup_uncharge(struct page *page)
 {
@@ -7437,7 +10038,7 @@ void mem_cgroup_uncharge(struct page *page)
  * @page_list: list of pages to uncharge
  *
  * Uncharge a list of pages previously charged with
- * mem_cgroup_try_charge() and mem_cgroup_commit_charge().
+ * mem_cgroup_charge().
  */
 void mem_cgroup_uncharge_list(struct list_head *page_list)
 {
@@ -7462,7 +10063,6 @@ void mem_cgroup_migrate(struct page *oldpage, struct page *newpage)
 {
 	struct mem_cgroup *memcg;
 	unsigned int nr_pages;
-	bool compound;
 	unsigned long flags;
 
 	VM_BUG_ON_PAGE(!PageLocked(oldpage), oldpage);
@@ -7478,24 +10078,23 @@ void mem_cgroup_migrate(struct page *oldpage, struct page *newpage)
 	if (newpage->mem_cgroup)
 		return;
 
-	memcg = oldpage->mem_cgroup;
+	memcg = page_memcg(oldpage);
 	VM_WARN_ON_ONCE_PAGE(!memcg, oldpage);
 	if (!memcg)
 		return;
 
 	/* Force-charge the new page. The old one will be freed soon */
-	compound = PageTransHuge(newpage);
-	nr_pages = compound ? hpage_nr_pages(newpage) : 1;
+	nr_pages = thp_nr_pages(newpage);
 
 	page_counter_charge(&memcg->memory, nr_pages);
 	if (do_memsw_account())
 		page_counter_charge(&memcg->memsw, nr_pages);
-	css_get_many(&memcg->css, nr_pages);
 
-	commit_charge(newpage, memcg, false);
+	css_get(&memcg->css);
+	commit_charge(newpage, memcg);
 
 	local_irq_save(flags);
-	mem_cgroup_charge_statistics(memcg, newpage, compound, nr_pages);
+	mem_cgroup_charge_statistics(memcg, nr_pages);
 	memcg_check_events(memcg, newpage);
 	local_irq_restore(flags);
 }
@@ -7597,10 +10196,16 @@ static int __init cgroup_memory(char *s)
 			cgroup_memory_nosocket = true;
 		if (!strcmp(token, "nokmem"))
 			cgroup_memory_nokmem = true;
+		if (!strcmp(token, "kmem"))
+			cgroup_memory_nokmem = false;
 	}
-	return 0;
+	return 1;
 }
 __setup("cgroup.memory=", cgroup_memory);
+
+#define DEFAULT_SPAN_PERCENT   10
+#define MAX_SPAN_SIZE          (10ull * SZ_1G)
+#define MIN_SPAN_SIZE          (2ull * SZ_1G)
 
 /*
  * subsys_initcall() for memory controller.
@@ -7614,15 +10219,13 @@ static int __init mem_cgroup_init(void)
 {
 	int cpu, node;
 
-#ifdef CONFIG_MEMCG_KMEM
-	/*
-	 * Kmem cache creation is mostly done with the slab_mutex held,
-	 * so use a workqueue with limited concurrency to avoid stalling
-	 * all worker threads in case lots of cgroups are created and
-	 * destroyed simultaneously.
-	 */
-	memcg_kmem_cache_wq = alloc_workqueue("memcg_kmem_cache", 0, 1);
-	BUG_ON(!memcg_kmem_cache_wq);
+#ifdef CONFIG_MEM_QOS
+	memcg_async_reclaim_wq = alloc_workqueue("memcg_async_reclaim",
+				WQ_MEM_RECLAIM | WQ_UNBOUND | WQ_FREEZABLE,
+				WQ_UNBOUND_MAX_ACTIVE);
+
+	if (!memcg_async_reclaim_wq)
+		return -ENOMEM;
 #endif
 
 	cpuhp_setup_state_nocalls(CPUHP_MM_MEMCQ_DEAD, "mm/memctrl:dead", NULL,
@@ -7643,6 +10246,21 @@ static int __init mem_cgroup_init(void)
 		spin_lock_init(&rtpn->lock);
 		soft_limit_tree.rb_tree_per_node[node] = rtpn;
 	}
+
+#ifdef CONFIG_MEM_QOS
+{
+	int i;
+
+	memcg_prio_reclaimd_run();
+	for (i = 0; i< CGROUP_PRIORITY_MAX; i++) {
+		INIT_LIST_HEAD(&memcg_prios[i].head);
+		spin_lock_init(&memcg_prios[i].lock);
+	}
+
+	INIT_LIST_HEAD(&memcg_global_reclaim_list.list);
+	mutex_init(&memcg_global_reclaim_list.mutex);
+}
+#endif
 
 	return 0;
 }
@@ -7685,7 +10303,8 @@ void mem_cgroup_swapout(struct page *page, swp_entry_t entry)
 
 	if (mem_cgroup_disabled())
 		return;
-	if (!do_memsw_account())
+
+	if (cgroup_subsys_on_dfl(memory_cgrp_subsys))
 		return;
 
 	memcg = page->mem_cgroup;
@@ -7700,7 +10319,7 @@ void mem_cgroup_swapout(struct page *page, swp_entry_t entry)
 	 * ancestor for the swap instead and transfer the memory+swap charge.
 	 */
 	swap_memcg = mem_cgroup_id_get_online(memcg);
-	nr_entries = hpage_nr_pages(page);
+	nr_entries = thp_nr_pages(page);
 	/* Get references for the tail pages, too */
 	if (nr_entries > 1)
 		mem_cgroup_id_get_many(swap_memcg, nr_entries - 1);
@@ -7714,7 +10333,7 @@ void mem_cgroup_swapout(struct page *page, swp_entry_t entry)
 	if (!mem_cgroup_is_root(memcg))
 		page_counter_uncharge(&memcg->memory, nr_entries);
 
-	if (memcg != swap_memcg) {
+	if (!cgroup_memory_noswap && memcg != swap_memcg) {
 		if (!mem_cgroup_is_root(swap_memcg))
 			page_counter_charge(&swap_memcg->memsw, nr_entries);
 		page_counter_uncharge(&memcg->memsw, nr_entries);
@@ -7727,12 +10346,10 @@ void mem_cgroup_swapout(struct page *page, swp_entry_t entry)
 	 * only synchronisation we have for updating the per-CPU variables.
 	 */
 	VM_BUG_ON(!irqs_disabled());
-	mem_cgroup_charge_statistics(memcg, page, PageTransHuge(page),
-				     -nr_entries);
+	mem_cgroup_charge_statistics(memcg, -nr_entries);
 	memcg_check_events(memcg, page);
 
-	if (!mem_cgroup_is_root(memcg))
-		css_put_many(&memcg->css, nr_entries);
+	css_put(&memcg->css);
 }
 
 /**
@@ -7746,14 +10363,15 @@ void mem_cgroup_swapout(struct page *page, swp_entry_t entry)
  */
 int mem_cgroup_try_charge_swap(struct page *page, swp_entry_t entry)
 {
-	unsigned int nr_pages = hpage_nr_pages(page);
+	unsigned int nr_pages = thp_nr_pages(page);
 	struct page_counter *counter;
 	struct mem_cgroup *memcg;
 	unsigned short oldid;
 
 	if (mem_cgroup_disabled())
 		return 0;
-	if (!cgroup_subsys_on_dfl(memory_cgrp_subsys) || !do_swap_account)
+
+	if (!cgroup_subsys_on_dfl(memory_cgrp_subsys))
 		return 0;
 
 	memcg = page->mem_cgroup;
@@ -7769,7 +10387,7 @@ int mem_cgroup_try_charge_swap(struct page *page, swp_entry_t entry)
 
 	memcg = mem_cgroup_id_get_online(memcg);
 
-	if (!mem_cgroup_is_root(memcg) &&
+	if (!cgroup_memory_noswap && !mem_cgroup_is_root(memcg) &&
 	    !page_counter_try_charge(&memcg->swap, nr_pages, &counter)) {
 		memcg_memory_event(memcg, MEMCG_SWAP_MAX);
 		memcg_memory_event(memcg, MEMCG_SWAP_FAIL);
@@ -7797,14 +10415,14 @@ void mem_cgroup_uncharge_swap(swp_entry_t entry, unsigned int nr_pages)
 	struct mem_cgroup *memcg;
 	unsigned short id;
 
-	if (!do_swap_account)
+	if (mem_cgroup_disabled())
 		return;
 
 	id = swap_cgroup_record(entry, 0, nr_pages);
 	rcu_read_lock();
 	memcg = mem_cgroup_from_id(id);
 	if (memcg) {
-		if (!mem_cgroup_is_root(memcg)) {
+		if (!cgroup_memory_noswap && !mem_cgroup_is_root(memcg)) {
 			if (cgroup_subsys_on_dfl(memory_cgrp_subsys))
 				page_counter_uncharge(&memcg->swap, nr_pages);
 			else
@@ -7820,7 +10438,7 @@ long mem_cgroup_get_nr_swap_pages(struct mem_cgroup *memcg)
 {
 	long nr_swap_pages = get_nr_swap_pages();
 
-	if (!do_swap_account || !cgroup_subsys_on_dfl(memory_cgrp_subsys))
+	if (cgroup_memory_noswap || !cgroup_subsys_on_dfl(memory_cgrp_subsys))
 		return nr_swap_pages;
 	for (; memcg != root_mem_cgroup; memcg = parent_mem_cgroup(memcg))
 		nr_swap_pages = min_t(long, nr_swap_pages,
@@ -7837,7 +10455,7 @@ bool mem_cgroup_swap_full(struct page *page)
 
 	if (vm_swap_full())
 		return true;
-	if (!do_swap_account || !cgroup_subsys_on_dfl(memory_cgrp_subsys))
+	if (cgroup_memory_noswap || !cgroup_subsys_on_dfl(memory_cgrp_subsys))
 		return false;
 
 	memcg = page->mem_cgroup;
@@ -7845,28 +10463,22 @@ bool mem_cgroup_swap_full(struct page *page)
 		return false;
 
 	for (; memcg != root_mem_cgroup; memcg = parent_mem_cgroup(memcg))
-		if (page_counter_read(&memcg->swap) * 2 >= memcg->swap.max)
+		if (page_counter_read(&memcg->swap) * 2 >=
+		    READ_ONCE(memcg->swap.max))
 			return true;
 
 	return false;
 }
 
-/* for remember boot option*/
-#ifdef CONFIG_MEMCG_SWAP_ENABLED
-static int really_do_swap_account __initdata = 1;
-#else
-static int really_do_swap_account __initdata;
-#endif
-
-static int __init enable_swap_account(char *s)
+static int __init setup_swap_account(char *s)
 {
 	if (!strcmp(s, "1"))
-		really_do_swap_account = 1;
+		cgroup_memory_noswap = 0;
 	else if (!strcmp(s, "0"))
-		really_do_swap_account = 0;
+		cgroup_memory_noswap = 1;
 	return 1;
 }
-__setup("swapaccount=", enable_swap_account);
+__setup("swapaccount=", setup_swap_account);
 
 static u64 swap_current_read(struct cgroup_subsys_state *css,
 			     struct cftype *cft)
@@ -7932,7 +10544,7 @@ static struct cftype swap_files[] = {
 	{ }	/* terminate */
 };
 
-static struct cftype memsw_cgroup_files[] = {
+static struct cftype memsw_files[] = {
 	{
 		.name = "memsw.usage_in_bytes",
 		.private = MEMFILE_PRIVATE(_MEMSWAP, RES_USAGE),
@@ -7959,17 +10571,475 @@ static struct cftype memsw_cgroup_files[] = {
 	{ },	/* terminate */
 };
 
+/*
+ * If mem_cgroup_swap_init() is implemented as a subsys_initcall()
+ * instead of a core_initcall(), this could mean cgroup_memory_noswap still
+ * remains set to false even when memcg is disabled via "cgroup_disable=memory"
+ * boot parameter. This may result in premature OOPS inside
+ * mem_cgroup_get_nr_swap_pages() function in corner cases.
+ */
 static int __init mem_cgroup_swap_init(void)
 {
-	if (!mem_cgroup_disabled() && really_do_swap_account) {
-		do_swap_account = 1;
-		WARN_ON(cgroup_add_dfl_cftypes(&memory_cgrp_subsys,
-					       swap_files));
-		WARN_ON(cgroup_add_legacy_cftypes(&memory_cgrp_subsys,
-						  memsw_cgroup_files));
-	}
+	/* No memory control -> no swap control */
+	if (mem_cgroup_disabled())
+		cgroup_memory_noswap = true;
+
+	if (cgroup_memory_noswap)
+		return 0;
+
+	WARN_ON(cgroup_add_dfl_cftypes(&memory_cgrp_subsys, swap_files));
+	WARN_ON(cgroup_add_legacy_cftypes(&memory_cgrp_subsys, memsw_files));
+
 	return 0;
 }
-subsys_initcall(mem_cgroup_swap_init);
+core_initcall(mem_cgroup_swap_init);
 
 #endif /* CONFIG_MEMCG_SWAP */
+
+#ifdef CONFIG_MEM_QOS
+#define RMEM_UPDATE_FREQ           10
+
+static void memcg_rmem_update_wmark(unsigned long rmem_size)
+{
+	unsigned long limit = totalram_pages() << PAGE_SHIFT;
+	unsigned long setpoint;
+
+	/* XXX fix error case */
+	if (limit < rmem_size)
+		return;
+
+	setpoint = limit - rmem_size;
+	if (rmem_wmark_setpoint == setpoint)
+		return;
+
+	rmem_wmark_setpoint = setpoint;
+	if (setpoint >= rmem_size) {
+		rmem_wmark_freerun = setpoint - rmem_size;
+		rmem_wmark_limit = limit;
+	} else {
+		rmem_wmark_freerun = 0;
+		rmem_wmark_limit = setpoint + setpoint;
+	}
+}
+
+static void memcg_rmem_wmark_adjust(void)
+{
+	memcg_rmem_update_wmark(prio_reclaim_bytes);
+}
+
+/*
+ *                           usage - setpoint 3
+ *        f(usage) := 1.0 + (----------------)
+ *                           limit - setpoint
+ *
+ * it's a 3rd order polynomial that subjects to
+ *
+ * (1) f(limit)    = 2.0
+ * (2) f(setpoint) = 1.0
+ * (3) f(freerun)  = 0
+ */
+#define POS_RATIO_SETPOINT_VAL    1024l
+#define POS_RATIO_WARN_OFFSET     16l
+#define RATELIMIT_CALC_SHIFT   10
+static long long pos_ratio_polynom(unsigned long setpoint,
+                                   unsigned long usage,
+                                   unsigned long limit)
+{
+	long long pos_ratio;
+	long x;
+
+	x = div64_s64(((s64)usage - (s64)setpoint) << RATELIMIT_CALC_SHIFT,
+	              (limit - setpoint) | 1);
+	pos_ratio = x;
+	pos_ratio = pos_ratio * x >> RATELIMIT_CALC_SHIFT;
+	pos_ratio = pos_ratio * x >> RATELIMIT_CALC_SHIFT;
+	pos_ratio += 1 << RATELIMIT_CALC_SHIFT;
+
+	return clamp(pos_ratio, 0LL, 2LL << RATELIMIT_CALC_SHIFT);
+}
+
+static void memcg_rmem_calc_pos_ratio(void)
+{
+	unsigned long mem_used;
+
+	mem_used = (totalram_pages() - global_zone_page_state(NR_FREE_PAGES))
+		   << PAGE_SHIFT;
+
+	if (mem_used <= rmem_wmark_freerun) {
+		memcg_pos_ratio = 0;
+	} else {
+		memcg_pos_ratio = pos_ratio_polynom(rmem_wmark_setpoint,
+			(mem_used > rmem_wmark_limit) ? rmem_wmark_limit : mem_used,
+			rmem_wmark_limit);
+	}
+}
+
+static void memcg_expand_reclaim_prio(void)
+{
+	while(memcg_cur_reclaim_prio > sysctl_vm_qos_highest_reclaim_prio) {
+		memcg_cur_reclaim_prio--;
+		if (atomic_long_read(&memcg_prios[memcg_cur_reclaim_prio].count))
+			break;
+	}
+}
+
+static void memcg_shrink_reclaim_prio(void)
+{
+	while(memcg_cur_reclaim_prio < CGROUP_PRIORITY_MAX - 1) {
+		memcg_cur_reclaim_prio++;
+		if (atomic_long_read(&memcg_prios[memcg_cur_reclaim_prio].count))
+			break;
+	}
+}
+
+static void memcg_update_reclaim_prio(void)
+{
+	static long last_pos_ratio;
+
+	spin_lock(&memcg_reclaim_prio_lock);
+	if (memcg_pos_ratio > POS_RATIO_SETPOINT_VAL + POS_RATIO_WARN_OFFSET &&
+	    memcg_pos_ratio > last_pos_ratio) {
+		memcg_expand_reclaim_prio();
+	} else if (memcg_pos_ratio < POS_RATIO_SETPOINT_VAL - POS_RATIO_WARN_OFFSET &&
+	           memcg_pos_ratio < last_pos_ratio) {
+		memcg_shrink_reclaim_prio();
+	}
+	last_pos_ratio = memcg_pos_ratio;
+	spin_unlock(&memcg_reclaim_prio_lock);
+}
+
+static int max_retry_times = 5;
+static long memcg_prio_reclaim_async(void)
+{
+	struct mem_cgroup *memcg;
+	int prio;
+	bool reclaim_succeed = false;
+	int nr_reclaimed;
+	int retry_times = 0;
+	int nr_reclaim_memcg, zero_reclaim_memcg;
+
+	if (atomic_long_read(&memcg_reclaimed_count) >= memcg_reclaim_goal)
+		return HZ;
+
+retry:
+	retry_times++;
+	nr_reclaim_memcg = 0;
+	zero_reclaim_memcg = 0;
+	rcu_read_lock();
+	list_for_each_entry_rcu(memcg, &memcg_global_reclaim_list.list, prio_list_async) {
+		prio = memcg_get_prio(memcg);
+		if (prio < memcg_cur_reclaim_prio)
+			continue;
+
+		if (memcg_reclaim_goal > 0) {
+			nr_reclaim_memcg++;
+			nr_reclaimed = try_to_free_mem_cgroup_pages(memcg, memcg_reclaim_goal, GFP_KERNEL, true);
+			if (!mem_cgroup_notify_reclaim(memcg, nr_reclaimed))
+				break;
+
+			if (nr_reclaimed == 0)
+				zero_reclaim_memcg++;
+			if (atomic_long_read(&memcg_reclaimed_count) > memcg_reclaim_goal) {
+				reclaim_succeed = true;
+				break;
+			}
+		}
+	}
+	rcu_read_unlock();
+
+	if (reclaim_succeed)
+		return HZ / 2;
+
+	if (nr_reclaim_memcg == zero_reclaim_memcg) {
+		congestion_wait(BLK_RW_ASYNC, HZ/10);
+		return HZ;
+	}
+
+	if (retry_times <= max_retry_times)
+		goto retry;
+
+	return HZ / 10;
+}
+
+static int memcg_prio_reclaimd_async(void *data)
+{
+	DEFINE_WAIT(wait_async);
+	// XXX  simplify kthread
+	for ( ; ; ) {
+		long timeout;
+
+		timeout = memcg_prio_reclaim_async();
+		prepare_to_wait(&memcg_prio_reclaim_wq, &wait_async, TASK_INTERRUPTIBLE);
+
+		if (!kthread_should_stop())
+			schedule_timeout(timeout);
+		else {
+			finish_wait(&memcg_prio_reclaim_wq, &wait_async);
+			break;
+		}
+		finish_wait(&memcg_prio_reclaim_wq, &wait_async);
+	}
+
+	return 0;
+}
+
+static long memcg_prio_strategy(void)
+{
+#define RMEM_CHECK_PERIOD_MS		100
+#define STRATEG_UPDATE_PERIOD_MS	1000
+	long timeout = MAX_SCHEDULE_TIMEOUT;
+	unsigned long alloc, goal = 0;
+	static unsigned long last_time;
+
+	if (!sysctl_vm_memory_qos || !memcg_reclaim_prio_exist())
+		goto out;
+
+	memcg_rmem_wmark_adjust();
+	memcg_rmem_calc_pos_ratio();
+
+	alloc = atomic_long_xchg(&memcg_allocated_count, 0);
+
+	if (memcg_pos_ratio <= 0) {
+		timeout = HZ / 2;
+		goto out;
+	} else {
+		timeout = msecs_to_jiffies(RMEM_CHECK_PERIOD_MS);
+	}
+
+	memcg_update_reclaim_prio();
+
+	if (time_after(jiffies, last_time + HZ))
+		alloc = 1;
+	goal = (alloc * memcg_pos_ratio) >> RATELIMIT_CALC_SHIFT;
+	atomic_long_xchg(&memcg_reclaimed_count, 0);
+out:
+	memcg_reclaim_goal = goal;
+	last_time = jiffies;
+	return timeout;
+}
+
+static int memcg_prio_reclaimd(void *data)
+{
+	DEFINE_WAIT(wait);
+	// XXX  simplify kthread
+	for ( ; ; ) {
+		long timeout;
+
+		timeout = memcg_prio_strategy();
+		prepare_to_wait(&memcg_prio_reclaim_wq, &wait, TASK_INTERRUPTIBLE);
+
+		if (!kthread_should_stop())
+			schedule_timeout(timeout);
+		else {
+			finish_wait(&memcg_prio_reclaim_wq, &wait);
+			break;
+		}
+		finish_wait(&memcg_prio_reclaim_wq, &wait);
+	}
+
+	return 0;
+}
+
+static int memcg_prio_reclaimd_run(void)
+{
+	int ret = 0;
+
+	if (!memcg_priod) {
+		memcg_priod = kthread_run(memcg_prio_reclaimd, NULL, "memcg_priod");
+		if (IS_ERR(memcg_priod)) {
+			pr_err("Failed to start memcg_prio_reclaimd thread\n");
+			ret = PTR_ERR(memcg_priod);
+			memcg_priod = NULL;
+		}
+	}
+
+	if (!memcg_priod_async) {
+		memcg_priod_async = kthread_run(memcg_prio_reclaimd_async, NULL, "memcg_priod_async");
+                if (IS_ERR(memcg_priod_async)) {
+			pr_err("Failed to start memcg_prio_reclaimd_async thread\n");
+			ret = PTR_ERR(memcg_priod_async);
+			memcg_priod_async = NULL;
+		}
+	}
+
+	return ret;
+}
+
+static bool mem_cgroup_prio_need_reclaim(struct mem_cgroup *memcg)
+{
+	int prio = memcg_get_prio(memcg);
+	unsigned long reclaimed = atomic_long_read(&memcg_reclaimed_count);
+
+	if (prio < memcg_cur_reclaim_prio) {
+		current->mem_reclaimed = 0;
+		return false;
+	}
+
+	if (current->mem_reclaimed >= MEM_128M_PAGES) {
+		current->mem_reclaimed = 0;
+		return false;
+	}
+
+	if (reclaimed >= memcg_reclaim_goal) {
+		current->mem_reclaimed = 0;
+		return false;
+	}
+
+	return true;
+}
+
+static void mem_cgroup_notify_alloc(struct mem_cgroup *memcg, unsigned int nr_pages)
+{
+	atomic_long_add(nr_pages, &memcg_allocated_count);
+}
+
+#define PRIORITY_RECLAIM_RETRY_MAX  3
+static bool mem_cgroup_notify_reclaim(struct mem_cgroup *memcg, unsigned int nr_pages)
+{
+	if (nr_pages) {
+		memcg->reclaim_failed = 0;
+		atomic_long_add(nr_pages, &memcg_reclaimed_count);
+		current->mem_reclaimed += nr_pages;
+	} else {
+		memcg->reclaim_failed++;
+		if (memcg->reclaim_failed >= PRIORITY_RECLAIM_RETRY_MAX) {
+			memcg->reclaim_failed = 0;
+			current->mem_reclaimed = 0;
+			return false;
+		}
+	}
+	return true;
+}
+
+extern unsigned long shrink_slab(gfp_t gfp_mask, int nid,
+				struct mem_cgroup *memcg,
+				 int priority);
+
+void reap_slab(struct mem_cgroup *memcg)
+{
+	struct mem_cgroup *parent;
+
+	/*
+	 * Offline memcg's kmem_cache had been moved to its parent memcg.
+	 * so we must shrink its parent memcg.
+	 */
+	parent = parent_mem_cgroup(memcg);
+	if (parent) {
+		int nid;
+		unsigned long freed, count;
+
+		for_each_online_node(nid) {
+			freed = count = 0;
+
+			do {
+				count++;
+				freed = shrink_slab(GFP_KERNEL, nid, parent, 0);
+			} while (freed > 10 && count < 10);
+		}
+	}
+}
+
+static void clean_each_dying_memcg(struct mem_cgroup *memcg)
+{
+	unsigned long current_pages;
+	int drained = 0;
+	unsigned int jiff_dirty_exp = HZ * dirty_expire_interval / 100;
+
+	if ((memcg_page_state(memcg, NR_WRITEBACK) +
+			memcg_page_state(memcg, NR_FILE_DIRTY))
+			&& time_after(memcg->offline_times +
+					jiff_dirty_exp, jiffies)) {
+		return;
+	}
+
+	current_pages = page_counter_read(&memcg->memory);
+	while (current_pages) {
+		unsigned int ret;
+
+		ret = try_to_free_mem_cgroup_pages(memcg, current_pages,
+							GFP_KERNEL, true);
+		if (ret)
+			goto next;
+
+		if (buff_wb_enabled())
+			reap_slab(memcg);
+
+		if (!drained) {
+			drain_all_stock(memcg);
+			drained = 1;
+		} else
+			break;
+next:
+		current_pages = page_counter_read(&memcg->memory);
+	}
+}
+
+static void clean_all_dying_memcgs(void)
+{
+	struct mem_cgroup *memcg;
+
+	for_each_mem_cgroup_tree(memcg, NULL) {
+		if (!mem_cgroup_online(memcg))
+			clean_each_dying_memcg(memcg);
+
+		cond_resched();
+	}
+}
+
+static int kclean_dying_memcgs(void *data)
+{
+	DEFINE_WAIT(wait);
+
+	if (waitqueue_active(&kclean_dying_memcg_wq)) /* .. */
+		wake_up_interruptible(&kclean_dying_memcg_wq);
+
+	for ( ; ; ) {
+		clean_all_dying_memcgs();
+		prepare_to_wait(&kclean_dying_memcg_wq,
+					&wait, TASK_INTERRUPTIBLE);
+
+		if (!kthread_should_stop())
+			schedule();
+		else {
+			finish_wait(&kclean_dying_memcg_wq, &wait);
+			break;
+		}
+		finish_wait(&kclean_dying_memcg_wq, &wait);
+	}
+
+	return 0;
+}
+
+int kclean_dying_memcg_run(void)
+{
+	int ret = 0;
+
+	if (kclean_dying_memcg)
+		return 0;
+
+	kclean_dying_memcg = kthread_run(kclean_dying_memcgs,
+					NULL, "kclean_dying_memcgs");
+	if (IS_ERR(kclean_dying_memcg)) {
+		pr_err("Failed to start kclean_dying_memcgs kthread.\n");
+		ret = PTR_ERR(kclean_dying_memcgs);
+		kclean_dying_memcg = NULL;
+	}
+
+	return ret;
+}
+
+void kclean_dying_memcg_stop(void)
+{
+	if (kclean_dying_memcg) {
+		kthread_stop(kclean_dying_memcg);
+		kclean_dying_memcg = NULL;
+	}
+}
+#endif /* CONFIG_MEM_QOS */
+
+#ifdef CONFIG_NEED_MEMCG_ZRAM
+bool mem_cgroup_do_zram_account(void)
+{
+	return !cgroup_memory_nokmem;
+}
+#endif /* CONFIG_NEED_MEMCG_ZRAM */

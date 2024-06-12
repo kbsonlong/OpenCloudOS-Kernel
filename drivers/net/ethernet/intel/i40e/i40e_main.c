@@ -1,29 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2013 - 2020 Intel Corporation. */
+/* Copyright(c) 2013 - 2018 Intel Corporation. */
 
-#ifdef HAVE_XDP_SUPPORT
+#include <linux/etherdevice.h>
+#include <linux/of_net.h>
+#include <linux/pci.h>
 #include <linux/bpf.h>
-#endif
+
 /* Local includes */
 #include "i40e.h"
-#include "i40e_helper.h"
 #include "i40e_diag.h"
-#ifdef HAVE_VXLAN_RX_OFFLOAD
-#if IS_ENABLED(CONFIG_VXLAN)
-#include <net/vxlan.h>
-#endif
-#endif /* HAVE_VXLAN_RX_OFFLOAD */
-#ifdef HAVE_GRE_ENCAP_OFFLOAD
-#include <net/gre.h>
-#endif /* HAVE_GRE_ENCAP_OFFLOAD */
-#ifdef HAVE_GENEVE_RX_OFFLOAD
-#if IS_ENABLED(CONFIG_GENEVE)
-#include <net/geneve.h>
-#endif
-#endif /* HAVE_GENEVE_RX_OFFLOAD */
-#ifdef HAVE_UDP_ENC_RX_OFFLOAD
+#include "i40e_xsk.h"
 #include <net/udp_tunnel.h>
-#endif
+#include <net/xdp_sock.h>
 /* All i40e tracepoints are defined by the include below, which
  * must be included exactly once across the whole kernel with
  * CREATE_TRACE_POINTS defined
@@ -31,25 +19,20 @@
 #define CREATE_TRACE_POINTS
 #include "i40e_trace.h"
 
-char i40e_driver_name[] = "i40e";
+const char i40e_driver_name[] = "i40e";
 static const char i40e_driver_string[] =
-		"Intel(R) 40-10 Gigabit Ethernet Connection Network Driver";
+			"Intel(R) Ethernet Connection XL710 Network Driver";
 
-#ifndef DRV_VERSION_LOCAL
-#define DRV_VERSION_LOCAL
-#endif /* DRV_VERSION_LOCAL */
-
-#define DRV_VERSION_DESC ""
+#define DRV_KERN "-k"
 
 #define DRV_VERSION_MAJOR 2
-#define DRV_VERSION_MINOR 11
-#define DRV_VERSION_BUILD 25
+#define DRV_VERSION_MINOR 8
+#define DRV_VERSION_BUILD 20
 #define DRV_VERSION __stringify(DRV_VERSION_MAJOR) "." \
-	__stringify(DRV_VERSION_MINOR) "." \
-	__stringify(DRV_VERSION_BUILD) \
-	DRV_VERSION_DESC __stringify(DRV_VERSION_LOCAL)
+	     __stringify(DRV_VERSION_MINOR) "." \
+	     __stringify(DRV_VERSION_BUILD)    DRV_KERN
 const char i40e_driver_version_str[] = DRV_VERSION;
-static const char i40e_copyright[] = "Copyright(c) 2013 - 2020 Intel Corporation.";
+static const char i40e_copyright[] = "Copyright (c) 2013 - 2019 Intel Corporation.";
 
 /* a bit of forward declarations */
 static void i40e_vsi_reinit_locked(struct i40e_vsi *vsi);
@@ -60,20 +43,21 @@ static int i40e_setup_pf_switch(struct i40e_pf *pf, bool reinit);
 static int i40e_setup_misc_vector(struct i40e_pf *pf);
 static void i40e_determine_queue_usage(struct i40e_pf *pf);
 static int i40e_setup_pf_filter_control(struct i40e_pf *pf);
-static void i40e_clear_rss_config_user(struct i40e_vsi *vsi);
 static void i40e_prep_for_reset(struct i40e_pf *pf, bool lock_acquired);
+static void i40e_reset_and_rebuild(struct i40e_pf *pf, bool reinit,
+				   bool lock_acquired);
 static int i40e_reset(struct i40e_pf *pf);
 static void i40e_rebuild(struct i40e_pf *pf, bool reinit, bool lock_acquired);
 static int i40e_setup_misc_vector_for_recovery_mode(struct i40e_pf *pf);
 static int i40e_restore_interrupt_scheme(struct i40e_pf *pf);
 static bool i40e_check_recovery_mode(struct i40e_pf *pf);
 static int i40e_init_recovery_mode(struct i40e_pf *pf, struct i40e_hw *hw);
-static i40e_status i40e_force_link_state(struct i40e_pf *pf, bool is_up);
-static bool i40e_is_total_port_shutdown_enabled(struct i40e_pf *pf);
 static void i40e_fdir_sb_setup(struct i40e_pf *pf);
 static int i40e_veb_get_bw_info(struct i40e_veb *veb);
 static int i40e_get_capabilities(struct i40e_pf *pf,
 				 enum i40e_admin_queue_opc list_type);
+
+
 /* i40e_pci_tbl - PCI Device ID Table
  *
  * Last entry must be all 0s
@@ -94,16 +78,16 @@ static const struct pci_device_id i40e_pci_tbl[] = {
 	{PCI_VDEVICE(INTEL, I40E_DEV_ID_10G_BASE_T_BC), 0},
 	{PCI_VDEVICE(INTEL, I40E_DEV_ID_10G_SFP), 0},
 	{PCI_VDEVICE(INTEL, I40E_DEV_ID_10G_B), 0},
-	{PCI_VDEVICE(INTEL, I40E_DEV_ID_20G_KR2), 0},
-	{PCI_VDEVICE(INTEL, I40E_DEV_ID_20G_KR2_A), 0},
-	{PCI_VDEVICE(INTEL, I40E_DEV_ID_X710_N3000), 0},
-	{PCI_VDEVICE(INTEL, I40E_DEV_ID_XXV710_N3000), 0},
 	{PCI_VDEVICE(INTEL, I40E_DEV_ID_KX_X722), 0},
 	{PCI_VDEVICE(INTEL, I40E_DEV_ID_QSFP_X722), 0},
 	{PCI_VDEVICE(INTEL, I40E_DEV_ID_SFP_X722), 0},
 	{PCI_VDEVICE(INTEL, I40E_DEV_ID_1G_BASE_T_X722), 0},
 	{PCI_VDEVICE(INTEL, I40E_DEV_ID_10G_BASE_T_X722), 0},
 	{PCI_VDEVICE(INTEL, I40E_DEV_ID_SFP_I_X722), 0},
+	{PCI_VDEVICE(INTEL, I40E_DEV_ID_20G_KR2), 0},
+	{PCI_VDEVICE(INTEL, I40E_DEV_ID_20G_KR2_A), 0},
+	{PCI_VDEVICE(INTEL, I40E_DEV_ID_X710_N3000), 0},
+	{PCI_VDEVICE(INTEL, I40E_DEV_ID_XXV710_N3000), 0},
 	{PCI_VDEVICE(INTEL, I40E_DEV_ID_25G_B), 0},
 	{PCI_VDEVICE(INTEL, I40E_DEV_ID_25G_SFP28), 0},
 	/* required last entry */
@@ -112,38 +96,104 @@ static const struct pci_device_id i40e_pci_tbl[] = {
 MODULE_DEVICE_TABLE(pci, i40e_pci_tbl);
 
 #define I40E_MAX_VF_COUNT 128
-#define OPTION_UNSET    -1
-#define I40E_PARAM_INIT { [0 ... I40E_MAX_NIC] = OPTION_UNSET}
-#define I40E_MAX_NIC 64
-#if !defined(HAVE_SRIOV_CONFIGURE) && !defined(HAVE_RHEL6_SRIOV_CONFIGURE)
-#ifdef CONFIG_PCI_IOV
-static int max_vfs[I40E_MAX_NIC+1] = I40E_PARAM_INIT;
-module_param_array_named(max_vfs, max_vfs, int, NULL, 0);
-MODULE_PARM_DESC(max_vfs,
-	"Number of Virtual Functions: 0 = disable (default), 1-"
-	__stringify(I40E_MAX_VF_COUNT) " = enable "
-	"this many VFs");
-#endif /* CONFIG_PCI_IOV */
-#endif /* HAVE_SRIOV_CONFIGURE */
-
 static int debug = -1;
-module_param(debug, int, 0);
-MODULE_PARM_DESC(debug, "Debug level (0=none,...,16=all)");
-static int l4mode = L4_MODE_DISABLED;
-module_param(l4mode, int, 0000);
-MODULE_PARM_DESC(l4mode, "L4 cloud filter mode: 0=UDP,1=TCP,2=Both,-1=Disabled(default)");
-
+module_param(debug, uint, 0);
+MODULE_PARM_DESC(debug, "Debug level (0=none,...,16=all), Debug mask (0x8XXXXXXX)");
 
 MODULE_AUTHOR("Intel Corporation, <e1000-devel@lists.sourceforge.net>");
-MODULE_DESCRIPTION("Intel(R) 40-10 Gigabit Ethernet Connection Network Driver");
-MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Intel(R) Ethernet Connection XL710 Network Driver");
+MODULE_LICENSE("GPL v2");
 MODULE_VERSION(DRV_VERSION);
 
 static struct workqueue_struct *i40e_wq;
 
-bool i40e_is_l4mode_enabled(void)
+static void netdev_hw_addr_refcnt(struct i40e_mac_filter *f,
+				  struct net_device *netdev, int delta)
 {
-	return l4mode > L4_MODE_DISABLED;
+	struct netdev_hw_addr *ha;
+
+	if (!f || !netdev)
+		return;
+
+	netdev_for_each_mc_addr(ha, netdev) {
+		if (ether_addr_equal(ha->addr, f->macaddr)) {
+			ha->refcount += delta;
+			if (ha->refcount <= 0)
+				ha->refcount = 1;
+			break;
+		}
+	}
+}
+
+/**
+ * i40e_allocate_dma_mem_d - OS specific memory alloc for shared code
+ * @hw:   pointer to the HW structure
+ * @mem:  ptr to mem struct to fill out
+ * @size: size of memory requested
+ * @alignment: what to align the allocation to
+ **/
+int i40e_allocate_dma_mem_d(struct i40e_hw *hw, struct i40e_dma_mem *mem,
+			    u64 size, u32 alignment)
+{
+	struct i40e_pf *pf = (struct i40e_pf *)hw->back;
+
+	mem->size = ALIGN(size, alignment);
+	mem->va = dma_alloc_coherent(&pf->pdev->dev, mem->size, &mem->pa,
+				     GFP_KERNEL);
+	if (!mem->va)
+		return -ENOMEM;
+
+	return 0;
+}
+
+/**
+ * i40e_free_dma_mem_d - OS specific memory free for shared code
+ * @hw:   pointer to the HW structure
+ * @mem:  ptr to mem struct to free
+ **/
+int i40e_free_dma_mem_d(struct i40e_hw *hw, struct i40e_dma_mem *mem)
+{
+	struct i40e_pf *pf = (struct i40e_pf *)hw->back;
+
+	dma_free_coherent(&pf->pdev->dev, mem->size, mem->va, mem->pa);
+	mem->va = NULL;
+	mem->pa = 0;
+	mem->size = 0;
+
+	return 0;
+}
+
+/**
+ * i40e_allocate_virt_mem_d - OS specific memory alloc for shared code
+ * @hw:   pointer to the HW structure
+ * @mem:  ptr to mem struct to fill out
+ * @size: size of memory requested
+ **/
+int i40e_allocate_virt_mem_d(struct i40e_hw *hw, struct i40e_virt_mem *mem,
+			     u32 size)
+{
+	mem->size = size;
+	mem->va = kzalloc(size, GFP_KERNEL);
+
+	if (!mem->va)
+		return -ENOMEM;
+
+	return 0;
+}
+
+/**
+ * i40e_free_virt_mem_d - OS specific memory free for shared code
+ * @hw:   pointer to the HW structure
+ * @mem:  ptr to mem struct to free
+ **/
+int i40e_free_virt_mem_d(struct i40e_hw *hw, struct i40e_virt_mem *mem)
+{
+	/* it's ok to kfree a NULL pointer */
+	kfree(mem->va);
+	mem->va = NULL;
+	mem->size = 0;
+
+	return 0;
 }
 
 /**
@@ -154,10 +204,6 @@ bool i40e_is_l4mode_enabled(void)
  * @id: an owner id to stick on the items assigned
  *
  * Returns the base item index of the lump, or negative for error
- *
- * The search_hint trick and lack of advanced fit-finding only work
- * because we're highly likely to have all the same size lump requests.
- * Linear search time and any fragmentation should be minimal.
  **/
 static int i40e_get_lump(struct i40e_pf *pf, struct i40e_lump_tracking *pile,
 			 u16 needed, u16 id)
@@ -172,8 +218,21 @@ static int i40e_get_lump(struct i40e_pf *pf, struct i40e_lump_tracking *pile,
 		return -EINVAL;
 	}
 
-	/* start the linear search with an imperfect hint */
-	i = pile->search_hint;
+	/* Allocate last queue in the pile for FDIR VSI queue
+	 * so it doesn't fragment the qp_pile
+	 */
+	if (pile == pf->qp_pile && pf->vsi[id]->type == I40E_VSI_FDIR) {
+		if (pile->list[pile->num_entries - 1] & I40E_PILE_VALID_BIT) {
+			dev_err(&pf->pdev->dev,
+				"Cannot allocate queue %d for I40E_VSI_FDIR\n",
+				pile->num_entries - 1);
+			return -ENOMEM;
+		}
+		pile->list[pile->num_entries - 1] = id | I40E_PILE_VALID_BIT;
+		return pile->num_entries - 1;
+	}
+
+	i = 0;
 	while (i < pile->num_entries) {
 		/* skip already allocated entries */
 		if (pile->list[i] & I40E_PILE_VALID_BIT) {
@@ -192,7 +251,6 @@ static int i40e_get_lump(struct i40e_pf *pf, struct i40e_lump_tracking *pile,
 			for (j = 0; j < needed; j++)
 				pile->list[i+j] = id | I40E_PILE_VALID_BIT;
 			ret = i;
-			pile->search_hint = i + j;
 			break;
 		}
 
@@ -215,7 +273,7 @@ static int i40e_put_lump(struct i40e_lump_tracking *pile, u16 index, u16 id)
 {
 	int valid_id = (id | I40E_PILE_VALID_BIT);
 	int count = 0;
-	int i;
+	u16 i;
 
 	if (!pile || index >= pile->num_entries)
 		return -EINVAL;
@@ -227,8 +285,6 @@ static int i40e_put_lump(struct i40e_lump_tracking *pile, u16 index, u16 id)
 		count++;
 	}
 
-	if (count && index < pile->search_hint)
-		pile->search_hint = index;
 
 	return count;
 }
@@ -244,22 +300,6 @@ struct i40e_vsi *i40e_find_vsi_from_id(struct i40e_pf *pf, u16 id)
 
 	for (i = 0; i < pf->num_alloc_vsi; i++)
 		if (pf->vsi[i] && (pf->vsi[i]->id == id))
-			return pf->vsi[i];
-
-	return NULL;
-}
-
-/**
- * i40e_find_vsi_from_seid - searches for the vsi with the given seid
- * @pf: the pf structure to search for the vsi
- * @seid: seid of the vsi it is searching for
- **/
-struct i40e_vsi *i40e_find_vsi_from_seid(struct i40e_pf *pf, u16 seid)
-{
-	int i;
-
-	for (i = 0; i < pf->num_alloc_vsi; i++)
-		if (pf->vsi[i] && (pf->vsi[i]->seid == seid))
 			return pf->vsi[i];
 
 	return NULL;
@@ -328,13 +368,6 @@ static void i40e_tx_timeout(struct net_device *netdev)
 		}
 	}
 
-#ifdef CONFIG_DEBUG_FS
-	if (vsi->block_tx_timeout) {
-		netdev_info(netdev, "tx_timeout recovery disabled\n");
-		return;
-	}
-#endif
-
 	if (time_after(jiffies, (pf->tx_timeout_last_recovery + HZ*20)))
 		pf->tx_timeout_recovery_level = 1;  /* reset after some time */
 	else if (time_before(jiffies,
@@ -393,23 +426,11 @@ static void i40e_tx_timeout(struct net_device *netdev)
  * Returns the address of the device statistics structure.
  * The statistics are actually updated from the service task.
  **/
-#ifdef HAVE_NDO_GET_STATS64
 struct rtnl_link_stats64 *i40e_get_vsi_stats_struct(struct i40e_vsi *vsi)
 {
 	return &vsi->net_stats;
 }
-#else
-struct net_device_stats *i40e_get_vsi_stats_struct(struct i40e_vsi *vsi)
-{
-	/* It is possible for a VSIs to not have a netdev */
-	if (vsi->netdev)
-		return &vsi->netdev->stats;
-	else
-		return &vsi->net_stats;
-}
-#endif
 
-#ifdef HAVE_NDO_GET_STATS64
 /**
  * i40e_get_netdev_stats_struct_tx - populate stats from a Tx ring
  * @ring: Tx ring to get statistics from
@@ -439,58 +460,50 @@ static void i40e_get_netdev_stats_struct_tx(struct i40e_ring *ring,
  * Returns the address of the device statistics structure.
  * The statistics are actually updated from the service task.
  **/
-#ifdef HAVE_VOID_NDO_GET_STATS64
 static void i40e_get_netdev_stats_struct(struct net_device *netdev,
-					 struct rtnl_link_stats64 *stats)
-#else
-static struct rtnl_link_stats64 *i40e_get_netdev_stats_struct(
-					     struct net_device *netdev,
-					     struct rtnl_link_stats64 *stats)
-#endif /* HAVE_VOID_NDO_GET_STATS64 */
+				  struct rtnl_link_stats64 *stats)
 {
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
-	struct i40e_ring *tx_ring, *rx_ring;
 	struct i40e_vsi *vsi = np->vsi;
 	struct rtnl_link_stats64 *vsi_stats = i40e_get_vsi_stats_struct(vsi);
+	struct i40e_ring *ring;
 	int i;
 
 	if (test_bit(__I40E_VSI_DOWN, vsi->state))
-#ifdef HAVE_VOID_NDO_GET_STATS64
 		return;
-#else
-		return stats;
-#endif /* HAVE_VOID_NDO_GET_STATS_64 */
 
 	if (!vsi->tx_rings)
-#ifdef HAVE_VOID_NDO_GET_STATS64
 		return;
-#else
-		return stats;
-#endif /* HAVE_VOID_NDO_GET_STATS_64 */
 
 	rcu_read_lock();
 	for (i = 0; i < vsi->num_queue_pairs; i++) {
 		u64 bytes, packets;
 		unsigned int start;
 
-		tx_ring = READ_ONCE(vsi->tx_rings[i]);
-		if (!tx_ring)
+		ring = READ_ONCE(vsi->tx_rings[i]);
+		if (!ring)
 			continue;
+		i40e_get_netdev_stats_struct_tx(ring, stats);
 
-		i40e_get_netdev_stats_struct_tx(tx_ring, stats);
-		rx_ring = &tx_ring[1];
+		if (i40e_enabled_xdp_vsi(vsi)) {
+			ring = READ_ONCE(vsi->xdp_rings[i]);
+			if (!ring)
+				continue;
+			i40e_get_netdev_stats_struct_tx(ring, stats);
+		}
 
+		ring = READ_ONCE(vsi->rx_rings[i]);
+		if (!ring)
+			continue;
 		do {
-			start = u64_stats_fetch_begin_irq(&rx_ring->syncp);
-			packets = rx_ring->stats.packets;
-			bytes   = rx_ring->stats.bytes;
-		} while (u64_stats_fetch_retry_irq(&rx_ring->syncp, start));
+			start   = u64_stats_fetch_begin_irq(&ring->syncp);
+			packets = ring->stats.packets;
+			bytes   = ring->stats.bytes;
+		} while (u64_stats_fetch_retry_irq(&ring->syncp, start));
 
 		stats->rx_packets += packets;
 		stats->rx_bytes   += bytes;
 
-		if (i40e_enabled_xdp_vsi(vsi))
-			i40e_get_netdev_stats_struct_tx(&rx_ring[1], stats);
 	}
 	rcu_read_unlock();
 
@@ -502,21 +515,7 @@ static struct rtnl_link_stats64 *i40e_get_netdev_stats_struct(
 	stats->rx_dropped	= vsi_stats->rx_dropped;
 	stats->rx_crc_errors	= vsi_stats->rx_crc_errors;
 	stats->rx_length_errors	= vsi_stats->rx_length_errors;
-#ifndef HAVE_VOID_NDO_GET_STATS64
-
-		return stats;
-#endif
 }
-#else
-static struct net_device_stats *i40e_get_netdev_stats_struct(
-						      struct net_device *netdev)
-{
-	struct i40e_netdev_priv *np = netdev_priv(netdev);
-	struct i40e_vsi *vsi = np->vsi;
-
-	return i40e_get_vsi_stats_struct(vsi);
-}
-#endif /* HAVE_NDO_GET_STATS64 */
 
 /**
  * i40e_vsi_reset_stats - Resets all stats of the given vsi
@@ -524,11 +523,7 @@ static struct net_device_stats *i40e_get_netdev_stats_struct(
  **/
 void i40e_vsi_reset_stats(struct i40e_vsi *vsi)
 {
-#ifdef HAVE_NDO_GET_STATS64
 	struct rtnl_link_stats64 *ns;
-#else
-	struct net_device_stats *ns;
-#endif
 	int i;
 
 	if (!vsi)
@@ -545,10 +540,6 @@ void i40e_vsi_reset_stats(struct i40e_vsi *vsi)
 			       sizeof(vsi->rx_rings[i]->stats));
 			memset(&vsi->rx_rings[i]->rx_stats, 0,
 			       sizeof(vsi->rx_rings[i]->rx_stats));
-#ifdef HAVE_XDP_SUPPORT
-			memset(&vsi->rx_rings[i]->xdp_stats, 0,
-			       sizeof(vsi->rx_rings[i]->xdp_stats));
-#endif
 			memset(&vsi->tx_rings[i]->stats, 0,
 			       sizeof(vsi->tx_rings[i]->stats));
 			memset(&vsi->tx_rings[i]->tx_stats, 0,
@@ -584,22 +575,6 @@ void i40e_pf_reset_stats(struct i40e_pf *pf)
 		}
 	}
 	pf->hw_csum_rx_error = 0;
-#ifdef I40E_ADD_PROBES
-	pf->tcp_segs = 0;
-	pf->tx_tcp_cso = 0;
-	pf->tx_udp_cso = 0;
-	pf->tx_sctp_cso = 0;
-	pf->tx_ip4_cso = 0;
-	pf->rx_tcp_cso = 0;
-	pf->rx_udp_cso = 0;
-	pf->rx_sctp_cso = 0;
-	pf->rx_ip4_cso = 0;
-	pf->rx_tcp_cso_err = 0;
-	pf->rx_udp_cso_err = 0;
-	pf->rx_sctp_cso_err = 0;
-	pf->rx_ip4_cso_err = 0;
-	pf->hw_csum_rx_outer = 0;
-#endif
 }
 
 /**
@@ -759,10 +734,11 @@ void i40e_update_veb_stats(struct i40e_veb *veb)
 	i40e_stat_update32(hw, I40E_GLSW_TDPC(idx),
 			   veb->stat_offsets_loaded,
 			   &oes->tx_discards, &es->tx_discards);
-	i40e_stat_update32(hw, I40E_GLSW_RUPP(idx),
-			   veb->stat_offsets_loaded,
-			   &oes->rx_unknown_protocol, &es->rx_unknown_protocol);
-
+	if (hw->revision_id > 0)
+		i40e_stat_update32(hw, I40E_GLSW_RUPP(idx),
+				   veb->stat_offsets_loaded,
+				   &oes->rx_unknown_protocol,
+				   &es->rx_unknown_protocol);
 	i40e_stat_update48(hw, I40E_GLSW_GORCH(idx), I40E_GLSW_GORCL(idx),
 			   veb->stat_offsets_loaded,
 			   &oes->rx_bytes, &es->rx_bytes);
@@ -826,22 +802,15 @@ void i40e_update_veb_stats(struct i40e_veb *veb)
 static void i40e_update_vsi_stats(struct i40e_vsi *vsi)
 {
 	struct i40e_pf *pf = vsi->back;
-#ifdef HAVE_NDO_GET_STATS64
 	struct rtnl_link_stats64 *ons;
 	struct rtnl_link_stats64 *ns;   /* netdev stats */
-#else
-	struct net_device_stats *ons;
-	struct net_device_stats *ns;   /* netdev stats */
-#endif
 	struct i40e_eth_stats *oes;
 	struct i40e_eth_stats *es;     /* device's eth stats */
-	u32 tx_restart, tx_busy;
+	u64 tx_restart, tx_busy;
 	struct i40e_ring *p;
-	u32 rx_page, rx_buf;
+	u64 rx_page, rx_buf;
 	u64 bytes, packets;
-#ifdef HAVE_NDO_GET_STATS64
 	unsigned int start;
-#endif
 	u64 tx_linearize;
 	u64 tx_force_wb;
 	u64 rx_p, rx_b;
@@ -869,16 +838,14 @@ static void i40e_update_vsi_stats(struct i40e_vsi *vsi)
 	for (q = 0; q < vsi->num_queue_pairs; q++) {
 		/* locate Tx ring */
 		p = READ_ONCE(vsi->tx_rings[q]);
+		if (!p)
+			continue;
 
-#ifdef HAVE_NDO_GET_STATS64
 		do {
 			start = u64_stats_fetch_begin_irq(&p->syncp);
-#endif
 			packets = p->stats.packets;
 			bytes = p->stats.bytes;
-#ifdef HAVE_NDO_GET_STATS64
 		} while (u64_stats_fetch_retry_irq(&p->syncp, start));
-#endif
 		tx_b += bytes;
 		tx_p += packets;
 		tx_restart += p->tx_stats.restart_queue;
@@ -886,17 +853,16 @@ static void i40e_update_vsi_stats(struct i40e_vsi *vsi)
 		tx_linearize += p->tx_stats.tx_linearize;
 		tx_force_wb += p->tx_stats.tx_force_wb;
 
-		/* Rx queue is part of the same block as Tx queue */
-		p = &p[1];
-#ifdef HAVE_NDO_GET_STATS64
+		/* locate Rx ring */
+		p = READ_ONCE(vsi->rx_rings[q]);
+		if (!p)
+			continue;
+
 		do {
 			start = u64_stats_fetch_begin_irq(&p->syncp);
-#endif
 			packets = p->stats.packets;
 			bytes = p->stats.bytes;
-#ifdef HAVE_NDO_GET_STATS64
 		} while (u64_stats_fetch_retry_irq(&p->syncp, start));
-#endif
 		rx_b += bytes;
 		rx_p += packets;
 		rx_buf += p->rx_stats.alloc_buff_failed;
@@ -943,7 +909,7 @@ static void i40e_update_pf_stats(struct i40e_pf *pf)
 	struct i40e_hw_port_stats *osd = &pf->stats_offsets;
 	struct i40e_hw_port_stats *nsd = &pf->stats;
 	struct i40e_hw *hw = &pf->hw;
-
+	u32 val;
 	int i;
 
 	i40e_stat_update48(hw, I40E_GLPRT_GORCH(hw->port),
@@ -1135,12 +1101,19 @@ static void i40e_update_pf_stats(struct i40e_pf *pf)
 			I40E_GLQF_PCNT(I40E_FD_ATR_TUNNEL_STAT_IDX(hw->pf_id)),
 			&nsd->fd_atr_tunnel_match);
 
-	i40e_get_phy_lpi_status(hw, nsd);
-	i40e_lpi_stat_update(hw, pf->stat_offsets_loaded,
-			     &osd->tx_lpi_count, &nsd->tx_lpi_count,
-			     &osd->rx_lpi_count, &nsd->rx_lpi_count);
-	i40e_get_lpi_duration(hw, nsd,
-			      &nsd->tx_lpi_duration, &nsd->rx_lpi_duration);
+	val = rd32(hw, I40E_PRTPM_EEE_STAT);
+	nsd->tx_lpi_status =
+		       (val & I40E_PRTPM_EEE_STAT_TX_LPI_STATUS_MASK) >>
+			I40E_PRTPM_EEE_STAT_TX_LPI_STATUS_SHIFT;
+	nsd->rx_lpi_status =
+		       (val & I40E_PRTPM_EEE_STAT_RX_LPI_STATUS_MASK) >>
+			I40E_PRTPM_EEE_STAT_RX_LPI_STATUS_SHIFT;
+	i40e_stat_update32(hw, I40E_PRTPM_TLPIC,
+			   pf->stat_offsets_loaded,
+			   &osd->tx_lpi_count, &nsd->tx_lpi_count);
+	i40e_stat_update32(hw, I40E_PRTPM_RLPIC,
+			   pf->stat_offsets_loaded,
+			   &osd->rx_lpi_count, &nsd->rx_lpi_count);
 
 	if (pf->flags & I40E_FLAG_FD_SB_ENABLED &&
 	    !test_bit(__I40E_FD_SB_AUTO_DISABLED, pf->state))
@@ -1174,25 +1147,6 @@ void i40e_update_stats(struct i40e_vsi *vsi)
 }
 
 /**
- * i40e_count_filters - counts VSI mac filters
- * @vsi: the VSI to be searched
- *
- * Returns count of mac filters
- **/
-int i40e_count_filters(struct i40e_vsi *vsi)
-{
-	struct i40e_mac_filter *f;
-	struct hlist_node *h;
-	int bkt;
-	int cnt = 0;
-
-	hash_for_each_safe(vsi->mac_filter_hash, bkt, h, f, hlist)
-		++cnt;
-
-	return cnt;
-}
-
-/**
  * i40e_find_filter - Search VSI filter list for specific mac/vlan filter
  * @vsi: the VSI to be searched
  * @macaddr: the MAC address
@@ -1200,8 +1154,8 @@ int i40e_count_filters(struct i40e_vsi *vsi)
  *
  * Returns ptr to the filter object or NULL
  **/
-struct i40e_mac_filter *i40e_find_filter(struct i40e_vsi *vsi,
-					 const u8 *macaddr, s16 vlan)
+static struct i40e_mac_filter *i40e_find_filter(struct i40e_vsi *vsi,
+						const u8 *macaddr, s16 vlan)
 {
 	struct i40e_mac_filter *f;
 	u64 key;
@@ -1236,7 +1190,7 @@ struct i40e_mac_filter *i40e_find_mac(struct i40e_vsi *vsi, const u8 *macaddr)
 
 	key = i40e_addr_to_hkey(macaddr);
 	hash_for_each_possible(vsi->mac_filter_hash, f, hlist, key) {
-		if (ether_addr_equal(macaddr, f->macaddr))
+		if ((ether_addr_equal(macaddr, f->macaddr)))
 			return f;
 	}
 	return NULL;
@@ -1266,11 +1220,11 @@ bool i40e_is_vsi_in_vlan(struct i40e_vsi *vsi)
 	 *    i40e_sync_filters_subtask.
 	 *
 	 * Thus, we can simply use a boolean value, has_vlan_filters which we
-	 * will set to true when we add a vlan filter in i40e_add_filter. Then
+	 * will set to true when we add a VLAN filter in i40e_add_filter. Then
 	 * we have to perform the full search after deleting filters in
 	 * i40e_sync_filters_subtask, but we already have to search
 	 * filters here and can perform the check at the same time. This
-	 * results in avoiding embedding a loop for vlan mode inside another
+	 * results in avoiding embedding a loop for VLAN mode inside another
 	 * loop over all the filters, and should maintain correctness as noted
 	 * above.
 	 */
@@ -1279,7 +1233,7 @@ bool i40e_is_vsi_in_vlan(struct i40e_vsi *vsi)
 
 /**
  * i40e_correct_mac_vlan_filters - Correct non-VLAN filters if necessary
- * @vsi: the vsi to configure
+ * @vsi: the VSI to configure
  * @tmp_add_list: list of filters ready to be added
  * @tmp_del_list: list of filters ready to be deleted
  * @vlan_filters: the number of active VLAN filters
@@ -1344,7 +1298,7 @@ static int i40e_correct_mac_vlan_filters(struct i40e_vsi *vsi,
 	/* Update the remaining active filters */
 	hash_for_each_safe(vsi->mac_filter_hash, bkt, h, f, hlist) {
 		/* Combine the checks for whether a filter needs to be changed
-		 * and then determine the new vlan inside the if block, in
+		 * and then determine the new VLAN inside the if block, in
 		 * order to avoid duplicating code for adding the new filter
 		 * then deleting the old filter.
 		 */
@@ -1447,7 +1401,7 @@ struct i40e_mac_filter *i40e_add_filter(struct i40e_vsi *vsi,
 			return NULL;
 
 		/* Update the boolean indicating if we need to function in
-		 * vlan mode.
+		 * VLAN mode.
 		 */
 		if (vlan >= 0)
 			vsi->has_vlan_filter = true;
@@ -1455,7 +1409,6 @@ struct i40e_mac_filter *i40e_add_filter(struct i40e_vsi *vsi,
 		ether_addr_copy(f->macaddr, macaddr);
 		f->vlan = vlan;
 		f->state = I40E_FILTER_NEW;
-
 		INIT_HLIST_NODE(&f->hlist);
 
 		key = i40e_addr_to_hkey(macaddr);
@@ -1480,10 +1433,46 @@ struct i40e_mac_filter *i40e_add_filter(struct i40e_vsi *vsi,
 }
 
 /**
- * i40e_del_filter - Remove a mac/vlan filter from the VSI
+ * __i40e_del_filter - Remove a specific filter from the VSI
+ * @vsi: VSI to remove from
+ * @f: the filter to remove from the list
+ *
+ * This function should be called instead of i40e_del_filter only if you know
+ * the exact filter you will remove already, such as via i40e_find_filter or
+ * i40e_find_mac.
+ *
+ * NOTE: This function is expected to be called with mac_filter_hash_lock
+ * being held.
+ * ANOTHER NOTE: This function MUST be called from within the context of
+ * the "safe" variants of any list iterators, e.g. list_for_each_entry_safe()
+ * instead of list_for_each_entry().
+ **/
+void __i40e_del_filter(struct i40e_vsi *vsi, struct i40e_mac_filter *f)
+{
+	if (!f)
+		return;
+
+	/* If the filter was never added to firmware then we can just delete it
+	 * directly and we don't want to set the status to remove or else an
+	 * admin queue command will unnecessarily fire.
+	 */
+	if ((f->state == I40E_FILTER_FAILED) ||
+	    (f->state == I40E_FILTER_NEW)) {
+		hash_del(&f->hlist);
+		kfree(f);
+	} else {
+		f->state = I40E_FILTER_REMOVE;
+	}
+
+	vsi->flags |= I40E_VSI_FLAG_FILTER_CHANGED;
+	set_bit(__I40E_MACVLAN_SYNC_PENDING, vsi->back->state);
+}
+
+/**
+ * i40e_del_filter - Remove a MAC/VLAN filter from the VSI
  * @vsi: the VSI to be searched
  * @macaddr: the MAC address
- * @vlan: the vlan
+ * @vlan: the VLAN
  *
  * NOTE: This function is expected to be called with mac_filter_hash_lock
  * being held.
@@ -1556,6 +1545,7 @@ int i40e_del_mac_filter(struct i40e_vsi *vsi, const u8 *macaddr)
 	bool found = false;
 	int bkt;
 
+	lockdep_assert_held(&vsi->mac_filter_hash_lock);
 	hash_for_each_safe(vsi->mac_filter_hash, bkt, h, f, hlist) {
 		if (ether_addr_equal(macaddr, f->macaddr)) {
 			__i40e_del_filter(vsi, f);
@@ -1604,17 +1594,17 @@ static int i40e_set_mac(struct net_device *netdev, void *p)
 		netdev_info(netdev, "set new mac address %pM\n", addr->sa_data);
 
 	/* Copy the address first, so that we avoid a possible race with
-	 * .set_rx_mode(). If we copy after changing the address in the filter
-	 * list, we might open ourselves to a narrow race window where
-	 * .set_rx_mode could delete our dev_addr filter and prevent traffic
-	 * from passing.
+	 * .set_rx_mode().
+	 * - Remove old address from MAC filter
+	 * - Copy new address
+	 * - Add new address to MAC filter
 	 */
-	ether_addr_copy(netdev->dev_addr, addr->sa_data);
-
 	spin_lock_bh(&vsi->mac_filter_hash_lock);
 	i40e_del_mac_filter(vsi, netdev->dev_addr);
-	i40e_add_mac_filter(vsi, addr->sa_data);
+	ether_addr_copy(netdev->dev_addr, addr->sa_data);
+	i40e_add_mac_filter(vsi, netdev->dev_addr);
 	spin_unlock_bh(&vsi->mac_filter_hash_lock);
+
 	if (vsi->type == I40E_VSI_MAIN) {
 		i40e_status ret;
 
@@ -1637,8 +1627,6 @@ static int i40e_set_mac(struct net_device *netdev, void *p)
  * i40e_config_rss_aq - Prepare for RSS using AQ commands
  * @vsi: vsi structure
  * @seed: RSS hash seed
- * @lut: Buffer to store the lookup table entries
- * @lut_size: Size of buffer to store the lookup table entries
  **/
 static int i40e_config_rss_aq(struct i40e_vsi *vsi, const u8 *seed,
 			      u8 *lut, u16 lut_size)
@@ -1712,7 +1700,6 @@ static int i40e_vsi_config_rss(struct i40e_vsi *vsi)
 	return ret;
 }
 
-#ifdef __TC_MQPRIO_MODE_MAX
 /**
  * i40e_vsi_setup_queue_map_mqprio - Prepares mqprio based tc_config
  * @vsi: the VSI being configured,
@@ -1799,7 +1786,6 @@ static int i40e_vsi_setup_queue_map_mqprio(struct i40e_vsi *vsi,
 	}
 	return 0;
 }
-#endif
 
 /**
  * i40e_vsi_setup_queue_map - Setup a VSI queue map based on enabled_tc
@@ -1816,20 +1802,45 @@ static void i40e_vsi_setup_queue_map(struct i40e_vsi *vsi,
 				     bool is_add)
 {
 	struct i40e_pf *pf = vsi->back;
+	u16 num_tc_qps = 0;
 	u16 sections = 0;
 	u8 netdev_tc = 0;
-	u16 qcount = 0;
 	u16 numtc = 1;
+	u16 qcount;
 	u8 offset;
 	u16 qmap;
 	int i;
-	u16 num_tc_qps = 0;
 
 	sections = I40E_AQ_VSI_PROP_QUEUE_MAP_VALID;
 	offset = 0;
+	/* zero out queue mapping, it will get updated on the end of the function */
+	memset(ctxt->info.queue_mapping, 0, sizeof(ctxt->info.queue_mapping));
+
+	if (vsi->type == I40E_VSI_MAIN) {
+		/* This code helps add more queue to the VSI if we have
+		 * more cores than RSS can support, the higher cores will
+		 * be served by ATR or other filters. Furthermore, the
+		 * non-zero req_queue_pairs says that user requested a new
+		 * queue count via ethtool's set_channels, so use this
+		 * value for queues distribution across traffic classes
+		 * We need at least one queue pair for the interface
+		 * to be usable as we see in else statement.
+		 */
+		if (vsi->req_queue_pairs > 0)
+			vsi->num_queue_pairs = vsi->req_queue_pairs;
+		else if (pf->flags & I40E_FLAG_MSIX_ENABLED)
+			vsi->num_queue_pairs = pf->num_lan_msix;
+		else
+			vsi->num_queue_pairs = 1;
+	}
 
 	/* Number of queues per enabled TC */
-	num_tc_qps = vsi->alloc_queue_pairs;
+	if (vsi->type == I40E_VSI_MAIN ||
+	    (vsi->type == I40E_VSI_SRIOV && vsi->num_queue_pairs != 0))
+		num_tc_qps = vsi->num_queue_pairs;
+	else
+		num_tc_qps = vsi->alloc_queue_pairs;
+
 	if (enabled_tc && (vsi->back->flags & I40E_FLAG_DCB_ENABLED)) {
 		/* Find numtc from enabled TC bitmap */
 		for (i = 0, numtc = 0; i < I40E_MAX_TRAFFIC_CLASS; i++) {
@@ -1856,6 +1867,7 @@ static void i40e_vsi_setup_queue_map(struct i40e_vsi *vsi,
 	for (i = 0; i < I40E_MAX_TRAFFIC_CLASS; i++) {
 		/* See if the given TC is enabled for the given VSI */
 		if (vsi->tc_config.enabled_tc & BIT(i)) {
+			/* TC is enabled */
 			int pow, num_qps;
 
 			switch (vsi->type) {
@@ -1906,19 +1918,11 @@ static void i40e_vsi_setup_queue_map(struct i40e_vsi *vsi,
 		}
 		ctxt->info.tc_mapping[i] = cpu_to_le16(qmap);
 	}
-
-	/* Set actual Tx/Rx queue pairs */
-	vsi->num_queue_pairs = offset;
-	if ((vsi->type == I40E_VSI_MAIN) && (numtc == 1)) {
-		/* This code helps add more queue to the VSI if we have
-		 * more cores than RSS can support, the higher cores will
-		 * be served by ATR or other filters.
-		 */
-		if (vsi->req_queue_pairs > 0)
-			vsi->num_queue_pairs = vsi->req_queue_pairs;
-		else if (pf->flags & I40E_FLAG_MSIX_ENABLED)
-			vsi->num_queue_pairs = pf->num_lan_msix;
-	}
+	/* Do not change previously set num_queue_pairs for PFs and VFs*/
+	if ((vsi->type == I40E_VSI_MAIN && numtc != 1) ||
+	    (vsi->type == I40E_VSI_SRIOV && vsi->num_queue_pairs == 0) ||
+	    (vsi->type != I40E_VSI_MAIN && vsi->type != I40E_VSI_SRIOV))
+		vsi->num_queue_pairs = offset;
 
 	/* Scheduler section valid can only be set for ADD VSI */
 	if (is_add) {
@@ -2006,16 +2010,11 @@ static void i40e_set_rx_mode(struct net_device *netdev)
 		vsi->flags |= I40E_VSI_FLAG_FILTER_CHANGED;
 		set_bit(__I40E_MACVLAN_SYNC_PENDING, vsi->back->state);
 	}
-
-	/* schedule our worker thread which will take care of
-	 * applying the new filter changes
-	 */
-	i40e_service_event_schedule(vsi->back);
 }
 
 /**
  * i40e_undo_del_filter_entries - Undo the changes made to MAC filter entries
- * @vsi: Pointer to vsi struct
+ * @vsi: Pointer to VSI struct
  * @from: Pointer to list which contains MAC filter entries - changes to
  *        those entries needs to be undone.
  *
@@ -2053,6 +2052,7 @@ static void i40e_undo_add_filter_entries(struct i40e_vsi *vsi,
 	hlist_for_each_entry_safe(new, h, from, hlist) {
 		/* We can simply free the wrapper structure */
 		hlist_del(&new->hlist);
+		netdev_hw_addr_refcnt(new->f, vsi->netdev, -1);
 		kfree(new);
 	}
 }
@@ -2247,7 +2247,7 @@ i40e_aqc_broadcast_filter(struct i40e_vsi *vsi, const char *vsi_name,
  *
  * There are different ways of setting promiscuous mode on a PF depending on
  * what state/environment we're in.  This identifies and sets it appropriately.
- * Returns I40E_SUCCESS on success.
+ * Returns 0 on success.
  **/
 static int i40e_set_promiscuous(struct i40e_pf *pf, bool promisc)
 {
@@ -2305,56 +2305,6 @@ static int i40e_set_promiscuous(struct i40e_pf *pf, bool promisc)
 		pf->cur_promisc = promisc;
 
 	return aq_ret;
-}
-
- /**
-  * i40e_set_switch_mode - sets up switch mode correctly
-  * @pf: working PF
-  * @l4type: TCP, UDP, or both
-  *
-  * Sets up switch mode correctly
-  **/
-static void i40e_set_switch_mode(struct i40e_pf *pf, u8 l4type)
-{
-	struct i40e_hw *hw;
-	u8 mode;
-	int ret;
-
-	if (!pf)
-		return;
-
-	hw = &pf->hw;
-
-	/* Set Bit 7 to be valid */
-	mode = I40E_AQ_SET_SWITCH_BIT7_VALID;
-
-	/* We only support destination port filters, so don't set the
-	 * source port bit here.
-	 */
-	if (l4type > I40E_AQ_SET_SWITCH_L4_TYPE_BOTH ||
-	    l4type < I40E_AQ_SET_SWITCH_L4_TYPE_TCP) {
-		dev_warn(&pf->pdev->dev,
-			 "invalid L4 type 0x%x, unable to set switch mode\n",
-			 l4type);
-		return;
-	}
-
-	mode |= l4type;
-
-	/* Set cloud filter mode */
-	mode |= I40E_AQ_SET_SWITCH_MODE_L4_PORT;
-
-	dev_dbg(&pf->pdev->dev, "setting switch mode to 0x%x\n", mode);
-	/* Prep mode field for set_switch_config */
-	ret = i40e_aq_set_switch_config(hw, 0, 0, mode, NULL);
-	/* If the driver is reloaded, the AQ call will fail. So don't make a
-	 * big deal about it.
-	 */
-	if (ret && hw->aq.asq_last_status != I40E_AQ_RC_ESRCH)
-		dev_dbg(&pf->pdev->dev,
-			"couldn't set switch config bits, err %s aq_err %s\n",
-			i40e_stat_str(hw, ret),
-			i40e_aq_str(hw, hw->aq.asq_last_status));
 }
 
 /**
@@ -2450,6 +2400,10 @@ int i40e_sync_vsi_filters(struct i40e_vsi *vsi)
 						       &tmp_add_list,
 						       &tmp_del_list,
 						       vlan_filters);
+
+		hlist_for_each_entry(new, &tmp_add_list, hlist)
+			netdev_hw_addr_refcnt(new->f, vsi->netdev, 1);
+
 		if (retval)
 			goto err_no_memory_locked;
 
@@ -2487,7 +2441,7 @@ int i40e_sync_vsi_filters(struct i40e_vsi *vsi)
 				cmd_flags |= I40E_AQC_MACVLAN_DEL_IGNORE_VLAN;
 			} else {
 				del_list[num_del].vlan_tag =
-					CPU_TO_LE16((u16)(f->vlan));
+					cpu_to_le16((u16)(f->vlan));
 			}
 
 			cmd_flags |= I40E_AQC_MACVLAN_DEL_PERFECT_MATCH;
@@ -2552,13 +2506,13 @@ int i40e_sync_vsi_filters(struct i40e_vsi *vsi)
 				cmd_flags |= I40E_AQC_MACVLAN_ADD_IGNORE_VLAN;
 			} else {
 				add_list[num_add].vlan_tag =
-					CPU_TO_LE16((u16)(new->f->vlan));
+					cpu_to_le16((u16)(new->f->vlan));
 			}
 			add_list[num_add].queue_number = 0;
 			/* set invalid match method for later detection */
 			add_list[num_add].match_method = I40E_AQC_MM_ERR_NO_RES;
 			cmd_flags |= I40E_AQC_MACVLAN_ADD_PERFECT_MATCH;
-			add_list[num_add].flags = CPU_TO_LE16(cmd_flags);
+			add_list[num_add].flags = cpu_to_le16(cmd_flags);
 			num_add++;
 
 			/* flush a full buffer */
@@ -2582,6 +2536,7 @@ int i40e_sync_vsi_filters(struct i40e_vsi *vsi)
 			if (new->f->state == I40E_FILTER_NEW)
 				new->f->state = new->state;
 			hlist_del(&new->hlist);
+			netdev_hw_addr_refcnt(new->f, vsi->netdev, -1);
 			kfree(new);
 		}
 		spin_unlock_bh(&vsi->mac_filter_hash_lock);
@@ -2612,6 +2567,7 @@ int i40e_sync_vsi_filters(struct i40e_vsi *vsi)
 		clear_bit(__I40E_VSI_OVERFLOW_PROMISC, vsi->state);
 		vsi->promisc_threshold = 0;
 	}
+
 	/* if the VF is not trusted do not do promisc */
 	if ((vsi->type == I40E_VSI_SRIOV) && !pf->vf[vsi->vf_id].trusted) {
 		clear_bit(__I40E_VSI_OVERFLOW_PROMISC, vsi->state);
@@ -2644,8 +2600,7 @@ int i40e_sync_vsi_filters(struct i40e_vsi *vsi)
 				 i40e_stat_str(hw, aq_ret),
 				 i40e_aq_str(hw, hw->aq.asq_last_status));
 		} else {
-			dev_info(&pf->pdev->dev, "%s is %s allmulti mode.\n",
-				 vsi->netdev->name,
+			dev_info(&pf->pdev->dev, "%s allmulti mode.\n",
 				 cur_multipromisc ? "entering" : "leaving");
 		}
 	}
@@ -2666,7 +2621,6 @@ int i40e_sync_vsi_filters(struct i40e_vsi *vsi)
 				 i40e_stat_str(hw, aq_ret),
 				 i40e_aq_str(hw, hw->aq.asq_last_status));
 		}
-
 	}
 out:
 	/* if something went wrong then set the changed flag so we try again */
@@ -2699,14 +2653,19 @@ static void i40e_sync_filters_subtask(struct i40e_pf *pf)
 
 	if (!pf)
 		return;
-
 	if (!test_and_clear_bit(__I40E_MACVLAN_SYNC_PENDING, pf->state))
 		return;
+	if (test_bit(__I40E_VF_DISABLE, pf->state)) {
+		set_bit(__I40E_MACVLAN_SYNC_PENDING, pf->state);
+		return;
+	}
 
 	for (v = 0; v < pf->num_alloc_vsi; v++) {
 		if (pf->vsi[v] &&
-		    (pf->vsi[v]->flags & I40E_VSI_FLAG_FILTER_CHANGED)) {
+		    (pf->vsi[v]->flags & I40E_VSI_FLAG_FILTER_CHANGED) &&
+		    !test_bit(__I40E_VSI_RELEASING, pf->vsi[v]->state)) {
 			int ret = i40e_sync_vsi_filters(pf->vsi[v]);
+
 			if (ret) {
 				/* come back and try again later */
 				set_bit(__I40E_MACVLAN_SYNC_PENDING,
@@ -2739,41 +2698,16 @@ static int i40e_max_xdp_frame_size(struct i40e_vsi *vsi)
 static int i40e_change_mtu(struct net_device *netdev, int new_mtu)
 {
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
-	int max_frame = new_mtu + I40E_PACKET_HDR_PAD;
 	struct i40e_vsi *vsi = np->vsi;
 	struct i40e_pf *pf = vsi->back;
 
-	/* MTU < 68 is an error and causes problems on some kernels */
-	if ((new_mtu < 68) || (max_frame > I40E_MAX_RXBUFFER))
-		return -EINVAL;
-
 	if (i40e_enabled_xdp_vsi(vsi)) {
-		if (max_frame > i40e_max_xdp_frame_size(vsi))
+		int frame_size = new_mtu + I40E_PACKET_HDR_PAD;
+
+		if (frame_size > i40e_max_xdp_frame_size(vsi))
 			return -EINVAL;
 	}
 
-#ifndef HAVE_NDO_FEATURES_CHECK
-
-	/* MTU < 576 causes problems with TSO */
-	if (new_mtu < 576) {
-		netdev->features &= ~NETIF_F_TSO;
-		netdev->features &= ~NETIF_F_TSO6;
-#ifdef HAVE_NDO_SET_FEATURES
-	} else {
-#ifndef HAVE_RHEL6_NET_DEVICE_OPS_EXT
-		if (netdev->wanted_features & NETIF_F_TSO)
-			netdev->features |= NETIF_F_TSO;
-		if (netdev->wanted_features & NETIF_F_TSO6)
-			netdev->features |= NETIF_F_TSO6;
-#else
-		if (netdev_extended(netdev)->wanted_features & NETIF_F_TSO)
-			netdev->features |= NETIF_F_TSO;
-		if (netdev_extended(netdev)->wanted_features & NETIF_F_TSO6)
-			netdev->features |= NETIF_F_TSO6;
-#endif /* HAVE_RHEL6_NET_DEVICE_OPS_EXT */
-#endif /* HAVE_NDO_SET_FEATURES */
-	}
-#endif /* ! HAVE_NDO_FEATURES_CHECK */
 	netdev_info(netdev, "changing MTU from %d to %d\n",
 		    netdev->mtu, new_mtu);
 	netdev->mtu = new_mtu;
@@ -2784,7 +2718,6 @@ static int i40e_change_mtu(struct net_device *netdev, int new_mtu)
 	return 0;
 }
 
-#if defined(HAVE_PTP_1588_CLOCK) || defined(HAVE_I40E_INTELCIM_IOCTL)
 /**
  * i40e_ioctl - Access the hwtstamp interface
  * @netdev: network interface device structure
@@ -2793,26 +2726,19 @@ static int i40e_change_mtu(struct net_device *netdev, int new_mtu)
  **/
 int i40e_ioctl(struct net_device *netdev, struct ifreq *ifr, int cmd)
 {
-#ifdef HAVE_PTP_1588_CLOCK
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
 	struct i40e_pf *pf = np->vsi->back;
 
-#endif /* HAVE_PTP_1588_CLOCK */
 	switch (cmd) {
-#ifdef HAVE_PTP_1588_CLOCK
-#ifdef SIOCGHWTSTAMP
 	case SIOCGHWTSTAMP:
 		return i40e_ptp_get_ts_config(pf, ifr);
-#endif
 	case SIOCSHWTSTAMP:
 		return i40e_ptp_set_ts_config(pf, ifr);
-#endif /* HAVE_PTP_1588_CLOCK */
 	default:
 		return -EOPNOTSUPP;
 	}
 }
 
-#endif
 /**
  * i40e_vlan_stripping_enable - Turn on vlan stripping for the VSI
  * @vsi: the vsi being adjusted
@@ -2822,7 +2748,7 @@ void i40e_vlan_stripping_enable(struct i40e_vsi *vsi)
 	struct i40e_vsi_context ctxt;
 	i40e_status ret;
 
-	/* Don't modify stripping options if a port vlan is active */
+	/* Don't modify stripping options if a port VLAN is active */
 	if (vsi->info.pvid)
 		return;
 
@@ -2856,7 +2782,7 @@ void i40e_vlan_stripping_disable(struct i40e_vsi *vsi)
 	struct i40e_vsi_context ctxt;
 	i40e_status ret;
 
-	/* Don't modify stripping options if a port vlan is active */
+	/* Don't modify stripping options if a port VLAN is active */
 	if (vsi->info.pvid)
 		return;
 
@@ -2878,31 +2804,9 @@ void i40e_vlan_stripping_disable(struct i40e_vsi *vsi)
 			 "update vlan stripping failed, err %s aq_err %s\n",
 			 i40e_stat_str(&vsi->back->hw, ret),
 			 i40e_aq_str(&vsi->back->hw,
-				      vsi->back->hw.aq.asq_last_status));
+				     vsi->back->hw.aq.asq_last_status));
 	}
 }
-
-#ifdef HAVE_VLAN_RX_REGISTER
-/**
- * i40e_vlan_rx_register - Setup or shutdown vlan offload
- * @netdev: network interface to be adjusted
- * @grp: new vlan group list, NULL if disabling
- **/
-static void i40e_vlan_rx_register(struct net_device *netdev,
-				  struct vlan_group *grp)
-{
-	struct i40e_netdev_priv *np = netdev_priv(netdev);
-	struct i40e_vsi *vsi = np->vsi;
-	bool enable;
-
-	vsi->vlgrp = grp;
-	enable = (grp || (vsi->back->flags & I40E_FLAG_DCB_ENABLED));
-	if (enable)
-		i40e_vlan_stripping_enable(vsi);
-	else
-		i40e_vlan_stripping_disable(vsi);
-}
-#endif /* HAVE_VLAN_RX_REGISTER */
 
 /**
  * i40e_add_vlan_all_mac - Add a MAC/VLAN filter for each existing MAC address
@@ -2912,7 +2816,7 @@ static void i40e_vlan_rx_register(struct net_device *netdev,
  * This is a helper function for adding a new MAC/VLAN filter with the
  * specified VLAN for each existing MAC address already in the hash table.
  * This function does *not* perform any accounting to update filters based on
- * vlan mode.
+ * VLAN mode.
  *
  * NOTE: this function expects to be called while under the
  * mac_filter_hash_lock
@@ -2939,13 +2843,16 @@ int i40e_add_vlan_all_mac(struct i40e_vsi *vsi, s16 vid)
 }
 
 /**
- * i40e_vsi_add_vlan - Add vsi membership for given vlan
- * @vsi: the vsi being configured
- * @vid: vlan id to be added
+ * i40e_vsi_add_vlan - Add VSI membership for given VLAN
+ * @vsi: the VSI being configured
+ * @vid: VLAN id to be added
  **/
 int i40e_vsi_add_vlan(struct i40e_vsi *vsi, u16 vid)
 {
 	int err;
+
+	if (vsi->info.pvid)
+		return -EINVAL;
 
 	/* The network stack will attempt to add VID=0, with the intention to
 	 * receive priority tagged packets with a VLAN of 0. Our HW receives
@@ -2998,9 +2905,9 @@ void i40e_rm_vlan_all_mac(struct i40e_vsi *vsi, s16 vid)
 }
 
 /**
- * i40e_vsi_kill_vlan - Remove vsi membership for given vlan
- * @vsi: the vsi being configured
- * @vid: vlan id to be removed
+ * i40e_vsi_kill_vlan - Remove VSI membership for given VLAN
+ * @vsi: the VSI being configured
+ * @vid: VLAN id to be removed
  **/
 void i40e_vsi_kill_vlan(struct i40e_vsi *vsi, u16 vid)
 {
@@ -3025,56 +2932,21 @@ void i40e_vsi_kill_vlan(struct i40e_vsi *vsi, u16 vid)
  *
  * net_device_ops implementation for adding vlan ids
  **/
-#ifdef HAVE_INT_NDO_VLAN_RX_ADD_VID
-#ifdef NETIF_F_HW_VLAN_CTAG_RX
 static int i40e_vlan_rx_add_vid(struct net_device *netdev,
 				__always_unused __be16 proto, u16 vid)
-#else
-static int i40e_vlan_rx_add_vid(struct net_device *netdev, u16 vid)
-#endif
-#else
-static void i40e_vlan_rx_add_vid(struct net_device *netdev, u16 vid)
-#endif
 {
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
 	struct i40e_vsi *vsi = np->vsi;
 	int ret = 0;
 
 	if (vid >= VLAN_N_VID)
-#ifdef HAVE_INT_NDO_VLAN_RX_ADD_VID
 		return -EINVAL;
-#else
-		return;
-#endif
 
 	ret = i40e_vsi_add_vlan(vsi, vid);
-#ifndef HAVE_VLAN_RX_REGISTER
 	if (!ret)
 		set_bit(vid, vsi->active_vlans);
-#endif /* !HAVE_VLAN_RX_REGISTER */
-#ifndef HAVE_NETDEV_VLAN_FEATURES
 
-	/* Copy feature flags from netdev to the vlan netdev for this vid.
-	 * This allows things like TSO to bubble down to our vlan device.
-	 * Some vlans, such as VLAN 0 for DCB will not have a v_netdev so
-	 * we will not have a netdev that needs updating.
-	 */
-	if (vsi->vlgrp) {
-		struct vlan_group *vlgrp = vsi->vlgrp;
-		struct net_device *v_netdev = vlan_group_get_device(vlgrp, vid);
-		if (v_netdev) {
-			v_netdev->features |= netdev->features;
-#ifdef HAVE_ENCAP_CSUM_OFFLOAD
-			v_netdev->enc_features |= netdev->enc_features;
-#endif
-			vlan_group_set_device(vlgrp, vid, v_netdev);
-		}
-	}
-#endif /* HAVE_NETDEV_VLAN_FEATURES */
-
-#ifdef HAVE_INT_NDO_VLAN_RX_ADD_VID
 	return ret;
-#endif
 }
 
 /**
@@ -3083,43 +2955,15 @@ static void i40e_vlan_rx_add_vid(struct net_device *netdev, u16 vid)
  * @proto: unused protocol value
  * @vid: vlan id to be added
  **/
-#ifdef NETIF_F_HW_VLAN_CTAG_RX
 static void i40e_vlan_rx_add_vid_up(struct net_device *netdev,
 				    __always_unused __be16 proto, u16 vid)
-#else
-static void i40e_vlan_rx_add_vid_up(struct net_device *netdev, u16 vid)
-#endif
 {
-#if (!defined(HAVE_NETDEV_VLAN_FEATURES) || !defined(HAVE_VLAN_RX_REGISTER))
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
 	struct i40e_vsi *vsi = np->vsi;
-#endif
 
 	if (vid >= VLAN_N_VID)
 		return;
-#ifndef HAVE_VLAN_RX_REGISTER
 	set_bit(vid, vsi->active_vlans);
-#endif /* !HAVE_VLAN_RX_REGISTER */
-#ifndef HAVE_NETDEV_VLAN_FEATURES
-
-	/* Copy feature flags from netdev to the vlan netdev for this vid.
-	 * This allows things like TSO to bubble down to our vlan device.
-	 * Some vlans, such as VLAN 0 for DCB will not have a v_netdev so
-	 * we will not have a netdev that needs updating.
-	 */
-	if (vsi->vlgrp) {
-		struct vlan_group *vlgrp = vsi->vlgrp;
-		struct net_device *v_netdev = vlan_group_get_device(vlgrp, vid);
-
-		if (v_netdev) {
-			v_netdev->features |= netdev->features;
-#ifdef HAVE_ENCAP_CSUM_OFFLOAD
-			v_netdev->enc_features |= netdev->enc_features;
-#endif
-			vlan_group_set_device(vlgrp, vid, v_netdev);
-		}
-	}
-#endif /* HAVE_NETDEV_VLAN_FEATURES */
 }
 
 /**
@@ -3130,16 +2974,8 @@ static void i40e_vlan_rx_add_vid_up(struct net_device *netdev, u16 vid)
  *
  * net_device_ops implementation for removing vlan ids
  **/
-#ifdef HAVE_INT_NDO_VLAN_RX_ADD_VID
-#ifdef NETIF_F_HW_VLAN_CTAG_RX
 static int i40e_vlan_rx_kill_vid(struct net_device *netdev,
 				 __always_unused __be16 proto, u16 vid)
-#else
-static int i40e_vlan_rx_kill_vid(struct net_device *netdev, u16 vid)
-#endif
-#else
-static void i40e_vlan_rx_kill_vid(struct net_device *netdev, u16 vid)
-#endif
 {
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
 	struct i40e_vsi *vsi = np->vsi;
@@ -3149,14 +2985,10 @@ static void i40e_vlan_rx_kill_vid(struct net_device *netdev, u16 vid)
 	 * already printed from the other function
 	 */
 	i40e_vsi_kill_vlan(vsi, vid);
-#ifndef HAVE_VLAN_RX_REGISTER
 
 	clear_bit(vid, vsi->active_vlans);
-#endif /* HAVE_VLAN_RX_REGISTER */
-#ifdef HAVE_INT_NDO_VLAN_RX_ADD_VID
 
 	return 0;
-#endif
 }
 
 /**
@@ -3170,40 +3002,14 @@ static void i40e_restore_vlan(struct i40e_vsi *vsi)
 	if (!vsi->netdev)
 		return;
 
-#ifdef HAVE_VLAN_RX_REGISTER
-	i40e_vlan_rx_register(vsi->netdev, vsi->vlgrp);
-
-	if (vsi->vlgrp) {
-		for (vid = 0; vid < VLAN_N_VID; vid++) {
-			if (!vlan_group_get_device(vsi->vlgrp, vid))
-				continue;
-#ifdef NETIF_F_HW_VLAN_CTAG_RX
-			i40e_vlan_rx_add_vid_up(vsi->netdev, htons(ETH_P_8021Q),
-						vid);
-#else
-			i40e_vlan_rx_add_vid_up(vsi->netdev, vid);
-#endif
-		}
-	}
-#else /* HAVE_VLAN_RX_REGISTER */
-#ifdef NETIF_F_HW_VLAN_CTAG_RX
 	if (vsi->netdev->features & NETIF_F_HW_VLAN_CTAG_RX)
 		i40e_vlan_stripping_enable(vsi);
-#else
-	if (vsi->netdev->features & NETIF_F_HW_VLAN_RX)
-		i40e_vlan_stripping_enable(vsi);
-#endif
 	else
 		i40e_vlan_stripping_disable(vsi);
 
 	for_each_set_bit(vid, vsi->active_vlans, VLAN_N_VID)
-#ifdef NETIF_F_HW_VLAN_CTAG_RX
 		i40e_vlan_rx_add_vid_up(vsi->netdev, htons(ETH_P_8021Q),
 					vid);
-#else
-		i40e_vlan_rx_add_vid_up(vsi->netdev, vid);
-#endif
-#endif
 }
 
 /**
@@ -3230,7 +3036,7 @@ int i40e_vsi_add_pvid(struct i40e_vsi *vsi, u16 vid)
 			 "add pvid failed, err %s aq_err %s\n",
 			 i40e_stat_str(&vsi->back->hw, ret),
 			 i40e_aq_str(&vsi->back->hw,
-				      vsi->back->hw.aq.asq_last_status));
+				     vsi->back->hw.aq.asq_last_status));
 		return -ENOENT;
 	}
 
@@ -3249,44 +3055,6 @@ void i40e_vsi_remove_pvid(struct i40e_vsi *vsi)
 
 	i40e_vlan_stripping_disable(vsi);
 }
-/**
- * i40e_get_cloud_filter_type - Get cloud filter type
- * @flags: set of enabled fields
- * @type: location to return type
- *
- * Given the set of flags indicating which fields are active, look up the type
- * number for programming the cloud filter in firmware. If the flags are
- * invalid, return I40E_ERR_CONFIG. @type may be NULL, in which case the
- * function may be used to verify that the flags would produce a valid type.
- **/
-int i40e_get_cloud_filter_type(u8 flags, u16 *type)
-{
-	static const u16 table[128] = {
-		[I40E_CLOUD_FILTER_FLAGS_OMAC]  =
-			I40E_AQC_ADD_CLOUD_FILTER_OMAC,
-		[I40E_CLOUD_FILTER_FLAGS_IMAC]  =
-			I40E_AQC_ADD_CLOUD_FILTER_IMAC,
-		[I40E_CLOUD_FILTER_FLAGS_IMAC_IVLAN]  =
-			I40E_AQC_ADD_CLOUD_FILTER_IMAC_IVLAN,
-		[I40E_CLOUD_FILTER_FLAGS_IMAC_TEN_ID] =
-			I40E_AQC_ADD_CLOUD_FILTER_IMAC_TEN_ID,
-		[I40E_CLOUD_FILTER_FLAGS_OMAC_TEN_ID_IMAC] =
-			I40E_AQC_ADD_CLOUD_FILTER_OMAC_TEN_ID_IMAC,
-		[I40E_CLOUD_FILTER_FLAGS_IMAC_IVLAN_TEN_ID] =
-			I40E_AQC_ADD_CLOUD_FILTER_IMAC_IVLAN_TEN_ID,
-		[I40E_CLOUD_FILTER_FLAGS_IIP] =
-			I40E_AQC_ADD_CLOUD_FILTER_IIP,
-	};
-
-	if (flags >= ARRAY_SIZE(table) || table[flags] == 0)
-		return I40E_ERR_CONFIG;
-
-	/* Return type if we're given space to do so */
-	if (type)
-		*type = table[flags];
-
-	return 0;
-}
 
 /**
  * i40e_vsi_setup_tx_resources - Allocate VSI Tx queue resources
@@ -3298,7 +3066,7 @@ int i40e_get_cloud_filter_type(u8 flags, u16 *type)
  *
  * Return 0 on success, negative on failure
  **/
-int i40e_vsi_setup_tx_resources(struct i40e_vsi *vsi)
+static int i40e_vsi_setup_tx_resources(struct i40e_vsi *vsi)
 {
 	int i, err = 0;
 
@@ -3310,6 +3078,7 @@ int i40e_vsi_setup_tx_resources(struct i40e_vsi *vsi)
 
 	for (i = 0; i < vsi->num_queue_pairs && !err; i++)
 		err = i40e_setup_tx_descriptors(vsi->xdp_rings[i]);
+
 	return err;
 }
 
@@ -3346,7 +3115,7 @@ static void i40e_vsi_free_tx_resources(struct i40e_vsi *vsi)
  *
  * Return 0 on success, negative on failure
  **/
-int i40e_vsi_setup_rx_resources(struct i40e_vsi *vsi)
+static int i40e_vsi_setup_rx_resources(struct i40e_vsi *vsi)
 {
 	int i, err = 0;
 
@@ -3382,53 +3151,38 @@ static void i40e_vsi_free_rx_resources(struct i40e_vsi *vsi)
  **/
 static void i40e_config_xps_tx_ring(struct i40e_ring *ring)
 {
-#ifndef HAVE_XPS_QOS_SUPPORT
-	struct i40e_vsi *vsi = ring->vsi;
-#endif
 	int cpu;
 
 	if (!ring->q_vector || !ring->netdev || ring->ch)
 		return;
 
-#ifndef HAVE_XPS_QOS_SUPPORT
-	/* Some older kernels do not support XPS with QoS */
-	if (vsi->tc_config.numtc > 1) {
-#ifndef HAVE_NETDEV_TC_RESETS_XPS
-		/* Additionally, some kernels do not properly clear the XPS
-		 * mapping when the number of traffic classes is changed. In
-		 * order to support these kernels we work around this by
-		 * setting the XPS mapping to the empty cpu set.
-		 */
-		cpumask_var_t mask;
-
-		/* Only clear the settings if we initialized XPS */
-		if (!test_and_clear_bit(__I40E_TX_XPS_INIT_DONE, ring->state))
-			return;
-
-		if (!zalloc_cpumask_var(&mask, GFP_KERNEL))
-			return;
-
-		netif_set_xps_queue(ring->netdev, mask, ring->queue_index);
-		free_cpumask_var(mask);
-#endif /* !HAVE_NETDEV_TC_RESETS_XPS */
-		return;
-	}
-
-#endif /* !HAVE_XPS_QOS_SUPPORT */
 	/* We only initialize XPS once, so as not to overwrite user settings */
 	if (test_and_set_bit(__I40E_TX_XPS_INIT_DONE, ring->state))
 		return;
 
 	cpu = cpumask_local_spread(ring->q_vector->v_idx, -1);
-#ifndef HAVE_NETIF_SET_XPS_QUEUE_CONST_MASK
-	/* In kernels before 3.12 the second parameter has no const qualifier.
-	 * It is generating warning in older kernels.
-	 */
-	netif_set_xps_queue(ring->netdev, (struct cpumask *)get_cpu_mask(cpu),
+	netif_set_xps_queue(ring->netdev, get_cpu_mask(cpu),
 			    ring->queue_index);
-#else /* !HAVE_NETIF_SET_XPS_QUEUE_CONST_MASK */
-	netif_set_xps_queue(ring->netdev, get_cpu_mask(cpu), ring->queue_index);
-#endif /* !HAVE_NETIF_SET_XPS_QUEUE_CONST_MASK */
+}
+
+/**
+ * i40e_xsk_umem - Retrieve the AF_XDP ZC if XDP and ZC is enabled
+ * @ring: The Tx or Rx ring
+ *
+ * Returns the UMEM or NULL.
+ **/
+static struct xdp_umem *i40e_xsk_umem(struct i40e_ring *ring)
+{
+	bool xdp_on = i40e_enabled_xdp_vsi(ring->vsi);
+	int qid = ring->queue_index;
+
+	if (ring_is_xdp(ring))
+		qid -= ring->vsi->alloc_queue_pairs;
+
+	if (!xdp_on || !test_bit(qid, ring->vsi->af_xdp_zc_qps))
+		return NULL;
+
+	return xdp_get_umem_from_qid(ring->vsi->netdev, qid);
 }
 
 /**
@@ -3446,6 +3200,9 @@ static int i40e_configure_tx_ring(struct i40e_ring *ring)
 	i40e_status err = 0;
 	u32 qtx_ctl = 0;
 
+	if (ring_is_xdp(ring))
+		ring->xsk_umem = i40e_xsk_umem(ring);
+
 	/* some ATR related tx ring init */
 	if (vsi->back->flags & I40E_FLAG_FD_ATR_ENABLED) {
 		ring->atr_sample_rate = vsi->back->atr_sample_rate;
@@ -3453,6 +3210,7 @@ static int i40e_configure_tx_ring(struct i40e_ring *ring)
 	} else {
 		ring->atr_sample_rate = 0;
 	}
+
 	/* configure XPS */
 	i40e_config_xps_tx_ring(ring);
 
@@ -3464,9 +3222,7 @@ static int i40e_configure_tx_ring(struct i40e_ring *ring)
 	tx_ctx.qlen = ring->count;
 	tx_ctx.fd_ena = !!(vsi->back->flags & (I40E_FLAG_FD_SB_ENABLED |
 					       I40E_FLAG_FD_ATR_ENABLED));
-#ifdef HAVE_PTP_1588_CLOCK
 	tx_ctx.timesync_ena = !!(vsi->back->flags & I40E_FLAG_PTP);
-#endif /* HAVE_PTP_1588_CLOCK */
 	/* FDIR VSI tx ring can still use RS bit and writebacks */
 	if (vsi->type != I40E_VSI_FDIR)
 		tx_ctx.head_wb_ena = 1;
@@ -3556,13 +3312,46 @@ static int i40e_configure_rx_ring(struct i40e_ring *ring)
 	struct i40e_hw *hw = &vsi->back->hw;
 	struct i40e_hmc_obj_rxq rx_ctx;
 	i40e_status err = 0;
+	bool ok;
+	int ret;
 
 	bitmap_zero(ring->state, __I40E_RING_STATE_NBITS);
 
 	/* clear the context structure first */
 	memset(&rx_ctx, 0, sizeof(rx_ctx));
 
-	ring->rx_buf_len = vsi->rx_buf_len;
+	if (ring->vsi->type == I40E_VSI_MAIN)
+		xdp_rxq_info_unreg_mem_model(&ring->xdp_rxq);
+
+	ring->xsk_umem = i40e_xsk_umem(ring);
+	if (ring->xsk_umem) {
+		ring->rx_buf_len = ring->xsk_umem->chunk_size_nohr -
+				   XDP_PACKET_HEADROOM;
+		/* For AF_XDP ZC, we disallow packets to span on
+		 * multiple buffers, thus letting us skip that
+		 * handling in the fast-path.
+		 */
+		chain_len = 1;
+		ring->zca.free = i40e_zca_free;
+		ret = xdp_rxq_info_reg_mem_model(&ring->xdp_rxq,
+						 MEM_TYPE_ZERO_COPY,
+						 &ring->zca);
+		if (ret)
+			return ret;
+		dev_info(&vsi->back->pdev->dev,
+			 "Registered XDP mem model MEM_TYPE_ZERO_COPY on Rx ring %d\n",
+			 ring->queue_index);
+
+	} else {
+		ring->rx_buf_len = vsi->rx_buf_len;
+		if (ring->vsi->type == I40E_VSI_MAIN) {
+			ret = xdp_rxq_info_reg_mem_model(&ring->xdp_rxq,
+							 MEM_TYPE_PAGE_SHARED,
+							 NULL);
+			if (ret)
+				return ret;
+		}
+	}
 
 	rx_ctx.dbuff = DIV_ROUND_UP(ring->rx_buf_len,
 				    BIT_ULL(I40E_RXQ_CTX_DBUFF_SHIFT));
@@ -3571,12 +3360,7 @@ static int i40e_configure_rx_ring(struct i40e_ring *ring)
 	rx_ctx.qlen = ring->count;
 
 	/* use 32 byte descriptors */
-#ifdef I40E_32BYTE_RX
 	rx_ctx.dsize = 1;
-#else
-	/* use 16 byte descriptors */
-	rx_ctx.dsize = 0;
-#endif
 
 	/* descriptor type is always zero
 	 * rx_ctx.dtype = 0;
@@ -3584,7 +3368,10 @@ static int i40e_configure_rx_ring(struct i40e_ring *ring)
 	rx_ctx.hsplit_0 = 0;
 
 	rx_ctx.rxmax = min_t(u16, vsi->max_frame, chain_len * ring->rx_buf_len);
-	rx_ctx.lrxqthresh = 1;
+	if (hw->revision_id == 0)
+		rx_ctx.lrxqthresh = 0;
+	else
+		rx_ctx.lrxqthresh = 1;
 	rx_ctx.crcstrip = 1;
 	rx_ctx.l2tsel = 1;
 	/* this controls whether VLAN is stripped from inner headers */
@@ -3620,7 +3407,18 @@ static int i40e_configure_rx_ring(struct i40e_ring *ring)
 	ring->tail = hw->hw_addr + I40E_QRX_TAIL(pf_q);
 	writel(0, ring->tail);
 
-	i40e_alloc_rx_buffers(ring, I40E_DESC_UNUSED(ring));
+	ok = ring->xsk_umem ?
+	     i40e_alloc_rx_buffers_zc(ring, I40E_DESC_UNUSED(ring)) :
+	     !i40e_alloc_rx_buffers(ring, I40E_DESC_UNUSED(ring));
+	if (!ok) {
+		/* Log this in case the user has forgotten to give the kernel
+		 * any buffers, even later in the application.
+		 */
+		dev_info(&vsi->back->pdev->dev,
+			 "Failed to allocate some buffers on %sRx ring %d (pf_q %d)\n",
+			 ring->xsk_umem ? "UMEM enabled " : "",
+			 ring->queue_index, pf_q);
+	}
 
 	return 0;
 }
@@ -3639,7 +3437,7 @@ static int i40e_vsi_configure_tx(struct i40e_vsi *vsi)
 	for (i = 0; (i < vsi->num_queue_pairs) && !err; i++)
 		err = i40e_configure_tx_ring(vsi->tx_rings[i]);
 
-	if (!i40e_enabled_xdp_vsi(vsi))
+	if (err || !i40e_enabled_xdp_vsi(vsi))
 		return err;
 
 	for (i = 0; (i < vsi->num_queue_pairs) && !err; i++)
@@ -3658,17 +3456,6 @@ static int i40e_vsi_configure_rx(struct i40e_vsi *vsi)
 {
 	int err = 0;
 	u16 i;
-#ifdef CONFIG_I40E_DISABLE_PACKET_SPLIT
-	u16 max_frame = I40E_RXBUFFER_1536 - NET_IP_ALIGN;
-
-	if (!vsi->netdev)
-		max_frame = I40E_RXBUFFER_2048;
-	else if (vsi->netdev->mtu + I40E_PACKET_HDR_PAD > max_frame)
-		max_frame = vsi->netdev->mtu + I40E_PACKET_HDR_PAD;
-
-	vsi->max_frame = max_frame;
-	vsi->rx_buf_len = max_frame;
-#else /* CONFIG_I40E_DISABLE_PACKET_SPLIT */
 
 	if (!vsi->netdev || (vsi->back->flags & I40E_FLAG_LEGACY_RX)) {
 		vsi->max_frame = I40E_MAX_RXBUFFER;
@@ -3684,7 +3471,6 @@ static int i40e_vsi_configure_rx(struct i40e_vsi *vsi)
 		vsi->rx_buf_len = (PAGE_SIZE < 8192) ? I40E_RXBUFFER_3072 :
 						       I40E_RXBUFFER_2048;
 	}
-#endif /* CONFIG_I40E_DISABLE_PACKET_SPLIT */
 
 	/* set up individual rings */
 	for (i = 0; i < vsi->num_queue_pairs && !err; i++)
@@ -3737,7 +3523,6 @@ static void i40e_set_vsi_rx_mode(struct i40e_vsi *vsi)
 {
 	if (vsi->netdev)
 		i40e_set_rx_mode(vsi->netdev);
-
 }
 
 /**
@@ -3756,7 +3541,7 @@ static void i40e_fdir_filter_restore(struct i40e_vsi *vsi)
 	if (!(pf->flags & I40E_FLAG_FD_SB_ENABLED))
 		return;
 
-	/* reset FDIR counters as we're replaying all existing filters */
+	/* Reset FDir counters as we're replaying all existing filters */
 	pf->fd_tcp4_filter_cnt = 0;
 	pf->fd_udp4_filter_cnt = 0;
 	pf->fd_sctp4_filter_cnt = 0;
@@ -3766,209 +3551,6 @@ static void i40e_fdir_filter_restore(struct i40e_vsi *vsi)
 				  &pf->fdir_filter_list, fdir_node) {
 		i40e_add_del_fdir(vsi, filter, true);
 	}
-}
-
-/**
- * i40e_cloud_filter_restore - Restore the switch's cloud filters
- * @pf: Pointer to the targeted VSI
- *
- * This function replays the cloud filter hlist into the hw switch
- **/
-static void i40e_cloud_filter_restore(struct i40e_pf *pf)
-{
-	struct i40e_cloud_filter *filter;
-	struct hlist_node *node;
-
-	hlist_for_each_entry_safe(filter, node,
-				  &pf->cloud_filter_list, cloud_node) {
-		i40e_add_del_cloud_filter_ex(pf, filter, true);
-	}
-}
-
-/**
- * i40e_set_cld_element - sets cloud filter element data
- * @filter: cloud filter rule
- * @cld: ptr to cloud filter element data
- *
- * This is helper function to copy data into cloud filter element
- **/
-static inline void
-i40e_set_cld_element(struct i40e_cloud_filter *filter,
-		     struct i40e_aqc_cloud_filters_element_data *cld)
-{
-	int i, j;
-	u32 ipa;
-
-	memset(cld, 0, sizeof(*cld));
-	ether_addr_copy(cld->outer_mac, filter->dst_mac);
-	ether_addr_copy(cld->inner_mac, filter->src_mac);
-
-	if (filter->n_proto != ETH_P_IP && filter->n_proto != ETH_P_IPV6) {
-		/* copy parameters from filter to cloud filters element
-		 * which are not specific to IP protos
-		 */
-		ether_addr_copy(cld->outer_mac, filter->outer_mac);
-		ether_addr_copy(cld->inner_mac, filter->inner_mac);
-		cld->inner_vlan = cpu_to_le16(ntohs(filter->inner_vlan));
-		cld->tenant_id = cpu_to_le32(filter->tenant_id);
-		return;
-	}
-
-	if (filter->n_proto == ETH_P_IPV6) {
-#define IPV6_MAX_INDEX	(ARRAY_SIZE(filter->dst_ipv6) - 1)
-		for (i = 0, j = 0; i < ARRAY_SIZE(filter->dst_ipv6);
-		     i++, j += 2) {
-			ipa = be32_to_cpu(filter->dst_ipv6[IPV6_MAX_INDEX - i]);
-			memcpy(&cld->ipaddr.raw_v6.data[j], &ipa, sizeof(ipa));
-		}
-	} else {
-		ipa = be32_to_cpu(filter->dst_ipv4);
-		memcpy(&cld->ipaddr.v4.data, &ipa, sizeof(ipa));
-	}
-
-	cld->inner_vlan = cpu_to_le16(ntohs(filter->vlan_id));
-
-	/* tenant_id is not supported by FW now, once the support is enabled
-	 * fill the cld->tenant_id with cpu_to_le32(filter->tenant_id)
-	 */
-	if (filter->tenant_id)
-		return;
-}
-
-/* i40e_add_del_cloud_filter_ex - Add/del cloud filter using big_buf
- * @pf: working PF
- * @filter: cloud filter rule
- * @add: if true, add, if false, delete
- *
- * Add or delete a cloud filter for a specific flow spec using big buffer.
- * Returns 0 if the filter were successfully added.
- **/
-int i40e_add_del_cloud_filter_ex(struct i40e_pf *pf,
-				 struct i40e_cloud_filter *filter,
-				 bool add)
-{
-	struct i40e_aqc_cloud_filters_element_bb cld_filter;
-	int ret;
-
-	if (!i40e_is_l4mode_enabled()) {
-		struct i40e_vsi *vsi = pf->vsi[pf->lan_vsi];
-
-		return i40e_add_del_cloud_filter(vsi, filter, add);
-	}
-
-	/* Make sure port is specified, otherwise bail out, for channel
-	 * specific cloud filter needs 'L4 port' to be non-zero
-	 */
-	if (!filter->dst_port)
-		return -EINVAL;
-
-	memset(&cld_filter, 0, sizeof(cld_filter));
-
-	/* Switch is in Mode 1, so this is an L4 port filter */
-	cld_filter.element.flags =
-	cpu_to_le16(I40E_AQC_ADD_CLOUD_FILTER_IP_PORT);
-
-	/* Now copy L4 port in Byte 6..7 in general fields */
-	cld_filter.general_fields[I40E_AQC_ADD_CLOUD_FV_FLU_0X16_WORD0] =
-	be16_to_cpu(filter->dst_port);
-
-	if (add)
-		ret = i40e_aq_add_cloud_filters_bb(&pf->hw,
-						   filter->seid,
-						   &cld_filter, 1);
-	else
-		ret = i40e_aq_rem_cloud_filters_bb(&pf->hw,
-						   filter->seid,
-						   &cld_filter, 1);
-
-	if (ret)
-		dev_err(&pf->pdev->dev,
-			"fail to %s cloud filter err %d aq_err %d\n",
-			add ? "add" : "delete",
-			ret, pf->hw.aq.asq_last_status);
-
-	dev_info(&pf->pdev->dev,
-		 "%s cloud filter for VSI: %d, L4 port: %d\n",
-		 add ? "add" : "delete",
-		 filter->seid, be16_to_cpu(filter->dst_port));
-
-	return ret;
-}
-
-/**
- * i40e_add_del_cloud_filter - Add/del cloud filter
- * @vsi: pointer to VSI
- * @filter: cloud filter rule
- * @add: if true, add, if false, delete
- *
- * Add or delete a cloud filter for a specific flow spec.
- * Returns 0 if the filter were successfully added.
- **/
-int i40e_add_del_cloud_filter(struct i40e_vsi *vsi,
-			      struct i40e_cloud_filter *filter, bool add)
-{
-	struct i40e_aqc_cloud_filters_element_data cld_filter;
-	struct i40e_pf *pf = vsi->back;
-	int ret;
-	static const u16 flag_table[128] = {
-		[I40E_CLOUD_FILTER_FLAGS_OMAC]  =
-			I40E_AQC_ADD_CLOUD_FILTER_OMAC,
-		[I40E_CLOUD_FILTER_FLAGS_IMAC]  =
-			I40E_AQC_ADD_CLOUD_FILTER_IMAC,
-		[I40E_CLOUD_FILTER_FLAGS_IMAC_IVLAN]  =
-			I40E_AQC_ADD_CLOUD_FILTER_IMAC_IVLAN,
-		[I40E_CLOUD_FILTER_FLAGS_IMAC_TEN_ID] =
-			I40E_AQC_ADD_CLOUD_FILTER_IMAC_TEN_ID,
-		[I40E_CLOUD_FILTER_FLAGS_OMAC_TEN_ID_IMAC] =
-			I40E_AQC_ADD_CLOUD_FILTER_OMAC_TEN_ID_IMAC,
-		[I40E_CLOUD_FILTER_FLAGS_IMAC_IVLAN_TEN_ID] =
-			I40E_AQC_ADD_CLOUD_FILTER_IMAC_IVLAN_TEN_ID,
-		[I40E_CLOUD_FILTER_FLAGS_IIP] =
-			I40E_AQC_ADD_CLOUD_FILTER_IIP,
-	};
-
-	if (filter->flags >= ARRAY_SIZE(flag_table))
-		return I40E_ERR_CONFIG;
-
-	/* copy element needed to add cloud filter from filter */
-	i40e_set_cld_element(filter, &cld_filter);
-
-	if (filter->tunnel_type != I40E_CLOUD_TNL_TYPE_NONE)
-		cld_filter.flags = cpu_to_le16(filter->tunnel_type <<
-					     I40E_AQC_ADD_CLOUD_TNL_TYPE_SHIFT);
-
-	/* copy queue number from filter to pass to cloud filter engine
-	 * with flags for targeting traffic to specific queue
-	 */
-	if (filter->flags != I40E_CLOUD_FILTER_FLAGS_OMAC) {
-		cld_filter.flags |=
-			cpu_to_le16(I40E_AQC_ADD_CLOUD_FLAGS_TO_QUEUE);
-		cld_filter.queue_number = cpu_to_le16(filter->queue_id);
-	}
-
-	if (filter->n_proto == ETH_P_IPV6)
-		cld_filter.flags |= cpu_to_le16(flag_table[filter->flags] |
-						I40E_AQC_ADD_CLOUD_FLAGS_IPV6);
-	else
-		cld_filter.flags |= cpu_to_le16(flag_table[filter->flags] |
-						I40E_AQC_ADD_CLOUD_FLAGS_IPV4);
-
-	if (add)
-		ret = i40e_aq_add_cloud_filters(&pf->hw, filter->seid,
-						&cld_filter, 1);
-	else
-		ret = i40e_aq_rem_cloud_filters(&pf->hw, filter->seid,
-						&cld_filter, 1);
-	if (ret)
-		dev_dbg(&pf->pdev->dev,
-			"Failed to %s cloud filter using l4 port %u, err %d aq_err %d\n",
-			add ? "add" : "delete", filter->dst_port, ret,
-			pf->hw.aq.asq_last_status);
-	else
-		dev_info(&pf->pdev->dev,
-			 "%s cloud filter for VSI: %d\n",
-			 add ? "Added" : "Deleted", filter->seid);
-	return ret;
 }
 
 /**
@@ -4028,29 +3610,43 @@ static void i40e_vsi_configure_msix(struct i40e_vsi *vsi)
 		wr32(hw, I40E_PFINT_RATEN(vector - 1),
 		     i40e_intrl_usec_to_reg(vsi->int_rate_limit));
 
-		/* begin of linked list for RX queue assigned to this vector */
+		/* Linked list for the queuepairs assigned to this vector */
 		wr32(hw, I40E_PFINT_LNKLSTN(vector - 1), qp);
 		for (q = 0; q < q_vector->num_ringpairs; q++) {
 			u32 nextqp = has_xdp ? qp + vsi->alloc_queue_pairs : qp;
 			u32 val;
 
-			/* RX queue in linked list with next queue set to TX */
-			val = I40E_QINT_RQCTL_VAL(nextqp, vector, TX);
+			val = I40E_QINT_RQCTL_CAUSE_ENA_MASK |
+			      (I40E_RX_ITR << I40E_QINT_RQCTL_ITR_INDX_SHIFT) |
+			      (vector << I40E_QINT_RQCTL_MSIX_INDX_SHIFT) |
+			      (nextqp << I40E_QINT_RQCTL_NEXTQ_INDX_SHIFT) |
+			      (I40E_QUEUE_TYPE_TX <<
+			       I40E_QINT_RQCTL_NEXTQ_TYPE_SHIFT);
+
 			wr32(hw, I40E_QINT_RQCTL(qp), val);
 
 			if (has_xdp) {
-				/* TX queue with next queue set to TX */
-				val = I40E_QINT_TQCTL_VAL(qp, vector, TX);
+				val = I40E_QINT_TQCTL_CAUSE_ENA_MASK |
+				      (I40E_TX_ITR << I40E_QINT_TQCTL_ITR_INDX_SHIFT) |
+				      (vector << I40E_QINT_TQCTL_MSIX_INDX_SHIFT) |
+				      (qp << I40E_QINT_TQCTL_NEXTQ_INDX_SHIFT) |
+				      (I40E_QUEUE_TYPE_TX <<
+				       I40E_QINT_TQCTL_NEXTQ_TYPE_SHIFT);
+
 				wr32(hw, I40E_QINT_TQCTL(nextqp), val);
 			}
 
-			/* TX queue with next RX or end of linked list */
-			val = I40E_QINT_TQCTL_VAL((qp + 1), vector, RX);
+			val = I40E_QINT_TQCTL_CAUSE_ENA_MASK |
+			      (I40E_TX_ITR << I40E_QINT_TQCTL_ITR_INDX_SHIFT) |
+			      (vector << I40E_QINT_TQCTL_MSIX_INDX_SHIFT) |
+			      ((qp + 1) << I40E_QINT_TQCTL_NEXTQ_INDX_SHIFT) |
+			      (I40E_QUEUE_TYPE_RX <<
+			       I40E_QINT_TQCTL_NEXTQ_TYPE_SHIFT);
 
 			/* Terminate the linked list */
 			if (q == (q_vector->num_ringpairs - 1))
-				val |= (I40E_QUEUE_END_OF_LIST
-					   << I40E_QINT_TQCTL_NEXTQ_INDX_SHIFT);
+				val |= (I40E_QUEUE_END_OF_LIST <<
+					I40E_QINT_TQCTL_NEXTQ_INDX_SHIFT);
 
 			wr32(hw, I40E_QINT_TQCTL(qp), val);
 			qp++;
@@ -4081,13 +3677,12 @@ static void i40e_enable_misc_int_causes(struct i40e_pf *pf)
 	      I40E_PFINT_ICR0_ENA_HMC_ERR_MASK       |
 	      I40E_PFINT_ICR0_ENA_VFLR_MASK          |
 	      I40E_PFINT_ICR0_ENA_ADMINQ_MASK;
+
 	if (pf->flags & I40E_FLAG_IWARP_ENABLED)
 		val |= I40E_PFINT_ICR0_ENA_PE_CRITERR_MASK;
-#ifdef HAVE_PTP_1588_CLOCK
 
 	if (pf->flags & I40E_FLAG_PTP)
 		val |= I40E_PFINT_ICR0_ENA_TIMESYNC_MASK;
-#endif /* HAVE_PTP_1588_CLOCK */
 
 	wr32(hw, I40E_PFINT_ICR0_ENA, val);
 
@@ -4109,6 +3704,7 @@ static void i40e_configure_msi_and_legacy(struct i40e_vsi *vsi)
 	struct i40e_q_vector *q_vector = vsi->q_vectors[0];
 	struct i40e_pf *pf = vsi->back;
 	struct i40e_hw *hw = &pf->hw;
+	u32 val;
 
 	/* set the ITR configuration */
 	q_vector->rx.next_update = jiffies + 1;
@@ -4125,20 +3721,28 @@ static void i40e_configure_msi_and_legacy(struct i40e_vsi *vsi)
 	/* FIRSTQ_INDX = 0, FIRSTQ_TYPE = 0 (rx) */
 	wr32(hw, I40E_PFINT_LNKLST0, 0);
 
-	/* Associate the queue pair to the vector and enable the queue
-	 * interrupt RX queue in linked list with next queue set to TX
-	 */
-	wr32(hw, I40E_QINT_RQCTL(0), I40E_QINT_RQCTL_VAL(nextqp, 0, TX));
+	/* Associate the queue pair to the vector and enable the queue int */
+	val = I40E_QINT_RQCTL_CAUSE_ENA_MASK		       |
+	      (I40E_RX_ITR << I40E_QINT_RQCTL_ITR_INDX_SHIFT)  |
+	      (nextqp	   << I40E_QINT_RQCTL_NEXTQ_INDX_SHIFT)|
+	      (I40E_QUEUE_TYPE_TX << I40E_QINT_TQCTL_NEXTQ_TYPE_SHIFT);
 
-	if (nextqp) {
-		/* TX queue in linked list with next queue set to TX */
-		wr32(hw, I40E_QINT_TQCTL(nextqp),
-		     I40E_QINT_TQCTL_VAL(nextqp, 0, TX));
+	wr32(hw, I40E_QINT_RQCTL(0), val);
+
+	if (i40e_enabled_xdp_vsi(vsi)) {
+		val = I40E_QINT_TQCTL_CAUSE_ENA_MASK		     |
+		      (I40E_TX_ITR << I40E_QINT_TQCTL_ITR_INDX_SHIFT)|
+		      (I40E_QUEUE_TYPE_TX
+		       << I40E_QINT_TQCTL_NEXTQ_TYPE_SHIFT);
+
+		wr32(hw, I40E_QINT_TQCTL(nextqp), val);
 	}
 
-	/* last TX queue so the next RX queue doesn't matter */
-	wr32(hw, I40E_QINT_TQCTL(0),
-	     I40E_QINT_TQCTL_VAL(I40E_QUEUE_END_OF_LIST, 0, RX));
+	val = I40E_QINT_TQCTL_CAUSE_ENA_MASK		      |
+	      (I40E_TX_ITR << I40E_QINT_TQCTL_ITR_INDX_SHIFT) |
+	      (I40E_QUEUE_END_OF_LIST << I40E_QINT_TQCTL_NEXTQ_INDX_SHIFT);
+
+	wr32(hw, I40E_QINT_TQCTL(0), val);
 	i40e_flush(hw);
 }
 
@@ -4189,7 +3793,6 @@ static irqreturn_t i40e_msix_clean_rings(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-#ifdef HAVE_IRQ_AFFINITY_NOTIFY
 /**
  * i40e_irq_affinity_notify - Callback for affinity changes
  * @notify: context as to what irq was changed
@@ -4216,7 +3819,6 @@ static void i40e_irq_affinity_notify(struct irq_affinity_notify *notify,
  * receive notifications.
  **/
 static void i40e_irq_affinity_release(struct kref *ref) {}
-#endif /* HAVE_IRQ_AFFINITY_NOTIFY */
 
 /**
  * i40e_vsi_request_irq_msix - Initialize MSI-X interrupts
@@ -4225,7 +3827,7 @@ static void i40e_irq_affinity_release(struct kref *ref) {}
  *
  * Allocates MSI-X vectors and requests interrupts from the kernel.
  **/
-int i40e_vsi_request_irq_msix(struct i40e_vsi *vsi, char *basename)
+static int i40e_vsi_request_irq_msix(struct i40e_vsi *vsi, char *basename)
 {
 	int q_vectors = vsi->num_q_vectors;
 	struct i40e_pf *pf = vsi->back;
@@ -4234,9 +3836,7 @@ int i40e_vsi_request_irq_msix(struct i40e_vsi *vsi, char *basename)
 	int tx_int_idx = 0;
 	int vector, err;
 	int irq_num;
-#ifdef HAVE_IRQ_AFFINITY_HINT
 	int cpu;
-#endif
 
 	for (vector = 0; vector < q_vectors; vector++) {
 		struct i40e_q_vector *q_vector = vsi->q_vectors[vector];
@@ -4268,13 +3868,10 @@ int i40e_vsi_request_irq_msix(struct i40e_vsi *vsi, char *basename)
 			goto free_queue_irqs;
 		}
 
-#ifdef HAVE_IRQ_AFFINITY_NOTIFY
 		/* register for affinity change notifications */
 		q_vector->affinity_notify.notify = i40e_irq_affinity_notify;
 		q_vector->affinity_notify.release = i40e_irq_affinity_release;
 		irq_set_affinity_notifier(irq_num, &q_vector->affinity_notify);
-#endif
-#ifdef HAVE_IRQ_AFFINITY_HINT
 		/* Spread affinity hints out across online CPUs.
 		 *
 		 * get_cpu_mask returns a static constant mask with
@@ -4283,7 +3880,6 @@ int i40e_vsi_request_irq_msix(struct i40e_vsi *vsi, char *basename)
 		 */
 		cpu = cpumask_local_spread(q_vector->v_idx, -1);
 		irq_set_affinity_hint(irq_num, get_cpu_mask(cpu));
-#endif /* HAVE_IRQ_AFFINITY_HINT */
 	}
 
 	vsi->irqs_ready = true;
@@ -4293,12 +3889,8 @@ free_queue_irqs:
 	while (vector) {
 		vector--;
 		irq_num = pf->msix_entries[base + vector].vector;
-#ifdef HAVE_IRQ_AFFINITY_NOTIFY
 		irq_set_affinity_notifier(irq_num, NULL);
-#endif
-#ifdef HAVE_IRQ_AFFINITY_HINT
 		irq_set_affinity_hint(irq_num, NULL);
-#endif
 		free_irq(irq_num, &vsi->q_vectors[vector]);
 	}
 	return err;
@@ -4415,6 +4007,7 @@ static irqreturn_t i40e_intr(int irq, void *data)
 	if (((icr0 & ~I40E_PFINT_ICR0_INTEVENT_MASK) == 0) ||
 	    (icr0 & I40E_PFINT_ICR0_SWINT_MASK))
 		pf->sw_int_count++;
+
 	if ((pf->flags & I40E_FLAG_IWARP_ENABLED) &&
 	    (icr0 & I40E_PFINT_ICR0_ENA_PE_CRITERR_MASK)) {
 		ena_mask &= ~I40E_PFINT_ICR0_ENA_PE_CRITERR_MASK;
@@ -4449,8 +4042,16 @@ static irqreturn_t i40e_intr(int irq, void *data)
 	}
 
 	if (icr0 & I40E_PFINT_ICR0_VFLR_MASK) {
-		ena_mask &= ~I40E_PFINT_ICR0_ENA_VFLR_MASK;
-		set_bit(__I40E_VFLR_EVENT_PENDING, pf->state);
+		/* disable any further VFLR event notifications */
+		if (test_bit(__I40E_VF_RESETS_DISABLED, pf->state)) {
+			u32 reg = rd32(hw, I40E_PFINT_ICR0_ENA);
+
+			reg &= ~I40E_PFINT_ICR0_VFLR_MASK;
+			wr32(hw, I40E_PFINT_ICR0_ENA, reg);
+		} else {
+			ena_mask &= ~I40E_PFINT_ICR0_ENA_VFLR_MASK;
+			set_bit(__I40E_VFLR_EVENT_PENDING, pf->state);
+		}
 	}
 
 	if (icr0 & I40E_PFINT_ICR0_GRST_MASK) {
@@ -4478,7 +4079,6 @@ static irqreturn_t i40e_intr(int irq, void *data)
 			 rd32(hw, I40E_PFHMC_ERRORDATA));
 	}
 
-#ifdef HAVE_PTP_1588_CLOCK
 	if (icr0 & I40E_PFINT_ICR0_TIMESYNC_MASK) {
 		u32 prttsyn_stat = rd32(hw, I40E_PRTTSYN_STAT_0);
 
@@ -4488,7 +4088,6 @@ static irqreturn_t i40e_intr(int irq, void *data)
 		}
 	}
 
-#endif /* HAVE_PTP_1588_CLOCK */
 	/* If a critical error is pending we have no choice but to reset the
 	 * device.
 	 * Report and mask out any remaining unexpected interrupts.
@@ -4546,7 +4145,7 @@ static bool i40e_clean_fdir_tx_irq(struct i40e_ring *tx_ring, int budget)
 			break;
 
 		/* prevent any other reads prior to eop_desc */
-		read_barrier_depends();
+		smp_rmb();
 
 		/* if the descriptor isn't done, no work yet to do */
 		if (!(eop_desc->cmd_type_offset_bsz &
@@ -4858,11 +4457,10 @@ int i40e_control_wait_tx_q(int seid, struct i40e_pf *pf, int pf_q,
 }
 
 /**
- * i40e_vsi_control_tx - Start or stop a VSI's rings
+ * i40e_vsi_enable_tx - Start a VSI's rings
  * @vsi: the VSI being configured
- * @enable: start or stop the rings
  **/
-static int i40e_vsi_control_tx(struct i40e_vsi *vsi, bool enable)
+static int i40e_vsi_enable_tx(struct i40e_vsi *vsi)
 {
 	struct i40e_pf *pf = vsi->back;
 	int i, pf_q, ret = 0;
@@ -4871,7 +4469,7 @@ static int i40e_vsi_control_tx(struct i40e_vsi *vsi, bool enable)
 	for (i = 0; i < vsi->num_queue_pairs; i++, pf_q++) {
 		ret = i40e_control_wait_tx_q(vsi->seid, pf,
 					     pf_q,
-					     false /*is xdp*/, enable);
+					     false /*is xdp*/, true);
 		if (ret)
 			break;
 
@@ -4880,8 +4478,7 @@ static int i40e_vsi_control_tx(struct i40e_vsi *vsi, bool enable)
 
 		ret = i40e_control_wait_tx_q(vsi->seid, pf,
 					     pf_q + vsi->alloc_queue_pairs,
-					     true /*is xdp*/, enable);
-
+					     true /*is xdp*/, true);
 		if (ret)
 			break;
 	}
@@ -4979,29 +4576,24 @@ int i40e_control_wait_rx_q(struct i40e_pf *pf, int pf_q, bool enable)
 }
 
 /**
- * i40e_vsi_control_rx - Start or stop a VSI's rings
+ * i40e_vsi_enable_rx - Start a VSI's rings
  * @vsi: the VSI being configured
- * @enable: start or stop the rings
  **/
-static int i40e_vsi_control_rx(struct i40e_vsi *vsi, bool enable)
+static int i40e_vsi_enable_rx(struct i40e_vsi *vsi)
 {
 	struct i40e_pf *pf = vsi->back;
 	int i, pf_q, ret = 0;
 
 	pf_q = vsi->base_queue;
 	for (i = 0; i < vsi->num_queue_pairs; i++, pf_q++) {
-		ret = i40e_control_wait_rx_q(pf, pf_q, enable);
+		ret = i40e_control_wait_rx_q(pf, pf_q, true);
 		if (ret) {
 			dev_info(&pf->pdev->dev,
-				 "VSI seid %d Rx ring %d %sable timeout\n",
-				 vsi->seid, pf_q, (enable ? "en" : "dis"));
+				 "VSI seid %d Rx ring %d enable timeout\n",
+				 vsi->seid, pf_q);
 			break;
 		}
 	}
-
-	/* HW needs up to 50ms to finish RX queue disable*/
-	if (!enable)
-		mdelay(50);
 
 	return ret;
 }
@@ -5015,13 +4607,15 @@ int i40e_vsi_start_rings(struct i40e_vsi *vsi)
 	int ret = 0;
 
 	/* do rx first for enable and last for disable */
-	ret = i40e_vsi_control_rx(vsi, true);
+	ret = i40e_vsi_enable_rx(vsi);
 	if (ret)
 		return ret;
-	ret = i40e_vsi_control_tx(vsi, true);
+	ret = i40e_vsi_enable_tx(vsi);
 
 	return ret;
 }
+
+#define I40E_DISABLE_TX_GAP_MSEC	50
 
 /**
  * i40e_vsi_stop_rings - Stop a VSI's rings
@@ -5029,15 +4623,31 @@ int i40e_vsi_start_rings(struct i40e_vsi *vsi)
  **/
 void i40e_vsi_stop_rings(struct i40e_vsi *vsi)
 {
+	struct i40e_pf *pf = vsi->back;
+	int pf_q, err, q_end;
+
 	/* When port TX is suspended, don't wait */
 	if (test_bit(__I40E_PORT_SUSPENDED, vsi->back->state))
 		return i40e_vsi_stop_rings_no_wait(vsi);
 
-	/* do rx first for enable and last for disable
-	 * Ignore return value, we need to shutdown whatever we can
-	 */
-	i40e_vsi_control_tx(vsi, false);
-	i40e_vsi_control_rx(vsi, false);
+	q_end = vsi->base_queue + vsi->num_queue_pairs;
+	for (pf_q = vsi->base_queue; pf_q < q_end; pf_q++)
+		i40e_pre_tx_queue_cfg(&pf->hw, (u32)pf_q, false);
+
+	for (pf_q = vsi->base_queue; pf_q < q_end; pf_q++) {
+		err = i40e_control_wait_rx_q(pf, pf_q, false);
+		if (err)
+			dev_info(&pf->pdev->dev,
+				 "VSI seid %d Rx ring %d dissable timeout\n",
+				 vsi->seid, pf_q);
+	}
+
+	msleep(I40E_DISABLE_TX_GAP_MSEC);
+	pf_q = vsi->base_queue;
+	for (pf_q = vsi->base_queue; pf_q < q_end; pf_q++)
+		wr32(&pf->hw, I40E_QTX_ENA(pf_q), 0);
+
+	i40e_vsi_wait_queues_disabled(vsi);
 }
 
 /**
@@ -5095,14 +4705,10 @@ static void i40e_vsi_free_irq(struct i40e_vsi *vsi)
 			    !vsi->q_vectors[i]->num_ringpairs)
 				continue;
 
-#ifdef HAVE_IRQ_AFFINITY_NOTIFY
 			/* clear the affinity notifier in the IRQ descriptor */
 			irq_set_affinity_notifier(irq_num, NULL);
-#endif
-#ifdef HAVE_IRQ_AFFINITY_HINT
 			/* remove our suggested affinity mask for this IRQ */
 			irq_set_affinity_hint(irq_num, NULL);
-#endif
 			synchronize_irq(irq_num);
 			free_irq(irq_num, vsi->q_vectors[i]);
 
@@ -5265,7 +4871,8 @@ static void i40e_clear_interrupt_scheme(struct i40e_pf *pf)
 {
 	int i;
 
-	i40e_free_misc_vector(pf);
+	if (test_bit(__I40E_MISC_IRQ_REQUESTED, pf->state))
+		i40e_free_misc_vector(pf);
 
 	i40e_put_lump(pf->irq_pile, pf->iwarp_base_vector,
 		      I40E_IWARP_IRQ_PILE_ID);
@@ -5291,7 +4898,7 @@ static void i40e_napi_enable_all(struct i40e_vsi *vsi)
 	for (q_idx = 0; q_idx < vsi->num_q_vectors; q_idx++) {
 		struct i40e_q_vector *q_vector = vsi->q_vectors[q_idx];
 
-		if (q_vector->tx.ring || q_vector->rx.ring)
+		if (q_vector->rx.ring || q_vector->tx.ring)
 			napi_enable(&q_vector->napi);
 	}
 }
@@ -5310,7 +4917,7 @@ static void i40e_napi_disable_all(struct i40e_vsi *vsi)
 	for (q_idx = 0; q_idx < vsi->num_q_vectors; q_idx++) {
 		struct i40e_q_vector *q_vector = vsi->q_vectors[q_idx];
 
-		if (q_vector->tx.ring || q_vector->rx.ring)
+		if (q_vector->rx.ring || q_vector->tx.ring)
 			napi_disable(&q_vector->napi);
 	}
 }
@@ -5337,18 +4944,14 @@ static void i40e_vsi_close(struct i40e_vsi *vsi)
  * i40e_quiesce_vsi - Pause a given VSI
  * @vsi: the VSI being paused
  **/
-void i40e_quiesce_vsi(struct i40e_vsi *vsi)
+static void i40e_quiesce_vsi(struct i40e_vsi *vsi)
 {
 	if (test_bit(__I40E_VSI_DOWN, vsi->state))
 		return;
 
 	set_bit(__I40E_VSI_NEEDS_RESTART, vsi->state);
 	if (vsi->netdev && netif_running(vsi->netdev))
-#ifdef HAVE_NET_DEVICE_OPS
 		vsi->netdev->netdev_ops->ndo_stop(vsi->netdev);
-#else /* HAVE_NET_DEVICE_OPS */
-		vsi->netdev->stop(vsi->netdev);
-#endif /* HAVE_NET_DEVICE_OPS */
 	else
 		i40e_vsi_close(vsi);
 }
@@ -5357,17 +4960,13 @@ void i40e_quiesce_vsi(struct i40e_vsi *vsi)
  * i40e_unquiesce_vsi - Resume a given VSI
  * @vsi: the VSI being resumed
  **/
-void i40e_unquiesce_vsi(struct i40e_vsi *vsi)
+static void i40e_unquiesce_vsi(struct i40e_vsi *vsi)
 {
 	if (!test_and_clear_bit(__I40E_VSI_NEEDS_RESTART, vsi->state))
 		return;
 
 	if (vsi->netdev && netif_running(vsi->netdev))
-#ifdef HAVE_NET_DEVICE_OPS
 		vsi->netdev->netdev_ops->ndo_open(vsi->netdev);
-#else /* HAVE_NET_DEVICE_OPS */
-		vsi->netdev->open(vsi->netdev);
-#endif /* HAVE_NET_DEVICE_OPS */
 	else
 		i40e_vsi_open(vsi);   /* this clears the DOWN bit */
 }
@@ -5376,7 +4975,7 @@ void i40e_unquiesce_vsi(struct i40e_vsi *vsi)
  * i40e_pf_quiesce_all_vsi - Pause all VSIs on a PF
  * @pf: the PF
  **/
-void i40e_pf_quiesce_all_vsi(struct i40e_pf *pf)
+static void i40e_pf_quiesce_all_vsi(struct i40e_pf *pf)
 {
 	int v;
 
@@ -5390,7 +4989,7 @@ void i40e_pf_quiesce_all_vsi(struct i40e_pf *pf)
  * i40e_pf_unquiesce_all_vsi - Resume all VSIs on a PF
  * @pf: the PF
  **/
-void i40e_pf_unquiesce_all_vsi(struct i40e_pf *pf)
+static void i40e_pf_unquiesce_all_vsi(struct i40e_pf *pf)
 {
 	int v;
 
@@ -5405,7 +5004,7 @@ void i40e_pf_unquiesce_all_vsi(struct i40e_pf *pf)
  * @vsi: the VSI being configured
  *
  * Wait until all queues on a given VSI have been disabled.
-**/
+ **/
 int i40e_vsi_wait_queues_disabled(struct i40e_vsi *vsi)
 {
 	struct i40e_pf *pf = vsi->back;
@@ -5428,7 +5027,6 @@ int i40e_vsi_wait_queues_disabled(struct i40e_vsi *vsi)
 		/* Check and wait for the XDP Tx queue */
 		ret = i40e_pf_txq_wait(pf, pf_q + vsi->alloc_queue_pairs,
 				       false);
-
 		if (ret) {
 			dev_info(&pf->pdev->dev,
 				 "VSI seid %d XDP Tx ring %d disable timeout\n",
@@ -5449,7 +5047,7 @@ wait_rx:
 	return 0;
 }
 
-#ifdef CONFIG_DCB
+#ifdef CONFIG_I40E_DCB
 /**
  * i40e_pf_wait_queues_disabled - Wait for all queues of PF VSIs to be disabled
  * @pf: the PF
@@ -5471,7 +5069,8 @@ static int i40e_pf_wait_queues_disabled(struct i40e_pf *pf)
 
 	return ret;
 }
-#endif /* I40E_DCB */
+
+#endif
 
 /**
  * i40e_get_iscsi_tc_map - Return TC map for iSCSI APP
@@ -5563,7 +5162,6 @@ static u8 i40e_dcb_get_enabled_tc(struct i40e_dcbx_config *dcbcfg)
 	return enabled_tc;
 }
 
-#ifdef __TC_MQPRIO_MODE_MAX
 /**
  * i40e_mqprio_get_enabled_tc - Get enabled traffic classes
  * @pf: PF being queried
@@ -5581,7 +5179,6 @@ static u8 i40e_mqprio_get_enabled_tc(struct i40e_pf *pf)
 		enabled_tc |= BIT(i);
 	return enabled_tc;
 }
-#endif
 
 /**
  * i40e_pf_get_num_tc - Get enabled traffic classes for PF
@@ -5589,17 +5186,15 @@ static u8 i40e_mqprio_get_enabled_tc(struct i40e_pf *pf)
  *
  * Return number of traffic classes enabled for the given PF
  **/
-u8 i40e_pf_get_num_tc(struct i40e_pf *pf)
+static u8 i40e_pf_get_num_tc(struct i40e_pf *pf)
 {
 	struct i40e_hw *hw = &pf->hw;
-	u8 i, enabled_tc;
+	u8 i, enabled_tc = 1;
 	u8 num_tc = 0;
 	struct i40e_dcbx_config *dcbcfg = &hw->local_dcbx_config;
 
-#ifdef __TC_MQPRIO_MODE_MAX
 	if (pf->flags & I40E_FLAG_TC_MQPRIO)
 		return pf->vsi[pf->lan_vsi]->mqprio_qopt.qopt.num_tc;
-#endif
 
 	/* If neither MQPRIO nor DCB is enabled, then always use single TC */
 	if (!(pf->flags & I40E_FLAG_DCB_ENABLED))
@@ -5613,7 +5208,7 @@ u8 i40e_pf_get_num_tc(struct i40e_pf *pf)
 	if (pf->hw.func_caps.iscsi)
 		enabled_tc =  i40e_get_iscsi_tc_map(pf);
 	else
-		return 1;/* Only TC0 */
+		return 1; /* Only TC0 */
 
 	for (i = 0; i < I40E_MAX_TRAFFIC_CLASS; i++) {
 		if (enabled_tc & BIT(i))
@@ -5630,10 +5225,8 @@ u8 i40e_pf_get_num_tc(struct i40e_pf *pf)
  **/
 static u8 i40e_pf_get_tc_map(struct i40e_pf *pf)
 {
-#ifdef __TC_MQPRIO_MODE_MAX
 	if (pf->flags & I40E_FLAG_TC_MQPRIO)
 		return i40e_mqprio_get_enabled_tc(pf);
-#endif
 
 	/* If neither MQPRIO nor DCB is enabled for this PF then just return
 	 * default TC
@@ -5697,14 +5290,14 @@ static int i40e_vsi_get_bw_info(struct i40e_vsi *vsi)
 		/* Still continuing */
 	}
 
-	vsi->bw_limit = LE16_TO_CPU(bw_config.port_bw_limit);
+	vsi->bw_limit = le16_to_cpu(bw_config.port_bw_limit);
 	vsi->bw_max_quanta = bw_config.max_bw;
-	tc_bw_max = LE16_TO_CPU(bw_ets_config.tc_bw_max[0]) |
-		    (LE16_TO_CPU(bw_ets_config.tc_bw_max[1]) << 16);
+	tc_bw_max = le16_to_cpu(bw_ets_config.tc_bw_max[0]) |
+		    (le16_to_cpu(bw_ets_config.tc_bw_max[1]) << 16);
 	for (i = 0; i < I40E_MAX_TRAFFIC_CLASS; i++) {
 		vsi->bw_ets_share_credits[i] = bw_ets_config.share_credits[i];
 		vsi->bw_ets_limit_credits[i] =
-					LE16_TO_CPU(bw_ets_config.credits[i]);
+					le16_to_cpu(bw_ets_config.credits[i]);
 		/* 3 bits out of 4 for each TC */
 		vsi->bw_ets_max_quanta[i] = (u8)((tc_bw_max >> (i*4)) & 0x7);
 	}
@@ -5728,7 +5321,6 @@ static int i40e_vsi_configure_bw_alloc(struct i40e_vsi *vsi, u8 enabled_tc,
 	i40e_status ret;
 	int i;
 
-#ifdef __TC_MQPRIO_MODE_MAX
 	/* There is no need to reset BW when mqprio mode is on.  */
 	if (pf->flags & I40E_FLAG_TC_MQPRIO)
 		return 0;
@@ -5740,7 +5332,6 @@ static int i40e_vsi_configure_bw_alloc(struct i40e_vsi *vsi, u8 enabled_tc,
 				 vsi->seid);
 		return ret;
 	}
-#endif
 	bw_data.tc_valid_bits = enabled_tc;
 	for (i = 0; i < I40E_MAX_TRAFFIC_CLASS; i++)
 		bw_data.tc_bw_credits[i] = bw_share[i];
@@ -5835,6 +5426,58 @@ static void i40e_vsi_update_queue_map(struct i40e_vsi *vsi,
 }
 
 /**
+ * i40e_update_adq_vsi_queues - update queue mapping for ADq VSI
+ * @vsi: the VSI being reconfigured
+ * @vsi_offset: offset from main VF VSI
+ */
+int i40e_update_adq_vsi_queues(struct i40e_vsi *vsi, int vsi_offset)
+{
+	struct i40e_vsi_context ctxt = {};
+	struct i40e_pf *pf;
+	struct i40e_hw *hw;
+	int ret;
+
+	if (!vsi)
+		return I40E_ERR_PARAM;
+	pf = vsi->back;
+	hw = &pf->hw;
+
+	ctxt.seid = vsi->seid;
+	ctxt.pf_num = hw->pf_id;
+	ctxt.vf_num = vsi->vf_id + hw->func_caps.vf_base_id + vsi_offset;
+	ctxt.uplink_seid = vsi->uplink_seid;
+	ctxt.connection_type = I40E_AQ_VSI_CONN_TYPE_NORMAL;
+	ctxt.flags = I40E_AQ_VSI_TYPE_VF;
+	ctxt.info = vsi->info;
+
+	i40e_vsi_setup_queue_map(vsi, &ctxt, vsi->tc_config.enabled_tc,
+				 false);
+	if (vsi->reconfig_rss) {
+		vsi->rss_size = min_t(int, pf->alloc_rss_size,
+				      vsi->num_queue_pairs);
+		ret = i40e_vsi_config_rss(vsi);
+		if (ret) {
+			dev_info(&pf->pdev->dev, "Failed to reconfig rss for num_queues\n");
+			return ret;
+		}
+		vsi->reconfig_rss = false;
+	}
+
+	ret = i40e_aq_update_vsi_params(hw, &ctxt, NULL);
+	if (ret) {
+		dev_info(&pf->pdev->dev, "Update vsi config failed, err %s aq_err %s\n",
+			 i40e_stat_str(hw, ret),
+			 i40e_aq_str(hw, hw->aq.asq_last_status));
+		return ret;
+	}
+	/* update the local VSI info with updated queue map */
+	i40e_vsi_update_queue_map(vsi, &ctxt);
+	vsi->info.valid_sections = 0;
+
+	return ret;
+}
+
+/**
  * i40e_vsi_config_tc - Configure VSI Tx Scheduler for given TC map
  * @vsi: VSI to be configured
  * @enabled_tc: TC bitmap
@@ -5847,7 +5490,7 @@ static void i40e_vsi_update_queue_map(struct i40e_vsi *vsi,
  * It is expected that the VSI queues have been quisced before calling
  * this function.
  **/
-int i40e_vsi_config_tc(struct i40e_vsi *vsi, u8 enabled_tc)
+static int i40e_vsi_config_tc(struct i40e_vsi *vsi, u8 enabled_tc)
 {
 	u8 bw_share[I40E_MAX_TRAFFIC_CLASS] = {0};
 	struct i40e_pf *pf = vsi->back;
@@ -5855,15 +5498,11 @@ int i40e_vsi_config_tc(struct i40e_vsi *vsi, u8 enabled_tc)
 	struct i40e_vsi_context ctxt;
 	int ret = 0;
 	int i;
-#ifdef __TC_MQPRIO_MODE_MAX
+
 	/* Check if enabled_tc is same as existing or new TCs */
 	if (vsi->tc_config.enabled_tc == enabled_tc &&
 	    vsi->mqprio_qopt.mode != TC_MQPRIO_MODE_CHANNEL)
 		return ret;
-#else
-	if (vsi->tc_config.enabled_tc == enabled_tc)
-		return ret;
-#endif
 
 	/* Enable ETS TCs with equal BW Share for now across all VSIs */
 	for (i = 0; i < I40E_MAX_TRAFFIC_CLASS; i++) {
@@ -5915,8 +5554,6 @@ int i40e_vsi_config_tc(struct i40e_vsi *vsi, u8 enabled_tc)
 	ctxt.vf_num = 0;
 	ctxt.uplink_seid = vsi->uplink_seid;
 	ctxt.info = vsi->info;
-
-#ifdef __TC_MQPRIO_MODE_MAX
 	if (vsi->back->flags & I40E_FLAG_TC_MQPRIO) {
 		ret = i40e_vsi_setup_queue_map_mqprio(vsi, &ctxt, enabled_tc);
 		if (ret)
@@ -5924,6 +5561,7 @@ int i40e_vsi_config_tc(struct i40e_vsi *vsi, u8 enabled_tc)
 	} else {
 		i40e_vsi_setup_queue_map(vsi, &ctxt, enabled_tc, false);
 	}
+
 	/* On destroying the qdisc, reset vsi->rss_size, as number of enabled
 	 * queues changed.
 	 */
@@ -5938,10 +5576,6 @@ int i40e_vsi_config_tc(struct i40e_vsi *vsi, u8 enabled_tc)
 		}
 		vsi->reconfig_rss = false;
 	}
-#else
-	i40e_vsi_setup_queue_map(vsi, &ctxt, enabled_tc, false);
-#endif
-
 	if (vsi->back->flags & I40E_FLAG_IWARP_ENABLED) {
 		ctxt.info.valid_sections |=
 				cpu_to_le16(I40E_AQ_VSI_PROP_QUEUE_OPT_VALID);
@@ -5980,571 +5614,11 @@ out:
 }
 
 /**
- * i40e_veb_config_tc - Configure TCs for given VEB
- * @veb: given VEB
- * @enabled_tc: TC bitmap
- *
- * Configures given TC bitmap for VEB (switching) element
- **/
-int i40e_veb_config_tc(struct i40e_veb *veb, u8 enabled_tc)
-{
-	struct i40e_aqc_configure_switching_comp_bw_config_data bw_data = {0};
-	struct i40e_pf *pf = veb->pf;
-	int ret = 0;
-	int i;
-
-	/* No TCs or already enabled TCs just return */
-	if (!enabled_tc || veb->enabled_tc == enabled_tc)
-		return ret;
-
-	bw_data.tc_valid_bits = enabled_tc;
-	/* bw_data.absolute_credits is not set (relative) */
-
-	/* Enable ETS TCs with equal BW Share for now */
-	for (i = 0; i < I40E_MAX_TRAFFIC_CLASS; i++) {
-		if (enabled_tc & BIT(i))
-			bw_data.tc_bw_share_credits[i] = 1;
-	}
-
-	ret = i40e_aq_config_switch_comp_bw_config(&pf->hw, veb->seid,
-						   &bw_data, NULL);
-	if (ret) {
-		dev_info(&pf->pdev->dev,
-			 "VEB bw config failed, err %s aq_err %s\n",
-			 i40e_stat_str(&pf->hw, ret),
-			 i40e_aq_str(&pf->hw, pf->hw.aq.asq_last_status));
-		goto out;
-	}
-
-	/* Update the BW information */
-	ret = i40e_veb_get_bw_info(veb);
-	if (ret) {
-		dev_info(&pf->pdev->dev,
-			 "Failed getting veb bw config, err %s aq_err %s\n",
-			 i40e_stat_str(&pf->hw, ret),
-			 i40e_aq_str(&pf->hw, pf->hw.aq.asq_last_status));
-	}
-
-out:
-	return ret;
-}
-
-#ifdef CONFIG_DCB
-/**
- * i40e_dcb_reconfigure - Reconfigure all VEBs and VSIs
- * @pf: PF struct
- *
- * Reconfigure VEB/VSIs on a given PF; it is assumed that
- * the caller would've quiesce all the VSIs before calling
- * this function
- **/
-static void i40e_dcb_reconfigure(struct i40e_pf *pf)
-{
-	u8 tc_map = 0;
-	int ret;
-	u8 v;
-
-	/* Enable the TCs available on PF to all VEBs */
-	tc_map = i40e_pf_get_tc_map(pf);
-	for (v = 0; v < I40E_MAX_VEB; v++) {
-		if (!pf->veb[v])
-			continue;
-		ret = i40e_veb_config_tc(pf->veb[v], tc_map);
-		if (ret) {
-			dev_info(&pf->pdev->dev,
-				 "Failed configuring TC for VEB seid=%d\n",
-				 pf->veb[v]->seid);
-			/* Will try to configure as many components */
-		}
-	}
-
-	/* Update each VSI */
-	for (v = 0; v < pf->num_alloc_vsi; v++) {
-		if (!pf->vsi[v])
-			continue;
-
-		/* - Enable all TCs for the LAN VSI
-		 * - For all others keep them at TC0 for now
-		 */
-		if (v == pf->lan_vsi)
-			tc_map = i40e_pf_get_tc_map(pf);
-		else
-			tc_map = I40E_DEFAULT_TRAFFIC_CLASS;
-
-		ret = i40e_vsi_config_tc(pf->vsi[v], tc_map);
-		if (ret) {
-			dev_info(&pf->pdev->dev,
-				 "Failed configuring TC for VSI seid=%d\n",
-				 pf->vsi[v]->seid);
-			/* Will try to configure as many components */
-		} else {
-			/* Re-configure VSI vectors based on updated TC map */
-			i40e_vsi_map_rings_to_vectors(pf->vsi[v]);
-#ifdef HAVE_DCBNL_IEEE
-			if (pf->vsi[v]->netdev)
-				i40e_dcbnl_set_all(pf->vsi[v]);
-#endif /* HAVE_DCBNL_IEEE */
-		}
-	}
-}
-
-/**
- * i40e_resume_port_tx - Resume port Tx
- * @pf: PF struct
- *
- * Resume a port's Tx and issue a PF reset in case of failure to
- * resume.
- **/
-static int i40e_resume_port_tx(struct i40e_pf *pf)
-{
-	struct i40e_hw *hw = &pf->hw;
-	int ret;
-
-	ret = i40e_aq_resume_port_tx(hw, NULL);
-	if (ret) {
-		dev_info(&pf->pdev->dev,
-			 "Resume Port Tx failed, err %s aq_err %s\n",
-			  i40e_stat_str(&pf->hw, ret),
-			  i40e_aq_str(&pf->hw, pf->hw.aq.asq_last_status));
-		/* Schedule PF reset to recover */
-		set_bit(__I40E_PF_RESET_REQUESTED, pf->state);
-		i40e_service_event_schedule(pf);
-	}
-
-	return ret;
-}
-
-/**
- * i40e_init_pf_dcb - Initialize DCB configuration
- * @pf: PF being configured
- *
- * Query the current DCB configuration and cache it
- * in the hardware structure
- **/
-static int i40e_init_pf_dcb(struct i40e_pf *pf)
-{
-	struct i40e_hw *hw = &pf->hw;
-	int err = 0;
-
-	/* Do not enable DCB for SW1 and SW2 images even if the FW is capable
-	 * Also do not enable DCBx if FW LLDP agent is disabled
-	 */
-	if ((pf->hw_features & I40E_HW_NO_DCB_SUPPORT) ||
-	    (pf->flags & I40E_FLAG_DISABLE_FW_LLDP)) {
-		dev_info(&pf->pdev->dev, "DCB is not supported or FW LLDP is disabled\n");
-		err = I40E_NOT_SUPPORTED;
-		goto out;
-	}
-
-	err = i40e_init_dcb(hw, true);
-	if (!err) {
-		/* Device/Function is not DCBX capable */
-		if ((!hw->func_caps.dcb) ||
-		    (hw->dcbx_status == I40E_DCBX_STATUS_DISABLED)) {
-			dev_info(&pf->pdev->dev,
-				 "DCBX offload is not supported or is disabled for this PF.\n");
-		} else {
-			/* When status is not DISABLED then DCBX in FW */
-			pf->dcbx_cap = DCB_CAP_DCBX_LLD_MANAGED |
-				       DCB_CAP_DCBX_VER_IEEE;
-
-			pf->flags |= I40E_FLAG_DCB_CAPABLE;
-			/* Enable DCB tagging only when more than one TC
-			 * or explicity disable if only one TC
-			 */
-			if (i40e_dcb_get_num_tc(&hw->local_dcbx_config) > 1)
-				pf->flags |= I40E_FLAG_DCB_ENABLED;
-			else
-				pf->flags &= ~I40E_FLAG_DCB_ENABLED;
-			dev_dbg(&pf->pdev->dev,
-				"DCBX offload is supported for this PF.\n");
-		}
-	} else if (pf->hw.aq.asq_last_status == I40E_AQ_RC_EPERM) {
-		dev_info(&pf->pdev->dev, "FW LLDP disabled for this PF.\n");
-		pf->flags |= I40E_FLAG_DISABLE_FW_LLDP;
-	} else {
-		dev_info(&pf->pdev->dev,
-			 "Query for DCB configuration failed, err %s aq_err %s\n",
-			 i40e_stat_str(&pf->hw, err),
-			 i40e_aq_str(&pf->hw, pf->hw.aq.asq_last_status));
-	}
-
-out:
-	return err;
-}
-
-#endif /* CONFIG_DCB */
-#define SPEED_SIZE 14
-#define FC_SIZE 8
-/**
- * i40e_print_link_message - print link up or down
- * @vsi: the VSI for which link needs a message
- * @isup: true of link is up, false otherwise
- */
-void i40e_print_link_message(struct i40e_vsi *vsi, bool isup)
-{
-	enum i40e_aq_link_speed new_speed;
-	struct i40e_pf *pf = vsi->back;
-	char *speed = "Unknown ";
-	char *fc = "Unknown";
-	char *fec = "";
-	char *req_fec = "";
-	char *an = "";
-
-	if (isup)
-		new_speed = pf->hw.phy.link_info.link_speed;
-	else
-		new_speed = I40E_LINK_SPEED_UNKNOWN;
-
-	if ((vsi->current_isup == isup) && (vsi->current_speed == new_speed))
-		return;
-
-	vsi->current_isup = isup;
-	vsi->current_speed = new_speed;
-
-	if (!isup) {
-		netdev_info(vsi->netdev, "NIC Link is Down\n");
-		return;
-	}
-
-	/* Warn user if link speed on NPAR enabled partition is not at
-	 * least 10GB
-	 */
-	if (pf->hw.func_caps.npar_enable &&
-	    (pf->hw.phy.link_info.link_speed == I40E_LINK_SPEED_1GB ||
-	     pf->hw.phy.link_info.link_speed == I40E_LINK_SPEED_100MB))
-		netdev_warn(vsi->netdev,
-			    "The partition detected link speed that is less than 10Gbps\n");
-
-	switch (pf->hw.phy.link_info.link_speed) {
-	case I40E_LINK_SPEED_40GB:
-		speed = "40 G";
-		break;
-	case I40E_LINK_SPEED_20GB:
-		speed = "20 G";
-		break;
-	case I40E_LINK_SPEED_25GB:
-		speed = "25 G";
-		break;
-	case I40E_LINK_SPEED_10GB:
-		speed = "10 G";
-		break;
-	case I40E_LINK_SPEED_5GB:
-		speed = "5 G";
-		break;
-	case I40E_LINK_SPEED_2_5GB:
-		speed = "2.5 G";
-		break;
-	case I40E_LINK_SPEED_1GB:
-		speed = "1000 M";
-		break;
-	case I40E_LINK_SPEED_100MB:
-		speed = "100 M";
-		break;
-	default:
-		break;
-	}
-
-	switch (pf->hw.fc.current_mode) {
-	case I40E_FC_FULL:
-		fc = "RX/TX";
-		break;
-	case I40E_FC_TX_PAUSE:
-		fc = "TX";
-		break;
-	case I40E_FC_RX_PAUSE:
-		fc = "RX";
-		break;
-	default:
-		fc = "None";
-		break;
-	}
-
-	if (pf->hw.phy.link_info.link_speed == I40E_LINK_SPEED_25GB) {
-		req_fec = "None";
-		fec = "None";
-		an = "False";
-
-		if (pf->hw.phy.link_info.an_info & I40E_AQ_AN_COMPLETED)
-			an = "True";
-
-		if (pf->hw.phy.link_info.fec_info &
-		    I40E_AQ_CONFIG_FEC_KR_ENA)
-			fec = "CL74 FC-FEC/BASE-R";
-		else if (pf->hw.phy.link_info.fec_info &
-			 I40E_AQ_CONFIG_FEC_RS_ENA)
-			fec = "CL108 RS-FEC";
-
-		/* 'CL108 RS-FEC' should be displayed when RS is requested, or
-		 * both RS and FC are requested
-		 */
-		if (pf->hw.phy.link_info.req_fec_info &
-		    (I40E_AQ_REQUEST_FEC_KR | I40E_AQ_REQUEST_FEC_RS)) {
-			if (pf->hw.phy.link_info.req_fec_info &
-			    I40E_AQ_REQUEST_FEC_RS)
-				req_fec = "CL108 RS-FEC";
-			else
-				req_fec = "CL74 FC-FEC/BASE-R";
-		}
-		netdev_info(vsi->netdev,
-			    "NIC Link is Up, %sbps Full Duplex, Requested FEC: %s, Negotiated FEC: %s, Autoneg: %s, Flow Control: %s\n",
-			    speed, req_fec, fec, an, fc);
-	} else {
-		struct ethtool_eee edata;
-
-		edata.supported = 0;
-		edata.eee_enabled = false;
-#ifdef HAVE_RHEL6_ETHTOOL_OPS_EXT_STRUCT
-		if (get_ethtool_ops_ext(vsi->netdev)->get_eee)
-			get_ethtool_ops_ext(vsi->netdev)
-				->get_eee(vsi->netdev, &edata);
-#else
-		if (vsi->netdev->ethtool_ops->get_eee)
-			vsi->netdev->ethtool_ops->get_eee(vsi->netdev, &edata);
-#endif /* HAVE_RHEL6_ETHTOOL_OPS_EXT_STRUCT */
-
-		if (edata.supported)
-			netdev_info(vsi->netdev,
-				    "NIC Link is Up, %sbps Full Duplex, Flow Control: %s, EEE: %s\n",
-				    speed, fc,
-				    edata.eee_enabled ? "Enabled" : "Disabled");
-		else
-			netdev_info(vsi->netdev,
-				    "NIC Link is Up, %sbps Full Duplex, Flow Control: %s\n",
-				    speed, fc);
-	}
-
-}
-
-/**
- * i40e_up_complete - Finish the last steps of bringing up a connection
- * @vsi: the VSI being configured
- **/
-static int i40e_up_complete(struct i40e_vsi *vsi)
-{
-	struct i40e_pf *pf = vsi->back;
-	int err;
-
-	if (pf->flags & I40E_FLAG_MSIX_ENABLED)
-		i40e_vsi_configure_msix(vsi);
-	else
-		i40e_configure_msi_and_legacy(vsi);
-
-	/* start rings */
-	err = i40e_vsi_start_rings(vsi);
-	if (err)
-		return err;
-
-	clear_bit(__I40E_VSI_DOWN, vsi->state);
-	i40e_napi_enable_all(vsi);
-	i40e_vsi_enable_irq(vsi);
-
-	if ((pf->hw.phy.link_info.link_info & I40E_AQ_LINK_UP) &&
-	    (vsi->netdev)) {
-		i40e_print_link_message(vsi, true);
-		netif_tx_start_all_queues(vsi->netdev);
-		netif_carrier_on(vsi->netdev);
-	}
-
-	/* replay flow filters */
-	if (vsi->type == I40E_VSI_FDIR) {
-		/* reset fd counters */
-		pf->fd_add_err = pf->fd_atr_cnt = 0;
-		i40e_fdir_filter_restore(vsi);
-		i40e_cloud_filter_restore(pf);
-	}
-
-	/* On the next run of the service_task, notify any clients of the new
-	 * opened netdev
-	 */
-	set_bit(__I40E_CLIENT_SERVICE_REQUESTED, pf->state);
-	i40e_service_event_schedule(pf);
-
-	return 0;
-}
-
-/**
- * i40e_vsi_reinit_locked - Reset the VSI
- * @vsi: the VSI being configured
- *
- * Rebuild the ring structs after some configuration
- * has changed, e.g. MTU size.
- **/
-static void i40e_vsi_reinit_locked(struct i40e_vsi *vsi)
-{
-	struct i40e_pf *pf = vsi->back;
-
-	WARN_ON(in_interrupt());
-	while (test_and_set_bit(__I40E_CONFIG_BUSY, pf->state))
-		usleep_range(1000, 2000);
-	i40e_down(vsi);
-	i40e_up(vsi);
-	clear_bit(__I40E_CONFIG_BUSY, pf->state);
-}
-
-/**
- * i40e_up - Bring the connection back up after being down
- * @vsi: the VSI being configured
- **/
-int i40e_up(struct i40e_vsi *vsi)
-{
-	int err;
-
-	if ((vsi->type == I40E_VSI_MAIN &&
-	     vsi->back->flags & I40E_FLAG_LINK_DOWN_ON_CLOSE_ENABLED) ||
-	    (vsi->back->flags & I40E_FLAG_TOTAL_PORT_SHUTDOWN))
-		i40e_force_link_state(vsi->back, true);
-
-	err = i40e_vsi_configure(vsi);
-	if (!err)
-		err = i40e_up_complete(vsi);
-
-	return err;
-}
-
-/**
- * i40e_force_link_state - Force the link status
- * @pf: board private structure
- * @is_up: whether the link state should be forced up or down
- **/
-static i40e_status i40e_force_link_state(struct i40e_pf *pf, bool is_up)
-{
-	struct i40e_aq_get_phy_abilities_resp abilities;
-	struct i40e_aq_set_phy_config config = {0};
-	struct i40e_hw *hw = &pf->hw;
-	bool non_zero_phy_type;
-	i40e_status err;
-	u64 mask;
-	u8 speed;
-
-	non_zero_phy_type = is_up;
-	/* Card might've been put in an unstable state by other drivers
-	 * and applications, which causes incorrect speed values being
-	 * set on startup. In order to clear speed registers, we call
-	 * get_phy_capabilities twice, once to get initial state of
-	 * available speeds, and once to get current phy config.
-	 */
-	err = i40e_aq_get_phy_capabilities(hw, false, true, &abilities,
-					   NULL);
-	if (err) {
-		dev_err(&pf->pdev->dev,
-			"failed to get phy cap., ret =  %s last_status =  %s\n",
-			i40e_stat_str(hw, err),
-			i40e_aq_str(hw, hw->aq.asq_last_status));
-		return err;
-	}
-	speed = abilities.link_speed;
-
-	/* Get the current phy config */
-	err = i40e_aq_get_phy_capabilities(hw, false, false, &abilities,
-					   NULL);
-	if (err) {
-		dev_err(&pf->pdev->dev,
-			"failed to get phy cap., ret =  %s last_status =  %s\n",
-			i40e_stat_str(hw, err),
-			i40e_aq_str(hw, hw->aq.asq_last_status));
-		return err;
-	}
-
-	/* If link needs to go up, but was not forced to go down,
-	 * and its speed values are OK, no need for a flap
-	 * if non_zero_phy_type was set, still need to force up
-	 */
-	if (pf->flags & I40E_FLAG_TOTAL_PORT_SHUTDOWN)
-		non_zero_phy_type = true;
-	else if (is_up && abilities.phy_type != 0 && abilities.link_speed != 0)
-		return I40E_SUCCESS;
-
-	/* To force link we need to set bits for all supported PHY types,
-	 * but there are now more than 32, so we need to split the bitmap
-	 * across two fields.
-	 */
-	mask = I40E_PHY_TYPES_BITMASK;
-	config.phy_type =
-		non_zero_phy_type ? cpu_to_le32((u32)(mask & 0xffffffff)) : 0;
-	config.phy_type_ext =
-		non_zero_phy_type ? (u8)((mask >> 32) & 0xff) : 0;
-	/* Copy the old settings, except of phy_type */
-	config.abilities = abilities.abilities;
-	if (pf->flags & I40E_FLAG_TOTAL_PORT_SHUTDOWN) {
-		if (is_up)
-			config.abilities |= I40E_AQ_PHY_ENABLE_LINK;
-		else
-			config.abilities &= ~(I40E_AQ_PHY_ENABLE_LINK);
-	}
-	if (abilities.link_speed != 0)
-		config.link_speed = abilities.link_speed;
-	else
-		config.link_speed = speed;
-	config.eee_capability = abilities.eee_capability;
-	config.eeer = abilities.eeer_val;
-	config.low_power_ctrl = abilities.d3_lpan;
-	config.fec_config = abilities.fec_cfg_curr_mod_ext_info &
-			    I40E_AQ_PHY_FEC_CONFIG_MASK;
-	err = i40e_aq_set_phy_config(hw, &config, NULL);
-
-	if (err) {
-		dev_err(&pf->pdev->dev,
-			"set phy config ret =  %s last_status =  %s\n",
-			i40e_stat_str(&pf->hw, err),
-			i40e_aq_str(&pf->hw, pf->hw.aq.asq_last_status));
-		return err;
-	}
-
-	/* Update the link info */
-	err = i40e_update_link_info(hw);
-	if (err) {
-		/* Wait a little bit (on 40G cards it sometimes takes a really
-		 * long time for link to come back from the atomic reset)
-		 * and try once more
-		 */
-		msleep(1000);
-		i40e_update_link_info(hw);
-	}
-
-	i40e_aq_set_link_restart_an(hw, is_up, NULL);
-
-	return I40E_SUCCESS;
-}
-
-/**
- * i40e_down - Shutdown the connection processing
- * @vsi: the VSI being stopped
- **/
-void i40e_down(struct i40e_vsi *vsi)
-{
-	int i;
-
-	/* It is assumed that the caller of this function
-	 * sets the vsi->state __I40E_VSI_DOWN bit.
-	 */
-	if (vsi->netdev) {
-		netif_carrier_off(vsi->netdev);
-		netif_tx_disable(vsi->netdev);
-	}
-	i40e_vsi_disable_irq(vsi);
-	i40e_vsi_stop_rings(vsi);
-	if ((vsi->type == I40E_VSI_MAIN &&
-	     vsi->back->flags & I40E_FLAG_LINK_DOWN_ON_CLOSE_ENABLED) ||
-	    (vsi->back->flags & I40E_FLAG_TOTAL_PORT_SHUTDOWN))
-		i40e_force_link_state(vsi->back, false);
-	i40e_napi_disable_all(vsi);
-
-	for (i = 0; i < vsi->num_queue_pairs; i++) {
-		i40e_clean_tx_ring(vsi->tx_rings[i]);
-		if (i40e_enabled_xdp_vsi(vsi))
-			i40e_clean_tx_ring(vsi->xdp_rings[i]);
-		i40e_clean_rx_ring(vsi->rx_rings[i]);
-	}
-
-}
-
-/**
  * i40e_get_link_speed - Returns link speed for the interface
  * @vsi: VSI to be configured
  *
  **/
-int i40e_get_link_speed(struct i40e_vsi *vsi)
+static int i40e_get_link_speed(struct i40e_vsi *vsi)
 {
 	struct i40e_pf *pf = vsi->back;
 
@@ -6565,6 +5639,26 @@ int i40e_get_link_speed(struct i40e_vsi *vsi)
 }
 
 /**
+ * i40e_bw_bytes_to_mbits - Convert max_tx_rate from bytes to mbits
+ * @vsi: Pointer to vsi structure
+ * @max_tx_rate: max TX rate in bytes to be converted into Mbits
+ *
+ * Helper function to convert units before send to set BW limit
+ **/
+static u64 i40e_bw_bytes_to_mbits(struct i40e_vsi *vsi, u64 max_tx_rate)
+{
+	if (max_tx_rate < I40E_BW_MBPS_DIVISOR) {
+		dev_warn(&vsi->back->pdev->dev,
+			 "Setting max tx rate to minimum usable value of 50Mbps.\n");
+		max_tx_rate = I40E_BW_CREDIT_DIVISOR;
+	} else {
+		do_div(max_tx_rate, I40E_BW_MBPS_DIVISOR);
+	}
+
+	return max_tx_rate;
+}
+
+/**
  * i40e_set_bw_limit - setup BW limit for Tx traffic based on max_tx_rate
  * @vsi: VSI to be configured
  * @seid: seid of the channel/VSI
@@ -6575,6 +5669,7 @@ int i40e_get_link_speed(struct i40e_vsi *vsi)
 int i40e_set_bw_limit(struct i40e_vsi *vsi, u16 seid, u64 max_tx_rate)
 {
 	struct i40e_pf *pf = vsi->back;
+	u64 credits = 0;
 	int speed = 0;
 	int ret = 0;
 
@@ -6585,192 +5680,22 @@ int i40e_set_bw_limit(struct i40e_vsi *vsi, u16 seid, u64 max_tx_rate)
 			max_tx_rate, seid);
 		return -EINVAL;
 	}
-	if (max_tx_rate && max_tx_rate < 50) {
+	if (max_tx_rate && max_tx_rate < I40E_BW_CREDIT_DIVISOR) {
 		dev_warn(&pf->pdev->dev,
 			 "Setting max tx rate to minimum usable value of 50Mbps.\n");
-		max_tx_rate = 50;
+		max_tx_rate = I40E_BW_CREDIT_DIVISOR;
 	}
 
 	/* Tx rate credits are in values of 50Mbps, 0 is disabled */
-	ret = i40e_aq_config_vsi_bw_limit(&pf->hw, seid,
-					  max_tx_rate / I40E_BW_CREDIT_DIVISOR,
+	credits = max_tx_rate;
+	do_div(credits, I40E_BW_CREDIT_DIVISOR);
+	ret = i40e_aq_config_vsi_bw_limit(&pf->hw, seid, credits,
 					  I40E_MAX_BW_INACTIVE_ACCUM, NULL);
 	if (ret)
 		dev_err(&pf->pdev->dev,
 			"Failed set tx rate (%llu Mbps) for vsi->seid %u, err %s aq_err %s\n",
 			max_tx_rate, seid, i40e_stat_str(&pf->hw, ret),
 			i40e_aq_str(&pf->hw, pf->hw.aq.asq_last_status));
-	return ret;
-}
-
-#ifdef __TC_MQPRIO_MODE_MAX
-/**
- * i40e_validate_and_set_switch_mode - sets up switch mode correctly
- * @vsi: ptr to VSI which has PF backing
- *
- * Sets up switch mode correctly if it needs to be changed and perform
- * what are allowed modes.
- **/
-static int i40e_validate_and_set_switch_mode(struct i40e_vsi *vsi)
-{
-	u8 mode;
-	struct i40e_pf *pf = vsi->back;
-	struct i40e_hw *hw = &pf->hw;
-	int ret;
-
-	ret = i40e_get_capabilities(pf, i40e_aqc_opc_list_dev_capabilities);
-	if (ret)
-		return -EINVAL;
-
-	if (hw->dev_caps.switch_mode) {
-		/* if switch mode is set, support mode2 (non-tunneled for
-		 * cloud filter) for now
-		 */
-		u32 switch_mode = hw->dev_caps.switch_mode &
-				  I40E_SWITCH_MODE_MASK;
-		if (switch_mode >= I40E_CLOUD_FILTER_MODE1) {
-			if (switch_mode == I40E_CLOUD_FILTER_MODE2)
-				return 0;
-			dev_err(&pf->pdev->dev,
-				"Invalid switch_mode (%d), only non-tunneled mode for cloud filter is supported\n",
-				hw->dev_caps.switch_mode);
-			return -EINVAL;
-		}
-	}
-
-	/* Set Bit 7 to be valid */
-	mode = I40E_AQ_SET_SWITCH_BIT7_VALID;
-
-	/* Set L4type for TCP support */
-	mode |= I40E_AQ_SET_SWITCH_L4_TYPE_TCP;
-
-	/* Set cloud filter mode */
-	mode |= I40E_AQ_SET_SWITCH_MODE_NON_TUNNEL;
-
-	/* Prep mode field for set_switch_config */
-	ret = i40e_aq_set_switch_config(hw, pf->last_sw_conf_flags,
-					pf->last_sw_conf_valid_flags,
-					mode, NULL);
-	if (ret && hw->aq.asq_last_status != I40E_AQ_RC_ESRCH)
-		dev_err(&pf->pdev->dev,
-			"couldn't set switch config bits, err %s aq_err %s\n",
-			i40e_stat_str(hw, ret),
-			i40e_aq_str(hw,
-				    hw->aq.asq_last_status));
-
-	return ret;
-}
-
-/**
- * i40e_add_del_cloud_filter_big_buf - Add/del cloud filter using big_buf
- * @vsi: pointer to VSI
- * @filter: cloud filter rule
- * @add: if true, add, if false, delete
- *
- * Add or delete a cloud filter for a specific flow spec using big buffer.
- * Returns 0 if the filter were successfully added.
- **/
-int i40e_add_del_cloud_filter_big_buf(struct i40e_vsi *vsi,
-				      struct i40e_cloud_filter *filter,
-				      bool add)
-{
-	struct i40e_aqc_cloud_filters_element_bb cld_filter;
-	struct i40e_pf *pf = vsi->back;
-	int ret;
-
-	if (i40e_is_l4mode_enabled()) {
-		dev_err(&pf->pdev->dev,
-			"Not expected to run in L4 cloud filter mode\n");
-		return -EINVAL;
-	}
-
-	/* Both (src/dst) valid mac_addr are not supported */
-	if ((is_valid_ether_addr(filter->dst_mac) &&
-	     is_valid_ether_addr(filter->src_mac)) ||
-	    (is_multicast_ether_addr(filter->dst_mac) &&
-	     is_multicast_ether_addr(filter->src_mac)))
-		return -EOPNOTSUPP;
-
-	/* Big buffer cloud filter needs 'L4 port' to be non-zero. Also, UDP
-	 * ports are not supported via big buffer now.
-	 */
-	if (!filter->dst_port || filter->ip_proto == IPPROTO_UDP)
-		return -EOPNOTSUPP;
-
-	/* adding filter using src_port/src_ip is not supported at this stage */
-	if (filter->src_port || filter->src_ipv4 ||
-	    !ipv6_addr_any(&filter->ip.v6.src_ip6))
-		return -EOPNOTSUPP;
-
-	/* copy element needed to add cloud filter from filter */
-	i40e_set_cld_element(filter, &cld_filter.element);
-
-	if (is_valid_ether_addr(filter->dst_mac) ||
-	    is_valid_ether_addr(filter->src_mac) ||
-	    is_multicast_ether_addr(filter->dst_mac) ||
-	    is_multicast_ether_addr(filter->src_mac)) {
-		/* MAC + IP : unsupported mode */
-		if (filter->dst_ipv4)
-			return -EOPNOTSUPP;
-
-		/* since we validated that L4 port must be valid before
-		 * we get here, start with respective "flags" value
-		 * and update if vlan is present or not
-		 */
-		cld_filter.element.flags =
-			cpu_to_le16(I40E_AQC_ADD_CLOUD_FILTER_MAC_PORT);
-
-		if (filter->vlan_id) {
-			cld_filter.element.flags =
-			cpu_to_le16(I40E_AQC_ADD_CLOUD_FILTER_MAC_VLAN_PORT);
-		}
-
-	} else if (filter->dst_ipv4 ||
-		   !ipv6_addr_any(&filter->ip.v6.dst_ip6)) {
-		cld_filter.element.flags =
-				cpu_to_le16(I40E_AQC_ADD_CLOUD_FILTER_IP_PORT);
-		if (filter->n_proto == ETH_P_IPV6)
-			cld_filter.element.flags |=
-				cpu_to_le16(I40E_AQC_ADD_CLOUD_FLAGS_IPV6);
-		else
-			cld_filter.element.flags |=
-				cpu_to_le16(I40E_AQC_ADD_CLOUD_FLAGS_IPV4);
-	} else {
-		dev_err(&pf->pdev->dev,
-			"either mac or ip has to be valid for cloud filter\n");
-		return -EINVAL;
-	}
-
-	/* Now copy L4 port in Byte 6..7 in general fields */
-	cld_filter.general_fields[I40E_AQC_ADD_CLOUD_FV_FLU_0X16_WORD0] =
-						be16_to_cpu(filter->dst_port);
-
-	if (add) {
-		/* Validate current device switch mode, change if necessary */
-		ret = i40e_validate_and_set_switch_mode(vsi);
-		if (ret) {
-			dev_err(&pf->pdev->dev,
-				"failed to set switch mode, ret %d\n",
-				ret);
-			return ret;
-		}
-
-		ret = i40e_aq_add_cloud_filters_bb(&pf->hw, filter->seid,
-						   &cld_filter, 1);
-	} else {
-		ret = i40e_aq_rem_cloud_filters_bb(&pf->hw, filter->seid,
-						   &cld_filter, 1);
-	}
-
-	if (ret)
-		dev_dbg(&pf->pdev->dev,
-			"Failed to %s cloud filter(big buffer) err %d aq_err %d\n",
-			add ? "add" : "delete", ret, pf->hw.aq.asq_last_status);
-	else
-		dev_info(&pf->pdev->dev,
-			 "%s cloud filter for VSI: %d, L4 port: %d\n",
-			 add ? "add" : "delete", filter->seid,
-			 ntohs(filter->dst_port));
 	return ret;
 }
 
@@ -6826,29 +5751,6 @@ static void i40e_remove_queue_channels(struct i40e_vsi *vsi)
 			dev_info(&vsi->back->pdev->dev,
 				 "Failed to reset tx rate for ch->seid %u\n",
 				 ch->seid);
-
-		/* delete cloud filters associated with this channel */
-		hlist_for_each_entry_safe(cfilter, node,
-					  &pf->cloud_filter_list, cloud_node) {
-			if (cfilter->seid != ch->seid)
-				continue;
-
-			hash_del(&cfilter->cloud_node);
-			if (cfilter->dst_port)
-				ret = i40e_add_del_cloud_filter_big_buf(vsi,
-									cfilter,
-									false);
-			else
-				ret = i40e_add_del_cloud_filter(vsi, cfilter,
-								false);
-			last_aq_status = pf->hw.aq.asq_last_status;
-			if (ret)
-				dev_info(&pf->pdev->dev,
-					 "Failed to delete cloud filter, err %s aq_err %s\n",
-					 i40e_stat_str(&pf->hw, ret),
-					 i40e_aq_str(&pf->hw, last_aq_status));
-			kfree(cfilter);
-		}
 
 		/* delete cloud filters associated with this channel */
 		hlist_for_each_entry_safe(cfilter, node,
@@ -7021,31 +5923,29 @@ static int i40e_vsi_reconfig_rss(struct i40e_vsi *vsi, u16 rss_size)
 /**
  * i40e_channel_setup_queue_map - Setup a channel queue map
  * @pf: ptr to PF device
+ * @vsi: the VSI being setup
  * @ctxt: VSI context structure
  * @ch: ptr to channel structure
  *
  * Setup queue map for a specific channel
  **/
-static int i40e_channel_setup_queue_map(struct i40e_pf *pf,
-					struct i40e_vsi_context *ctxt,
-					struct i40e_channel *ch)
+static void i40e_channel_setup_queue_map(struct i40e_pf *pf,
+					 struct i40e_vsi_context *ctxt,
+					 struct i40e_channel *ch)
 {
-	u16 qmap, sections = 0;
+	u16 qcount, qmap, sections = 0;
 	u8 offset = 0;
 	int pow;
-
-	if (ch->num_queue_pairs > pf->num_lan_msix) {
-		dev_err(&pf->pdev->dev,
-			"Requested queues number exceeded max available MSI-X vectors. Refused to set queue map\n");
-		return -EINVAL;
-	}
 
 	sections = I40E_AQ_VSI_PROP_QUEUE_MAP_VALID;
 	sections |= I40E_AQ_VSI_PROP_SCHED_VALID;
 
+	qcount = min_t(int, ch->num_queue_pairs, pf->num_lan_msix);
+	ch->num_queue_pairs = qcount;
+
 	/* find the next higher power-of-2 of num queue pairs */
-	pow = ilog2(ch->num_queue_pairs);
-	if (!is_power_of_2(ch->num_queue_pairs))
+	pow = ilog2(qcount);
+	if (!is_power_of_2(qcount))
 		pow++;
 
 	qmap = (offset << I40E_AQ_VSI_TC_QUE_OFFSET_SHIFT) |
@@ -7058,8 +5958,6 @@ static int i40e_channel_setup_queue_map(struct i40e_pf *pf,
 	ctxt->info.mapping_flags |= cpu_to_le16(I40E_AQ_VSI_QUE_MAP_CONTIG);
 	ctxt->info.queue_mapping[0] = cpu_to_le16(ch->base_queue);
 	ctxt->info.valid_sections |= cpu_to_le16(sections);
-
-	return 0;
 }
 
 /**
@@ -7100,9 +5998,7 @@ static int i40e_add_channel(struct i40e_pf *pf, u16 uplink_seid,
 	}
 
 	/* Set queue map for a given VSI context */
-	ret = i40e_channel_setup_queue_map(pf, &ctxt, ch);
-	if (ret)
-		return ret;
+	i40e_channel_setup_queue_map(pf, &ctxt, ch);
 
 	/* Now time to create VSI */
 	ret = i40e_aq_add_vsi(hw, &ctxt, NULL);
@@ -7115,11 +6011,13 @@ static int i40e_add_channel(struct i40e_pf *pf, u16 uplink_seid,
 		return -ENOENT;
 	}
 
-	/* Success, update channel */
-	ch->enabled_tc = enabled_tc;
+	/* Success, update channel, set enabled_tc only if the channel
+	 * is not a macvlan
+	 */
+	ch->enabled_tc = !i40e_is_channel_macvlan(ch) && enabled_tc;
 	ch->seid = ctxt.seid;
 	ch->vsi_number = ctxt.vsi_number;
-	ch->stat_counter_idx = le16_to_cpu(ctxt.info.stat_counter_idx);
+	ch->stat_counter_idx = cpu_to_le16(ctxt.info.stat_counter_idx);
 
 	/* copy just the sections touched not the entire info
 	 * since not all sections are valid as returned by
@@ -7268,7 +6166,8 @@ static inline int i40e_setup_hw_channel(struct i40e_pf *pf,
 /**
  * i40e_setup_channel - setup new channel using uplink element
  * @pf: ptr to PF device
- * @vsi: the VSI being setup
+ * @type: type of channel to be created (VMDq2/VF)
+ * @uplink_seid: underlying HW switching element (VEB) ID
  * @ch: ptr to channel structure
  *
  * Setup new channel (VSI) based on specified type (VMDq2/VF)
@@ -7300,6 +6199,63 @@ static bool i40e_setup_channel(struct i40e_pf *pf, struct i40e_vsi *vsi,
 	}
 
 	return ch->initialized ? true : false;
+}
+
+/**
+ * i40e_validate_and_set_switch_mode - sets up switch mode correctly
+ * @vsi: ptr to VSI which has PF backing
+ *
+ * Sets up switch mode correctly if it needs to be changed and perform
+ * what are allowed modes.
+ **/
+static int i40e_validate_and_set_switch_mode(struct i40e_vsi *vsi)
+{
+	u8 mode;
+	struct i40e_pf *pf = vsi->back;
+	struct i40e_hw *hw = &pf->hw;
+	int ret;
+
+	ret = i40e_get_capabilities(pf, i40e_aqc_opc_list_dev_capabilities);
+	if (ret)
+		return -EINVAL;
+
+	if (hw->dev_caps.switch_mode) {
+		/* if switch mode is set, support mode2 (non-tunneled for
+		 * cloud filter) for now
+		 */
+		u32 switch_mode = hw->dev_caps.switch_mode &
+				  I40E_SWITCH_MODE_MASK;
+		if (switch_mode >= I40E_CLOUD_FILTER_MODE1) {
+			if (switch_mode == I40E_CLOUD_FILTER_MODE2)
+				return 0;
+			dev_err(&pf->pdev->dev,
+				"Invalid switch_mode (%d), only non-tunneled mode for cloud filter is supported\n",
+				hw->dev_caps.switch_mode);
+			return -EINVAL;
+		}
+	}
+
+	/* Set Bit 7 to be valid */
+	mode = I40E_AQ_SET_SWITCH_BIT7_VALID;
+
+	/* Set L4type for TCP support */
+	mode |= I40E_AQ_SET_SWITCH_L4_TYPE_TCP;
+
+	/* Set cloud filter mode */
+	mode |= I40E_AQ_SET_SWITCH_MODE_NON_TUNNEL;
+
+	/* Prep mode field for set_switch_config */
+	ret = i40e_aq_set_switch_config(hw, pf->last_sw_conf_flags,
+					pf->last_sw_conf_valid_flags,
+					mode, NULL);
+	if (ret && hw->aq.asq_last_status != I40E_AQ_RC_ESRCH)
+		dev_err(&pf->pdev->dev,
+			"couldn't set switch config bits, err %s aq_err %s\n",
+			i40e_stat_str(hw, ret),
+			i40e_aq_str(hw,
+				    hw->aq.asq_last_status));
+
+	return ret;
 }
 
 /**
@@ -7338,6 +6294,7 @@ int i40e_create_queue_channel(struct i40e_vsi *vsi,
 	/* By default we are in VEPA mode, if this is the first VF/VMDq
 	 * VSI to be added switch to VEB mode.
 	 */
+
 	if (!(pf->flags & I40E_FLAG_VEB_MODE_ENABLED)) {
 		pf->flags |= I40E_FLAG_VEB_MODE_ENABLED;
 
@@ -7347,9 +6304,9 @@ int i40e_create_queue_channel(struct i40e_vsi *vsi,
 			else
 				i40e_do_reset_safe(pf, I40E_PF_RESET_FLAG);
 		}
-	/* now onwards for main VSI, number of queues will be value
-	 * of TC0's queue count
-	 */
+		/* now onwards for main VSI, number of queues will be value
+		 * of TC0's queue count
+		 */
 	}
 
 	/* By this time, vsi->cnt_q_avail shall be set to non-zero and
@@ -7363,7 +6320,7 @@ int i40e_create_queue_channel(struct i40e_vsi *vsi,
 	}
 
 	/* reconfig_rss only if vsi type is MAIN_VSI */
-	if (reconfig_rss && vsi->type == I40E_VSI_MAIN) {
+	if (reconfig_rss && (vsi->type == I40E_VSI_MAIN)) {
 		err = i40e_vsi_reconfig_rss(vsi, ch->num_queue_pairs);
 		if (err) {
 			dev_info(&pf->pdev->dev,
@@ -7384,13 +6341,17 @@ int i40e_create_queue_channel(struct i40e_vsi *vsi,
 
 	/* configure VSI for BW limit */
 	if (ch->max_tx_rate) {
+		u64 credits = ch->max_tx_rate;
+
 		if (i40e_set_bw_limit(vsi, ch->seid, ch->max_tx_rate))
 			return -EINVAL;
 
+		do_div(credits, I40E_BW_CREDIT_DIVISOR);
 		dev_dbg(&pf->pdev->dev,
 			"Set tx rate of %llu Mbps (count of 50Mbps %llu) for vsi->seid %u\n",
 			ch->max_tx_rate,
-			ch->max_tx_rate / I40E_BW_CREDIT_DIVISOR, ch->seid);
+			credits,
+			ch->seid);
 	}
 
 	/* in case of VF, this will be main SRIOV VSI */
@@ -7411,6 +6372,7 @@ int i40e_create_queue_channel(struct i40e_vsi *vsi,
 static int i40e_configure_queue_channels(struct i40e_vsi *vsi)
 {
 	struct i40e_channel *ch;
+	u64 max_rate = 0;
 	int ret = 0, i;
 
 	/* Create app vsi with the TCs. Main VSI with TC0 is already set up */
@@ -7432,8 +6394,9 @@ static int i40e_configure_queue_channels(struct i40e_vsi *vsi)
 			/* Bandwidth limit through tc interface is in bytes/s,
 			 * change to Mbit/s
 			 */
-			ch->max_tx_rate =
-				vsi->mqprio_qopt.max_rate[i] / (1000000 / 8);
+			max_rate = vsi->mqprio_qopt.max_rate[i];
+			do_div(max_rate, I40E_BW_MBPS_DIVISOR);
+			ch->max_tx_rate = max_rate;
 
 			list_add_tail(&ch->list, &vsi->ch_list);
 
@@ -7455,6 +6418,529 @@ err_free:
 }
 
 /**
+ * i40e_veb_config_tc - Configure TCs for given VEB
+ * @veb: given VEB
+ * @enabled_tc: TC bitmap
+ *
+ * Configures given TC bitmap for VEB (switching) element
+ **/
+int i40e_veb_config_tc(struct i40e_veb *veb, u8 enabled_tc)
+{
+	struct i40e_aqc_configure_switching_comp_bw_config_data bw_data = {0};
+	struct i40e_pf *pf = veb->pf;
+	int ret = 0;
+	int i;
+
+	/* No TCs or already enabled TCs just return */
+	if (!enabled_tc || veb->enabled_tc == enabled_tc)
+		return ret;
+
+	bw_data.tc_valid_bits = enabled_tc;
+	/* bw_data.absolute_credits is not set (relative) */
+
+	/* Enable ETS TCs with equal BW Share for now */
+	for (i = 0; i < I40E_MAX_TRAFFIC_CLASS; i++) {
+		if (enabled_tc & BIT(i))
+			bw_data.tc_bw_share_credits[i] = 1;
+	}
+
+	ret = i40e_aq_config_switch_comp_bw_config(&pf->hw, veb->seid,
+						   &bw_data, NULL);
+	if (ret) {
+		dev_info(&pf->pdev->dev,
+			 "VEB bw config failed, err %s aq_err %s\n",
+			 i40e_stat_str(&pf->hw, ret),
+			 i40e_aq_str(&pf->hw, pf->hw.aq.asq_last_status));
+		goto out;
+	}
+
+	/* Update the BW information */
+	ret = i40e_veb_get_bw_info(veb);
+	if (ret) {
+		dev_info(&pf->pdev->dev,
+			 "Failed getting veb bw config, err %s aq_err %s\n",
+			 i40e_stat_str(&pf->hw, ret),
+			 i40e_aq_str(&pf->hw, pf->hw.aq.asq_last_status));
+	}
+
+out:
+	return ret;
+}
+
+#ifdef CONFIG_I40E_DCB
+/**
+ * i40e_dcb_reconfigure - Reconfigure all VEBs and VSIs
+ * @pf: PF struct
+ *
+ * Reconfigure VEB/VSIs on a given PF; it is assumed that
+ * the caller would've quiesce all the VSIs before calling
+ * this function
+ **/
+static void i40e_dcb_reconfigure(struct i40e_pf *pf)
+{
+	u8 tc_map = 0;
+	int ret;
+	u8 v;
+
+	/* Enable the TCs available on PF to all VEBs */
+	tc_map = i40e_pf_get_tc_map(pf);
+	for (v = 0; v < I40E_MAX_VEB; v++) {
+		if (!pf->veb[v])
+			continue;
+		ret = i40e_veb_config_tc(pf->veb[v], tc_map);
+		if (ret) {
+			dev_info(&pf->pdev->dev,
+				 "Failed configuring TC for VEB seid=%d\n",
+				 pf->veb[v]->seid);
+			/* Will try to configure as many components */
+		}
+	}
+
+	/* Update each VSI */
+	for (v = 0; v < pf->num_alloc_vsi; v++) {
+		if (!pf->vsi[v])
+			continue;
+
+		/* - Enable all TCs for the LAN VSI
+		 * - For all others keep them at TC0 for now
+		 */
+		if (v == pf->lan_vsi)
+			tc_map = i40e_pf_get_tc_map(pf);
+		else
+			tc_map = I40E_DEFAULT_TRAFFIC_CLASS;
+
+		ret = i40e_vsi_config_tc(pf->vsi[v], tc_map);
+		if (ret) {
+			dev_info(&pf->pdev->dev,
+				 "Failed configuring TC for VSI seid=%d\n",
+				 pf->vsi[v]->seid);
+			/* Will try to configure as many components */
+		} else {
+			/* Re-configure VSI vectors based on updated TC map */
+			i40e_vsi_map_rings_to_vectors(pf->vsi[v]);
+			if (pf->vsi[v]->netdev)
+				i40e_dcbnl_set_all(pf->vsi[v]);
+		}
+	}
+}
+
+/**
+ * i40e_resume_port_tx - Resume port Tx
+ * @pf: PF struct
+ *
+ * Resume a port's Tx and issue a PF reset in case of failure to
+ * resume.
+ **/
+static int i40e_resume_port_tx(struct i40e_pf *pf)
+{
+	struct i40e_hw *hw = &pf->hw;
+	int ret;
+
+	ret = i40e_aq_resume_port_tx(hw, NULL);
+	if (ret) {
+		dev_info(&pf->pdev->dev,
+			 "Resume Port Tx failed, err %s aq_err %s\n",
+			  i40e_stat_str(&pf->hw, ret),
+			  i40e_aq_str(&pf->hw, pf->hw.aq.asq_last_status));
+		/* Schedule PF reset to recover */
+		set_bit(__I40E_PF_RESET_REQUESTED, pf->state);
+		i40e_service_event_schedule(pf);
+	}
+
+	return ret;
+}
+
+/**
+ * i40e_init_pf_dcb - Initialize DCB configuration
+ * @pf: PF being configured
+ *
+ * Query the current DCB configuration and cache it
+ * in the hardware structure
+ **/
+static int i40e_init_pf_dcb(struct i40e_pf *pf)
+{
+	struct i40e_hw *hw = &pf->hw;
+	int err = 0;
+
+	/* Do not enable DCB for SW1 and SW2 images even if the FW is capable
+	 * Also do not enable DCBx if FW LLDP agent is disabled
+	 */
+	if ((pf->hw_features & I40E_HW_NO_DCB_SUPPORT) ||
+	    (pf->flags & I40E_FLAG_DISABLE_FW_LLDP)) {
+		dev_info(&pf->pdev->dev, "DCB is not supported or FW LLDP is disabled\n");
+		err = I40E_NOT_SUPPORTED;
+		goto out;
+	}
+
+	err = i40e_init_dcb(hw, true);
+	if (!err) {
+		/* Device/Function is not DCBX capable */
+		if ((!hw->func_caps.dcb) ||
+		    (hw->dcbx_status == I40E_DCBX_STATUS_DISABLED)) {
+			dev_info(&pf->pdev->dev,
+				 "DCBX offload is not supported or is disabled for this PF.\n");
+		} else {
+			/* When status is not DISABLED then DCBX in FW */
+			pf->dcbx_cap = DCB_CAP_DCBX_LLD_MANAGED |
+				       DCB_CAP_DCBX_VER_IEEE;
+
+			pf->flags |= I40E_FLAG_DCB_CAPABLE;
+			/* Enable DCB tagging only when more than one TC
+			 * or explicitly disable if only one TC
+			 */
+			if (i40e_dcb_get_num_tc(&hw->local_dcbx_config) > 1)
+				pf->flags |= I40E_FLAG_DCB_ENABLED;
+			else
+				pf->flags &= ~I40E_FLAG_DCB_ENABLED;
+			dev_dbg(&pf->pdev->dev,
+				"DCBX offload is supported for this PF.\n");
+		}
+	} else if (pf->hw.aq.asq_last_status == I40E_AQ_RC_EPERM) {
+		dev_info(&pf->pdev->dev, "FW LLDP disabled for this PF.\n");
+		pf->flags |= I40E_FLAG_DISABLE_FW_LLDP;
+	} else {
+		dev_info(&pf->pdev->dev,
+			 "Query for DCB configuration failed, err %s aq_err %s\n",
+			 i40e_stat_str(&pf->hw, err),
+			 i40e_aq_str(&pf->hw, pf->hw.aq.asq_last_status));
+	}
+
+out:
+	return err;
+}
+#endif /* CONFIG_I40E_DCB */
+#define SPEED_SIZE 14
+#define FC_SIZE 8
+/**
+ * i40e_print_link_message - print link up or down
+ * @vsi: the VSI for which link needs a message
+ * @isup: true of link is up, false otherwise
+ */
+void i40e_print_link_message(struct i40e_vsi *vsi, bool isup)
+{
+	enum i40e_aq_link_speed new_speed;
+	struct i40e_pf *pf = vsi->back;
+	char *speed = "Unknown";
+	char *fc = "Unknown";
+	char *fec = "";
+	char *req_fec = "";
+	char *an = "";
+
+	if (isup)
+		new_speed = pf->hw.phy.link_info.link_speed;
+	else
+		new_speed = I40E_LINK_SPEED_UNKNOWN;
+
+	if ((vsi->current_isup == isup) && (vsi->current_speed == new_speed))
+		return;
+	vsi->current_isup = isup;
+	vsi->current_speed = new_speed;
+	if (!isup) {
+		netdev_info(vsi->netdev, "NIC Link is Down\n");
+		return;
+	}
+
+	/* Warn user if link speed on NPAR enabled partition is not at
+	 * least 10GB
+	 */
+	if (pf->hw.func_caps.npar_enable &&
+	    (pf->hw.phy.link_info.link_speed == I40E_LINK_SPEED_1GB ||
+	     pf->hw.phy.link_info.link_speed == I40E_LINK_SPEED_100MB))
+		netdev_warn(vsi->netdev,
+			    "The partition detected link speed that is less than 10Gbps\n");
+
+	switch (pf->hw.phy.link_info.link_speed) {
+	case I40E_LINK_SPEED_40GB:
+		speed = "40 G";
+		break;
+	case I40E_LINK_SPEED_20GB:
+		speed = "20 G";
+		break;
+	case I40E_LINK_SPEED_25GB:
+		speed = "25 G";
+		break;
+	case I40E_LINK_SPEED_10GB:
+		speed = "10 G";
+		break;
+	case I40E_LINK_SPEED_5GB:
+		speed = "5 G";
+		break;
+	case I40E_LINK_SPEED_2_5GB:
+		speed = "2.5 G";
+		break;
+	case I40E_LINK_SPEED_1GB:
+		speed = "1000 M";
+		break;
+	case I40E_LINK_SPEED_100MB:
+		speed = "100 M";
+		break;
+	default:
+		break;
+	}
+
+	switch (pf->hw.fc.current_mode) {
+	case I40E_FC_FULL:
+		fc = "RX/TX";
+		break;
+	case I40E_FC_TX_PAUSE:
+		fc = "TX";
+		break;
+	case I40E_FC_RX_PAUSE:
+		fc = "RX";
+		break;
+	default:
+		fc = "None";
+		break;
+	}
+
+	if (pf->hw.phy.link_info.link_speed == I40E_LINK_SPEED_25GB) {
+		req_fec = "None";
+		fec = "None";
+		an = "False";
+
+		if (pf->hw.phy.link_info.an_info & I40E_AQ_AN_COMPLETED)
+			an = "True";
+
+		if (pf->hw.phy.link_info.fec_info &
+		    I40E_AQ_CONFIG_FEC_KR_ENA)
+			fec = "CL74 FC-FEC/BASE-R";
+		else if (pf->hw.phy.link_info.fec_info &
+			 I40E_AQ_CONFIG_FEC_RS_ENA)
+			fec = "CL108 RS-FEC";
+
+		/* 'CL108 RS-FEC' should be displayed when RS is requested, or
+		 * both RS and FC are requested
+		 */
+		if (vsi->back->hw.phy.link_info.req_fec_info &
+		    (I40E_AQ_REQUEST_FEC_KR | I40E_AQ_REQUEST_FEC_RS)) {
+			if (vsi->back->hw.phy.link_info.req_fec_info &
+			    I40E_AQ_REQUEST_FEC_RS)
+				req_fec = "CL108 RS-FEC";
+			else
+				req_fec = "CL74 FC-FEC/BASE-R";
+		}
+		netdev_info(vsi->netdev,
+			    "NIC Link is Up, %sbps Full Duplex, Requested FEC: %s, Negotiated FEC: %s, Autoneg: %s, Flow Control: %s\n",
+			    speed, req_fec, fec, an, fc);
+	} else {
+		netdev_info(vsi->netdev,
+			    "NIC Link is Up, %sbps Full Duplex, Flow Control: %s\n",
+			    speed, fc);
+	}
+
+}
+
+/**
+ * i40e_up_complete - Finish the last steps of bringing up a connection
+ * @vsi: the VSI being configured
+ **/
+static int i40e_up_complete(struct i40e_vsi *vsi)
+{
+	struct i40e_pf *pf = vsi->back;
+	int err;
+
+	if (pf->flags & I40E_FLAG_MSIX_ENABLED)
+		i40e_vsi_configure_msix(vsi);
+	else
+		i40e_configure_msi_and_legacy(vsi);
+
+	/* start rings */
+	err = i40e_vsi_start_rings(vsi);
+	if (err)
+		return err;
+
+	clear_bit(__I40E_VSI_DOWN, vsi->state);
+	i40e_napi_enable_all(vsi);
+	i40e_vsi_enable_irq(vsi);
+
+	if ((pf->hw.phy.link_info.link_info & I40E_AQ_LINK_UP) &&
+	    (vsi->netdev)) {
+		i40e_print_link_message(vsi, true);
+		netif_tx_start_all_queues(vsi->netdev);
+		netif_carrier_on(vsi->netdev);
+	}
+
+	/* replay FDIR SB filters */
+	if (vsi->type == I40E_VSI_FDIR) {
+		/* reset fd counters */
+		pf->fd_add_err = 0;
+		pf->fd_atr_cnt = 0;
+		i40e_fdir_filter_restore(vsi);
+	}
+
+	/* On the next run of the service_task, notify any clients of the new
+	 * opened netdev
+	 */
+	set_bit(__I40E_CLIENT_SERVICE_REQUESTED, pf->state);
+	i40e_service_event_schedule(pf);
+
+	return 0;
+}
+
+/**
+ * i40e_vsi_reinit_locked - Reset the VSI
+ * @vsi: the VSI being configured
+ *
+ * Rebuild the ring structs after some configuration
+ * has changed, e.g. MTU size.
+ **/
+static void i40e_vsi_reinit_locked(struct i40e_vsi *vsi)
+{
+	struct i40e_pf *pf = vsi->back;
+
+	WARN_ON(in_interrupt());
+	while (test_and_set_bit(__I40E_CONFIG_BUSY, pf->state))
+		usleep_range(1000, 2000);
+	i40e_down(vsi);
+
+	i40e_up(vsi);
+	clear_bit(__I40E_CONFIG_BUSY, pf->state);
+}
+
+/**
+ * i40e_up - Bring the connection back up after being down
+ * @vsi: the VSI being configured
+ **/
+int i40e_up(struct i40e_vsi *vsi)
+{
+	int err;
+
+	err = i40e_vsi_configure(vsi);
+	if (!err)
+		err = i40e_up_complete(vsi);
+
+	return err;
+}
+
+/**
+ * i40e_force_link_state - Force the link status
+ * @pf: board private structure
+ * @is_up: whether the link state should be forced up or down
+ **/
+static i40e_status i40e_force_link_state(struct i40e_pf *pf, bool is_up)
+{
+	struct i40e_aq_get_phy_abilities_resp abilities;
+	struct i40e_aq_set_phy_config config = {0};
+	struct i40e_hw *hw = &pf->hw;
+	i40e_status err;
+	u64 mask;
+	u8 speed;
+
+	/* Card might've been put in an unstable state by other drivers
+	 * and applications, which causes incorrect speed values being
+	 * set on startup. In order to clear speed registers, we call
+	 * get_phy_capabilities twice, once to get initial state of
+	 * available speeds, and once to get current PHY config.
+	 */
+	err = i40e_aq_get_phy_capabilities(hw, false, true, &abilities,
+					   NULL);
+	if (err) {
+		dev_err(&pf->pdev->dev,
+			"failed to get phy cap., ret =  %s last_status =  %s\n",
+			i40e_stat_str(hw, err),
+			i40e_aq_str(hw, hw->aq.asq_last_status));
+		return err;
+	}
+	speed = abilities.link_speed;
+
+	/* Get the current phy config */
+	err = i40e_aq_get_phy_capabilities(hw, false, false, &abilities,
+					   NULL);
+	if (err) {
+		dev_err(&pf->pdev->dev,
+			"failed to get phy cap., ret =  %s last_status =  %s\n",
+			i40e_stat_str(hw, err),
+			i40e_aq_str(hw, hw->aq.asq_last_status));
+		return err;
+	}
+
+	/* If link needs to go up, but was not forced to go down,
+	 * and its speed values are OK, no need for a flap
+	 */
+	if (is_up && abilities.phy_type != 0 && abilities.link_speed != 0)
+		return I40E_SUCCESS;
+
+	/* To force link we need to set bits for all supported PHY types,
+	 * but there are now more than 32, so we need to split the bitmap
+	 * across two fields.
+	 */
+	mask = I40E_PHY_TYPES_BITMASK;
+	config.phy_type = is_up ? cpu_to_le32((u32)(mask & 0xffffffff)) : 0;
+	config.phy_type_ext = is_up ? (u8)((mask >> 32) & 0xff) : 0;
+	/* Copy the old settings, except of phy_type */
+	config.abilities = abilities.abilities;
+	if (abilities.link_speed != 0)
+		config.link_speed = abilities.link_speed;
+	else
+		config.link_speed = speed;
+	config.eee_capability = abilities.eee_capability;
+	config.eeer = abilities.eeer_val;
+	config.low_power_ctrl = abilities.d3_lpan;
+	config.fec_config = abilities.fec_cfg_curr_mod_ext_info &
+			    I40E_AQ_PHY_FEC_CONFIG_MASK;
+	err = i40e_aq_set_phy_config(hw, &config, NULL);
+
+	if (err) {
+		dev_err(&pf->pdev->dev,
+			"set phy config ret =  %s last_status =  %s\n",
+			i40e_stat_str(&pf->hw, err),
+			i40e_aq_str(&pf->hw, pf->hw.aq.asq_last_status));
+		return err;
+	}
+
+	/* Update the link info */
+	err = i40e_update_link_info(hw);
+	if (err) {
+		/* Wait a little bit (on 40G cards it sometimes takes a really
+		 * long time for link to come back from the atomic reset)
+		 * and try once more
+		 */
+		msleep(1000);
+		i40e_update_link_info(hw);
+	}
+
+	i40e_aq_set_link_restart_an(hw, true, NULL);
+
+	return I40E_SUCCESS;
+}
+
+/**
+ * i40e_down - Shutdown the connection processing
+ * @vsi: the VSI being stopped
+ **/
+void i40e_down(struct i40e_vsi *vsi)
+{
+	int i;
+
+	/* It is assumed that the caller of this function
+	 * sets the vsi->state __I40E_VSI_DOWN bit.
+	 */
+	if (vsi->netdev) {
+		netif_carrier_off(vsi->netdev);
+		netif_tx_disable(vsi->netdev);
+	}
+	i40e_vsi_disable_irq(vsi);
+	i40e_vsi_stop_rings(vsi);
+	if (vsi->type == I40E_VSI_MAIN &&
+	    vsi->back->flags & I40E_FLAG_LINK_DOWN_ON_CLOSE_ENABLED)
+		i40e_force_link_state(vsi->back, false);
+	i40e_napi_disable_all(vsi);
+
+	for (i = 0; i < vsi->num_queue_pairs; i++) {
+		i40e_clean_tx_ring(vsi->tx_rings[i]);
+		if (i40e_enabled_xdp_vsi(vsi)) {
+			/* Make sure that in-progress ndo_xdp_xmit and
+			 * ndo_xsk_wakeup calls are completed.
+			 */
+			synchronize_rcu();
+			i40e_clean_tx_ring(vsi->xdp_rings[i]);
+		}
+		i40e_clean_rx_ring(vsi->rx_rings[i]);
+	}
+
+}
+
+/**
  * i40e_validate_mqprio_qopt- validate queue mapping info
  * @vsi: the VSI being configured
  * @mqprio_qopt: queue parametrs
@@ -7463,6 +6949,7 @@ static int i40e_validate_mqprio_qopt(struct i40e_vsi *vsi,
 				     struct tc_mqprio_qopt_offload *mqprio_qopt)
 {
 	u64 sum_max_rate = 0;
+	u64 max_rate = 0;
 	int i;
 
 	if (mqprio_qopt->qopt.offset[0] != 0 ||
@@ -7477,7 +6964,9 @@ static int i40e_validate_mqprio_qopt(struct i40e_vsi *vsi,
 				"Invalid min tx rate (greater than 0) specified\n");
 			return -EINVAL;
 		}
-		sum_max_rate += (mqprio_qopt->max_rate[i] / (1000000 / 8));
+		max_rate = mqprio_qopt->max_rate[i];
+		do_div(max_rate, I40E_BW_MBPS_DIVISOR);
+		sum_max_rate += max_rate;
 
 		if (i >= mqprio_qopt->qopt.num_tc - 1)
 			break;
@@ -7527,141 +7016,509 @@ static void i40e_vsi_set_default_tc_config(struct i40e_vsi *vsi)
 }
 
 /**
- * i40e_rebuild_cloud_filters - Rebuilds cloud filters for VSIs
- * @vsi: PF main vsi
- * @seid: seid of main or channel VSIs
+ * i40e_del_macvlan_filter
+ * @hw: pointer to the HW structure
+ * @seid: seid of the channel VSI
+ * @macaddr: the mac address to apply as a filter
+ * @aq_err: store the admin Q error
  *
- * Rebuilds cloud filters associated with main VSI and channel VSIs if they
- * existed before reset
+ * This function deletes a mac filter on the channel VSI which serves as the
+ * macvlan. Returns 0 on success.
  **/
-static int i40e_rebuild_cloud_filters(struct i40e_vsi *vsi, u16 seid)
+static i40e_status i40e_del_macvlan_filter(struct i40e_hw *hw, u16 seid,
+					   const u8 *macaddr, int *aq_err)
 {
-	struct i40e_cloud_filter *cfilter;
-	struct i40e_pf *pf = vsi->back;
-	struct hlist_node *node;
-	i40e_status ret;
+	struct i40e_aqc_remove_macvlan_element_data element;
+	i40e_status status;
 
-	/* Add cloud filters back if they exist */
-	hlist_for_each_entry_safe(cfilter, node, &pf->cloud_filter_list,
-				  cloud_node) {
-		if (cfilter->seid != seid)
-			continue;
+	memset(&element, 0, sizeof(element));
+	ether_addr_copy(element.mac_addr, macaddr);
+	element.vlan_tag = 0;
+	element.flags = I40E_AQC_MACVLAN_DEL_PERFECT_MATCH;
+	status = i40e_aq_remove_macvlan(hw, seid, &element, 1, NULL);
+	*aq_err = hw->aq.asq_last_status;
 
-		if (cfilter->dst_port)
-			ret = i40e_add_del_cloud_filter_big_buf(vsi, cfilter,
-								true);
-		else
-			ret = i40e_add_del_cloud_filter(vsi, cfilter, true);
-
-		if (ret) {
-			dev_dbg(&pf->pdev->dev,
-				"Failed to rebuild cloud filter, err %s aq_err %s\n",
-				i40e_stat_str(&pf->hw, ret),
-				i40e_aq_str(&pf->hw,
-					    pf->hw.aq.asq_last_status));
-			return ret;
-		}
-	}
-	return 0;
+	return status;
 }
 
 /**
- * i40e_rebuild_channels - Rebuilds channel VSIs if they existed before reset
- * @vsi: PF main vsi
+ * i40e_add_macvlan_filter
+ * @hw: pointer to the HW structure
+ * @seid: seid of the channel VSI
+ * @macaddr: the mac address to apply as a filter
+ * @aq_err: store the admin Q error
  *
- * Rebuilds channel VSIs if they existed before reset
+ * This function adds a mac filter on the channel VSI which serves as the
+ * macvlan. Returns 0 on success.
  **/
-static int i40e_rebuild_channels(struct i40e_vsi *vsi)
+static i40e_status i40e_add_macvlan_filter(struct i40e_hw *hw, u16 seid,
+					   const u8 *macaddr, int *aq_err)
+{
+	struct i40e_aqc_add_macvlan_element_data element;
+	i40e_status status;
+	u16 cmd_flags = 0;
+
+	ether_addr_copy(element.mac_addr, macaddr);
+	element.vlan_tag = 0;
+	element.queue_number = 0;
+	element.match_method = I40E_AQC_MM_ERR_NO_RES;
+	cmd_flags |= I40E_AQC_MACVLAN_ADD_PERFECT_MATCH;
+	element.flags = cpu_to_le16(cmd_flags);
+	status = i40e_aq_add_macvlan(hw, seid, &element, 1, NULL);
+	*aq_err = hw->aq.asq_last_status;
+
+	return status;
+}
+
+/**
+ * i40e_reset_ch_rings - Reset the queue contexts in a channel
+ * @vsi: the VSI we want to access
+ * @ch: the channel we want to access
+ */
+static void i40e_reset_ch_rings(struct i40e_vsi *vsi, struct i40e_channel *ch)
+{
+	struct i40e_ring *tx_ring, *rx_ring;
+	u16 pf_q;
+	int i;
+
+	for (i = 0; i < ch->num_queue_pairs; i++) {
+		pf_q = ch->base_queue + i;
+		tx_ring = vsi->tx_rings[pf_q];
+		tx_ring->ch = NULL;
+		rx_ring = vsi->rx_rings[pf_q];
+		rx_ring->ch = NULL;
+	}
+}
+
+/**
+ * i40e_free_macvlan_channels
+ * @vsi: the VSI we want to access
+ *
+ * This function frees the Qs of the channel VSI from
+ * the stack and also deletes the channel VSIs which
+ * serve as macvlans.
+ */
+static void i40e_free_macvlan_channels(struct i40e_vsi *vsi)
 {
 	struct i40e_channel *ch, *ch_tmp;
-	i40e_status ret;
+	int ret;
 
-	if (list_empty(&vsi->ch_list))
-		return 0;
+	if (list_empty(&vsi->macvlan_list))
+		return;
 
-	list_for_each_entry_safe(ch, ch_tmp, &vsi->ch_list, list) {
-		if (!ch->initialized)
+	list_for_each_entry_safe(ch, ch_tmp, &vsi->macvlan_list, list) {
+		struct i40e_vsi *parent_vsi;
+
+		if (i40e_is_channel_macvlan(ch)) {
+			i40e_reset_ch_rings(vsi, ch);
+			clear_bit(ch->fwd->bit_no, vsi->fwd_bitmask);
+			netdev_unbind_sb_channel(vsi->netdev, ch->fwd->netdev);
+			netdev_set_sb_channel(ch->fwd->netdev, 0);
+			kfree(ch->fwd);
+			ch->fwd = NULL;
+		}
+
+		list_del(&ch->list);
+		parent_vsi = ch->parent_vsi;
+		if (!parent_vsi || !ch->initialized) {
+			kfree(ch);
+			continue;
+		}
+
+		/* remove the VSI */
+		ret = i40e_aq_delete_element(&vsi->back->hw, ch->seid,
+					     NULL);
+		if (ret)
+			dev_err(&vsi->back->pdev->dev,
+				"unable to remove channel (%d) for parent VSI(%d)\n",
+				ch->seid, parent_vsi->seid);
+		kfree(ch);
+	}
+	vsi->macvlan_cnt = 0;
+}
+
+/**
+ * i40e_fwd_ring_up - bring the macvlan device up
+ * @vsi: the VSI we want to access
+ * @vdev: macvlan netdevice
+ * @fwd: the private fwd structure
+ */
+static int i40e_fwd_ring_up(struct i40e_vsi *vsi, struct net_device *vdev,
+			    struct i40e_fwd_adapter *fwd)
+{
+	struct i40e_channel *ch = NULL, *ch_tmp, *iter;
+	int ret = 0, num_tc = 1,  i, aq_err;
+	struct i40e_pf *pf = vsi->back;
+	struct i40e_hw *hw = &pf->hw;
+
+	/* Go through the list and find an available channel */
+	list_for_each_entry_safe(iter, ch_tmp, &vsi->macvlan_list, list) {
+		if (!i40e_is_channel_macvlan(iter)) {
+			iter->fwd = fwd;
+			/* record configuration for macvlan interface in vdev */
+			for (i = 0; i < num_tc; i++)
+				netdev_bind_sb_channel_queue(vsi->netdev, vdev,
+							     i,
+							     iter->num_queue_pairs,
+							     iter->base_queue);
+			for (i = 0; i < iter->num_queue_pairs; i++) {
+				struct i40e_ring *tx_ring, *rx_ring;
+				u16 pf_q;
+
+				pf_q = iter->base_queue + i;
+
+				/* Get to TX ring ptr */
+				tx_ring = vsi->tx_rings[pf_q];
+				tx_ring->ch = iter;
+
+				/* Get the RX ring ptr */
+				rx_ring = vsi->rx_rings[pf_q];
+				rx_ring->ch = iter;
+			}
+			ch = iter;
 			break;
-		/* Proceed with creation of channel (VMDq2) VSI */
-		ret = i40e_add_channel(vsi->back, vsi->uplink_seid, ch);
-		if (ret) {
-			dev_info(&vsi->back->pdev->dev,
-				 "failed to rebuild channels using uplink_seid %u\n",
-				 vsi->uplink_seid);
-			return ret;
-		}
-		if (ch->max_tx_rate) {
-			if (i40e_set_bw_limit(vsi, ch->seid,
-					      ch->max_tx_rate))
-				return -EINVAL;
-
-			dev_dbg(&vsi->back->pdev->dev,
-				"Set tx rate of %llu Mbps (count of 50Mbps %llu) for vsi->seid %u\n",
-				ch->max_tx_rate,
-				ch->max_tx_rate / I40E_BW_CREDIT_DIVISOR,
-				ch->seid);
-		}
-		ret = i40e_rebuild_cloud_filters(vsi, ch->seid);
-		if (ret) {
-			dev_dbg(&vsi->back->pdev->dev,
-				"Failed to rebuild cloud filters for channel VSI %u\n",
-				ch->seid);
-			return ret;
 		}
 	}
-	return 0;
-}
-#endif /* __TC_MQPRIO_MODE_MAX */
 
-#ifdef HAVE_SETUP_TC
+	if (!ch)
+		return -EINVAL;
+
+	/* Guarantee all rings are updated before we update the
+	 * MAC address filter.
+	 */
+	wmb();
+
+	/* Add a mac filter */
+	ret = i40e_add_macvlan_filter(hw, ch->seid, vdev->dev_addr, &aq_err);
+	if (ret) {
+		/* if we cannot add the MAC rule then disable the offload */
+		macvlan_release_l2fw_offload(vdev);
+		for (i = 0; i < ch->num_queue_pairs; i++) {
+			struct i40e_ring *rx_ring;
+			u16 pf_q;
+
+			pf_q = ch->base_queue + i;
+			rx_ring = vsi->rx_rings[pf_q];
+			rx_ring->netdev = NULL;
+		}
+		dev_info(&pf->pdev->dev,
+			 "Error adding mac filter on macvlan err %s, aq_err %s\n",
+			  i40e_stat_str(hw, ret),
+			  i40e_aq_str(hw, aq_err));
+		netdev_err(vdev, "L2fwd offload disabled to L2 filter error\n");
+	}
+
+	return ret;
+}
+
+/**
+ * i40e_setup_macvlans - create the channels which will be macvlans
+ * @vsi: the VSI we want to access
+ * @macvlan_cnt: no. of macvlans to be setup
+ * @qcnt: no. of Qs per macvlan
+ * @vdev: macvlan netdevice
+ */
+static int i40e_setup_macvlans(struct i40e_vsi *vsi, u16 macvlan_cnt, u16 qcnt,
+			       struct net_device *vdev)
+{
+	struct i40e_pf *pf = vsi->back;
+	struct i40e_hw *hw = &pf->hw;
+	struct i40e_vsi_context ctxt;
+	u16 sections, qmap, num_qps;
+	struct i40e_channel *ch;
+	int i, pow, ret = 0;
+	u8 offset = 0;
+
+	if (vsi->type != I40E_VSI_MAIN || !macvlan_cnt)
+		return -EINVAL;
+
+	num_qps = vsi->num_queue_pairs - (macvlan_cnt * qcnt);
+
+	/* find the next higher power-of-2 of num queue pairs */
+	pow = fls(roundup_pow_of_two(num_qps) - 1);
+
+	qmap = (offset << I40E_AQ_VSI_TC_QUE_OFFSET_SHIFT) |
+		(pow << I40E_AQ_VSI_TC_QUE_NUMBER_SHIFT);
+
+	/* Setup context bits for the main VSI */
+	sections = I40E_AQ_VSI_PROP_QUEUE_MAP_VALID;
+	sections |= I40E_AQ_VSI_PROP_SCHED_VALID;
+	memset(&ctxt, 0, sizeof(ctxt));
+	ctxt.seid = vsi->seid;
+	ctxt.pf_num = vsi->back->hw.pf_id;
+	ctxt.vf_num = 0;
+	ctxt.uplink_seid = vsi->uplink_seid;
+	ctxt.info = vsi->info;
+	ctxt.info.tc_mapping[0] = cpu_to_le16(qmap);
+	ctxt.info.mapping_flags |= cpu_to_le16(I40E_AQ_VSI_QUE_MAP_CONTIG);
+	ctxt.info.queue_mapping[0] = cpu_to_le16(vsi->base_queue);
+	ctxt.info.valid_sections |= cpu_to_le16(sections);
+
+	/* Reconfigure RSS for main VSI with new max queue count */
+	vsi->rss_size = max_t(u16, num_qps, qcnt);
+	ret = i40e_vsi_config_rss(vsi);
+	if (ret) {
+		dev_info(&pf->pdev->dev,
+			 "Failed to reconfig RSS for num_queues (%u)\n",
+			 vsi->rss_size);
+		return ret;
+	}
+	vsi->reconfig_rss = true;
+	dev_dbg(&vsi->back->pdev->dev,
+		"Reconfigured RSS with num_queues (%u)\n", vsi->rss_size);
+	vsi->next_base_queue = num_qps;
+	vsi->cnt_q_avail = vsi->num_queue_pairs - num_qps;
+
+	/* Update the VSI after updating the VSI queue-mapping
+	 * information
+	 */
+	ret = i40e_aq_update_vsi_params(hw, &ctxt, NULL);
+	if (ret) {
+		dev_info(&pf->pdev->dev,
+			 "Update vsi tc config failed, err %s aq_err %s\n",
+			 i40e_stat_str(hw, ret),
+			 i40e_aq_str(hw, hw->aq.asq_last_status));
+		return ret;
+	}
+	/* update the local VSI info with updated queue map */
+	i40e_vsi_update_queue_map(vsi, &ctxt);
+	vsi->info.valid_sections = 0;
+
+	/* Create channels for macvlans */
+	INIT_LIST_HEAD(&vsi->macvlan_list);
+	for (i = 0; i < macvlan_cnt; i++) {
+		ch = kzalloc(sizeof(*ch), GFP_KERNEL);
+		if (!ch) {
+			ret = -ENOMEM;
+			goto err_free;
+		}
+		INIT_LIST_HEAD(&ch->list);
+		ch->num_queue_pairs = qcnt;
+		if (!i40e_setup_channel(pf, vsi, ch)) {
+			ret = -EINVAL;
+			kfree(ch);
+			goto err_free;
+		}
+		ch->parent_vsi = vsi;
+		vsi->cnt_q_avail -= ch->num_queue_pairs;
+		vsi->macvlan_cnt++;
+		list_add_tail(&ch->list, &vsi->macvlan_list);
+	}
+
+	return ret;
+
+err_free:
+	dev_info(&pf->pdev->dev, "Failed to setup macvlans\n");
+	i40e_free_macvlan_channels(vsi);
+
+	return ret;
+}
+
+/**
+ * i40e_fwd_add - configure macvlans
+ * @netdev: net device to configure
+ * @vdev: macvlan netdevice
+ **/
+static void *i40e_fwd_add(struct net_device *netdev, struct net_device *vdev)
+{
+	struct i40e_netdev_priv *np = netdev_priv(netdev);
+	u16 q_per_macvlan = 0, macvlan_cnt = 0, vectors;
+	struct i40e_vsi *vsi = np->vsi;
+	struct i40e_pf *pf = vsi->back;
+	struct i40e_fwd_adapter *fwd;
+	int avail_macvlan, ret;
+
+	if ((pf->flags & I40E_FLAG_DCB_ENABLED)) {
+		netdev_info(netdev, "Macvlans are not supported when DCB is enabled\n");
+		return ERR_PTR(-EINVAL);
+	}
+	if ((pf->flags & I40E_FLAG_TC_MQPRIO)) {
+		netdev_info(netdev, "Macvlans are not supported when HW TC offload is on\n");
+		return ERR_PTR(-EINVAL);
+	}
+	if (pf->num_lan_msix < I40E_MIN_MACVLAN_VECTORS) {
+		netdev_info(netdev, "Not enough vectors available to support macvlans\n");
+		return ERR_PTR(-EINVAL);
+	}
+
+	/* The macvlan device has to be a single Q device so that the
+	 * tc_to_txq field can be reused to pick the tx queue.
+	 */
+	if (netif_is_multiqueue(vdev))
+		return ERR_PTR(-ERANGE);
+
+	if (!vsi->macvlan_cnt) {
+		/* reserve bit 0 for the pf device */
+		set_bit(0, vsi->fwd_bitmask);
+
+		/* Try to reserve as many queues as possible for macvlans. First
+		 * reserve 3/4th of max vectors, then half, then quarter and
+		 * calculate Qs per macvlan as you go
+		 */
+		vectors = pf->num_lan_msix;
+		if (vectors <= I40E_MAX_MACVLANS && vectors > 64) {
+			/* allocate 4 Qs per macvlan and 32 Qs to the PF*/
+			q_per_macvlan = 4;
+			macvlan_cnt = (vectors - 32) / 4;
+		} else if (vectors <= 64 && vectors > 32) {
+			/* allocate 2 Qs per macvlan and 16 Qs to the PF*/
+			q_per_macvlan = 2;
+			macvlan_cnt = (vectors - 16) / 2;
+		} else if (vectors <= 32 && vectors > 16) {
+			/* allocate 1 Q per macvlan and 16 Qs to the PF*/
+			q_per_macvlan = 1;
+			macvlan_cnt = vectors - 16;
+		} else if (vectors <= 16 && vectors > 8) {
+			/* allocate 1 Q per macvlan and 8 Qs to the PF */
+			q_per_macvlan = 1;
+			macvlan_cnt = vectors - 8;
+		} else {
+			/* allocate 1 Q per macvlan and 1 Q to the PF */
+			q_per_macvlan = 1;
+			macvlan_cnt = vectors - 1;
+		}
+
+		if (macvlan_cnt == 0)
+			return ERR_PTR(-EBUSY);
+
+		/* Quiesce VSI queues */
+		i40e_quiesce_vsi(vsi);
+
+		/* sets up the macvlans but does not "enable" them */
+		ret = i40e_setup_macvlans(vsi, macvlan_cnt, q_per_macvlan,
+					  vdev);
+		if (ret)
+			return ERR_PTR(ret);
+
+		/* Unquiesce VSI */
+		i40e_unquiesce_vsi(vsi);
+	}
+	avail_macvlan = find_first_zero_bit(vsi->fwd_bitmask,
+					    vsi->macvlan_cnt);
+	if (avail_macvlan >= I40E_MAX_MACVLANS)
+		return ERR_PTR(-EBUSY);
+
+	/* create the fwd struct */
+	fwd = kzalloc(sizeof(*fwd), GFP_KERNEL);
+	if (!fwd)
+		return ERR_PTR(-ENOMEM);
+
+	set_bit(avail_macvlan, vsi->fwd_bitmask);
+	fwd->bit_no = avail_macvlan;
+	netdev_set_sb_channel(vdev, avail_macvlan);
+	fwd->netdev = vdev;
+
+	if (!netif_running(netdev))
+		return fwd;
+
+	/* Set fwd ring up */
+	ret = i40e_fwd_ring_up(vsi, vdev, fwd);
+	if (ret) {
+		/* unbind the queues and drop the subordinate channel config */
+		netdev_unbind_sb_channel(netdev, vdev);
+		netdev_set_sb_channel(vdev, 0);
+
+		kfree(fwd);
+		return ERR_PTR(-EINVAL);
+	}
+
+	return fwd;
+}
+
+/**
+ * i40e_del_all_macvlans - Delete all the mac filters on the channels
+ * @vsi: the VSI we want to access
+ */
+static void i40e_del_all_macvlans(struct i40e_vsi *vsi)
+{
+	struct i40e_channel *ch, *ch_tmp;
+	struct i40e_pf *pf = vsi->back;
+	struct i40e_hw *hw = &pf->hw;
+	int aq_err, ret = 0;
+
+	if (list_empty(&vsi->macvlan_list))
+		return;
+
+	list_for_each_entry_safe(ch, ch_tmp, &vsi->macvlan_list, list) {
+		if (i40e_is_channel_macvlan(ch)) {
+			ret = i40e_del_macvlan_filter(hw, ch->seid,
+						      i40e_channel_mac(ch),
+						      &aq_err);
+			if (!ret) {
+				/* Reset queue contexts */
+				i40e_reset_ch_rings(vsi, ch);
+				clear_bit(ch->fwd->bit_no, vsi->fwd_bitmask);
+				netdev_unbind_sb_channel(vsi->netdev,
+							 ch->fwd->netdev);
+				netdev_set_sb_channel(ch->fwd->netdev, 0);
+				kfree(ch->fwd);
+				ch->fwd = NULL;
+			}
+		}
+	}
+}
+
+/**
+ * i40e_fwd_del - delete macvlan interfaces
+ * @netdev: net device to configure
+ * @vdev: macvlan netdevice
+ */
+static void i40e_fwd_del(struct net_device *netdev, void *vdev)
+{
+	struct i40e_netdev_priv *np = netdev_priv(netdev);
+	struct i40e_fwd_adapter *fwd = vdev;
+	struct i40e_channel *ch, *ch_tmp;
+	struct i40e_vsi *vsi = np->vsi;
+	struct i40e_pf *pf = vsi->back;
+	struct i40e_hw *hw = &pf->hw;
+	int aq_err, ret = 0;
+
+	/* Find the channel associated with the macvlan and del mac filter */
+	list_for_each_entry_safe(ch, ch_tmp, &vsi->macvlan_list, list) {
+		if (i40e_is_channel_macvlan(ch) &&
+		    ether_addr_equal(i40e_channel_mac(ch),
+				     fwd->netdev->dev_addr)) {
+			ret = i40e_del_macvlan_filter(hw, ch->seid,
+						      i40e_channel_mac(ch),
+						      &aq_err);
+			if (!ret) {
+				/* Reset queue contexts */
+				i40e_reset_ch_rings(vsi, ch);
+				clear_bit(ch->fwd->bit_no, vsi->fwd_bitmask);
+				netdev_unbind_sb_channel(netdev, fwd->netdev);
+				netdev_set_sb_channel(fwd->netdev, 0);
+				kfree(ch->fwd);
+				ch->fwd = NULL;
+			} else {
+				dev_info(&pf->pdev->dev,
+					 "Error deleting mac filter on macvlan err %s, aq_err %s\n",
+					  i40e_stat_str(hw, ret),
+					  i40e_aq_str(hw, aq_err));
+			}
+			break;
+		}
+	}
+}
+
 /**
  * i40e_setup_tc - configure multiple traffic classes
  * @netdev: net device to configure
  * @type_data: tc offload data
  **/
-#ifdef __TC_MQPRIO_MODE_MAX
 static int i40e_setup_tc(struct net_device *netdev, void *type_data)
-#else
-static int i40e_setup_tc(struct net_device *netdev, u8 tc)
-#endif
 {
-#ifdef __TC_MQPRIO_MODE_MAX
 	struct tc_mqprio_qopt_offload *mqprio_qopt = type_data;
-#endif
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
 	struct i40e_vsi *vsi = np->vsi;
 	struct i40e_pf *pf = vsi->back;
-	u8 enabled_tc = 0, num_tc;
-#ifdef __TC_MQPRIO_MODE_MAX
+	u8 enabled_tc = 0, num_tc, hw;
 	bool need_reset = false;
 	int old_queue_pairs;
-#endif
 	int ret = -EINVAL;
-#ifdef __TC_MQPRIO_MODE_MAX
 	u16 mode;
-	u8 hw;
-#endif
 	int i;
 
-#ifdef __TC_MQPRIO_MODE_MAX
 	old_queue_pairs = vsi->num_queue_pairs;
-#endif
-	/* Check if MFP enabled */
-	if (pf->flags & I40E_FLAG_MFP_ENABLED) {
-		netdev_info(netdev,
-			    "Configuring TC not supported in MFP mode\n");
-		goto exit;
-	}
-
-#ifndef HAVE_NDO_SETUP_TC_REMOVE_TC_TO_NETDEV
-	/* Check whether tc count is within enabled limit */
-	if (tc > i40e_pf_get_num_tc(pf)) {
-		netdev_info(netdev, "TC count greater than enabled on link for adapter\n");
-		goto exit;
-	}
-#endif
-
-#ifdef __TC_MQPRIO_MODE_MAX
 	num_tc = mqprio_qopt->qopt.num_tc;
 	hw = mqprio_qopt->qopt.hw;
 	mode = mqprio_qopt->mode;
@@ -7671,6 +7528,12 @@ static int i40e_setup_tc(struct net_device *netdev, u8 tc)
 		goto config_tc;
 	}
 
+	/* Check if MFP enabled */
+	if (pf->flags & I40E_FLAG_MFP_ENABLED) {
+		netdev_info(netdev,
+			    "Configuring TC not supported in MFP mode\n");
+		return ret;
+	}
 	switch (mode) {
 	case TC_MQPRIO_MODE_DCB:
 		pf->flags &= ~I40E_FLAG_TC_MQPRIO;
@@ -7710,46 +7573,28 @@ static int i40e_setup_tc(struct net_device *netdev, u8 tc)
 	}
 
 config_tc:
-#else
-	/* Check if DCB enabled to continue */
-	if (!(pf->flags & I40E_FLAG_DCB_ENABLED)) {
-		netdev_info(netdev, "DCB is not enabled for adapter\n");
-		goto exit;
-	}
-	num_tc = tc;
-#endif
 	/* Generate TC map for number of tc requested */
 	for (i = 0; i < num_tc; i++)
 		enabled_tc |= BIT(i);
 
 	/* Requesting same TC configuration as already enabled */
-#ifdef __TC_MQPRIO_MODE_MAX
 	if (enabled_tc == vsi->tc_config.enabled_tc &&
 	    mode != TC_MQPRIO_MODE_CHANNEL)
 		return 0;
-#else
-	if (enabled_tc == vsi->tc_config.enabled_tc)
-		return 0;
-#endif
 
 	/* Quiesce VSI queues */
 	i40e_quiesce_vsi(vsi);
 
-#ifdef __TC_MQPRIO_MODE_MAX
 	if (!hw && !(pf->flags & I40E_FLAG_TC_MQPRIO))
 		i40e_remove_queue_channels(vsi);
-#endif
 
 	/* Configure VSI for enabled TCs */
 	ret = i40e_vsi_config_tc(vsi, enabled_tc);
 	if (ret) {
 		netdev_info(netdev, "Failed configuring TC for VSI seid=%d\n",
 			    vsi->seid);
-#ifdef __TC_MQPRIO_MODE_MAX
 		need_reset = true;
-#endif
 		goto exit;
-#ifdef __TC_MQPRIO_MODE_MAX
 	} else if (enabled_tc &&
 		   (!is_power_of_2(vsi->tc_config.tc_info[0].qcount))) {
 		netdev_info(netdev,
@@ -7758,24 +7603,26 @@ config_tc:
 		ret = -EINVAL;
 		need_reset = true;
 		goto exit;
-#endif
 	}
 
 	dev_info(&vsi->back->pdev->dev,
 		 "Setup channel (id:%u) utilizing num_queues %d\n",
 		 vsi->seid, vsi->tc_config.tc_info[0].qcount);
 
-#ifdef __TC_MQPRIO_MODE_MAX
 	if (pf->flags & I40E_FLAG_TC_MQPRIO) {
 		if (vsi->mqprio_qopt.max_rate[0]) {
-			u64 max_tx_rate = vsi->mqprio_qopt.max_rate[0] /
-								(1000000 / 8);
+			u64 max_tx_rate = i40e_bw_bytes_to_mbits(vsi,
+						  vsi->mqprio_qopt.max_rate[0]);
+
 			ret = i40e_set_bw_limit(vsi, vsi->seid, max_tx_rate);
 			if (!ret) {
+				u64 credits = max_tx_rate;
+
+				do_div(credits, I40E_BW_CREDIT_DIVISOR);
 				dev_dbg(&vsi->back->pdev->dev,
 					"Set tx rate of %llu Mbps (count of 50Mbps %llu) for vsi->seid %u\n",
 					max_tx_rate,
-					max_tx_rate / I40E_BW_CREDIT_DIVISOR,
+					credits,
 					vsi->seid);
 			} else {
 				need_reset = true;
@@ -7792,26 +7639,244 @@ config_tc:
 		}
 	}
 
-#endif
-
 exit:
-#ifdef __TC_MQPRIO_MODE_MAX
 	/* Reset the configuration data to defaults, only TC0 is enabled */
 	if (need_reset) {
 		i40e_vsi_set_default_tc_config(vsi);
 		need_reset = false;
 	}
-#endif
+
 	/* Unquiesce VSI */
 	i40e_unquiesce_vsi(vsi);
 	return ret;
 }
 
-#ifdef __TC_MQPRIO_MODE_MAX
+/**
+ * i40e_set_cld_element - sets cloud filter element data
+ * @filter: cloud filter rule
+ * @cld: ptr to cloud filter element data
+ *
+ * This is helper function to copy data into cloud filter element
+ **/
+static inline void
+i40e_set_cld_element(struct i40e_cloud_filter *filter,
+		     struct i40e_aqc_cloud_filters_element_data *cld)
+{
+	int i, j;
+	u32 ipa;
+
+	memset(cld, 0, sizeof(*cld));
+	ether_addr_copy(cld->outer_mac, filter->dst_mac);
+	ether_addr_copy(cld->inner_mac, filter->src_mac);
+
+	if (filter->n_proto != ETH_P_IP && filter->n_proto != ETH_P_IPV6)
+		return;
+
+	if (filter->n_proto == ETH_P_IPV6) {
+#define IPV6_MAX_INDEX	(ARRAY_SIZE(filter->dst_ipv6) - 1)
+		for (i = 0, j = 0; i < ARRAY_SIZE(filter->dst_ipv6);
+		     i++, j += 2) {
+			ipa = be32_to_cpu(filter->dst_ipv6[IPV6_MAX_INDEX - i]);
+			ipa = cpu_to_le32(ipa);
+			memcpy(&cld->ipaddr.raw_v6.data[j], &ipa, sizeof(ipa));
+		}
+	} else {
+		ipa = be32_to_cpu(filter->dst_ipv4);
+		memcpy(&cld->ipaddr.v4.data, &ipa, sizeof(ipa));
+	}
+
+	cld->inner_vlan = cpu_to_le16(ntohs(filter->vlan_id));
+
+	/* tenant_id is not supported by FW now, once the support is enabled
+	 * fill the cld->tenant_id with cpu_to_le32(filter->tenant_id)
+	 */
+	if (filter->tenant_id)
+		return;
+}
+
+/**
+ * i40e_add_del_cloud_filter - Add/del cloud filter
+ * @vsi: pointer to VSI
+ * @filter: cloud filter rule
+ * @add: if true, add, if false, delete
+ *
+ * Add or delete a cloud filter for a specific flow spec.
+ * Returns 0 if the filter were successfully added.
+ **/
+int i40e_add_del_cloud_filter(struct i40e_vsi *vsi,
+			      struct i40e_cloud_filter *filter, bool add)
+{
+	struct i40e_aqc_cloud_filters_element_data cld_filter;
+	struct i40e_pf *pf = vsi->back;
+	int ret;
+	static const u16 flag_table[128] = {
+		[I40E_CLOUD_FILTER_FLAGS_OMAC]  =
+			I40E_AQC_ADD_CLOUD_FILTER_OMAC,
+		[I40E_CLOUD_FILTER_FLAGS_IMAC]  =
+			I40E_AQC_ADD_CLOUD_FILTER_IMAC,
+		[I40E_CLOUD_FILTER_FLAGS_IMAC_IVLAN]  =
+			I40E_AQC_ADD_CLOUD_FILTER_IMAC_IVLAN,
+		[I40E_CLOUD_FILTER_FLAGS_IMAC_TEN_ID] =
+			I40E_AQC_ADD_CLOUD_FILTER_IMAC_TEN_ID,
+		[I40E_CLOUD_FILTER_FLAGS_OMAC_TEN_ID_IMAC] =
+			I40E_AQC_ADD_CLOUD_FILTER_OMAC_TEN_ID_IMAC,
+		[I40E_CLOUD_FILTER_FLAGS_IMAC_IVLAN_TEN_ID] =
+			I40E_AQC_ADD_CLOUD_FILTER_IMAC_IVLAN_TEN_ID,
+		[I40E_CLOUD_FILTER_FLAGS_IIP] =
+			I40E_AQC_ADD_CLOUD_FILTER_IIP,
+	};
+
+	if (filter->flags >= ARRAY_SIZE(flag_table))
+		return I40E_ERR_CONFIG;
+
+	memset(&cld_filter, 0, sizeof(cld_filter));
+
+	/* copy element needed to add cloud filter from filter */
+	i40e_set_cld_element(filter, &cld_filter);
+
+	if (filter->tunnel_type != I40E_CLOUD_TNL_TYPE_NONE)
+		cld_filter.flags = cpu_to_le16(filter->tunnel_type <<
+					     I40E_AQC_ADD_CLOUD_TNL_TYPE_SHIFT);
+
+	if (filter->n_proto == ETH_P_IPV6)
+		cld_filter.flags |= cpu_to_le16(flag_table[filter->flags] |
+						I40E_AQC_ADD_CLOUD_FLAGS_IPV6);
+	else
+		cld_filter.flags |= cpu_to_le16(flag_table[filter->flags] |
+						I40E_AQC_ADD_CLOUD_FLAGS_IPV4);
+
+	if (add)
+		ret = i40e_aq_add_cloud_filters(&pf->hw, filter->seid,
+						&cld_filter, 1);
+	else
+		ret = i40e_aq_rem_cloud_filters(&pf->hw, filter->seid,
+						&cld_filter, 1);
+	if (ret)
+		dev_dbg(&pf->pdev->dev,
+			"Failed to %s cloud filter using l4 port %u, err %d aq_err %d\n",
+			add ? "add" : "delete", filter->dst_port, ret,
+			pf->hw.aq.asq_last_status);
+	else
+		dev_info(&pf->pdev->dev,
+			 "%s cloud filter for VSI: %d\n",
+			 add ? "Added" : "Deleted", filter->seid);
+	return ret;
+}
+
+/**
+ * i40e_add_del_cloud_filter_big_buf - Add/del cloud filter using big_buf
+ * @vsi: pointer to VSI
+ * @filter: cloud filter rule
+ * @add: if true, add, if false, delete
+ *
+ * Add or delete a cloud filter for a specific flow spec using big buffer.
+ * Returns 0 if the filter were successfully added.
+ **/
+int i40e_add_del_cloud_filter_big_buf(struct i40e_vsi *vsi,
+				      struct i40e_cloud_filter *filter,
+				      bool add)
+{
+	struct i40e_aqc_cloud_filters_element_bb cld_filter;
+	struct i40e_pf *pf = vsi->back;
+	int ret;
+
+	/* Both (src/dst) valid mac_addr are not supported */
+	if ((is_valid_ether_addr(filter->dst_mac) &&
+	     is_valid_ether_addr(filter->src_mac)) ||
+	    (is_multicast_ether_addr(filter->dst_mac) &&
+	     is_multicast_ether_addr(filter->src_mac)))
+		return -EOPNOTSUPP;
+
+	/* Big buffer cloud filter needs 'L4 port' to be non-zero. Also, UDP
+	 * ports are not supported via big buffer now.
+	 */
+	if (!filter->dst_port || filter->ip_proto == IPPROTO_UDP)
+		return -EOPNOTSUPP;
+
+	/* adding filter using src_port/src_ip is not supported at this stage */
+	if (filter->src_port ||
+	    (filter->src_ipv4 && filter->n_proto != ETH_P_IPV6) ||
+	    !ipv6_addr_any(&filter->ip.v6.src_ip6))
+		return -EOPNOTSUPP;
+
+	memset(&cld_filter, 0, sizeof(cld_filter));
+
+	/* copy element needed to add cloud filter from filter */
+	i40e_set_cld_element(filter, &cld_filter.element);
+
+	if (is_valid_ether_addr(filter->dst_mac) ||
+	    is_valid_ether_addr(filter->src_mac) ||
+	    is_multicast_ether_addr(filter->dst_mac) ||
+	    is_multicast_ether_addr(filter->src_mac)) {
+		/* MAC + IP : unsupported mode */
+		if (filter->dst_ipv4)
+			return -EOPNOTSUPP;
+
+		/* since we validated that L4 port must be valid before
+		 * we get here, start with respective "flags" value
+		 * and update if vlan is present or not
+		 */
+		cld_filter.element.flags =
+			cpu_to_le16(I40E_AQC_ADD_CLOUD_FILTER_MAC_PORT);
+
+		if (filter->vlan_id) {
+			cld_filter.element.flags =
+			cpu_to_le16(I40E_AQC_ADD_CLOUD_FILTER_MAC_VLAN_PORT);
+		}
+
+	} else if ((filter->dst_ipv4 && filter->n_proto != ETH_P_IPV6) ||
+		   !ipv6_addr_any(&filter->ip.v6.dst_ip6)) {
+		cld_filter.element.flags =
+				cpu_to_le16(I40E_AQC_ADD_CLOUD_FILTER_IP_PORT);
+		if (filter->n_proto == ETH_P_IPV6)
+			cld_filter.element.flags |=
+				cpu_to_le16(I40E_AQC_ADD_CLOUD_FLAGS_IPV6);
+		else
+			cld_filter.element.flags |=
+				cpu_to_le16(I40E_AQC_ADD_CLOUD_FLAGS_IPV4);
+	} else {
+		dev_err(&pf->pdev->dev,
+			"either mac or ip has to be valid for cloud filter\n");
+		return -EINVAL;
+	}
+
+	/* Now copy L4 port in Byte 6..7 in general fields */
+	cld_filter.general_fields[I40E_AQC_ADD_CLOUD_FV_FLU_0X16_WORD0] =
+						be16_to_cpu(filter->dst_port);
+
+	if (add) {
+		/* Validate current device switch mode, change if necessary */
+		ret = i40e_validate_and_set_switch_mode(vsi);
+		if (ret) {
+			dev_err(&pf->pdev->dev,
+				"failed to set switch mode, ret %d\n",
+				ret);
+			return ret;
+		}
+
+		ret = i40e_aq_add_cloud_filters_bb(&pf->hw, filter->seid,
+						   &cld_filter, 1);
+	} else {
+		ret = i40e_aq_rem_cloud_filters_bb(&pf->hw, filter->seid,
+						   &cld_filter, 1);
+	}
+
+	if (ret)
+		dev_dbg(&pf->pdev->dev,
+			"Failed to %s cloud filter(big buffer) err %d aq_err %d\n",
+			add ? "add" : "delete", ret, pf->hw.aq.asq_last_status);
+	else
+		dev_info(&pf->pdev->dev,
+			 "%s cloud filter for VSI: %d, L4 port: %d\n",
+			 add ? "add" : "delete", filter->seid,
+			 ntohs(filter->dst_port));
+	return ret;
+}
+
 /**
  * i40e_parse_cls_flower - Parse tc flower filters provided by kernel
  * @vsi: Pointer to VSI
- * @f: Pointer to struct flow_cls_offload
+ * @cls_flower: Pointer to struct flow_cls_offload
  * @filter: Pointer to cloud filter structure
  *
  **/
@@ -7829,21 +7894,16 @@ static int i40e_parse_cls_flower(struct i40e_vsi *vsi,
 	    ~(BIT(FLOW_DISSECTOR_KEY_CONTROL) |
 	      BIT(FLOW_DISSECTOR_KEY_BASIC) |
 	      BIT(FLOW_DISSECTOR_KEY_ETH_ADDRS) |
-#ifndef HAVE_TC_FLOWER_VLAN_IN_TAGS
 	      BIT(FLOW_DISSECTOR_KEY_VLAN) |
-#endif
 	      BIT(FLOW_DISSECTOR_KEY_IPV4_ADDRS) |
 	      BIT(FLOW_DISSECTOR_KEY_IPV6_ADDRS) |
-#ifdef HAVE_TC_FLOWER_ENC
-	      BIT(FLOW_DISSECTOR_KEY_ENC_KEYID) |
-#endif
-	      BIT(FLOW_DISSECTOR_KEY_PORTS))) {
+	      BIT(FLOW_DISSECTOR_KEY_PORTS) |
+	      BIT(FLOW_DISSECTOR_KEY_ENC_KEYID))) {
 		dev_err(&pf->pdev->dev, "Unsupported key used: 0x%x\n",
 			dissector->used_keys);
 		return -EOPNOTSUPP;
 	}
 
-#ifdef HAVE_TC_FLOWER_ENC
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_KEYID)) {
 		struct flow_match_enc_keyid match;
 
@@ -7853,7 +7913,6 @@ static int i40e_parse_cls_flower(struct i40e_vsi *vsi,
 
 		filter->tenant_id = be32_to_cpu(match.key->keyid);
 	}
-#endif /* HAVE_TC_FLOWER_ENC */
 
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC)) {
 		struct flow_match_basic match;
@@ -7899,7 +7958,6 @@ static int i40e_parse_cls_flower(struct i40e_vsi *vsi,
 		ether_addr_copy(filter->src_mac, match.key->src);
 	}
 
-#ifndef HAVE_TC_FLOWER_VLAN_IN_TAGS
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN)) {
 		struct flow_match_vlan match;
 
@@ -7917,7 +7975,6 @@ static int i40e_parse_cls_flower(struct i40e_vsi *vsi,
 
 		filter->vlan_id = cpu_to_be16(match.key->vlan_id);
 	}
-#endif /* !HAVE_TC_FLOWER_VLAN_IN_TAGS */
 
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL)) {
 		struct flow_match_control match;
@@ -8074,6 +8131,11 @@ static int i40e_configure_clsflower(struct i40e_vsi *vsi,
 
 	if (tc < 0) {
 		dev_err(&vsi->back->pdev->dev, "Invalid traffic class\n");
+		return -EOPNOTSUPP;
+	}
+
+	if (!tc) {
+		dev_err(&pf->pdev->dev, "Unable to add filter because of invalid destination");
 		return -EINVAL;
 	}
 
@@ -8085,7 +8147,7 @@ static int i40e_configure_clsflower(struct i40e_vsi *vsi,
 	    (!hlist_empty(&pf->fdir_filter_list))) {
 		dev_err(&vsi->back->pdev->dev,
 			"Flow Director Sideband filters exists, turn ntuple off to configure cloud filters\n");
-		return -EOPNOTSUPP;
+		return -EINVAL;
 	}
 
 	if (vsi->back->flags & I40E_FLAG_FD_SB_ENABLED) {
@@ -8116,9 +8178,8 @@ static int i40e_configure_clsflower(struct i40e_vsi *vsi,
 		err = i40e_add_del_cloud_filter(vsi, filter, true);
 
 	if (err) {
-		dev_err(&pf->pdev->dev,
-			"Failed to add cloud filter, err %s\n",
-			i40e_stat_str(&pf->hw, err));
+		dev_err(&pf->pdev->dev, "Failed to add cloud filter, err %d\n",
+			err);
 		goto err;
 	}
 
@@ -8200,16 +8261,13 @@ static int i40e_delete_clsflower(struct i40e_vsi *vsi,
 
 /**
  * i40e_setup_tc_cls_flower - flower classifier offloads
- * @np: net device to configure
- * @cls_flower: pointer to cls flower offload structure
+ * @netdev: net device to configure
+ * @type_data: offload data
  **/
 static int i40e_setup_tc_cls_flower(struct i40e_netdev_priv *np,
 				    struct flow_cls_offload *cls_flower)
 {
 	struct i40e_vsi *vsi = np->vsi;
-
-	if (cls_flower->common.chain_index)
-		return -EOPNOTSUPP;
 
 	switch (cls_flower->command) {
 	case FLOW_CLS_REPLACE:
@@ -8228,6 +8286,9 @@ static int i40e_setup_tc_block_cb(enum tc_setup_type type, void *type_data,
 {
 	struct i40e_netdev_priv *np = cb_priv;
 
+	if (!tc_cls_can_offload_and_chain0(np->vsi->netdev, type_data))
+		return -EOPNOTSUPP;
+
 	switch (type) {
 	case TC_SETUP_CLSFLOWER:
 		return i40e_setup_tc_cls_flower(np, type_data);
@@ -8238,35 +8299,12 @@ static int i40e_setup_tc_block_cb(enum tc_setup_type type, void *type_data,
 }
 
 static LIST_HEAD(i40e_block_cb_list);
-#endif
 
-#ifdef NETIF_F_HW_TC
-#ifdef HAVE_NDO_SETUP_TC_REMOVE_TC_TO_NETDEV
 static int __i40e_setup_tc(struct net_device *netdev, enum tc_setup_type type,
 			   void *type_data)
-#elif defined(HAVE_NDO_SETUP_TC_CHAIN_INDEX)
-static int __i40e_setup_tc(struct net_device *netdev, u32 handle,
-			   u32 chain_index, __be16 proto,
-			   struct tc_to_netdev *tc)
-#else
-static int __i40e_setup_tc(struct net_device *netdev, u32 handle, __be16 proto,
-			   struct tc_to_netdev *tc)
-#endif
 {
-#ifdef __TC_MQPRIO_MODE_MAX
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
-#endif
-#ifdef HAVE_NDO_SETUP_TC_REMOVE_TC_TO_NETDEV
-#ifndef __TC_MQPRIO_MODE_MAX
-	struct tc_mqprio_qopt *mqprio = type_data;
-#endif
-#else
-#ifdef TC_MQPRIO_HW_OFFLOAD_MAX
-	struct tc_mqprio_qopt *mqprio = tc->mqprio;
-#endif /* TC_MQPRIO_HW_OFFLOAD_MAX*/
-	unsigned int type = tc->type;
-#endif /* HAVE_NDO_SETUP_TC_REMOVE_TC_TO_NETDEV */
-#ifdef __TC_MQPRIO_MODE_MAX
+
 	switch (type) {
 	case TC_SETUP_QDISC_MQPRIO:
 		return i40e_setup_tc(netdev, type_data);
@@ -8278,21 +8316,7 @@ static int __i40e_setup_tc(struct net_device *netdev, u32 handle, __be16 proto,
 	default:
 		return -EOPNOTSUPP;
 	}
-#else
-	if (type != TC_SETUP_QDISC_MQPRIO)
-		return -EINVAL;
-
-#ifdef TC_MQPRIO_HW_OFFLOAD_MAX
-	mqprio->hw = TC_MQPRIO_HW_OFFLOAD_TCS;
-
-	return i40e_setup_tc(netdev, mqprio->num_tc);
-#else
-	return i40e_setup_tc(netdev, tc->tc);
-#endif /* TC_MQPRIO_HW_OFFLOAD_MAX */
-#endif /* __TC_MQPRIO_MODE_MAX */
 }
-#endif /* NETIF_F_HW_TC */
-#endif /* HAVE_SETUP_TC */
 
 /**
  * i40e_open - Called when a network interface is made active
@@ -8326,6 +8350,7 @@ int i40e_open(struct net_device *netdev)
 	err = i40e_vsi_open(vsi);
 	if (err)
 		return err;
+
 	/* configure global TSO hardware offload settings */
 	wr32(&pf->hw, I40E_GLLAN_TSOMSK_F, be32_to_cpu(TCP_FLAG_PSH |
 						       TCP_FLAG_FIN) >> 16);
@@ -8334,22 +8359,30 @@ int i40e_open(struct net_device *netdev)
 						       TCP_FLAG_CWR) >> 16);
 	wr32(&pf->hw, I40E_GLLAN_TSOMSK_L, be32_to_cpu(TCP_FLAG_CWR) >> 16);
 
-#ifdef HAVE_VXLAN_RX_OFFLOAD
-#if IS_ENABLED(CONFIG_VXLAN)
-	vxlan_get_rx_port(netdev);
-#endif
-#endif /* HAVE_VXLAN_RX_OFFLOAD */
-#ifdef HAVE_GENEVE_RX_OFFLOAD
-#if IS_ENABLED(CONFIG_GENEVE)
-	if (pf->hw_features & I40E_HW_GENEVE_OFFLOAD_CAPABLE)
-		geneve_get_rx_port(netdev);
-#endif
-#endif /* HAVE_GENEVE_RX_OFFLOAD */
-#ifdef HAVE_UDP_ENC_RX_OFFLOAD
 	udp_tunnel_get_rx_info(netdev);
-#endif /* HAVE_UDP_ENC_RX_OFFLOAD */
 
 	return 0;
+}
+
+/**
+ * i40e_netif_set_realnum_tx_rx_queues - Update number of tx/rx queues
+ * @vsi: vsi structure
+ *
+ * This updates netdev's number of tx/rx queues
+ *
+ * Returns status of setting tx/rx queues
+ **/
+static int i40e_netif_set_realnum_tx_rx_queues(struct i40e_vsi *vsi)
+{
+	int ret;
+
+	ret = netif_set_real_num_rx_queues(vsi->netdev,
+					   vsi->num_queue_pairs);
+	if (ret)
+		return ret;
+
+	return netif_set_real_num_tx_queues(vsi->netdev,
+					    vsi->num_queue_pairs);
 }
 
 /**
@@ -8388,22 +8421,7 @@ int i40e_vsi_open(struct i40e_vsi *vsi)
 			goto err_setup_rx;
 
 		/* Notify the stack of the actual queue counts. */
-		err = netif_set_real_num_tx_queues(vsi->netdev,
-						   vsi->num_queue_pairs);
-		if (err)
-			goto err_set_queues;
-
-		/* When reducing the number of Tx queues, any pre-existing
-		 * skbuffs might target a now removed queue. Older versions of
-		 * the Linux kernel do not check for this, and it can result
-		 * in a kernel panic. Avoid this by flushing all skbs now, so
-		 * that we avoid attempting to transmit one that has an
-		 * invalid queue mapping.
-		 */
-		qdisc_reset_all_tx(vsi->netdev);
-
-		err = netif_set_real_num_rx_queues(vsi->netdev,
-						   vsi->num_queue_pairs);
+		err = i40e_netif_set_realnum_tx_rx_queues(vsi);
 		if (err)
 			goto err_set_queues;
 
@@ -8412,6 +8430,8 @@ int i40e_vsi_open(struct i40e_vsi *vsi)
 			 dev_driver_string(&pf->pdev->dev),
 			 dev_name(&pf->pdev->dev));
 		err = i40e_vsi_request_irq(vsi, int_name);
+		if (err)
+			goto err_setup_rx;
 
 	} else {
 		err = -EINVAL;
@@ -8499,10 +8519,11 @@ static void i40e_fdir_filter_exit(struct i40e_pf *pf)
 }
 
 /**
- * i40e_cloud_filter_exit - Cleans up Cloud Filters
+ * i40e_cloud_filter_exit - Cleans up the cloud filters
  * @pf: Pointer to PF
  *
- * This function destroys the hlist which keeps all the Cloud Filters.
+ * This function destroys the hlist where all the cloud filters
+ * were saved.
  **/
 static void i40e_cloud_filter_exit(struct i40e_pf *pf)
 {
@@ -8603,6 +8624,13 @@ void i40e_do_reset(struct i40e_pf *pf, u32 reset_flags, bool lock_acquired)
 		dev_dbg(&pf->pdev->dev, "PFR requested\n");
 		i40e_handle_reset_warning(pf, lock_acquired);
 
+	} else if (reset_flags & I40E_PF_RESET_AND_REBUILD_FLAG) {
+		/* Request a PF Reset
+		 *
+		 * Resets PF and reinitializes PFs VSI.
+		 */
+		i40e_prep_for_reset(pf, lock_acquired);
+		i40e_reset_and_rebuild(pf, true, lock_acquired);
 		dev_info(&pf->pdev->dev,
 			 pf->flags & I40E_FLAG_DISABLE_FW_LLDP ?
 			 "FW LLDP is disabled\n" :
@@ -8643,20 +8671,7 @@ void i40e_do_reset(struct i40e_pf *pf, u32 reset_flags, bool lock_acquired)
 	}
 }
 
-/**
- * i40e_do_reset_safe - Protected reset path for userland calls.
- * @pf: board private structure
- * @reset_flags: which reset is requested
- *
- **/
-void i40e_do_reset_safe(struct i40e_pf *pf, u32 reset_flags)
-{
-	rtnl_lock();
-	i40e_do_reset(pf, reset_flags, true);
-	rtnl_unlock();
-}
-
-#ifdef CONFIG_DCB
+#ifdef CONFIG_I40E_DCB
 /**
  * i40e_dcb_need_reconfig - Check if DCB needs reconfig
  * @pf: board private structure
@@ -8728,14 +8743,6 @@ static int i40e_handle_lldp_event(struct i40e_pf *pf,
 	int ret = 0;
 	u8 type;
 
-	/* X710-T*L 2.5G and 5G speeds don't support DCB */
-	if (hw->device_id == I40E_DEV_ID_10G_BASE_T_BC &&
-	    (hw->phy.link_info.link_speed &
-	     ~(I40E_LINK_SPEED_2_5GB | I40E_LINK_SPEED_5GB)) &&
-	     !(pf->flags & I40E_FLAG_DCB_CAPABLE))
-		/* let firmware decide if the DCB should be disabled */
-		pf->flags |= I40E_FLAG_DCB_CAPABLE;
-
 	/* Not DCB capable or capability disabled */
 	if (!(pf->flags & I40E_FLAG_DCB_CAPABLE))
 		return ret;
@@ -8767,20 +8774,10 @@ static int i40e_handle_lldp_event(struct i40e_pf *pf,
 	/* Get updated DCBX data from firmware */
 	ret = i40e_get_dcb_config(&pf->hw);
 	if (ret) {
-		/* X710-T*L 2.5G and 5G speeds don't support DCB */
-		if (hw->device_id == I40E_DEV_ID_10G_BASE_T_BC &&
-		    (hw->phy.link_info.link_speed &
-		     (I40E_LINK_SPEED_2_5GB | I40E_LINK_SPEED_5GB))) {
-			dev_warn(&pf->pdev->dev,
-				 "DCB is not supported for X710-T*L 2.5/5G speeds\n");
-			pf->flags &= ~I40E_FLAG_DCB_CAPABLE;
-		} else {
-			dev_info(&pf->pdev->dev,
-				 "Failed querying DCB configuration data from firmware, err %s aq_err %s\n",
-				 i40e_stat_str(&pf->hw, ret),
-				 i40e_aq_str(&pf->hw,
-					     pf->hw.aq.asq_last_status));
-		}
+		dev_info(&pf->pdev->dev,
+			 "Failed querying DCB configuration data from firmware, err %s aq_err %s\n",
+			 i40e_stat_str(&pf->hw, ret),
+			 i40e_aq_str(&pf->hw, pf->hw.aq.asq_last_status));
 		goto exit;
 	}
 
@@ -8794,9 +8791,7 @@ static int i40e_handle_lldp_event(struct i40e_pf *pf,
 	need_reconfig = i40e_dcb_need_reconfig(pf, &tmp_dcbx_cfg,
 					       &hw->local_dcbx_config);
 
-#ifdef HAVE_DCBNL_IEEE
 	i40e_dcbnl_flush_apps(pf, &tmp_dcbx_cfg, &hw->local_dcbx_config);
-#endif /* HAVE_DCBNL_IEEE */
 
 	if (!need_reconfig)
 		goto exit;
@@ -8829,15 +8824,28 @@ static int i40e_handle_lldp_event(struct i40e_pf *pf,
 		i40e_service_event_schedule(pf);
 	} else {
 		i40e_pf_unquiesce_all_vsi(pf);
-	set_bit(__I40E_CLIENT_SERVICE_REQUESTED, pf->state);
-	set_bit(__I40E_CLIENT_L2_CHANGE, pf->state);
+		set_bit(__I40E_CLIENT_SERVICE_REQUESTED, pf->state);
+		set_bit(__I40E_CLIENT_L2_CHANGE, pf->state);
 	}
 
 exit:
 	return ret;
 }
+#endif /* CONFIG_I40E_DCB */
 
-#endif /* CONFIG_DCB */
+/**
+ * i40e_do_reset_safe - Protected reset path for userland calls.
+ * @pf: board private structure
+ * @reset_flags: which reset is requested
+ *
+ **/
+void i40e_do_reset_safe(struct i40e_pf *pf, u32 reset_flags)
+{
+	rtnl_lock();
+	i40e_do_reset(pf, reset_flags, true);
+	rtnl_unlock();
+}
+
 /**
  * i40e_handle_lan_overflow_event - Handler for LAN queue overflow event
  * @pf: board private structure
@@ -9081,7 +9089,6 @@ static void i40e_fdir_flush_and_replay(struct i40e_pf *pf)
 		if (!(reg & I40E_PFQF_CTL_1_CLEARFDTABLE_MASK))
 			break;
 	} while (flush_wait_retry--);
-
 	if (reg & I40E_PFQF_CTL_1_CLEARFDTABLE_MASK) {
 		dev_warn(&pf->pdev->dev, "FD table did not flush, needs more time\n");
 	} else {
@@ -9110,6 +9117,7 @@ u32 i40e_get_current_atr_cnt(struct i40e_pf *pf)
  * reacting will make sure we don't cause flush too often.
  */
 #define I40E_MAX_FD_PROGRAM_ERROR 256
+
 /**
  * i40e_fdir_reinit_subtask - Worker thread to reinit FDIR filter table
  * @pf: board private structure
@@ -9135,7 +9143,7 @@ static void i40e_fdir_reinit_subtask(struct i40e_pf *pf)
  **/
 static void i40e_vsi_link_event(struct i40e_vsi *vsi, bool link_up)
 {
-	if (!vsi || (test_bit(__I40E_VSI_DOWN, vsi->state)))
+	if (!vsi || test_bit(__I40E_VSI_DOWN, vsi->state))
 		return;
 
 	switch (vsi->type) {
@@ -9238,11 +9246,9 @@ static void i40e_link_event(struct i40e_pf *pf)
 
 	if (pf->vf)
 		i40e_vc_notify_link_state(pf);
-#ifdef HAVE_PTP_1588_CLOCK
 
 	if (pf->flags & I40E_FLAG_PTP)
 		i40e_ptp_set_increment(pf);
-#endif /* HAVE_PTP_1588_CLOCK */
 }
 
 /**
@@ -9281,11 +9287,9 @@ static void i40e_watchdog_subtask(struct i40e_pf *pf)
 			if (pf->veb[i])
 				i40e_update_veb_stats(pf->veb[i]);
 	}
-#ifdef HAVE_PTP_1588_CLOCK
 
 	i40e_ptp_rx_hang(pf);
 	i40e_ptp_tx_hang(pf);
-#endif /* HAVE_PTP_1588_CLOCK */
 }
 
 /**
@@ -9296,16 +9300,26 @@ static void i40e_reset_subtask(struct i40e_pf *pf)
 {
 	u32 reset_flags = 0;
 
-	if (test_and_clear_bit(__I40E_REINIT_REQUESTED, pf->state))
+	if (test_bit(__I40E_REINIT_REQUESTED, pf->state)) {
 		reset_flags |= BIT(__I40E_REINIT_REQUESTED);
-	if (test_and_clear_bit(__I40E_PF_RESET_REQUESTED, pf->state))
+		clear_bit(__I40E_REINIT_REQUESTED, pf->state);
+	}
+	if (test_bit(__I40E_PF_RESET_REQUESTED, pf->state)) {
 		reset_flags |= BIT(__I40E_PF_RESET_REQUESTED);
-	if (test_and_clear_bit(__I40E_CORE_RESET_REQUESTED, pf->state))
+		clear_bit(__I40E_PF_RESET_REQUESTED, pf->state);
+	}
+	if (test_bit(__I40E_CORE_RESET_REQUESTED, pf->state)) {
 		reset_flags |= BIT(__I40E_CORE_RESET_REQUESTED);
-	if (test_and_clear_bit(__I40E_GLOBAL_RESET_REQUESTED, pf->state))
+		clear_bit(__I40E_CORE_RESET_REQUESTED, pf->state);
+	}
+	if (test_bit(__I40E_GLOBAL_RESET_REQUESTED, pf->state)) {
 		reset_flags |= BIT(__I40E_GLOBAL_RESET_REQUESTED);
-	if (test_and_clear_bit(__I40E_DOWN_REQUESTED, pf->state))
+		clear_bit(__I40E_GLOBAL_RESET_REQUESTED, pf->state);
+	}
+	if (test_bit(__I40E_DOWN_REQUESTED, pf->state)) {
 		reset_flags |= BIT(__I40E_DOWN_REQUESTED);
+		clear_bit(__I40E_DOWN_REQUESTED, pf->state);
+	}
 
 	/* If there's a recovery already waiting, it takes
 	 * precedence before starting a new reset sequence.
@@ -9358,7 +9372,7 @@ static void i40e_handle_link_event(struct i40e_pf *pf,
 		    (!(status->link_info & I40E_AQ_LINK_UP)) &&
 		    (!(pf->flags & I40E_FLAG_LINK_DOWN_ON_CLOSE_ENABLED))) {
 			dev_err(&pf->pdev->dev,
-				"Rx/Tx is disabled on this device because an unsupported SFP+ module type was detected.\n");
+				"Rx/Tx is disabled on this device because an unsupported SFP module type was detected.\n");
 			dev_err(&pf->pdev->dev,
 				"Refer to the Intel(R) Ethernet Adapters and Devices User Guide for a list of supported modules.\n");
 		}
@@ -9439,7 +9453,7 @@ static void i40e_clean_adminq_subtask(struct i40e_pf *pf)
 			break;
 		}
 
-		opcode = LE16_TO_CPU(event.desc.opcode);
+		opcode = le16_to_cpu(event.desc.opcode);
 		switch (opcode) {
 
 		case i40e_aqc_opc_get_link_status:
@@ -9455,11 +9469,11 @@ static void i40e_clean_adminq_subtask(struct i40e_pf *pf)
 			break;
 		case i40e_aqc_opc_lldp_update_mib:
 			dev_dbg(&pf->pdev->dev, "ARQ: Update LLDP MIB event received\n");
-#ifdef CONFIG_DCB
+#ifdef CONFIG_I40E_DCB
 			rtnl_lock();
 			ret = i40e_handle_lldp_event(pf, &event);
 			rtnl_unlock();
-#endif /* CONFIG_DCB */
+#endif /* CONFIG_I40E_DCB */
 			break;
 		case i40e_aqc_opc_event_lan_overflow:
 			dev_dbg(&pf->pdev->dev, "ARQ LAN queue overflow event received\n");
@@ -9604,7 +9618,6 @@ static void i40e_config_bridge_mode(struct i40e_veb *veb)
 {
 	struct i40e_pf *pf = veb->pf;
 
-#ifdef HAVE_BRIDGE_ATTRIBS
 	if (pf->hw.debug_mask & I40E_DEBUG_LAN)
 		dev_info(&pf->pdev->dev, "enabling bridge mode: %s\n",
 			 veb->bridge_mode == BRIDGE_MODE_VEPA ? "VEPA" : "VEB");
@@ -9612,12 +9625,6 @@ static void i40e_config_bridge_mode(struct i40e_veb *veb)
 		i40e_disable_pf_switch_lb(pf);
 	else
 		i40e_enable_pf_switch_lb(pf);
-#else
-	if (pf->flags & I40E_FLAG_VEB_MODE_ENABLED)
-		i40e_enable_pf_switch_lb(pf);
-	else
-		i40e_disable_pf_switch_lb(pf);
-#endif
 }
 
 /**
@@ -9667,12 +9674,10 @@ static int i40e_reconstitute_veb(struct i40e_veb *veb)
 	if (ret)
 		goto end_reconstitute;
 
-#ifdef HAVE_BRIDGE_ATTRIBS
 	if (pf->flags & I40E_FLAG_VEB_MODE_ENABLED)
 		veb->bridge_mode = BRIDGE_MODE_VEB;
 	else
 		veb->bridge_mode = BRIDGE_MODE_VEPA;
-#endif
 	i40e_config_bridge_mode(veb);
 
 	/* create the remaining VSIs attached to this VEB */
@@ -9712,7 +9717,6 @@ end_reconstitute:
 /**
  * i40e_get_capabilities - get info about the HW
  * @pf: the PF struct
- * @list_type: admin queue opcode list type
  **/
 static int i40e_get_capabilities(struct i40e_pf *pf,
 				 enum i40e_admin_queue_opc list_type)
@@ -9738,7 +9742,7 @@ static int i40e_get_capabilities(struct i40e_pf *pf,
 		if (pf->hw.aq.asq_last_status == I40E_AQ_RC_ENOMEM) {
 			/* retry with a larger buffer */
 			buf_len = data_size;
-		} else if (pf->hw.aq.asq_last_status != I40E_AQ_RC_OK) {
+		} else if (pf->hw.aq.asq_last_status != I40E_AQ_RC_OK || err) {
 			dev_info(&pf->pdev->dev,
 				 "capability discovery failed, err %s aq_err %s\n",
 				 i40e_stat_str(&pf->hw, err),
@@ -9775,7 +9779,17 @@ static int i40e_get_capabilities(struct i40e_pf *pf,
 				 pf->hw.dev_caps.num_tx_qp);
 		}
 	}
-
+	if (list_type == i40e_aqc_opc_list_func_capabilities) {
+#define DEF_NUM_VSI (1 + (pf->hw.func_caps.fcoe ? 1 : 0) \
+		       + pf->hw.func_caps.num_vfs)
+		if (pf->hw.revision_id == 0 &&
+		    pf->hw.func_caps.num_vsis < DEF_NUM_VSI) {
+			dev_info(&pf->pdev->dev,
+				 "got num_vsis %d, setting num_vsis to %d\n",
+				 pf->hw.func_caps.num_vsis, DEF_NUM_VSI);
+			pf->hw.func_caps.num_vsis = DEF_NUM_VSI;
+		}
+	}
 	return 0;
 }
 
@@ -9788,6 +9802,21 @@ static int i40e_vsi_clear(struct i40e_vsi *vsi);
 static void i40e_fdir_sb_setup(struct i40e_pf *pf)
 {
 	struct i40e_vsi *vsi;
+
+	/* quick workaround for an NVM issue that leaves a critical register
+	 * uninitialized
+	 */
+	if (!rd32(&pf->hw, I40E_GLQF_HKEY(0))) {
+		static const u32 hkey[] = {
+			0xe640d33f, 0xcdfe98ab, 0x73fa7161, 0x0d7a7d36,
+			0xeacb7d61, 0xaa4f05b6, 0x9c5c89ed, 0xfc425ddb,
+			0xa4654832, 0xfc7461d4, 0x8f827619, 0xf5c63c21,
+			0x95b3a76d};
+		int i;
+
+		for (i = 0; i <= I40E_GLQF_HKEY_MAX_INDEX; i++)
+			wr32(&pf->hw, I40E_GLQF_HKEY(i), hkey[i]);
+	}
 
 	if (!(pf->flags & I40E_FLAG_FD_SB_ENABLED))
 		return;
@@ -9819,10 +9848,124 @@ static void i40e_fdir_teardown(struct i40e_pf *pf)
 	struct i40e_vsi *vsi;
 
 	i40e_fdir_filter_exit(pf);
-	i40e_cloud_filter_exit(pf);
 	vsi = i40e_find_vsi_by_type(pf, I40E_VSI_FDIR);
 	if (vsi)
 		i40e_vsi_release(vsi);
+}
+
+/**
+ * i40e_rebuild_cloud_filters - Rebuilds cloud filters for VSIs
+ * @vsi: PF main vsi
+ * @seid: seid of main or channel VSIs
+ *
+ * Rebuilds cloud filters associated with main VSI and channel VSIs if they
+ * existed before reset
+ **/
+static int i40e_rebuild_cloud_filters(struct i40e_vsi *vsi, u16 seid)
+{
+	struct i40e_cloud_filter *cfilter;
+	struct i40e_pf *pf = vsi->back;
+	struct hlist_node *node;
+	i40e_status ret;
+
+	/* Add cloud filters back if they exist */
+	hlist_for_each_entry_safe(cfilter, node, &pf->cloud_filter_list,
+				  cloud_node) {
+		if (cfilter->seid != seid)
+			continue;
+
+		if (cfilter->dst_port)
+			ret = i40e_add_del_cloud_filter_big_buf(vsi, cfilter,
+								true);
+		else
+			ret = i40e_add_del_cloud_filter(vsi, cfilter, true);
+
+		if (ret) {
+			dev_dbg(&pf->pdev->dev,
+				"Failed to rebuild cloud filter, err %s aq_err %s\n",
+				i40e_stat_str(&pf->hw, ret),
+				i40e_aq_str(&pf->hw,
+					    pf->hw.aq.asq_last_status));
+			return ret;
+		}
+	}
+	return 0;
+}
+
+/**
+ * i40e_rebuild_channels - Rebuilds channel VSIs if they existed before reset
+ * @vsi: PF main vsi
+ *
+ * Rebuilds channel VSIs if they existed before reset
+ **/
+static int i40e_rebuild_channels(struct i40e_vsi *vsi)
+{
+	struct i40e_channel *ch, *ch_tmp;
+	i40e_status ret;
+
+	if (list_empty(&vsi->ch_list))
+		return 0;
+
+	list_for_each_entry_safe(ch, ch_tmp, &vsi->ch_list, list) {
+		if (!ch->initialized)
+			break;
+		/* Proceed with creation of channel (VMDq2) VSI */
+		ret = i40e_add_channel(vsi->back, vsi->uplink_seid, ch);
+		if (ret) {
+			dev_info(&vsi->back->pdev->dev,
+				 "failed to rebuild channels using uplink_seid %u\n",
+				 vsi->uplink_seid);
+			return ret;
+		}
+		/* Reconfigure TX queues using QTX_CTL register */
+		ret = i40e_channel_config_tx_ring(vsi->back, vsi, ch);
+		if (ret) {
+			dev_info(&vsi->back->pdev->dev,
+				 "failed to configure TX rings for channel %u\n",
+				 ch->seid);
+			return ret;
+		}
+		/* update 'next_base_queue' */
+		vsi->next_base_queue = vsi->next_base_queue +
+							ch->num_queue_pairs;
+		if (ch->max_tx_rate) {
+			u64 credits = ch->max_tx_rate;
+
+			if (i40e_set_bw_limit(vsi, ch->seid,
+					      ch->max_tx_rate))
+				return -EINVAL;
+
+			do_div(credits, I40E_BW_CREDIT_DIVISOR);
+			dev_dbg(&vsi->back->pdev->dev,
+				"Set tx rate of %llu Mbps (count of 50Mbps %llu) for vsi->seid %u\n",
+				ch->max_tx_rate,
+				credits,
+				ch->seid);
+		}
+		ret = i40e_rebuild_cloud_filters(vsi, ch->seid);
+		if (ret) {
+			dev_dbg(&vsi->back->pdev->dev,
+				"Failed to rebuild cloud filters for channel VSI %u\n",
+				ch->seid);
+			return ret;
+		}
+	}
+	return 0;
+}
+
+/**
+ * i40e_clean_xps_state - clean xps state for every tx_ring
+ * @vsi: ptr to the VSI
+ **/
+static void i40e_clean_xps_state(struct i40e_vsi *vsi)
+{
+	int i;
+
+	if (vsi->tx_rings)
+		for (i = 0; i < vsi->num_queue_pairs; i++)
+			if (vsi->tx_rings[i])
+				clear_bit(__I40E_TX_XPS_INIT_DONE,
+					  vsi->tx_rings[i]->state);
 }
 
 /**
@@ -9847,7 +9990,6 @@ static void i40e_prep_for_reset(struct i40e_pf *pf, bool lock_acquired)
 
 	dev_dbg(&pf->pdev->dev, "Tearing down internal switch for reset\n");
 
-	/* TODO: warn any registered clients */
 	/* quiesce the VSIs and their queues that are not already DOWN */
 	/* pf_quiesce_all_vsi modifies netdev structures -rtnl_lock needed */
 	if (!lock_acquired)
@@ -9857,8 +9999,10 @@ static void i40e_prep_for_reset(struct i40e_pf *pf, bool lock_acquired)
 		rtnl_unlock();
 
 	for (v = 0; v < pf->num_alloc_vsi; v++) {
-		if (pf->vsi[v])
+		if (pf->vsi[v]) {
+			i40e_clean_xps_state(pf->vsi[v]);
 			pf->vsi[v]->seid = 0;
+		}
 	}
 
 	i40e_shutdown_adminq(&pf->hw);
@@ -9871,12 +10015,10 @@ static void i40e_prep_for_reset(struct i40e_pf *pf, bool lock_acquired)
 				 "shutdown_lan_hmc failed: %d\n", ret);
 	}
 
-#ifdef HAVE_PTP_1588_CLOCK
 	/* Save the current PTP time so that we can restore the time after the
 	 * reset completes.
 	 */
 	i40e_ptp_save_hw_time(pf);
-#endif /* HAVE_PTP_1588_CLOCK */
 }
 
 /**
@@ -9969,24 +10111,19 @@ static int i40e_reset(struct i40e_pf *pf)
  **/
 static void i40e_rebuild(struct i40e_pf *pf, bool reinit, bool lock_acquired)
 {
-	int old_recovery_mode_bit = test_bit(__I40E_RECOVERY_MODE, pf->state);
+	const bool is_recovery_mode_reported = i40e_check_recovery_mode(pf);
 	struct i40e_vsi *vsi = pf->vsi[pf->lan_vsi];
 	struct i40e_hw *hw = &pf->hw;
-	u8 set_fc_aq_fail = 0;
 	i40e_status ret;
 	u32 val;
 	int v;
 
 	if (test_bit(__I40E_EMP_RESET_INTR_RECEIVED, pf->state) &&
-	    i40e_check_recovery_mode(pf)) {
-#ifdef SIOCETHTOOL
+	    is_recovery_mode_reported)
 		i40e_set_ethtool_ops(pf->vsi[pf->lan_vsi]->netdev);
-#endif
-	}
 
 	if (test_bit(__I40E_DOWN, pf->state) &&
-	    !test_bit(__I40E_RECOVERY_MODE, pf->state) &&
-	    !old_recovery_mode_bit)
+	    !test_bit(__I40E_RECOVERY_MODE, pf->state))
 		goto clear_recovery;
 	dev_dbg(&pf->pdev->dev, "Rebuilding internal switch\n");
 
@@ -10000,33 +10137,25 @@ static void i40e_rebuild(struct i40e_pf *pf, bool reinit, bool lock_acquired)
 	}
 	i40e_get_oem_version(&pf->hw);
 
-	if (test_bit(__I40E_EMP_RESET_INTR_RECEIVED, pf->state) &&
-	    ((hw->aq.fw_maj_ver == 4 && hw->aq.fw_min_ver <= 33) ||
-	     hw->aq.fw_maj_ver < 4) && hw->mac.type == I40E_MAC_XL710) {
-		/* The following delay is necessary for 4.33 firmware and older
-		 * to recover after EMP reset. 200 ms should suffice but we
-		 * put here 300 ms to be sure that FW is ready to operate
-		 * after reset.
-		 */
-		mdelay(300);
+	if (test_and_clear_bit(__I40E_EMP_RESET_INTR_RECEIVED, pf->state)) {
+		/* The following delay is necessary for firmware update. */
+		mdelay(1000);
 	}
 
 	/* re-verify the eeprom if we just had an EMP reset */
-	if (test_and_clear_bit(__I40E_EMP_RESET_INTR_RECEIVED, pf->state)) {
+	if (test_and_clear_bit(__I40E_EMP_RESET_INTR_RECEIVED, pf->state))
 		i40e_verify_eeprom(pf);
-	}
 
 	/* if we are going out of or into recovery mode we have to act
 	 * accordingly with regard to resources initialization
 	 * and deinitialization
 	 */
-	if (test_bit(__I40E_RECOVERY_MODE, pf->state) ||
-	    old_recovery_mode_bit) {
+	if (test_bit(__I40E_RECOVERY_MODE, pf->state)) {
 		if (i40e_get_capabilities(pf,
 					  i40e_aqc_opc_list_func_capabilities))
 			goto end_unlock;
 
-		if (test_bit(__I40E_RECOVERY_MODE, pf->state)) {
+		if (is_recovery_mode_reported) {
 			/* we're staying in recovery mode so we'll reinitialize
 			 * misc vector here
 			 */
@@ -10074,15 +10203,14 @@ static void i40e_rebuild(struct i40e_pf *pf, bool reinit, bool lock_acquired)
 	/* Enable FW to write a default DCB config on link-up */
 	i40e_aq_set_dcb_parameters(hw, true, NULL);
 
-#ifdef CONFIG_DCB
+#ifdef CONFIG_I40E_DCB
 	ret = i40e_init_pf_dcb(pf);
 	if (ret) {
 		dev_info(&pf->pdev->dev, "DCB init failed %d, disabled\n", ret);
 		pf->flags &= ~I40E_FLAG_DCB_CAPABLE;
 		/* Continue without DCB enabled */
 	}
-
-#endif /* CONFIG_DCB */
+#endif /* CONFIG_I40E_DCB */
 	/* do basic switch setup */
 	if (!lock_acquired)
 		rtnl_lock();
@@ -10101,13 +10229,6 @@ static void i40e_rebuild(struct i40e_pf *pf, bool reinit, bool lock_acquired)
 		dev_info(&pf->pdev->dev, "set phy mask fail, err %s aq_err %s\n",
 			 i40e_stat_str(&pf->hw, ret),
 			 i40e_aq_str(&pf->hw, pf->hw.aq.asq_last_status));
-
-	/* make sure our flow control settings are restored */
-	ret = i40e_set_fc(&pf->hw, &set_fc_aq_fail, true);
-	if (ret)
-		dev_dbg(&pf->pdev->dev, "setting flow control: ret = %s last_status = %s\n",
-			i40e_stat_str(&pf->hw, ret),
-			i40e_aq_str(&pf->hw, pf->hw.aq.asq_last_status));
 
 	/* Rebuild the VSIs and VEBs that existed before reset.
 	 * They are still in our local switch element arrays, so only
@@ -10162,33 +10283,34 @@ static void i40e_rebuild(struct i40e_pf *pf, bool reinit, bool lock_acquired)
 		}
 	}
 
-#ifdef __TC_MQPRIO_MODE_MAX
 	if (vsi->mqprio_qopt.max_rate[0]) {
-		u64 max_tx_rate = vsi->mqprio_qopt.max_rate[0] / (1000000 / 8);
+		u64 max_tx_rate = i40e_bw_bytes_to_mbits(vsi,
+						  vsi->mqprio_qopt.max_rate[0]);
+		u64 credits = 0;
 
 		ret = i40e_set_bw_limit(vsi, vsi->seid, max_tx_rate);
-		if (!ret)
-			dev_dbg(&vsi->back->pdev->dev,
-				"Set tx rate of %llu Mbps (count of 50Mbps %llu) for vsi->seid %u\n",
-				max_tx_rate,
-				max_tx_rate / I40E_BW_CREDIT_DIVISOR,
-				vsi->seid);
-		else
-			goto end_unlock;
-	}
-#endif
-
-#ifdef __TC_MQPRIO_MODE_MAX
-	/* Not going to support channel VSI in L4 cloud filter mode */
-	if (!i40e_is_l4mode_enabled()) {
-		/* PF Main VSI is rebuild by now, go ahead and
-		 * rebuild channel VSIs for this main VSI if they exist
-		 */
-		ret = i40e_rebuild_channels(vsi);
 		if (ret)
 			goto end_unlock;
+
+		credits = max_tx_rate;
+		do_div(credits, I40E_BW_CREDIT_DIVISOR);
+		dev_dbg(&vsi->back->pdev->dev,
+			"Set tx rate of %llu Mbps (count of 50Mbps %llu) for vsi->seid %u\n",
+			max_tx_rate,
+			credits,
+			vsi->seid);
 	}
-#endif
+
+	ret = i40e_rebuild_cloud_filters(vsi, vsi->seid);
+	if (ret)
+		goto end_unlock;
+
+	/* PF Main VSI is rebuild by now, go ahead and rebuild channel VSIs
+	 * for this main VSI if they exist
+	 */
+	ret = i40e_rebuild_channels(vsi);
+	if (ret)
+		goto end_unlock;
 
 	/* Reconfigure hardware for allowing smaller MSS in the case
 	 * of TSO, so that we avoid the MDD being fired and causing
@@ -10241,49 +10363,9 @@ static void i40e_rebuild(struct i40e_pf *pf, bool reinit, bool lock_acquired)
 			 pf->cur_promisc ? "on" : "off",
 			 i40e_stat_str(&pf->hw, ret),
 			 i40e_aq_str(&pf->hw, pf->hw.aq.asq_last_status));
-	/* Restore all VF-d config */
-
-	/* If uncommitted changes were made to the BW share settings, then warn
-	 * the user that the configuration may not be restored correctly.
-	 */
-	if (!pf->vf_bw_applied)
-		dev_info(&pf->pdev->dev, "VF BW shares not restored\n");
-
-	if (I40E_IS_MIRROR_VLAN_ID_VALID(pf->ingress_vlan)) {
-		u16 rule_type;
-
-		/* The Admin Queue mirroring rules refer to the traffic
-		 * directions from the perspective of the switch, not the VSI
-		 * we apply the mirroring rule on - so the behaviour of a VSI
-		 * ingress mirror is classified as an egress rule
-		 */
-		rule_type = I40E_AQC_MIRROR_RULE_TYPE_VPORT_EGRESS;
-		ret = i40e_restore_ingress_egress_mirror(vsi, pf->ingress_vlan,
-							 rule_type,
-							 &pf->ingress_rule_id);
-		if (ret)
-			pf->ingress_vlan = I40E_NO_VF_MIRROR;
-	}
-
-	if (I40E_IS_MIRROR_VLAN_ID_VALID(pf->egress_vlan)) {
-		u16 rule_type;
-
-		/* The Admin Queue mirroring rules refer to the traffic
-		 * directions from the perspective of the switch, not the VSI
-		 * we apply the mirroring rule on - so the behaviour of a VSI
-		 * egress mirror is classified as an ingress rule
-		 */
-		rule_type = I40E_AQC_MIRROR_RULE_TYPE_VPORT_INGRESS;
-		ret = i40e_restore_ingress_egress_mirror(vsi, pf->egress_vlan,
-							 rule_type,
-							 &pf->egress_rule_id);
-		if (ret)
-			pf->egress_vlan = I40E_NO_VF_MIRROR;
-	}
 
 	i40e_reset_all_vfs(pf, true);
 
-	/* TODO: restart clients */
 	/* tell the firmware that we're starting */
 	i40e_send_version(pf);
 
@@ -10433,8 +10515,6 @@ static void i40e_handle_mdd_event(struct i40e_pf *pf)
 	i40e_flush(hw);
 }
 
-#if defined(HAVE_VXLAN_RX_OFFLOAD) || defined(HAVE_UDP_ENC_RX_OFFLOAD)
-#if defined(HAVE_UDP_ENC_TUNNEL) || defined(HAVE_UDP_ENC_RX_OFFLOAD)
 static const char *i40e_tunnel_name(u8 type)
 {
 	switch (type) {
@@ -10517,7 +10597,7 @@ static void i40e_sync_udp_filters_subtask(struct i40e_pf *pf)
 					 filter_index,
 					 i40e_stat_str(&pf->hw, ret),
 					 i40e_aq_str(&pf->hw,
-						    pf->hw.aq.asq_last_status));
+						     pf->hw.aq.asq_last_status));
 				if (port) {
 					/* failed to add, just reset port,
 					 * drop pending bit for any deletion
@@ -10535,9 +10615,6 @@ static void i40e_sync_udp_filters_subtask(struct i40e_pf *pf)
 	rtnl_unlock();
 }
 
-#endif /* HAVE_UDP_ENC_TUNNEL || HAVE_UDP_ENC_RX_OFFLOAD */
-#endif /* HAVE_VXLAN_RX_OFFLOAD || HAVE_UDP_ENC_RX_OFFLOAD */
-
 /**
  * i40e_service_task - Run the driver's async subtasks
  * @work: pointer to work_struct containing our data
@@ -10551,9 +10628,8 @@ static void i40e_service_task(struct work_struct *work)
 
 	/* don't bother with service tasks if a reset is in progress */
 	if (test_bit(__I40E_RESET_RECOVERY_PENDING, pf->state) ||
-	    test_bit(__I40E_SUSPENDED, pf->state)) {
+	    test_bit(__I40E_SUSPENDED, pf->state))
 		return;
-	}
 
 	if (test_and_set_bit(__I40E_SERVICE_SCHED, pf->state))
 		return;
@@ -10568,21 +10644,17 @@ static void i40e_service_task(struct work_struct *work)
 		i40e_fdir_reinit_subtask(pf);
 		if (test_and_clear_bit(__I40E_CLIENT_RESET, pf->state)) {
 			/* Client subtask will reopen next time through. */
-			i40e_notify_client_of_netdev_close(
-						pf->vsi[pf->lan_vsi], true);
+			i40e_notify_client_of_netdev_close(pf->vsi[pf->lan_vsi],
+							   true);
 		} else {
 			i40e_client_subtask(pf);
 			if (test_and_clear_bit(__I40E_CLIENT_L2_CHANGE,
 					       pf->state))
 				i40e_notify_client_of_l2_param_changes(
-							pf->vsi[pf->lan_vsi]);
+								pf->vsi[pf->lan_vsi]);
 		}
-#if defined(HAVE_VXLAN_RX_OFFLOAD) || defined(HAVE_UDP_ENC_RX_OFFLOAD)
-#if defined(HAVE_UDP_ENC_TUNNEL) || defined(HAVE_UDP_ENC_RX_OFFLOAD)
+		i40e_sync_filters_subtask(pf);
 		i40e_sync_udp_filters_subtask(pf);
-
-#endif
-#endif /* HAVE_VXLAN_RX_OFFLOAD || HAVE_UDP_ENC_RX_OFFLOAD */
 	} else {
 		i40e_reset_subtask(pf);
 	}
@@ -10606,7 +10678,7 @@ static void i40e_service_task(struct work_struct *work)
 
 /**
  * i40e_service_timer - timer callback
- * @t: pointer to timer_list struct
+ * @data: pointer to PF struct
  **/
 static void i40e_service_timer(struct timer_list *t)
 {
@@ -10634,9 +10706,8 @@ static int i40e_set_num_rings_in_vsi(struct i40e_vsi *vsi)
 		if (!vsi->num_rx_desc)
 			vsi->num_rx_desc = ALIGN(I40E_DEFAULT_NUM_DESCRIPTORS,
 						 I40E_REQ_DESCRIPTOR_MULTIPLE);
-		if (pf->flags & I40E_FLAG_MSIX_ENABLED) {
+		if (pf->flags & I40E_FLAG_MSIX_ENABLED)
 			vsi->num_q_vectors = pf->num_lan_msix;
-		}
 		else
 			vsi->num_q_vectors = 1;
 
@@ -10697,7 +10768,6 @@ static int i40e_vsi_alloc_arrays(struct i40e_vsi *vsi, bool alloc_qvectors)
 	/* allocate memory for both Tx, XDP Tx and Rx ring pointers */
 	size = sizeof(struct i40e_ring *) * vsi->alloc_queue_pairs *
 	       (i40e_enabled_xdp_vsi(vsi) ? 3 : 2);
-
 	vsi->tx_rings = kzalloc(size, GFP_KERNEL);
 	if (!vsi->tx_rings)
 		return -ENOMEM;
@@ -10732,7 +10802,7 @@ err_vectors:
  * On error: returns error code (negative)
  * On success: returns vsi index in PF (positive)
  **/
-int i40e_vsi_mem_alloc(struct i40e_pf *pf, enum i40e_vsi_type type)
+static int i40e_vsi_mem_alloc(struct i40e_pf *pf, enum i40e_vsi_type type)
 {
 	int ret = -ENODEV;
 	struct i40e_vsi *vsi;
@@ -10783,11 +10853,15 @@ int i40e_vsi_mem_alloc(struct i40e_pf *pf, enum i40e_vsi_type type)
 	hash_init(vsi->mac_filter_hash);
 	vsi->irqs_ready = false;
 
+	if (type == I40E_VSI_MAIN) {
+		vsi->af_xdp_zc_qps = bitmap_zalloc(pf->num_lan_qps, GFP_KERNEL);
+		if (!vsi->af_xdp_zc_qps)
+			goto err_rings;
+	}
+
 	ret = i40e_set_num_rings_in_vsi(vsi);
 	if (ret)
 		goto err_rings;
-
-	vsi->block_tx_timeout = false;
 
 	ret = i40e_vsi_alloc_arrays(vsi, true);
 	if (ret)
@@ -10800,10 +10874,10 @@ int i40e_vsi_mem_alloc(struct i40e_pf *pf, enum i40e_vsi_type type)
 	spin_lock_init(&vsi->mac_filter_hash_lock);
 	pf->vsi[vsi_idx] = vsi;
 	ret = vsi_idx;
-
 	goto unlock_pf;
 
 err_rings:
+	bitmap_free(vsi->af_xdp_zc_qps);
 	pf->next_vsi = i - 1;
 	kfree(vsi);
 unlock_pf:
@@ -10830,6 +10904,23 @@ static void i40e_vsi_free_arrays(struct i40e_vsi *vsi, bool free_qvectors)
 	vsi->tx_rings = NULL;
 	vsi->rx_rings = NULL;
 	vsi->xdp_rings = NULL;
+}
+
+/**
+ * i40e_clear_rss_config_user - clear the user configured RSS hash keys
+ * and lookup table
+ * @vsi: Pointer to VSI structure
+ */
+static void i40e_clear_rss_config_user(struct i40e_vsi *vsi)
+{
+	if (!vsi)
+		return;
+
+	kfree(vsi->rss_hkey_user);
+	vsi->rss_hkey_user = NULL;
+
+	kfree(vsi->rss_lut_user);
+	vsi->rss_lut_user = NULL;
 }
 
 /**
@@ -10867,6 +10958,7 @@ static int i40e_vsi_clear(struct i40e_vsi *vsi)
 	i40e_put_lump(pf->qp_pile, vsi->base_queue, vsi->idx);
 	i40e_put_lump(pf->irq_pile, vsi->base_vector, vsi->idx);
 
+	bitmap_free(vsi->af_xdp_zc_qps);
 	i40e_vsi_free_arrays(vsi, true);
 	i40e_clear_rss_config_user(vsi);
 
@@ -10893,10 +10985,10 @@ static void i40e_vsi_clear_rings(struct i40e_vsi *vsi)
 	if (vsi->tx_rings && vsi->tx_rings[0]) {
 		for (i = 0; i < vsi->alloc_queue_pairs; i++) {
 			kfree_rcu(vsi->tx_rings[i], rcu);
-			vsi->tx_rings[i] = NULL;
-			vsi->rx_rings[i] = NULL;
+			WRITE_ONCE(vsi->tx_rings[i], NULL);
+			WRITE_ONCE(vsi->rx_rings[i], NULL);
 			if (vsi->xdp_rings)
-				vsi->xdp_rings[i] = NULL;
+				WRITE_ONCE(vsi->xdp_rings[i], NULL);
 		}
 	}
 }
@@ -10927,11 +11019,10 @@ static int i40e_alloc_rings(struct i40e_vsi *vsi)
 		ring->count = vsi->num_tx_desc;
 		ring->size = 0;
 		ring->dcb_tc = 0;
-
 		if (vsi->back->hw_features & I40E_HW_WB_ON_ITR_CAPABLE)
 			ring->flags = I40E_TXR_FLAGS_WB_ON_ITR;
 		ring->itr_setting = pf->tx_itr_default;
-		vsi->tx_rings[i] = ring++;
+		WRITE_ONCE(vsi->tx_rings[i], ring++);
 
 		if (!i40e_enabled_xdp_vsi(vsi))
 			goto setup_rx;
@@ -10949,7 +11040,7 @@ static int i40e_alloc_rings(struct i40e_vsi *vsi)
 			ring->flags = I40E_TXR_FLAGS_WB_ON_ITR;
 		set_ring_xdp(ring);
 		ring->itr_setting = pf->tx_itr_default;
-		vsi->xdp_rings[i] = ring++;
+		WRITE_ONCE(vsi->xdp_rings[i], ring++);
 
 setup_rx:
 		ring->queue_index = i;
@@ -10962,7 +11053,7 @@ setup_rx:
 		ring->size = 0;
 		ring->dcb_tc = 0;
 		ring->itr_setting = pf->rx_itr_default;
-		vsi->rx_rings[i] = ring;
+		WRITE_ONCE(vsi->rx_rings[i], ring);
 	}
 
 	return 0;
@@ -10971,28 +11062,25 @@ err_out:
 	i40e_vsi_clear_rings(vsi);
 	return -ENOMEM;
 }
-#if !defined(I40E_LEGACY_INTERRUPT) && !defined(I40E_MSI_INTERRUPT)
 
 /**
  * i40e_reserve_msix_vectors - Reserve MSI-X vectors in the kernel
  * @pf: board private structure
- * @v_budget: the number of MSI-X vectors to request
+ * @vectors: the number of MSI-X vectors to request
  *
  * Returns the number of vectors reserved, or error
  **/
-static int i40e_reserve_msix_vectors(struct i40e_pf *pf, int v_budget)
+static int i40e_reserve_msix_vectors(struct i40e_pf *pf, int vectors)
 {
-	int v_actual = 0;
-
-	v_actual = pci_enable_msix_range(pf->pdev,
-					 pf->msix_entries,
-					 I40E_MIN_MSIX,
-					 v_budget);
-	if (v_actual < 0)
+	vectors = pci_enable_msix_range(pf->pdev, pf->msix_entries,
+					I40E_MIN_MSIX, vectors);
+	if (vectors < 0) {
 		dev_info(&pf->pdev->dev,
-			 "MSI-X vector reservation failed: %d\n", v_actual);
+			 "MSI-X vector reservation failed: %d\n", vectors);
+		vectors = 0;
+	}
 
-	return v_actual;
+	return vectors;
 }
 
 /**
@@ -11018,7 +11106,6 @@ static int i40e_init_msix(struct i40e_pf *pf)
 	/* The number of vectors we'll request will be comprised of:
 	 *   - Add 1 for "other" cause for Admin Queue events, etc.
 	 *   - The number of LAN queue pairs
-	 *	- This takes into account queues for each TC in DCB mode.
 	 *	- Queues being used for RSS.
 	 *		We don't need as many as max_rss_size vectors.
 	 *		use rss_size instead in the calculation since that
@@ -11085,11 +11172,11 @@ static int i40e_init_msix(struct i40e_pf *pf)
 			int vmdq_vecs =
 				min_t(int, vectors_left, vmdq_vecs_wanted);
 
-			/* if we're short on vectors for what's desired, we
-			 * limit the queues per vmdq.  If this is still more
-			 * than are available, the user will need to change
-			 * the number of queues/vectors used by the PF later
-			 * with the ethtool channels command
+			/* if we're short on vectors for what's desired, we limit
+			 * the queues per vmdq.  If this is still more than are
+			 * available, the user will need to change the number of
+			 * queues/vectors used by the PF later with the ethtool
+			 * channels command
 			 */
 			if (vectors_left < vmdq_vecs_wanted) {
 				pf->num_vmdq_qps = 1;
@@ -11130,22 +11217,22 @@ static int i40e_init_msix(struct i40e_pf *pf)
 	for (i = 0; i < v_budget; i++)
 		pf->msix_entries[i].entry = i;
 	v_actual = i40e_reserve_msix_vectors(pf, v_budget);
+
 	if (v_actual < I40E_MIN_MSIX) {
 		pf->flags &= ~I40E_FLAG_MSIX_ENABLED;
 		kfree(pf->msix_entries);
 		pf->msix_entries = NULL;
 		pci_disable_msix(pf->pdev);
 		return -ENODEV;
-	}
 
-	if (v_actual == I40E_MIN_MSIX) {
+	} else if (v_actual == I40E_MIN_MSIX) {
 		/* Adjust for minimal MSIX use */
 		pf->num_vmdq_vsis = 0;
 		pf->num_vmdq_qps = 0;
 		pf->num_lan_qps = 1;
 		pf->num_lan_msix = 1;
 
-	} else if (!vectors_left) {
+	} else if (v_actual != v_budget) {
 		/* If we have limited resources, we will start with no vectors
 		 * for the special features and then allocate vectors to some
 		 * of these features based on the policy and at the end disable
@@ -11154,7 +11241,8 @@ static int i40e_init_msix(struct i40e_pf *pf)
 		int vec;
 
 		dev_info(&pf->pdev->dev,
-			 "MSI-X vector limit reached, attempting to redistribute vectors\n");
+			 "MSI-X vector limit reached with %d, wanted %d, attempting to redistribute vectors\n",
+			 v_actual, v_budget);
 		/* reserve the misc vector */
 		vec = v_actual - 1;
 
@@ -11172,6 +11260,8 @@ static int i40e_init_msix(struct i40e_pf *pf)
 			if (pf->flags & I40E_FLAG_IWARP_ENABLED) {
 				pf->num_lan_msix = 1;
 				pf->num_iwarp_msix = 1;
+			} else {
+				pf->num_lan_msix = 2;
 			}
 			break;
 		default:
@@ -11191,6 +11281,7 @@ static int i40e_init_msix(struct i40e_pf *pf)
 			pf->num_lan_msix = min_t(int,
 			       (vec - (pf->num_iwarp_msix + pf->num_vmdq_vsis)),
 							      pf->num_lan_msix);
+			pf->num_lan_qps = pf->num_lan_msix;
 			break;
 		}
 	}
@@ -11212,18 +11303,25 @@ static int i40e_init_msix(struct i40e_pf *pf)
 		dev_info(&pf->pdev->dev, "IWARP disabled, not enough MSI-X vectors\n");
 		pf->flags &= ~I40E_FLAG_IWARP_ENABLED;
 	}
+	i40e_debug(&pf->hw, I40E_DEBUG_INIT,
+		   "MSI-X vector distribution: PF %d, VMDq %d, FDSB %d, iWARP %d\n",
+		   pf->num_lan_msix,
+		   pf->num_vmdq_msix * pf->num_vmdq_vsis,
+		   pf->num_fdsb_msix,
+		   pf->num_iwarp_msix);
+
 	return v_actual;
 }
-#endif
 
 /**
  * i40e_vsi_alloc_q_vector - Allocate memory for a single interrupt vector
  * @vsi: the VSI being configured
  * @v_idx: index of the vector in the vsi struct
+ * @cpu: cpu to be used on affinity_mask
  *
  * We allocate one q_vector.  If allocation fails we return -ENOMEM.
  **/
-static int i40e_vsi_alloc_q_vector(struct i40e_vsi *vsi, int v_idx)
+static int i40e_vsi_alloc_q_vector(struct i40e_vsi *vsi, int v_idx, int cpu)
 {
 	struct i40e_q_vector *q_vector;
 
@@ -11234,9 +11332,8 @@ static int i40e_vsi_alloc_q_vector(struct i40e_vsi *vsi, int v_idx)
 
 	q_vector->vsi = vsi;
 	q_vector->v_idx = v_idx;
-#ifdef HAVE_IRQ_AFFINITY_NOTIFY
 	cpumask_copy(&q_vector->affinity_mask, cpu_possible_mask);
-#endif
+
 	if (vsi->netdev)
 		netif_napi_add(vsi->netdev, &q_vector->napi,
 			       i40e_napi_poll, NAPI_POLL_WEIGHT);
@@ -11257,8 +11354,7 @@ static int i40e_vsi_alloc_q_vector(struct i40e_vsi *vsi, int v_idx)
 static int i40e_vsi_alloc_q_vectors(struct i40e_vsi *vsi)
 {
 	struct i40e_pf *pf = vsi->back;
-	int v_idx, num_q_vectors;
-	int err;
+	int err, v_idx, num_q_vectors, current_cpu;
 
 	/* if not MSIX, give the one vector only to the LAN VSI */
 	if (pf->flags & I40E_FLAG_MSIX_ENABLED)
@@ -11268,10 +11364,15 @@ static int i40e_vsi_alloc_q_vectors(struct i40e_vsi *vsi)
 	else
 		return -EINVAL;
 
+	current_cpu = cpumask_first(cpu_online_mask);
+
 	for (v_idx = 0; v_idx < num_q_vectors; v_idx++) {
-		err = i40e_vsi_alloc_q_vector(vsi, v_idx);
+		err = i40e_vsi_alloc_q_vector(vsi, v_idx, current_cpu);
 		if (err)
 			goto err_out;
+		current_cpu = cpumask_next(current_cpu, cpu_online_mask);
+		if (unlikely(current_cpu >= nr_cpu_ids))
+			current_cpu = cpumask_first(cpu_online_mask);
 	}
 
 	return 0;
@@ -11293,11 +11394,7 @@ static int i40e_init_interrupt_scheme(struct i40e_pf *pf)
 	ssize_t size;
 
 	if (pf->flags & I40E_FLAG_MSIX_ENABLED) {
-#if !defined(I40E_LEGACY_INTERRUPT) && !defined(I40E_MSI_INTERRUPT)
 		vectors = i40e_init_msix(pf);
-#else
-		vectors = -1;
-#endif
 		if (vectors < 0) {
 			pf->flags &= ~(I40E_FLAG_MSIX_ENABLED	|
 				       I40E_FLAG_IWARP_ENABLED	|
@@ -11318,11 +11415,7 @@ static int i40e_init_interrupt_scheme(struct i40e_pf *pf)
 	if (!(pf->flags & I40E_FLAG_MSIX_ENABLED) &&
 	    (pf->flags & I40E_FLAG_MSI_ENABLED)) {
 		dev_info(&pf->pdev->dev, "MSI-X not available, trying MSI\n");
-#ifndef I40E_LEGACY_INTERRUPT
 		vectors = pci_enable_msi(pf->pdev);
-#else
-		vectors = -1;
-#endif
 		if (vectors < 0) {
 			dev_info(&pf->pdev->dev, "MSI init failed - %d\n",
 				 vectors);
@@ -11337,17 +11430,67 @@ static int i40e_init_interrupt_scheme(struct i40e_pf *pf)
 	/* set up vector assignment tracking */
 	size = sizeof(struct i40e_lump_tracking) + (sizeof(u16) * vectors);
 	pf->irq_pile = kzalloc(size, GFP_KERNEL);
-	if (!pf->irq_pile) {
-		dev_err(&pf->pdev->dev, "error allocating irq_pile memory\n");
+	if (!pf->irq_pile)
 		return -ENOMEM;
-	}
+
 	pf->irq_pile->num_entries = vectors;
-	pf->irq_pile->search_hint = 0;
 
 	/* track first vector for misc interrupts, ignore return */
-	(void)i40e_get_lump(pf, pf->irq_pile, 1, I40E_PILE_VALID_BIT-1);
+	(void)i40e_get_lump(pf, pf->irq_pile, 1, I40E_PILE_VALID_BIT - 1);
 
 	return 0;
+}
+
+/**
+ * i40e_restore_interrupt_scheme - Restore the interrupt scheme
+ * @pf: private board data structure
+ *
+ * Restore the interrupt scheme that was cleared when we suspended the
+ * device. This should be called during resume to re-allocate the q_vectors
+ * and reacquire IRQs.
+ */
+static int i40e_restore_interrupt_scheme(struct i40e_pf *pf)
+{
+	int err, i;
+
+	/* We cleared the MSI and MSI-X flags when disabling the old interrupt
+	 * scheme. We need to re-enabled them here in order to attempt to
+	 * re-acquire the MSI or MSI-X vectors
+	 */
+	pf->flags |= (I40E_FLAG_MSIX_ENABLED | I40E_FLAG_MSI_ENABLED);
+
+	err = i40e_init_interrupt_scheme(pf);
+	if (err)
+		return err;
+
+	/* Now that we've re-acquired IRQs, we need to remap the vectors and
+	 * rings together again.
+	 */
+	for (i = 0; i < pf->num_alloc_vsi; i++) {
+		if (pf->vsi[i]) {
+			err = i40e_vsi_alloc_q_vectors(pf->vsi[i]);
+			if (err)
+				goto err_unwind;
+			i40e_vsi_map_rings_to_vectors(pf->vsi[i]);
+		}
+	}
+
+	err = i40e_setup_misc_vector(pf);
+	if (err)
+		goto err_unwind;
+
+	if (pf->flags & I40E_FLAG_IWARP_ENABLED)
+		i40e_client_update_msix_info(pf);
+
+	return 0;
+
+err_unwind:
+	while (i--) {
+		if (pf->vsi[i])
+			i40e_vsi_free_q_vectors(pf->vsi[i]);
+	}
+
+	return err;
 }
 
 /**
@@ -11432,58 +11575,6 @@ static int i40e_setup_misc_vector(struct i40e_pf *pf)
 }
 
 /**
- * i40e_restore_interrupt_scheme - Restore the interrupt scheme
- * @pf: private board data structure
- *
- * Restore the interrupt scheme that was cleared when we suspended the
- * device. This should be called during resume to re-allocate the q_vectors
- * and reacquire IRQs.
- */
-static int i40e_restore_interrupt_scheme(struct i40e_pf *pf)
-{
-	int err, i;
-
-	/* We cleared the MSI and MSI-X flags when disabling the old interrupt
-	 * scheme. We need to re-enabled them here in order to attempt to
-	 * re-acquire the MSI or MSI-X vectors
-	 */
-	pf->flags |= (I40E_FLAG_MSIX_ENABLED | I40E_FLAG_MSI_ENABLED);
-
-	err = i40e_init_interrupt_scheme(pf);
-	if (err)
-		return err;
-
-	/* Now that we've re-acquired IRQs, we need to remap the vectors and
-	 * rings together again.
-	 */
-	for (i = 0; i < pf->num_alloc_vsi; i++) {
-		if (pf->vsi[i]) {
-			err = i40e_vsi_alloc_q_vectors(pf->vsi[i]);
-			if (err)
-				goto err_unwind;
-			i40e_vsi_map_rings_to_vectors(pf->vsi[i]);
-		}
-	}
-
-	err = i40e_setup_misc_vector(pf);
-	if (err)
-		goto err_unwind;
-
-	if (pf->flags & I40E_FLAG_IWARP_ENABLED)
-		i40e_client_update_msix_info(pf);
-
-	return 0;
-
-err_unwind:
-	while (i--) {
-		if (pf->vsi[i])
-			i40e_vsi_free_q_vectors(pf->vsi[i]);
-	}
-
-	return err;
-}
-
-/**
  * i40e_get_rss_aq - Get RSS keys and lut by using AQ commands
  * @vsi: Pointer to vsi structure
  * @seed: Buffter to store the hash keys
@@ -11525,6 +11616,7 @@ static int i40e_get_rss_aq(struct i40e_vsi *vsi, const u8 *seed,
 			return ret;
 		}
 	}
+
 	return ret;
 }
 
@@ -11548,6 +11640,7 @@ static int i40e_config_rss_reg(struct i40e_vsi *vsi, const u8 *seed,
 	/* Fill out hash function seed */
 	if (seed) {
 		u32 *seed_dw = (u32 *)seed;
+
 		if (vsi->type == I40E_VSI_MAIN) {
 			for (i = 0; i <= I40E_PFQF_HKEY_MAX_INDEX; i++)
 				wr32(hw, I40E_PFQF_HKEY(i), seed_dw[i]);
@@ -11665,9 +11758,8 @@ void i40e_fill_rss_lut(struct i40e_pf *pf, u8 *lut,
 {
 	u16 i;
 
-	for (i = 0; i < rss_table_size; i++) {
+	for (i = 0; i < rss_table_size; i++)
 		lut[i] = i % rss_size;
-	}
 }
 
 /**
@@ -11678,10 +11770,10 @@ static int i40e_pf_config_rss(struct i40e_pf *pf)
 {
 	struct i40e_vsi *vsi = pf->vsi[pf->lan_vsi];
 	u8 seed[I40E_HKEY_ARRAY_SIZE];
+	u8 *lut;
 	struct i40e_hw *hw = &pf->hw;
 	u32 reg_val;
 	u64 hena;
-	u8 *lut;
 	int ret;
 
 	/* By default we enable TCP/UDP with IPv4/IPv6 ptypes */
@@ -11738,23 +11830,6 @@ static int i40e_pf_config_rss(struct i40e_pf *pf)
 }
 
 /**
- * i40e_clear_rss_config_user - clear the user configured RSS hash keys
- * and lookup table
- * @vsi: Pointer to VSI structure
- */
-static void i40e_clear_rss_config_user(struct i40e_vsi *vsi)
-{
-	if (!vsi)
-		return;
-
-	kfree(vsi->rss_hkey_user);
-	vsi->rss_hkey_user = NULL;
-
-	kfree(vsi->rss_lut_user);
-	vsi->rss_lut_user = NULL;
-}
-
-/**
  * i40e_reconfig_rss_queues - change number of queues for rss and rebuild
  * @pf: board private structure
  * @queue_count: the requested queue count for rss.
@@ -11771,6 +11846,7 @@ int i40e_reconfig_rss_queues(struct i40e_pf *pf, int queue_count)
 	if (!(pf->flags & I40E_FLAG_RSS_ENABLED))
 		return 0;
 
+	queue_count = min_t(int, queue_count, num_online_cpus());
 	new_rss_size = min_t(int, queue_count, pf->rss_size_max);
 
 	if (queue_count != vsi->num_queue_pairs) {
@@ -11814,7 +11890,7 @@ i40e_status i40e_get_partition_bw_setting(struct i40e_pf *pf)
 	u32 max_bw, min_bw;
 
 	status = i40e_read_bw_from_alt_ram(&pf->hw, &max_bw, &min_bw,
-			&min_valid, &max_valid);
+					   &min_valid, &max_valid);
 
 	if (!status) {
 		if (min_valid)
@@ -11834,6 +11910,8 @@ i40e_status i40e_set_partition_bw_setting(struct i40e_pf *pf)
 {
 	struct i40e_aqc_configure_partition_bw_data bw_data;
 	i40e_status status;
+
+	memset(&bw_data, 0, sizeof(bw_data));
 
 	/* Set the valid bit for this PF */
 	bw_data.pf_valid_bits = cpu_to_le16(BIT(pf->hw.pf_id));
@@ -11930,60 +12008,6 @@ bw_commit_out:
 }
 
 /**
- * i40e_is_total_port_shutdown_enabled - read nvm and return value
- * if total port shutdown feature is enabled for this pf
- * @pf: board private structure
- **/
-static bool i40e_is_total_port_shutdown_enabled(struct i40e_pf *pf)
-{
-#define I40E_TOTAL_PORT_SHUTDOWN_ENABLED	BIT(4)
-#define I40E_FEATURES_ENABLE_PTR		0x2A
-#define I40E_CURRENT_SETTING_PTR		0x2B
-#define I40E_LINK_BEHAVIOR_WORD_OFFSET		0x2D
-#define I40E_LINK_BEHAVIOR_WORD_LENGTH		0x1
-#define I40E_LINK_BEHAVIOR_OS_FORCED_ENABLED	BIT(0)
-#define I40E_LINK_BEHAVIOR_PORT_BIT_LENGTH	4
-	i40e_status read_status = I40E_SUCCESS;
-	u16 sr_emp_sr_settings_ptr = 0;
-	u16 features_enable = 0;
-	u16 link_behavior = 0;
-	bool ret = false;
-
-	read_status = i40e_read_nvm_word(&pf->hw,
-					 I40E_SR_EMP_SR_SETTINGS_PTR,
-					 &sr_emp_sr_settings_ptr);
-	if (read_status)
-		goto err_nvm;
-	read_status = i40e_read_nvm_word(&pf->hw,
-					 sr_emp_sr_settings_ptr +
-					 I40E_FEATURES_ENABLE_PTR,
-					 &features_enable);
-	if (read_status)
-		goto err_nvm;
-	if (I40E_TOTAL_PORT_SHUTDOWN_ENABLED & features_enable) {
-		read_status =
-		i40e_read_nvm_module_data(&pf->hw,
-					  I40E_SR_EMP_SR_SETTINGS_PTR,
-					  I40E_CURRENT_SETTING_PTR,
-					  I40E_LINK_BEHAVIOR_WORD_OFFSET,
-					  I40E_LINK_BEHAVIOR_WORD_LENGTH,
-					  &link_behavior);
-		if (read_status)
-			goto err_nvm;
-		link_behavior >>=
-		(pf->hw.port * I40E_LINK_BEHAVIOR_PORT_BIT_LENGTH);
-		ret = I40E_LINK_BEHAVIOR_OS_FORCED_ENABLED & link_behavior;
-	}
-	return ret;
-
-err_nvm:
-	dev_warn(&pf->pdev->dev,
-		 "Total Port Shutdown feature is off due to read nvm error:%d\n",
-		 read_status);
-	return ret;
-}
-
-/**
  * i40e_sw_init - Initialize general software structures (struct i40e_pf)
  * @pf: board private structure to initialize
  *
@@ -11997,15 +12021,6 @@ static int i40e_sw_init(struct i40e_pf *pf)
 	int size;
 	u16 pow;
 
-	pf->msg_enable = netif_msg_init(I40E_DEFAULT_MSG_ENABLE,
-				(NETIF_MSG_DRV|NETIF_MSG_PROBE|NETIF_MSG_LINK));
-	if (debug != -1 && debug != I40E_DEFAULT_MSG_ENABLE) {
-		if (I40E_DEBUG_USER & debug)
-			pf->hw.debug_mask = debug;
-		pf->msg_enable = netif_msg_init((debug & ~I40E_DEBUG_USER),
-						I40E_DEFAULT_MSG_ENABLE);
-	}
-
 	/* Set default capability flags */
 	pf->flags = I40E_FLAG_RX_CSUM_ENABLED |
 		    I40E_FLAG_MSI_ENABLED     |
@@ -12014,6 +12029,7 @@ static int i40e_sw_init(struct i40e_pf *pf)
 	/* Set default ITR */
 	pf->rx_itr_default = I40E_ITR_RX_DEF;
 	pf->tx_itr_default = I40E_ITR_TX_DEF;
+
 	/* Depending on PF configurations, it is possible that the RSS
 	 * maximum might end up larger than the available queues
 	 */
@@ -12032,10 +12048,10 @@ static int i40e_sw_init(struct i40e_pf *pf)
 		pf->alloc_rss_size = min_t(int, pf->rss_size_max,
 					   num_online_cpus());
 	}
+
 	/* MFP mode enabled */
 	if (pf->hw.func_caps.npar_enable || pf->hw.func_caps.flex10_enable) {
 		pf->flags |= I40E_FLAG_MFP_ENABLED;
-
 		dev_info(&pf->pdev->dev, "MFP mode Enabled\n");
 		if (i40e_get_partition_bw_setting(pf)) {
 			dev_warn(&pf->pdev->dev,
@@ -12081,8 +12097,9 @@ static int i40e_sw_init(struct i40e_pf *pf)
 
 #define I40E_FDEVICT_PCTYPE_DEFAULT 0xc03
 		if (rd32(&pf->hw, I40E_GLQF_FDEVICTENA(1)) !=
-						I40E_FDEVICT_PCTYPE_DEFAULT) {
-			dev_warn(&pf->pdev->dev, "FD EVICT PCTYPES are not right, disable FD HW EVICT\n");
+		    I40E_FDEVICT_PCTYPE_DEFAULT) {
+			dev_warn(&pf->pdev->dev,
+				 "FD EVICT PCTYPES are not right, disable FD HW EVICT\n");
 			pf->hw_features &= ~I40E_HW_ATR_EVICT_CAPABLE;
 		}
 	} else if ((pf->hw.aq.api_maj_ver > 1) ||
@@ -12090,9 +12107,6 @@ static int i40e_sw_init(struct i40e_pf *pf)
 		    (pf->hw.aq.api_min_ver > 4))) {
 		/* Supported in FW API version higher than 1.4 */
 		pf->hw_features |= I40E_HW_GENEVE_OFFLOAD_CAPABLE;
-
-		/* supports mpls header skip and csum for following headers */
-		pf->hw_features |= I40E_HW_MPLS_HDR_OFFLOAD_CAPABLE;
 	}
 
 	/* Enable HW ATR eviction if possible */
@@ -12120,8 +12134,8 @@ static int i40e_sw_init(struct i40e_pf *pf)
 		pf->hw_features |= I40E_HW_USE_SET_LLDP_MIB;
 
 	/* Enable PTP L4 if FW > v6.0 */
-	if ((pf->hw.mac.type == I40E_MAC_XL710) &&
-	    (pf->hw.aq.fw_maj_ver >= 6))
+	if (pf->hw.mac.type == I40E_MAC_XL710 &&
+	    pf->hw.aq.fw_maj_ver >= 6)
 		pf->hw_features |= I40E_HW_PTP_L4_CAPABLE;
 
 	if (pf->hw.func_caps.vmdq && num_online_cpus() != 1) {
@@ -12145,37 +12159,13 @@ static int i40e_sw_init(struct i40e_pf *pf)
 	    (pf->hw.flags & I40E_HW_FLAG_FW_LLDP_STOPPABLE))
 		pf->hw.flags &= ~I40E_HW_FLAG_FW_LLDP_STOPPABLE;
 
-#ifndef HAVE_SWIOTLB_SKIP_CPU_SYNC
-	/* force legacy Rx if SKIP_CPU_SYNC is not supported */
-	pf->flags |= I40E_FLAG_LEGACY_RX;
-#endif
 #ifdef CONFIG_PCI_IOV
 	if (pf->hw.func_caps.num_vfs && pf->hw.partition_id == 1) {
-#if !defined(HAVE_SRIOV_CONFIGURE) && !defined(HAVE_RHEL6_SRIOV_CONFIGURE)
-		pf->num_req_vfs = 0;
-		if (max_vfs[pf->instance] > 0 &&
-		    max_vfs[pf->instance] <= pf->hw.func_caps.num_vfs) {
-			pf->flags |= I40E_FLAG_SRIOV_ENABLED;
-			/* assign number of SR-IOV VFs */
-			pf->num_vf_qps = I40E_DEFAULT_QUEUES_PER_VF;
-			pf->num_req_vfs = max_vfs[pf->instance];
-		} else if (max_vfs[pf->instance] == 0)  {
-			dev_info(&pf->pdev->dev,
-				 " SR-IOV is disabled, Module Parameter max_vfs value %d = disabled\n",
-				 max_vfs[pf->instance]);
-		} else if (max_vfs[pf->instance] != -1) {
-			dev_err(&pf->pdev->dev,
-				"Module Parameter max_vfs value %d is out of range. Maximum value for the device: %d - resetting to zero\n",
-				max_vfs[pf->instance],
-				pf->hw.func_caps.num_vfs);
-		}
-#else
-		pf->flags |= I40E_FLAG_SRIOV_ENABLED;
 		pf->num_vf_qps = I40E_DEFAULT_QUEUES_PER_VF;
+		pf->flags |= I40E_FLAG_SRIOV_ENABLED;
 		pf->num_req_vfs = min_t(int,
 					pf->hw.func_caps.num_vfs,
 					I40E_MAX_VF_COUNT);
-#endif /* HAVE_SRIOV_CONFIGURE */
 	}
 #endif /* CONFIG_PCI_IOV */
 	pf->eeprom_version = 0xDEAD;
@@ -12194,28 +12184,15 @@ static int i40e_sw_init(struct i40e_pf *pf)
 		goto sw_init_done;
 	}
 	pf->qp_pile->num_entries = pf->hw.func_caps.num_tx_qp;
-	pf->qp_pile->search_hint = 0;
 
 	pf->tx_timeout_recovery_level = 1;
 
-	if (pf->hw.mac.type != I40E_MAC_X722 &&
-	    i40e_is_total_port_shutdown_enabled(pf)) {
-		/* Link down on close must be on when total port shutdown
-		 * is enabled for a given port
-		 */
-		pf->flags |= (I40E_FLAG_TOTAL_PORT_SHUTDOWN
-			  | I40E_FLAG_LINK_DOWN_ON_CLOSE_ENABLED);
-		dev_info(&pf->pdev->dev,
-			 "Total Port Shutdown is enabled, link-down-on-close forced on\n");
-	}
 	mutex_init(&pf->switch_mutex);
 
 sw_init_done:
 	return err;
 }
 
-#ifdef HAVE_NDO_SET_FEATURES
-#endif
 /**
  * i40e_set_ntuple - set the ntuple feature flag and take action
  * @pf: board private structure to initialize
@@ -12246,13 +12223,14 @@ bool i40e_set_ntuple(struct i40e_pf *pf, netdev_features_t features)
 		if (pf->flags & I40E_FLAG_FD_SB_ENABLED) {
 			need_reset = true;
 			i40e_fdir_filter_exit(pf);
-			i40e_cloud_filter_exit(pf);
 		}
 		pf->flags &= ~I40E_FLAG_FD_SB_ENABLED;
 		clear_bit(__I40E_FD_SB_AUTO_DISABLED, pf->state);
 		pf->flags |= I40E_FLAG_FD_SB_INACTIVE;
+
 		/* reset fd counters */
-		pf->fd_add_err = pf->fd_atr_cnt = 0;
+		pf->fd_add_err = 0;
+		pf->fd_atr_cnt = 0;
 		/* if ATR was auto disabled it can be re-enabled. */
 		if (test_and_clear_bit(__I40E_FD_ATR_AUTO_DISABLED, pf->state))
 			if ((pf->flags & I40E_FLAG_FD_ATR_ENABLED) &&
@@ -12262,7 +12240,6 @@ bool i40e_set_ntuple(struct i40e_pf *pf, netdev_features_t features)
 	return need_reset;
 }
 
-#ifdef HAVE_NDO_SET_FEATURES
 /**
  * i40e_clear_rss_lut - clear the rx hash lookup table
  * @vsi: the VSI being configured
@@ -12291,12 +12268,8 @@ static void i40e_clear_rss_lut(struct i40e_vsi *vsi)
  * @features: the feature set that the stack is suggesting
  * Note: expects to be called while under rtnl_lock()
  **/
-#ifdef HAVE_RHEL6_NET_DEVICE_OPS_EXT
-static int i40e_set_features(struct net_device *netdev, u32 features)
-#else
 static int i40e_set_features(struct net_device *netdev,
 			     netdev_features_t features)
-#endif
 {
 	struct i40e_netdev_priv *np = netdev_priv(netdev);
 	struct i40e_vsi *vsi = np->vsi;
@@ -12309,22 +12282,20 @@ static int i40e_set_features(struct net_device *netdev,
 		 netdev->features & NETIF_F_RXHASH)
 		i40e_clear_rss_lut(vsi);
 
-#ifdef NETIF_F_HW_VLAN_CTAG_RX
 	if (features & NETIF_F_HW_VLAN_CTAG_RX)
-#else
-	if (features & NETIF_F_HW_VLAN_RX)
-#endif
 		i40e_vlan_stripping_enable(vsi);
 	else
 		i40e_vlan_stripping_disable(vsi);
 
-#ifdef NETIF_F_HW_TC
 	if (!(features & NETIF_F_HW_TC) && pf->num_cloud_filters) {
 		dev_err(&pf->pdev->dev,
 			"Offloaded tc filters active, can't turn hw_tc_offload off");
 		return -EINVAL;
 	}
-#endif
+
+	if (!(features & NETIF_F_HW_L2FW_DOFFLOAD) && vsi->macvlan_cnt)
+		i40e_del_all_macvlans(vsi);
+
 	need_reset = i40e_set_ntuple(pf, features);
 
 	if (need_reset)
@@ -12333,7 +12304,6 @@ static int i40e_set_features(struct net_device *netdev,
 	return 0;
 }
 
-#endif /* HAVE_NDO_SET_FEATURES */
 /**
  * i40e_get_udp_port_idx - Lookup a possibly offloaded for Rx UDP port
  * @pf: board private structure
@@ -12363,7 +12333,6 @@ static u8 i40e_get_udp_port_idx(struct i40e_pf *pf, u16 port)
  * @netdev: This physical port's netdev
  * @ti: Tunnel endpoint information
  **/
-__maybe_unused
 static void i40e_udp_tunnel_add(struct net_device *netdev,
 				struct udp_tunnel_info *ti)
 {
@@ -12416,7 +12385,6 @@ static void i40e_udp_tunnel_add(struct net_device *netdev,
  * @netdev: This physical port's netdev
  * @ti: Tunnel endpoint information
  **/
-__maybe_unused
 static void i40e_udp_tunnel_del(struct net_device *netdev,
 				struct udp_tunnel_info *ti)
 {
@@ -12438,8 +12406,6 @@ static void i40e_udp_tunnel_del(struct net_device *netdev,
 			goto not_found;
 		break;
 	case UDP_TUNNEL_TYPE_GENEVE:
-		if (!(pf->hw_features & I40E_HW_GENEVE_OFFLOAD_CAPABLE))
-			return;
 		if (pf->udp_ports[idx].type != I40E_AQC_TUNNEL_TYPE_NGE)
 			goto not_found;
 		break;
@@ -12465,86 +12431,6 @@ not_found:
 		    port);
 }
 
-#if defined(HAVE_VXLAN_RX_OFFLOAD) && !defined(HAVE_UDP_ENC_RX_OFFLOAD)
-#if IS_ENABLED(CONFIG_VXLAN)
-/**
- * i40e_add_vxlan_port - Get notifications about vxlan ports that come up
- * @netdev: This physical port's netdev
- * @sa_family: Socket Family that vxlan is notifying us about
- * @port: New UDP port number that vxlan started listening to
- **/
-static void i40e_add_vxlan_port(struct net_device *netdev,
-				sa_family_t sa_family, __be16 port)
-{
-	struct udp_tunnel_info ti = {
-		.type = UDP_TUNNEL_TYPE_VXLAN,
-		.sa_family = sa_family,
-		.port = port,
-	};
-
-	i40e_udp_tunnel_add(netdev, &ti);
-}
-
-/**
- * i40e_del_vxlan_port - Get notifications about vxlan ports that go away
- * @netdev: This physical port's netdev
- * @sa_family: Socket Family that vxlan is notifying us about
- * @port: UDP port number that vxlan stopped listening to
- **/
-static void i40e_del_vxlan_port(struct net_device *netdev,
-				sa_family_t sa_family, __be16 port)
-{
-	struct udp_tunnel_info ti = {
-		.type = UDP_TUNNEL_TYPE_VXLAN,
-		.sa_family = sa_family,
-		.port = port,
-	};
-
-	i40e_udp_tunnel_del(netdev, &ti);
-}
-#endif /* CONFIG_VXLAN */
-#endif /* HAVE_VXLAN_RX_OFFLOAD && !HAVE_UDP_ENC_RX_OFFLOAD */
-#if defined(HAVE_GENEVE_RX_OFFLOAD) && !defined(HAVE_UDP_ENC_RX_OFFLOAD)
-#if IS_ENABLED(CONFIG_GENEVE)
-/**
- * i40e_add_geneve_port - Get notifications about GENEVE ports that come up
- * @netdev: This physical port's netdev
- * @sa_family: Socket Family that GENEVE is notifying us about
- * @port: New UDP port number that GENEVE started listening to
- **/
-static void i40e_add_geneve_port(struct net_device *netdev,
-				 sa_family_t sa_family, __be16 port)
-{
-	struct udp_tunnel_info ti = {
-		.type = UDP_TUNNEL_TYPE_GENEVE,
-		.sa_family = sa_family,
-		.port = port,
-	};
-
-	i40e_udp_tunnel_add(netdev, &ti);
-}
-
-/*
- * i40e_del_geneve_port - Get notifications about GENEVE ports that go away
- * @netdev: This physical port's netdev
- * @sa_family: Socket Family that GENEVE is notifying us about
- * @port: UDP port number that GENEVE stopped listening to
- **/
-static void i40e_del_geneve_port(struct net_device *netdev,
-				 sa_family_t sa_family, __be16 port)
-{
-	struct udp_tunnel_info ti = {
-		.type = UDP_TUNNEL_TYPE_GENEVE,
-		.sa_family = sa_family,
-		.port = port,
-	};
-
-	i40e_udp_tunnel_del(netdev, &ti);
-}
-
-#endif /* CONFIG_GENEVE */
-#endif /* HAVE_GENEVE_RX_OFFLOAD  && !HAVE_UDP_ENC_RX_OFFLOAD */
-#ifdef HAVE_NDO_GET_PHYS_PORT_ID
 static int i40e_get_phys_port_id(struct net_device *netdev,
 				 struct netdev_phys_item_id *ppid)
 {
@@ -12555,14 +12441,12 @@ static int i40e_get_phys_port_id(struct net_device *netdev,
 	if (!(pf->hw_features & I40E_HW_PORT_ID_VALID))
 		return -EOPNOTSUPP;
 
-	ppid->id_len = min_t(int, sizeof(hw->mac.port_addr),
-			     sizeof(ppid->id));
+	ppid->id_len = min_t(int, sizeof(hw->mac.port_addr), sizeof(ppid->id));
 	memcpy(ppid->id, hw->mac.port_addr, ppid->id_len);
 
 	return 0;
 }
 
-#endif /* HAVE_NDO_GET_PHYS_PORT_ID */
 /**
  * i40e_ndo_fdb_add - add an entry to the hardware database
  * @ndm: the input from the stack
@@ -12571,28 +12455,12 @@ static int i40e_get_phys_port_id(struct net_device *netdev,
  * @addr: the MAC address entry being added
  * @vid: VLAN ID
  * @flags: instructions from stack about fdb operation
- * @extack: netdev extended ack structure
  */
-#ifdef HAVE_FDB_OPS
-#if defined(HAVE_NDO_FDB_ADD_EXTACK)
 static int i40e_ndo_fdb_add(struct ndmsg *ndm, struct nlattr *tb[],
-			    struct net_device *dev, const unsigned char *addr,
-			    u16 vid, u16 flags, struct netlink_ext_ack *extack)
-#elif defined(HAVE_NDO_FDB_ADD_VID)
-static int i40e_ndo_fdb_add(struct ndmsg *ndm, struct nlattr *tb[],
-			    struct net_device *dev, const unsigned char *addr,
-			    u16 vid, u16 flags)
-#elif defined(HAVE_NDO_FDB_ADD_NLATTR)
-static int i40e_ndo_fdb_add(struct ndmsg *ndm, struct nlattr *tb[],
-			    struct net_device *dev, const unsigned char *addr,
-			    u16 flags)
-#elif defined(USE_CONST_DEV_UC_CHAR)
-static int i40e_ndo_fdb_add(struct ndmsg *ndm, struct net_device *dev,
-			    const unsigned char *addr, u16 flags)
-#else
-static int i40e_ndo_fdb_add(struct ndmsg *ndm, struct net_device *dev,
-			    unsigned char *addr, u16 flags)
-#endif
+			    struct net_device *dev,
+			    const unsigned char *addr, u16 vid,
+			    u16 flags,
+			    struct netlink_ext_ack *extack)
 {
 	struct i40e_netdev_priv *np = netdev_priv(dev);
 	struct i40e_pf *pf = np->vsi->back;
@@ -12600,6 +12468,11 @@ static int i40e_ndo_fdb_add(struct ndmsg *ndm, struct net_device *dev,
 
 	if (!(pf->flags & I40E_FLAG_SRIOV_ENABLED))
 		return -EOPNOTSUPP;
+
+	if (vid) {
+		pr_info("%s: vlans aren't supported yet for dev_uc|mc_add()\n", dev->name);
+		return -EINVAL;
+	}
 
 	/* Hardware does not support aging addresses so if a
 	 * ndm_state is given only allow permanent addresses
@@ -12623,7 +12496,127 @@ static int i40e_ndo_fdb_add(struct ndmsg *ndm, struct net_device *dev,
 	return err;
 }
 
-#ifdef HAVE_NDO_FEATURES_CHECK
+/**
+ * i40e_ndo_bridge_setlink - Set the hardware bridge mode
+ * @dev: the netdev being configured
+ * @nlh: RTNL message
+ * @flags: bridge flags
+ * @extack: netlink extended ack
+ *
+ * Inserts a new hardware bridge if not already created and
+ * enables the bridging mode requested (VEB or VEPA). If the
+ * hardware bridge has already been inserted and the request
+ * is to change the mode then that requires a PF reset to
+ * allow rebuild of the components with required hardware
+ * bridge mode enabled.
+ *
+ * Note: expects to be called while under rtnl_lock()
+ **/
+static int i40e_ndo_bridge_setlink(struct net_device *dev,
+				   struct nlmsghdr *nlh,
+				   u16 flags,
+				   struct netlink_ext_ack *extack)
+{
+	struct i40e_netdev_priv *np = netdev_priv(dev);
+	struct i40e_vsi *vsi = np->vsi;
+	struct i40e_pf *pf = vsi->back;
+	struct i40e_veb *veb = NULL;
+	struct nlattr *attr, *br_spec;
+	int i, rem;
+
+	/* Only for PF VSI for now */
+	if (vsi->seid != pf->vsi[pf->lan_vsi]->seid)
+		return -EOPNOTSUPP;
+
+	/* Find the HW bridge for PF VSI */
+	for (i = 0; i < I40E_MAX_VEB && !veb; i++) {
+		if (pf->veb[i] && pf->veb[i]->seid == vsi->uplink_seid)
+			veb = pf->veb[i];
+	}
+
+	br_spec = nlmsg_find_attr(nlh, sizeof(struct ifinfomsg), IFLA_AF_SPEC);
+	if (!br_spec)
+		return -EINVAL;
+
+	nla_for_each_nested(attr, br_spec, rem) {
+		__u16 mode;
+
+		if (nla_type(attr) != IFLA_BRIDGE_MODE)
+			continue;
+
+		mode = nla_get_u16(attr);
+		if ((mode != BRIDGE_MODE_VEPA) &&
+		    (mode != BRIDGE_MODE_VEB))
+			return -EINVAL;
+
+		/* Insert a new HW bridge */
+		if (!veb) {
+			veb = i40e_veb_setup(pf, 0, vsi->uplink_seid, vsi->seid,
+					     vsi->tc_config.enabled_tc);
+			if (veb) {
+				veb->bridge_mode = mode;
+				i40e_config_bridge_mode(veb);
+			} else {
+				/* No Bridge HW offload available */
+				return -ENOENT;
+			}
+			break;
+		} else if (mode != veb->bridge_mode) {
+			/* Existing HW bridge but different mode needs reset */
+			veb->bridge_mode = mode;
+			/* TODO: If no VFs or VMDq VSIs, disallow VEB mode */
+			if (mode == BRIDGE_MODE_VEB)
+				pf->flags |= I40E_FLAG_VEB_MODE_ENABLED;
+			else
+				pf->flags &= ~I40E_FLAG_VEB_MODE_ENABLED;
+			i40e_do_reset(pf, I40E_PF_RESET_FLAG, true);
+			break;
+		}
+	}
+
+	return 0;
+}
+
+/**
+ * i40e_ndo_bridge_getlink - Get the hardware bridge mode
+ * @skb: skb buff
+ * @pid: process id
+ * @seq: RTNL message seq #
+ * @dev: the netdev being configured
+ * @filter_mask: unused
+ * @nlflags: netlink flags passed in
+ *
+ * Return the mode in which the hardware bridge is operating in
+ * i.e VEB or VEPA.
+ **/
+static int i40e_ndo_bridge_getlink(struct sk_buff *skb, u32 pid, u32 seq,
+				   struct net_device *dev,
+				   u32 __always_unused filter_mask,
+				   int nlflags)
+{
+	struct i40e_netdev_priv *np = netdev_priv(dev);
+	struct i40e_vsi *vsi = np->vsi;
+	struct i40e_pf *pf = vsi->back;
+	struct i40e_veb *veb = NULL;
+	int i;
+
+	/* Only for PF VSI for now */
+	if (vsi->seid != pf->vsi[pf->lan_vsi]->seid)
+		return -EOPNOTSUPP;
+
+	/* Find the HW bridge for the PF VSI */
+	for (i = 0; i < I40E_MAX_VEB && !veb; i++) {
+		if (pf->veb[i] && pf->veb[i]->seid == vsi->uplink_seid)
+			veb = pf->veb[i];
+	}
+
+	if (!veb)
+		return 0;
+
+	return ndo_dflt_bridge_getlink(skb, pid, seq, dev, veb->bridge_mode,
+				       0, 0, nlflags, filter_mask, NULL);
+}
+
 /**
  * i40e_features_check - Validate encapsulated packet conforms to limits
  * @skb: skb buff
@@ -12682,7 +12675,60 @@ out_err:
 	return features & ~(NETIF_F_CSUM_MASK | NETIF_F_GSO_MASK);
 }
 
-#ifdef HAVE_XDP_SUPPORT
+/**
+ * i40e_xdp_setup - add/remove an XDP program
+ * @vsi: VSI to changed
+ * @prog: XDP program
+ **/
+static int i40e_xdp_setup(struct i40e_vsi *vsi,
+			  struct bpf_prog *prog)
+{
+	int frame_size = vsi->netdev->mtu + ETH_HLEN + ETH_FCS_LEN + VLAN_HLEN;
+	struct i40e_pf *pf = vsi->back;
+	struct bpf_prog *old_prog;
+	bool need_reset;
+	int i;
+
+	/* Don't allow frames that span over multiple buffers */
+	if (frame_size > vsi->rx_buf_len)
+		return -EINVAL;
+
+	if (!i40e_enabled_xdp_vsi(vsi) && !prog)
+		return 0;
+
+	/* When turning XDP on->off/off->on we reset and rebuild the rings. */
+	need_reset = (i40e_enabled_xdp_vsi(vsi) != !!prog);
+
+	if (need_reset)
+		i40e_prep_for_reset(pf, true);
+
+	old_prog = xchg(&vsi->xdp_prog, prog);
+
+	if (need_reset) {
+		if (!prog)
+			/* Wait until ndo_xsk_wakeup completes. */
+			synchronize_rcu();
+		i40e_reset_and_rebuild(pf, true, true);
+	}
+
+	for (i = 0; i < vsi->num_queue_pairs; i++)
+		WRITE_ONCE(vsi->rx_rings[i]->xdp_prog, vsi->xdp_prog);
+
+	if (old_prog)
+		bpf_prog_put(old_prog);
+
+	/* Kick start the NAPI context if there is an AF_XDP socket open
+	 * on that queue id. This so that receiving will start.
+	 */
+	if (need_reset && prog)
+		for (i = 0; i < vsi->num_queue_pairs; i++)
+			if (vsi->xdp_rings[i]->xsk_umem)
+				(void)i40e_xsk_wakeup(vsi->netdev, i,
+						      XDP_WAKEUP_RX);
+
+	return 0;
+}
+
 /**
  * i40e_enter_busy_conf - Enters busy config state
  * @vsi: vsi
@@ -12740,8 +12786,13 @@ static void i40e_queue_pair_reset_stats(struct i40e_vsi *vsi, int queue_pair)
 static void i40e_queue_pair_clean_rings(struct i40e_vsi *vsi, int queue_pair)
 {
 	i40e_clean_tx_ring(vsi->tx_rings[queue_pair]);
-	if (i40e_enabled_xdp_vsi(vsi))
+	if (i40e_enabled_xdp_vsi(vsi)) {
+		/* Make sure that in-progress ndo_xdp_xmit calls are
+		 * completed.
+		 */
+		synchronize_rcu();
 		i40e_clean_tx_ring(vsi->xdp_rings[queue_pair]);
+	}
 	i40e_clean_rx_ring(vsi->rx_rings[queue_pair]);
 }
 
@@ -12934,58 +12985,12 @@ int i40e_queue_pair_enable(struct i40e_vsi *vsi, int queue_pair)
 }
 
 /**
- * i40e_xdp_setup - add/remove an XDP program
- * @vsi: VSI to changed
- * @prog: XDP program
- **/
-static int i40e_xdp_setup(struct i40e_vsi *vsi,
-			  struct bpf_prog *prog)
-{
-	int frame_size = vsi->netdev->mtu + ETH_HLEN + ETH_FCS_LEN + VLAN_HLEN;
-	struct i40e_pf *pf = vsi->back;
-	struct bpf_prog *old_prog;
-	bool need_reset;
-	int i;
-
-	/* Don't allow frames that span over multiple buffers */
-	if (frame_size > vsi->rx_buf_len)
-		return -EINVAL;
-
-	if (!i40e_enabled_xdp_vsi(vsi) && !prog)
-		return 0;
-
-	/* When turning XDP on->off/off->on we reset and rebuild the rings. */
-	need_reset = (i40e_enabled_xdp_vsi(vsi) != !!prog);
-
-	if (need_reset)
-		i40e_prep_for_reset(pf, true);
-
-	old_prog = xchg(&vsi->xdp_prog, prog);
-
-	if (need_reset)
-		i40e_reset_and_rebuild(pf, true, true);
-
-	for (i = 0; i < vsi->num_queue_pairs; i++)
-		WRITE_ONCE(vsi->rx_rings[i]->xdp_prog, vsi->xdp_prog);
-
-	if (old_prog)
-		bpf_prog_put(old_prog);
-
-	return 0;
-}
-
-/**
- * i40e_xdp - implements ndo_xdp for i40e
+ * i40e_xdp - implements ndo_bpf for i40e
  * @dev: netdevice
  * @xdp: XDP command
  **/
-#ifdef HAVE_NDO_BPF
 static int i40e_xdp(struct net_device *dev,
 		    struct netdev_bpf *xdp)
-#else
-static int i40e_xdp(struct net_device *dev,
-		    struct netdev_xdp *xdp)
-#endif
 {
 	struct i40e_netdev_priv *np = netdev_priv(dev);
 	struct i40e_vsi *vsi = np->vsi;
@@ -12997,399 +13002,55 @@ static int i40e_xdp(struct net_device *dev,
 	case XDP_SETUP_PROG:
 		return i40e_xdp_setup(vsi, xdp->prog);
 	case XDP_QUERY_PROG:
-#ifndef NO_NETDEV_BPF_PROG_ATTACHED
-		xdp->prog_attached = i40e_enabled_xdp_vsi(vsi);
-#endif /* !NO_NETDEV_BPF_PROG_ATTACHED */
 		xdp->prog_id = vsi->xdp_prog ? vsi->xdp_prog->aux->id : 0;
 		return 0;
+	case XDP_SETUP_XSK_UMEM:
+		return i40e_xsk_umem_setup(vsi, xdp->xsk.umem,
+					   xdp->xsk.queue_id);
 	default:
 		return -EINVAL;
 	}
 }
-#endif /* HAVE_XDP_SUPPORT */
-#endif /* HAVE_NDO_FEATURES_CHECK */
-#ifndef USE_DEFAULT_FDB_DEL_DUMP
-#if defined(HAVE_NDO_FDB_ADD_VID)
-static int i40e_ndo_fdb_del(struct ndmsg *ndm, struct nlattr *tb[],
-			    struct net_device *dev, const unsigned char *addr,
-			    u16 vid)
-#elif defined(HAVE_FDB_DEL_NLATTR)
-static int i40e_ndo_fdb_del(struct ndmsg *ndm, struct nlattr *tb[],
-			    struct net_device *dev, const unsigned char *addr)
-#elif defined(USE_CONST_DEV_UC_CHAR)
-static int i40e_ndo_fdb_del(struct ndmsg *ndm, struct net_device *dev,
-			    const unsigned char *addr)
-#else
-static int i40e_ndo_fdb_del(struct ndmsg *ndm, struct net_device *dev,
-			    unsigned char *addr)
-#endif /* HAVE_NDO_FDB_ADD_VID */
-{
-	struct i40e_netdev_priv *np = netdev_priv(dev);
-	struct i40e_pf *pf = np->vsi->back;
-	int err = -EOPNOTSUPP;
 
-	if (ndm->ndm_state & NUD_PERMANENT) {
-		netdev_info(dev, "FDB only supports static addresses\n");
-		return -EINVAL;
-	}
-
-	if (pf->flags & I40E_FLAG_SRIOV_ENABLED) {
-		if (is_unicast_ether_addr(addr))
-			err = dev_uc_del(dev, addr);
-		else if (is_multicast_ether_addr(addr))
-			err = dev_mc_del(dev, addr);
-		else
-			err = -EINVAL;
-	}
-
-	return err;
-}
-
-static int i40e_ndo_fdb_dump(struct sk_buff *skb,
-			      struct netlink_callback *cb,
-			      struct net_device *dev,
-			      int idx)
-{
-	struct i40e_netdev_priv *np = netdev_priv(dev);
-	struct i40e_pf *pf = np->vsi->back;
-
-	if (pf->flags & I40E_FLAG_SRIOV_ENABLED)
-		idx = ndo_dflt_fdb_dump(skb, cb, dev, idx);
-
-	return idx;
-}
-
-#endif /* USE_DEFAULT_FDB_DEL_DUMP */
-#ifdef HAVE_BRIDGE_ATTRIBS
-/**
- * i40e_ndo_bridge_setlink - Set the hardware bridge mode
- * @dev: the netdev being configured
- * @nlh: RTNL message
- * @flags: bridge flags
- * @extack: netdev extended ack structure
- *
- * Inserts a new hardware bridge if not already created and
- * enables the bridging mode requested (VEB or VEPA). If the
- * hardware bridge has already been inserted and the request
- * is to change the mode then that requires a PF reset to
- * allow rebuild of the components with required hardware
- * bridge mode enabled.
- *
- * Note: expects to be called while under rtnl_lock()
- **/
-#if defined(HAVE_NDO_BRIDGE_SETLINK_EXTACK)
-static int i40e_ndo_bridge_setlink(struct net_device *dev,
-				   struct nlmsghdr *nlh,
-				   u16 flags,
-				   struct netlink_ext_ack *extack)
-#elif defined(HAVE_NDO_BRIDGE_SET_DEL_LINK_FLAGS)
-static int i40e_ndo_bridge_setlink(struct net_device *dev,
-				   struct nlmsghdr *nlh,
-				   u16 flags)
-#else
-static int i40e_ndo_bridge_setlink(struct net_device *dev,
-				   struct nlmsghdr *nlh)
-#endif
-{
-	struct i40e_netdev_priv *np = netdev_priv(dev);
-	struct i40e_vsi *vsi = np->vsi;
-	struct i40e_pf *pf = vsi->back;
-	struct i40e_veb *veb = NULL;
-	struct nlattr *attr, *br_spec;
-	int i, rem;
-
-	/* Only for PF VSI for now */
-	if (vsi->seid != pf->vsi[pf->lan_vsi]->seid)
-		return -EOPNOTSUPP;
-
-	/* Find the HW bridge for PF VSI */
-	for (i = 0; i < I40E_MAX_VEB && !veb; i++) {
-		if (pf->veb[i] && pf->veb[i]->seid == vsi->uplink_seid)
-			veb = pf->veb[i];
-	}
-
-	br_spec = nlmsg_find_attr(nlh, sizeof(struct ifinfomsg), IFLA_AF_SPEC);
-
-	nla_for_each_nested(attr, br_spec, rem) {
-		__u16 mode;
-
-		if (nla_type(attr) != IFLA_BRIDGE_MODE)
-			continue;
-
-		mode = nla_get_u16(attr);
-		if ((mode != BRIDGE_MODE_VEPA) &&
-		    (mode != BRIDGE_MODE_VEB))
-			return -EINVAL;
-
-		/* Insert a new HW bridge */
-		if (!veb) {
-			veb = i40e_veb_setup(pf, 0, vsi->uplink_seid, vsi->seid,
-					     vsi->tc_config.enabled_tc);
-			if (veb) {
-				veb->bridge_mode = mode;
-				i40e_config_bridge_mode(veb);
-			} else {
-				/* No Bridge HW offload available */
-				return -ENOENT;
-			}
-			break;
-		} else if (mode != veb->bridge_mode) {
-			/* Existing HW bridge but different mode needs reset */
-			veb->bridge_mode = mode;
-			if (mode == BRIDGE_MODE_VEB)
-				pf->flags |= I40E_FLAG_VEB_MODE_ENABLED;
-			else
-				pf->flags &= ~I40E_FLAG_VEB_MODE_ENABLED;
-			i40e_do_reset(pf, I40E_PF_RESET_FLAG, true);
-			break;
-		}
-	}
-
-	return 0;
-}
-
-/**
- * i40e_ndo_bridge_getlink - Get the hardware bridge mode
- * @skb: skb buff
- * @pid: process id
- * @seq: RTNL message seq #
- * @dev: the netdev being configured
- * @filter_mask: unused
- * @nlflags: netlink flags passed in
- *
- * Return the mode in which the hardware bridge is operating in
- * i.e VEB or VEPA.
- **/
-#ifdef HAVE_NDO_BRIDGE_GETLINK_NLFLAGS
-static int i40e_ndo_bridge_getlink(struct sk_buff *skb, u32 pid, u32 seq,
-				   struct net_device *dev,
-				   u32 __always_unused filter_mask,
-				   int nlflags)
-#elif defined(HAVE_BRIDGE_FILTER)
-static int i40e_ndo_bridge_getlink(struct sk_buff *skb, u32 pid, u32 seq,
-				   struct net_device *dev,
-				   u32 __always_unused filter_mask)
-#else
-static int i40e_ndo_bridge_getlink(struct sk_buff *skb, u32 pid, u32 seq,
-				   struct net_device *dev)
-#endif /* NDO_BRIDGE_STUFF */
-{
-	struct i40e_netdev_priv *np = netdev_priv(dev);
-	struct i40e_vsi *vsi = np->vsi;
-	struct i40e_pf *pf = vsi->back;
-	struct i40e_veb *veb = NULL;
-	int i;
-
-	/* Only for PF VSI for now */
-	if (vsi->seid != pf->vsi[pf->lan_vsi]->seid)
-		return -EOPNOTSUPP;
-
-	/* Find the HW bridge for the PF VSI */
-	for (i = 0; i < I40E_MAX_VEB && !veb; i++) {
-		if (pf->veb[i] && pf->veb[i]->seid == vsi->uplink_seid)
-			veb = pf->veb[i];
-	}
-
-	if (!veb)
-		return 0;
-
-#ifdef HAVE_NDO_DFLT_BRIDGE_GETLINK_VLAN_SUPPORT
-	return ndo_dflt_bridge_getlink(skb, pid, seq, dev, veb->bridge_mode,
-				       0, 0, nlflags, filter_mask, NULL);
-#elif defined(HAVE_NDO_BRIDGE_GETLINK_NLFLAGS)
-	return ndo_dflt_bridge_getlink(skb, pid, seq, dev, veb->bridge_mode,
-				       0, 0, nlflags);
-#elif defined(HAVE_NDO_FDB_ADD_VID) || \
-	defined NDO_DFLT_BRIDGE_GETLINK_HAS_BRFLAGS
-	return ndo_dflt_bridge_getlink(skb, pid, seq, dev, veb->bridge_mode,
-				       0, 0);
-#else
-	return ndo_dflt_bridge_getlink(skb, pid, seq, dev, veb->bridge_mode);
-#endif /* HAVE_NDO_BRIDGE_XX */
-}
-#endif /* HAVE_BRIDGE_ATTRIBS */
-#endif /* HAVE_FDB_OPS */
-
-#ifdef HAVE_NET_DEVICE_OPS
 static const struct net_device_ops i40e_netdev_ops = {
 	.ndo_open		= i40e_open,
 	.ndo_stop		= i40e_close,
 	.ndo_start_xmit		= i40e_lan_xmit_frame,
-#if defined(HAVE_NDO_GET_STATS64) || defined(HAVE_VOID_NDO_GET_STATS64)
 	.ndo_get_stats64	= i40e_get_netdev_stats_struct,
-#else
-	.ndo_get_stats		= i40e_get_netdev_stats_struct,
-#endif
 	.ndo_set_rx_mode	= i40e_set_rx_mode,
 	.ndo_validate_addr	= eth_validate_addr,
 	.ndo_set_mac_address	= i40e_set_mac,
-#ifdef HAVE_RHEL7_EXTENDED_MIN_MAX_MTU
-	.extended.ndo_change_mtu = i40e_change_mtu,
-#else
 	.ndo_change_mtu		= i40e_change_mtu,
-#endif /* HAVE_RHEL7_EXTENDED_MIN_MAX_MTU */
-#if defined(HAVE_PTP_1588_CLOCK) || defined(HAVE_I40E_INTELCIM_IOCTL)
 	.ndo_do_ioctl		= i40e_ioctl,
-#endif
 	.ndo_tx_timeout		= i40e_tx_timeout,
-#ifdef HAVE_VLAN_RX_REGISTER
-	.ndo_vlan_rx_register	= i40e_vlan_rx_register,
-#endif
 	.ndo_vlan_rx_add_vid	= i40e_vlan_rx_add_vid,
 	.ndo_vlan_rx_kill_vid	= i40e_vlan_rx_kill_vid,
 #ifdef CONFIG_NET_POLL_CONTROLLER
 	.ndo_poll_controller	= i40e_netpoll,
 #endif
-#ifdef HAVE_SETUP_TC
-#ifdef HAVE_RHEL7_NETDEV_OPS_EXT_NDO_SETUP_TC
-	.extended.ndo_setup_tc_rh = __i40e_setup_tc,
-#else
-#ifdef NETIF_F_HW_TC
 	.ndo_setup_tc		= __i40e_setup_tc,
-#else
-	.ndo_setup_tc		= i40e_setup_tc,
-#endif /* NETIF_F_HW_TC */
-#endif /* HAVE_RHEL7_NETDEV_OPS_EXT_NDO_SETUP_TC */
-#endif /* HAVE_SETUP_TC */
-#ifdef HAVE_RHEL7_NET_DEVICE_OPS_EXT
-/* RHEL7 requires this to be defined to enable extended ops.  RHEL7 uses the
- * function get_ndo_ext to retrieve offsets for extended fields from with the
- * net_device_ops struct and ndo_size is checked to determine whether or not
- * the offset is valid.
- */
-	.ndo_size		= sizeof(const struct net_device_ops),
-#endif
-#ifdef IFLA_VF_MAX
+	.ndo_select_queue	= i40e_lan_select_queue,
+	.ndo_set_features	= i40e_set_features,
 	.ndo_set_vf_mac		= i40e_ndo_set_vf_mac,
-#ifdef HAVE_RHEL7_NETDEV_OPS_EXT_NDO_SET_VF_VLAN
-	.extended.ndo_set_vf_vlan = i40e_ndo_set_vf_port_vlan,
-#else
 	.ndo_set_vf_vlan	= i40e_ndo_set_vf_port_vlan,
-#endif
-#ifdef HAVE_VF_STATS
-	.ndo_get_vf_stats	= i40e_get_vf_stats,
-#endif
-#ifdef HAVE_NDO_SET_VF_MIN_MAX_TX_RATE
 	.ndo_set_vf_rate	= i40e_ndo_set_vf_bw,
-#else
-	.ndo_set_vf_tx_rate	= i40e_ndo_set_vf_bw,
-#endif
 	.ndo_get_vf_config	= i40e_ndo_get_vf_config,
-#ifdef HAVE_VF_SPOOFCHK_CONFIGURE
+	.ndo_set_vf_link_state	= i40e_ndo_set_vf_link_state,
 	.ndo_set_vf_spoofchk	= i40e_ndo_set_vf_spoofchk,
-#endif
-#ifdef HAVE_NDO_SET_VF_TRUST
-#ifdef HAVE_RHEL7_NET_DEVICE_OPS_EXT
-	.extended.ndo_set_vf_trust = i40e_ndo_set_vf_trust,
-#else
 	.ndo_set_vf_trust	= i40e_ndo_set_vf_trust,
-#endif /* HAVE_RHEL7_NET_DEVICE_OPS_EXT */
-#endif /* HAVE_NDO_SET_VF_TRUST */
-#endif /* IFLA_VF_MAX */
-#ifdef HAVE_UDP_ENC_RX_OFFLOAD
-#ifdef HAVE_RHEL7_NETDEV_OPS_EXT_NDO_UDP_TUNNEL
-	.extended.ndo_udp_tunnel_add = i40e_udp_tunnel_add,
-	.extended.ndo_udp_tunnel_del = i40e_udp_tunnel_del,
-#else
 	.ndo_udp_tunnel_add	= i40e_udp_tunnel_add,
 	.ndo_udp_tunnel_del	= i40e_udp_tunnel_del,
-#endif
-#else /* !HAVE_UDP_ENC_RX_OFFLOAD */
-#ifdef HAVE_VXLAN_RX_OFFLOAD
-#if IS_ENABLED(CONFIG_VXLAN)
-	.ndo_add_vxlan_port	= i40e_add_vxlan_port,
-	.ndo_del_vxlan_port	= i40e_del_vxlan_port,
-#endif
-#endif /* HAVE_VXLAN_RX_OFFLOAD */
-#ifdef HAVE_GENEVE_RX_OFFLOAD
-#if IS_ENABLED(CONFIG_GENEVE)
-	.ndo_add_geneve_port	= i40e_add_geneve_port,
-	.ndo_del_geneve_port	= i40e_del_geneve_port,
-#endif
-#endif /* HAVE_GENEVE_RX_OFFLOAD */
-#endif /* HAVE_UDP_ENC_RX_OFFLOAD */
-#ifdef HAVE_NDO_GET_PHYS_PORT_ID
-	.ndo_get_phys_port_id   = i40e_get_phys_port_id,
-#endif /* HAVE_NDO_GET_PHYS_PORT_ID */
-#ifdef HAVE_FDB_OPS
+	.ndo_get_phys_port_id	= i40e_get_phys_port_id,
 	.ndo_fdb_add		= i40e_ndo_fdb_add,
-#ifndef USE_DEFAULT_FDB_DEL_DUMP
-	.ndo_fdb_del		= i40e_ndo_fdb_del,
-	.ndo_fdb_dump		= i40e_ndo_fdb_dump,
-#endif
-#ifdef HAVE_NDO_FEATURES_CHECK
 	.ndo_features_check	= i40e_features_check,
-#endif /* HAVE_NDO_FEATURES_CHECK */
-#ifdef HAVE_BRIDGE_ATTRIBS
 	.ndo_bridge_getlink	= i40e_ndo_bridge_getlink,
 	.ndo_bridge_setlink	= i40e_ndo_bridge_setlink,
-#endif /* HAVE_BRIDGE_ATTRIBS */
-#endif /* HAVE_FDB_OPS */
-#ifdef HAVE_XDP_SUPPORT
-#ifdef HAVE_NDO_BPF
 	.ndo_bpf		= i40e_xdp,
 	.ndo_xdp_xmit		= i40e_xdp_xmit,
-#else
-	.ndo_xdp                = i40e_xdp,
-	.ndo_xdp_xmit		= i40e_xdp_xmit,
-	.ndo_xdp_flush		= i40e_xdp_flush,
-#endif /* HAVE_NDO_BPF */
-#endif /* HAVE_XDP_SUPPORT */
-#ifdef HAVE_RHEL6_NET_DEVICE_OPS_EXT
+	.ndo_xsk_wakeup	        = i40e_xsk_wakeup,
+	.ndo_dfwd_add_station	= i40e_fwd_add,
+	.ndo_dfwd_del_station	= i40e_fwd_del,
 };
-
-/* RHEL6 keeps these operations in a separate structure */
-static const struct net_device_ops_ext i40e_netdev_ops_ext = {
-	.size			= sizeof(struct net_device_ops_ext),
-#endif /* HAVE_RHEL6_NET_DEVICE_OPS_EXT */
-#ifdef HAVE_NDO_SET_FEATURES
-	.ndo_set_features	= i40e_set_features,
-#endif /* HAVE_NDO_SET_FEATURES */
-#ifdef HAVE_NDO_SET_VF_LINK_STATE
-	.ndo_set_vf_link_state	= i40e_ndo_set_vf_link_state,
-#endif
-};
-#else /* HAVE_NET_DEVICE_OPS */
-/**
- * i40e_assign_netdev_ops - Initialize netdev operations function pointers
- * @dev: ptr to the netdev struct
- **/
-#ifdef HAVE_CONFIG_HOTPLUG
-static void __devinit i40e_assign_netdev_ops(struct net_device *dev)
-#else
-static void i40e_assign_netdev_ops(struct net_device *dev)
-#endif
-{
-	dev->open = i40e_open;
-	dev->stop = i40e_close;
-	dev->hard_start_xmit = i40e_lan_xmit_frame;
-	dev->get_stats = i40e_get_netdev_stats_struct;
-
-#ifdef HAVE_SET_RX_MODE
-	dev->set_rx_mode = i40e_set_rx_mode;
-#endif
-	dev->set_multicast_list = i40e_set_rx_mode;
-	dev->set_mac_address = i40e_set_mac;
-	dev->change_mtu = i40e_change_mtu;
-#if defined(HAVE_PTP_1588_CLOCK) || defined(HAVE_I40E_INTELCIM_IOCTL)
-	dev->do_ioctl = i40e_ioctl;
-#endif
-	dev->tx_timeout = i40e_tx_timeout;
-#ifdef NETIF_F_HW_VLAN_TX
-#ifdef HAVE_VLAN_RX_REGISTER
-	dev->vlan_rx_register = i40e_vlan_rx_register;
-#endif
-	dev->vlan_rx_add_vid = i40e_vlan_rx_add_vid;
-	dev->vlan_rx_kill_vid = i40e_vlan_rx_kill_vid;
-#endif
-#ifdef CONFIG_NET_POLL_CONTROLLER
-	dev->poll_controller = i40e_netpoll;
-#endif
-#ifdef HAVE_NETDEV_SELECT_QUEUE
-	dev->select_queue = i40e_lan_select_queue;
-#endif /* HAVE_NETDEV_SELECT_QUEUE */
-}
-#endif /* HAVE_NET_DEVICE_OPS */
 
 /**
  * i40e_config_netdev - Setup the netdev flags
@@ -13420,112 +13081,48 @@ static int i40e_config_netdev(struct i40e_vsi *vsi)
 
 	hw_enc_features = NETIF_F_SG			|
 			  NETIF_F_IP_CSUM		|
-#ifdef NETIF_F_IPV6_CSUM
 			  NETIF_F_IPV6_CSUM		|
-#endif
 			  NETIF_F_HIGHDMA		|
-#ifdef NETIF_F_SOFT_FEATURES
 			  NETIF_F_SOFT_FEATURES		|
-#endif
 			  NETIF_F_TSO			|
-#ifdef HAVE_ENCAP_TSO_OFFLOAD
 			  NETIF_F_TSO_ECN		|
 			  NETIF_F_TSO6			|
-#ifdef HAVE_GRE_ENCAP_OFFLOAD
 			  NETIF_F_GSO_GRE		|
-#ifdef NETIF_F_GSO_PARTIAL
 			  NETIF_F_GSO_GRE_CSUM		|
 			  NETIF_F_GSO_PARTIAL		|
-#endif
-#ifdef NETIF_F_GSO_IPXIP4
 			  NETIF_F_GSO_IPXIP4		|
-#ifdef NETIF_F_GSO_IPXIP6
 			  NETIF_F_GSO_IPXIP6		|
-#endif
-#else
-#ifdef NETIF_F_GSO_IPIP
-			  NETIF_F_GSO_IPIP		|
-#endif
-#ifdef NETIF_F_GSO_SIT
-			  NETIF_F_GSO_SIT		|
-#endif
-#endif
-#endif
 			  NETIF_F_GSO_UDP_TUNNEL	|
 			  NETIF_F_GSO_UDP_TUNNEL_CSUM	|
-#endif /* HAVE_ENCAP_TSO_OFFLOAD */
 			  NETIF_F_SCTP_CRC		|
-#ifdef NETIF_F_RXHASH
 			  NETIF_F_RXHASH		|
-#endif
-#ifdef HAVE_NDO_SET_FEATURES
 			  NETIF_F_RXCSUM		|
-#endif
 			  0;
 
 	if (!(pf->hw_features & I40E_HW_OUTER_UDP_CSUM_CAPABLE))
-#ifndef NETIF_F_GSO_PARTIAL
-		hw_enc_features ^= NETIF_F_GSO_UDP_TUNNEL_CSUM;
-#else
 		netdev->gso_partial_features |= NETIF_F_GSO_UDP_TUNNEL_CSUM;
 
 	netdev->gso_partial_features |= NETIF_F_GSO_GRE_CSUM;
-#endif
 
-#ifdef HAVE_ENCAP_CSUM_OFFLOAD
 	netdev->hw_enc_features |= hw_enc_features;
-#endif
 
-#ifdef HAVE_NETDEV_VLAN_FEATURES
 	/* record features VLANs can make use of */
-#ifdef NETIF_F_GSO_PARTIAL
 	netdev->vlan_features |= hw_enc_features | NETIF_F_TSO_MANGLEID;
-#else
-	netdev->vlan_features |= hw_enc_features;
-#endif
-#endif
+
+	/* enable macvlan offloads */
+	netdev->hw_features |= NETIF_F_HW_L2FW_DOFFLOAD;
 
 	hw_features = hw_enc_features		|
-#ifdef NETIF_F_HW_VLAN_CTAG_RX
 		      NETIF_F_HW_VLAN_CTAG_TX	|
 		      NETIF_F_HW_VLAN_CTAG_RX;
-#else /* NETIF_F_HW_VLAN_CTAG_RX */
-		      NETIF_F_HW_VLAN_TX	|
-		      NETIF_F_HW_VLAN_RX;
-#endif /* !NETIF_F_HW_VLAN_CTAG_RX */
 
-#if defined(HAVE_NDO_SET_FEATURES) || defined(ETHTOOL_GRXRINGS)
 	if (!(pf->flags & I40E_FLAG_MFP_ENABLED))
-#ifdef NETIF_F_HW_TC
 		hw_features |= NETIF_F_NTUPLE | NETIF_F_HW_TC;
-#else
-		hw_features |= NETIF_F_NTUPLE;
-#endif
-#endif
 
-#ifdef HAVE_NDO_SET_FEATURES
-#ifdef HAVE_RHEL6_NET_DEVICE_OPS_EXT
-	hw_features |= get_netdev_hw_features(netdev);
-	set_netdev_hw_features(netdev, hw_features);
-#else
 	netdev->hw_features |= hw_features;
-#endif
-#endif /* HAVE_NDO_SET_FEATURES */
 
-#ifdef NETIF_F_HW_VLAN_CTAG_RX
 	netdev->features |= hw_features | NETIF_F_HW_VLAN_CTAG_FILTER;
-#else
-	netdev->features |= hw_features | NETIF_F_HW_VLAN_FILTER;
-#endif
-#ifdef NETIF_F_GSO_PARTIAL
 	netdev->hw_enc_features |= NETIF_F_TSO_MANGLEID;
-#endif
-
-#ifndef HAVE_NDO_SET_FEATURES
-#ifdef NETIF_F_GRO
-	netdev->features |= NETIF_F_GRO;
-#endif
-#endif
 
 	if (vsi->type == I40E_VSI_MAIN) {
 		SET_NETDEV_DEV(netdev, &pf->pdev->dev);
@@ -13579,47 +13176,23 @@ static int i40e_config_netdev(struct i40e_vsi *vsi)
 	spin_unlock_bh(&vsi->mac_filter_hash_lock);
 
 	ether_addr_copy(netdev->dev_addr, mac_addr);
-#ifdef ETHTOOL_GPERMADDR
 	ether_addr_copy(netdev->perm_addr, mac_addr);
-#endif
 
-#ifdef HAVE_MPLS_FEATURES
-	if (pf->hw_features & I40E_HW_MPLS_HDR_OFFLOAD_CAPABLE)
-		netdev->mpls_features =  NETIF_F_HW_CSUM;
-#endif
+	/* i40iw_net_event() reads 16 bytes from neigh->primary_key */
+	netdev->neigh_priv_len = sizeof(u32) * 4;
 
-#ifdef IFF_UNICAST_FLT
 	netdev->priv_flags |= IFF_UNICAST_FLT;
-#endif
-#ifdef IFF_SUPP_NOFCS
 	netdev->priv_flags |= IFF_SUPP_NOFCS;
-#endif
 	/* Setup netdev TC information */
 	i40e_vsi_config_netdev_tc(vsi, vsi->tc_config.enabled_tc);
 
-#ifdef HAVE_NET_DEVICE_OPS
 	netdev->netdev_ops = &i40e_netdev_ops;
-#ifdef HAVE_RHEL6_NET_DEVICE_OPS_EXT
-	set_netdev_ops_ext(netdev, &i40e_netdev_ops_ext);
-#endif /* HAVE_RHEL6_NET_DEVICE_OPS_EXT */
-#else /* HAVE_NET_DEVICE_OPS */
-	i40e_assign_netdev_ops(netdev);
-#endif /* HAVE_NET_DEVICE_OPS */
 	netdev->watchdog_timeo = 5 * HZ;
-#ifdef SIOCETHTOOL
 	i40e_set_ethtool_ops(netdev);
-#endif
 
-#ifdef HAVE_NETDEVICE_MIN_MAX_MTU
 	/* MTU range: 68 - 9706 */
-#ifdef HAVE_RHEL7_EXTENDED_MIN_MAX_MTU
-	netdev->extended->min_mtu = ETH_MIN_MTU;
-	netdev->extended->max_mtu = I40E_MAX_RXBUFFER - I40E_PACKET_HDR_PAD;
-#else
 	netdev->min_mtu = ETH_MIN_MTU;
 	netdev->max_mtu = I40E_MAX_RXBUFFER - I40E_PACKET_HDR_PAD;
-#endif /* HAVE_RHEL7_EXTENDED_MIN_MAX_MTU */
-#endif /* HAVE_NETDEVICE_MIN_MAX_NTU */
 
 	return 0;
 }
@@ -13661,7 +13234,6 @@ int i40e_is_vsi_uplink_mode_veb(struct i40e_vsi *vsi)
 		return -ENOENT;
 	}
 
-#ifdef HAVE_BRIDGE_ATTRIBS
 	/* Uplink is a bridge in VEPA mode */
 	if (veb->bridge_mode & BRIDGE_MODE_VEPA) {
 		return 0;
@@ -13669,10 +13241,6 @@ int i40e_is_vsi_uplink_mode_veb(struct i40e_vsi *vsi)
 		/* Uplink is a bridge in VEB mode */
 		return 1;
 	}
-#else
-	if (pf->flags & I40E_FLAG_VEB_MODE_ENABLED)
-		return 1;
-#endif
 
 	/* VEPA is now default bridge, so return 0 */
 	return 0;
@@ -13697,7 +13265,6 @@ static int i40e_add_vsi(struct i40e_vsi *vsi)
 
 	u8 enabled_tc = 0x1; /* TC0 enabled */
 	int f_count = 0;
-	u32 val;
 
 	memset(&ctxt, 0, sizeof(ctxt));
 	switch (vsi->type) {
@@ -13738,7 +13305,7 @@ static int i40e_add_vsi(struct i40e_vsi *vsi)
 			ctxt.pf_num = pf->hw.pf_id;
 			ctxt.vf_num = 0;
 			ctxt.info.valid_sections |=
-			     cpu_to_le16(I40E_AQ_VSI_PROP_SWITCH_VALID);
+				     cpu_to_le16(I40E_AQ_VSI_PROP_SWITCH_VALID);
 			ctxt.info.switch_id =
 				   cpu_to_le16(I40E_AQ_VSI_SW_ID_FLAG_LOCAL_LB);
 			ret = i40e_aq_update_vsi_params(hw, &ctxt, NULL);
@@ -13747,7 +13314,7 @@ static int i40e_add_vsi(struct i40e_vsi *vsi)
 					 "update vsi failed, err %s aq_err %s\n",
 					 i40e_stat_str(&pf->hw, ret),
 					 i40e_aq_str(&pf->hw,
-						    pf->hw.aq.asq_last_status));
+						     pf->hw.aq.asq_last_status));
 				ret = -ENOENT;
 				goto err;
 			}
@@ -13894,10 +13461,6 @@ static int i40e_add_vsi(struct i40e_vsi *vsi)
 		vsi->info.valid_sections = 0;
 		vsi->seid = ctxt.seid;
 		vsi->id = ctxt.vsi_number;
-		val = rd32(&pf->hw, 0x208800 + (4*(vsi->id)));
-		if (!(val & 0x1)) /* MACVSIPRUNEENABLE = 1*/
-			dev_warn(&vsi->back->pdev->dev,
-				 "Note: VSI source pruning is not being set correctly by FW\n");
 	}
 
 	vsi->active_filters = 0;
@@ -13958,7 +13521,7 @@ int i40e_vsi_release(struct i40e_vsi *vsi)
 		dev_info(&pf->pdev->dev, "Can't remove PF VSI\n");
 		return -ENODEV;
 	}
-
+	set_bit(__I40E_VSI_RELEASING, vsi->state);
 	uplink_seid = vsi->uplink_seid;
 	if (vsi->type != I40E_VSI_SRIOV) {
 		if (vsi->netdev_registered) {
@@ -14063,7 +13626,6 @@ static int i40e_vsi_setup_vectors(struct i40e_vsi *vsi)
 		goto vector_setup_out;
 	}
 
-#if !defined(I40E_LEGACY_INTERRUPT) && !defined(I40E_MSI_INTERRUPT)
 	/* In Legacy mode, we do not have to get any other vector since we
 	 * piggyback on the misc/ICR0 for queue interrupts.
 	*/
@@ -14081,7 +13643,6 @@ static int i40e_vsi_setup_vectors(struct i40e_vsi *vsi)
 		goto vector_setup_out;
 	}
 
-#endif
 vector_setup_out:
 	return ret;
 }
@@ -14179,6 +13740,7 @@ struct i40e_vsi *i40e_vsi_setup(struct i40e_pf *pf, u8 type,
 {
 	struct i40e_vsi *vsi = NULL;
 	struct i40e_veb *veb = NULL;
+	u16 alloc_queue_pairs;
 	int ret, i;
 	int v_idx;
 
@@ -14228,7 +13790,6 @@ struct i40e_vsi *i40e_vsi_setup(struct i40e_pf *pf, u8 type,
 					 "New VSI creation error, uplink seid of LAN VSI expected.\n");
 				return NULL;
 			}
-#ifdef HAVE_BRIDGE_ATTRIBS
 			/* We come up by default in VEPA mode if SRIOV is not
 			 * already enabled, in which case we can't force VEPA
 			 * mode.
@@ -14237,7 +13798,6 @@ struct i40e_vsi *i40e_vsi_setup(struct i40e_pf *pf, u8 type,
 				veb->bridge_mode = BRIDGE_MODE_VEPA;
 				pf->flags &= ~I40E_FLAG_VEB_MODE_ENABLED;
 			}
-#endif
 			i40e_config_bridge_mode(veb);
 		}
 		for (i = 0; i < I40E_MAX_VEB && !veb; i++) {
@@ -14268,12 +13828,14 @@ struct i40e_vsi *i40e_vsi_setup(struct i40e_pf *pf, u8 type,
 	else if (type == I40E_VSI_SRIOV)
 		vsi->vf_id = param1;
 	/* assign it some queues */
-	ret = i40e_get_lump(pf, pf->qp_pile, vsi->alloc_queue_pairs,
-				vsi->idx);
+	alloc_queue_pairs = vsi->alloc_queue_pairs *
+			    (i40e_enabled_xdp_vsi(vsi) ? 2 : 1);
+
+	ret = i40e_get_lump(pf, pf->qp_pile, alloc_queue_pairs, vsi->idx);
 	if (ret < 0) {
 		dev_info(&pf->pdev->dev,
 			 "failed to get tracking for %d queues for VSI %d err=%d\n",
-			 vsi->alloc_queue_pairs, vsi->seid, ret);
+			 alloc_queue_pairs, vsi->seid, ret);
 		goto err_vsi;
 	}
 	vsi->base_queue = ret;
@@ -14291,19 +13853,18 @@ struct i40e_vsi *i40e_vsi_setup(struct i40e_pf *pf, u8 type,
 		ret = i40e_config_netdev(vsi);
 		if (ret)
 			goto err_netdev;
+		ret = i40e_netif_set_realnum_tx_rx_queues(vsi);
+		if (ret)
+			goto err_netdev;
 		ret = register_netdev(vsi->netdev);
 		if (ret)
 			goto err_netdev;
 		vsi->netdev_registered = true;
 		netif_carrier_off(vsi->netdev);
-		/* make sure transmit queues start off as stopped */
-		netif_tx_stop_all_queues(vsi->netdev);
-#ifdef CONFIG_DCB
-#ifdef HAVE_DCBNL_IEEE
+#ifdef CONFIG_I40E_DCB
 		/* Setup DCB netlink interface */
 		i40e_dcbnl_setup(vsi);
-#endif /* HAVE_DCBNL_IEEE */
-#endif /* CONFIG_DCB */
+#endif /* CONFIG_I40E_DCB */
 		/* fall through */
 
 	case I40E_VSI_FDIR:
@@ -14386,16 +13947,16 @@ static int i40e_veb_get_bw_info(struct i40e_veb *veb)
 		goto out;
 	}
 
-	veb->bw_limit = LE16_TO_CPU(ets_data.port_bw_limit);
+	veb->bw_limit = le16_to_cpu(ets_data.port_bw_limit);
 	veb->bw_max_quanta = ets_data.tc_bw_max;
 	veb->is_abs_credits = bw_data.absolute_credits_enable;
 	veb->enabled_tc = ets_data.tc_valid_bits;
-	tc_bw_max = LE16_TO_CPU(bw_data.tc_bw_max[0]) |
-		    (LE16_TO_CPU(bw_data.tc_bw_max[1]) << 16);
+	tc_bw_max = le16_to_cpu(bw_data.tc_bw_max[0]) |
+		    (le16_to_cpu(bw_data.tc_bw_max[1]) << 16);
 	for (i = 0; i < I40E_MAX_TRAFFIC_CLASS; i++) {
 		veb->bw_tc_share_credits[i] = bw_data.tc_bw_share_credits[i];
 		veb->bw_tc_limit_credits[i] =
-					LE16_TO_CPU(bw_data.tc_bw_limits[i]);
+					le16_to_cpu(bw_data.tc_bw_limits[i]);
 		veb->bw_tc_max_quanta[i] = ((tc_bw_max >> (i*4)) & 0x7);
 	}
 
@@ -14943,17 +14504,11 @@ static int i40e_setup_pf_switch(struct i40e_pf *pf, bool reinit)
 	pf->fc_autoneg_status = ((pf->hw.phy.link_info.an_info &
 				  I40E_AQ_AN_COMPLETED) ? true : false);
 
-#ifdef HAVE_PTP_1588_CLOCK
 	i40e_ptp_init(pf);
 
-#endif /* HAVE_PTP_1588_CLOCK */
-#if defined(HAVE_VXLAN_RX_OFFLOAD) || defined(HAVE_UDP_ENC_RX_OFFLOAD)
-#if defined(HAVE_UDP_ENC_TUNNEL) || defined(HAVE_UDP_ENC_RX_OFFLOAD)
 	/* repopulate tunnel port filters */
 	i40e_sync_udp_filters(pf);
 
-#endif /* HAVE_UDP_ENC_TUNNEL || HAVE_UDP_ENC_RX_OFFLOAD */
-#endif /* HAVE_VXLAN_RX_OFFLOAD || HAVE_UDP_ENC_RX_OFFLOAD */
 	return ret;
 }
 
@@ -14964,6 +14519,7 @@ static int i40e_setup_pf_switch(struct i40e_pf *pf, bool reinit)
 static void i40e_determine_queue_usage(struct i40e_pf *pf)
 {
 	int queues_left;
+	int q_max;
 
 	pf->num_lan_qps = 0;
 
@@ -15006,31 +14562,18 @@ static void i40e_determine_queue_usage(struct i40e_pf *pf)
 		pf->flags |= I40E_FLAG_FD_SB_INACTIVE;
 	} else {
 		/* Not enough queues for all TCs */
-		bool is_max_n_of_queues_required;
-
 		if ((pf->flags & I40E_FLAG_DCB_CAPABLE) &&
 		    (queues_left < I40E_MAX_TRAFFIC_CLASS)) {
 			pf->flags &= ~(I40E_FLAG_DCB_CAPABLE |
 					I40E_FLAG_DCB_ENABLED);
 			dev_info(&pf->pdev->dev, "not enough queues for DCB. DCB is disabled.\n");
 		}
-		pf->num_lan_qps = max_t(int, pf->rss_size_max,
-					num_online_cpus());
-		is_max_n_of_queues_required = pf->hw.func_caps.num_tx_qp <
-			pf->num_req_vfs * pf->num_vf_qps + pf->num_vf_qps;
-		if (is_max_n_of_queues_required)
-			dev_warn(&pf->pdev->dev, "not enough %u queues for PF and %u VFs. Using maximum available queues for PF.\n",
-				 pf->hw.func_caps.num_tx_qp, pf->num_req_vfs);
-		if (pf->hw.func_caps.npar_enable ||
-		    is_max_n_of_queues_required)
-			pf->num_lan_qps = min_t
-				(int, pf->num_lan_qps,
-				 pf->hw.func_caps.num_tx_qp);
-		else
-			pf->num_lan_qps = min_t
-				(int, pf->num_lan_qps,
-				 pf->hw.func_caps.num_tx_qp -
-				 pf->num_req_vfs * pf->num_vf_qps);
+
+		/* limit lan qps to the smaller of qps, cpus or msix */
+		q_max = max_t(int, pf->rss_size_max, num_online_cpus());
+		q_max = min_t(int, q_max, pf->hw.func_caps.num_tx_qp);
+		q_max = min_t(int, q_max, pf->hw.func_caps.num_msix_vectors);
+		pf->num_lan_qps = q_max;
 
 		queues_left -= pf->num_lan_qps;
 	}
@@ -15127,22 +14670,12 @@ static void i40e_print_features(struct i40e_pf *pf)
 		i += snprintf(&buf[i], REMAIN(i), " FD_SB");
 		i += snprintf(&buf[i], REMAIN(i), " NTUPLE");
 	}
-	i += snprintf(&buf[i], REMAIN(i), " CloudF");
 	if (pf->flags & I40E_FLAG_DCB_CAPABLE)
 		i += snprintf(&buf[i], REMAIN(i), " DCB");
-#if IS_ENABLED(CONFIG_VXLAN)
 	i += snprintf(&buf[i], REMAIN(i), " VxLAN");
-#endif
-#if IS_ENABLED(CONFIG_GENEVE)
 	i += snprintf(&buf[i], REMAIN(i), " Geneve");
-#endif
-#ifdef HAVE_GRE_ENCAP_OFFLOAD
-	i += snprintf(&buf[i], REMAIN(i), " NVGRE");
-#endif
-#ifdef HAVE_PTP_1588_CLOCK
 	if (pf->flags & I40E_FLAG_PTP)
 		i += snprintf(&buf[i], REMAIN(i), " PTP");
-#endif
 	if (pf->flags & I40E_FLAG_VEB_MODE_ENABLED)
 		i += snprintf(&buf[i], REMAIN(i), " VEB");
 	else
@@ -15170,6 +14703,29 @@ static void i40e_get_platform_mac_addr(struct pci_dev *pdev, struct i40e_pf *pf)
 }
 
 /**
+ * i40e_set_fec_in_flags - helper function for setting FEC options in flags
+ * @fec_cfg: FEC option to set in flags
+ * @flags: ptr to flags in which we set FEC option
+ **/
+void i40e_set_fec_in_flags(u8 fec_cfg, u32 *flags)
+{
+	if (fec_cfg & I40E_AQ_SET_FEC_AUTO)
+		*flags |= I40E_FLAG_RS_FEC | I40E_FLAG_BASE_R_FEC;
+	if ((fec_cfg & I40E_AQ_SET_FEC_REQUEST_RS) ||
+	    (fec_cfg & I40E_AQ_SET_FEC_ABILITY_RS)) {
+		*flags |= I40E_FLAG_RS_FEC;
+		*flags &= ~I40E_FLAG_BASE_R_FEC;
+	}
+	if ((fec_cfg & I40E_AQ_SET_FEC_REQUEST_KR) ||
+	    (fec_cfg & I40E_AQ_SET_FEC_ABILITY_KR)) {
+		*flags |= I40E_FLAG_BASE_R_FEC;
+		*flags &= ~I40E_FLAG_RS_FEC;
+	}
+	if (fec_cfg == 0)
+		*flags &= ~(I40E_FLAG_RS_FEC | I40E_FLAG_BASE_R_FEC);
+}
+
+/**
  * i40e_check_recovery_mode - check if we are running transition firmware
  * @pf: board private structure
  *
@@ -15180,17 +14736,28 @@ static void i40e_get_platform_mac_addr(struct pci_dev *pdev, struct i40e_pf *pf)
  **/
 static bool i40e_check_recovery_mode(struct i40e_pf *pf)
 {
-	u32 val = rd32(&pf->hw, I40E_GL_FWSTS);
+	u32 val = rd32(&pf->hw, I40E_GL_FWSTS) & I40E_GL_FWSTS_FWS1B_MASK;
+	bool is_recovery_mode = false;
 
-	if (val & I40E_GL_FWSTS_FWS1B_MASK) {
-		dev_crit(&pf->pdev->dev, "Firmware recovery mode detected. Limiting functionality.\n");
-		dev_crit(&pf->pdev->dev, "Refer to the Intel(R) Ethernet Adapters and Devices User Guide for details on firmware recovery mode.\n");
+	if (pf->hw.mac.type == I40E_MAC_XL710)
+		is_recovery_mode =
+		val == I40E_XL710_GL_FWSTS_FWS1B_REC_MOD_CORER_MASK ||
+		val == I40E_XL710_GL_FWSTS_FWS1B_REC_MOD_GLOBR_MASK ||
+		val == I40E_XL710_GL_FWSTS_FWS1B_REC_MOD_TRANSITION_MASK ||
+		val == I40E_XL710_GL_FWSTS_FWS1B_REC_MOD_NVM_MASK;
+	if (pf->hw.mac.type == I40E_MAC_X722)
+		is_recovery_mode =
+		val == I40E_X722_GL_FWSTS_FWS1B_REC_MOD_CORER_MASK ||
+		val == I40E_X722_GL_FWSTS_FWS1B_REC_MOD_GLOBR_MASK;
+	if (is_recovery_mode) {
+		dev_notice(&pf->pdev->dev, "Firmware recovery mode detected. Limiting functionality.\n");
+		dev_notice(&pf->pdev->dev, "Refer to the Intel(R) Ethernet Adapters and Devices User Guide for details on firmware recovery mode.\n");
 		set_bit(__I40E_RECOVERY_MODE, pf->state);
 
 		return true;
 	}
-	if (test_bit(__I40E_RECOVERY_MODE, pf->state))
-		dev_info(&pf->pdev->dev, "Please do Power-On Reset to initialize adapter in normal mode with full functionality.\n");
+	if (test_and_clear_bit(__I40E_RECOVERY_MODE, pf->state))
+		dev_info(&pf->pdev->dev, "Reinitializing in normal mode with full functionality.\n");
 
 	return false;
 }
@@ -15216,69 +14783,28 @@ static bool i40e_check_recovery_mode(struct i40e_pf *pf)
  *
  * Return 0 on success, negative on failure.
  **/
-static i40e_status i40e_pf_loop_reset(struct i40e_pf * const pf)
+static i40e_status i40e_pf_loop_reset(struct i40e_pf *pf)
 {
-	/* wait max 10 seconds for PF reset to succeed */
-	const unsigned long time_end = jiffies + 10 * HZ;
-
+	const unsigned short MAX_CNT = 1000;
+	const unsigned short MSECS = 10;
 	struct i40e_hw *hw = &pf->hw;
 	i40e_status ret;
+	int cnt;
 
-	ret = i40e_pf_reset(hw);
-	while (ret != I40E_SUCCESS && time_before(jiffies, time_end)) {
-		usleep_range(10000, 20000);
+	for (cnt = 0; cnt < MAX_CNT; ++cnt) {
 		ret = i40e_pf_reset(hw);
+		if (!ret)
+			break;
+		msleep(MSECS);
 	}
 
-	if (ret == I40E_SUCCESS)
-		pf->pfr_count++;
-	else
+	if (cnt == MAX_CNT) {
 		dev_info(&pf->pdev->dev, "PF reset failed: %d\n", ret);
+		return ret;
+	}
 
+	pf->pfr_count++;
 	return ret;
-}
-
-/**
- * i40e_check_fw_empr - check if FW issued unexpected EMP Reset
- * @pf: board private structure
- *
- * Check FW registers to determine if FW issued unexpected EMP Reset.
- * Every time when unexpected EMP Reset occurs the FW increments
- * a counter of unexpected EMP Resets. When the counter reaches 10
- * the FW should enter the Recovery mode
- *
- * Returns true if FW issued unexpected EMP Reset
- **/
-static inline bool i40e_check_fw_empr(struct i40e_pf * const pf)
-{
-	const u32 fw_sts = rd32(&pf->hw, I40E_GL_FWSTS) &
-			   I40E_GL_FWSTS_FWS1B_MASK;
-	const bool is_empr = (fw_sts > I40E_GL_FWSTS_FWS1B_EMPR_0) &&
-			     (fw_sts <= I40E_GL_FWSTS_FWS1B_EMPR_10);
-
-	return is_empr;
-}
-
-/**
- * i40e_handle_resets - handle EMP resets and PF resets
- * @pf: board private structure
- *
- * Handle both EMP resets and PF resets and conclude whether there are
- * any issues regarding these resets. If there are any issues then
- * generate log entry.
- *
- * Return 0 if NIC is healthy or negative value when there are issues
- * with resets
- **/
-static inline i40e_status i40e_handle_resets(struct i40e_pf * const pf)
-{
-	const i40e_status pfr = i40e_pf_loop_reset(pf);
-	const bool is_empr = i40e_check_fw_empr(pf);
-
-	if (is_empr || pfr != I40E_SUCCESS)
-		dev_crit(&pf->pdev->dev, "Entering recovery mode due to repeated FW resets. This may take several minutes. Refer to the Intel(R) Ethernet Adapters and Devices User Guide.\n");
-
-	return is_empr ? I40E_ERR_RESET_FAILED : pfr;
 }
 
 /**
@@ -15297,9 +14823,8 @@ static int i40e_init_recovery_mode(struct i40e_pf *pf, struct i40e_hw *hw)
 	int err;
 	int v_idx;
 
-#ifdef HAVE_PCI_ERS
+	pci_set_drvdata(pf->pdev, pf);
 	pci_save_state(pf->pdev);
-#endif
 
 	/* set up periodic task facility */
 	timer_setup(&pf->service_timer, i40e_service_timer, 0);
@@ -15334,12 +14859,16 @@ static int i40e_init_recovery_mode(struct i40e_pf *pf, struct i40e_hw *hw)
 	 * in order to register the netdev
 	 */
 	v_idx = i40e_vsi_mem_alloc(pf, I40E_VSI_MAIN);
-	if (v_idx < 0)
+	if (v_idx < 0) {
+		err = v_idx;
 		goto err_switch_setup;
+	}
 	pf->lan_vsi = v_idx;
 	vsi = pf->vsi[v_idx];
-	if (!vsi)
+	if (!vsi) {
+		err = -EFAULT;
 		goto err_switch_setup;
+	}
 	vsi->alloc_queue_pairs = 1;
 	err = i40e_config_netdev(vsi);
 	if (err)
@@ -15366,32 +14895,14 @@ static int i40e_init_recovery_mode(struct i40e_pf *pf, struct i40e_hw *hw)
 err_switch_setup:
 	i40e_reset_interrupt_capability(pf);
 	del_timer_sync(&pf->service_timer);
-	dev_warn(&pf->pdev->dev, "previous errors forcing module to load in debug mode\n");
-	i40e_dbg_pf_init(pf);
-	set_bit(__I40E_DEBUG_MODE, pf->state);
-	return 0;
-}
+	i40e_shutdown_adminq(hw);
+	iounmap(hw->hw_addr);
+	pci_disable_pcie_error_reporting(pf->pdev);
+	pci_release_mem_regions(pf->pdev);
+	pci_disable_device(pf->pdev);
+	kfree(pf);
 
-/**
- * i40e_set_fec_in_flags - helper function for setting FEC options in flags
- * @fec_cfg: FEC option to set in flags
- * @flags: ptr to flags in which we set FEC option
- **/
-void i40e_set_fec_in_flags(u8 fec_cfg, u64 *flags)
-{
-	if (fec_cfg & I40E_AQ_SET_FEC_AUTO)
-		*flags |= I40E_FLAG_RS_FEC | I40E_FLAG_BASE_R_FEC;
-	else if ((fec_cfg & I40E_AQ_SET_FEC_REQUEST_RS) ||
-		 (fec_cfg & I40E_AQ_SET_FEC_ABILITY_RS)) {
-		*flags |= I40E_FLAG_RS_FEC;
-		*flags &= ~I40E_FLAG_BASE_R_FEC;
-	} else if ((fec_cfg & I40E_AQ_SET_FEC_REQUEST_KR) ||
-		   (fec_cfg & I40E_AQ_SET_FEC_ABILITY_KR)) {
-		*flags |= I40E_FLAG_BASE_R_FEC;
-		*flags &= ~I40E_FLAG_RS_FEC;
-	}
-	if (fec_cfg == 0)
-		*flags &= ~(I40E_FLAG_RS_FEC | I40E_FLAG_BASE_R_FEC);
+	return err;
 }
 
 /**
@@ -15405,27 +14916,17 @@ void i40e_set_fec_in_flags(u8 fec_cfg, u64 *flags)
  *
  * Returns 0 on success, negative on failure
  **/
-#ifdef HAVE_CONFIG_HOTPLUG
-static int __devinit i40e_probe(struct pci_dev *pdev,
-				const struct pci_device_id *ent)
-#else
 static int i40e_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
-#endif
 {
 	struct i40e_aq_get_phy_abilities_resp abilities;
-#ifdef CONFIG_DCB
-	enum i40e_get_fw_lldp_status_resp lldp_status;
-	i40e_status status;
-#endif /* CONFIG_DCB */
 	struct i40e_pf *pf;
 	struct i40e_hw *hw;
 	static u16 pfs_found;
 	u16 wol_nvm_bits;
 	u16 link_status;
-	int err = 0;
+	int err;
 	u32 val;
 	u32 i;
-	u8 set_fc_aq_fail;
 
 	err = pci_enable_device_mem(pdev);
 	if (err)
@@ -15446,7 +14947,7 @@ static int i40e_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	err = pci_request_mem_regions(pdev, i40e_driver_name);
 	if (err) {
 		dev_info(&pdev->dev,
-			 "pci_request_mem_regions failed %d\n", err);
+			 "pci_request_selected_regions failed %d\n", err);
 		goto err_pci_reg;
 	}
 
@@ -15465,7 +14966,6 @@ static int i40e_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	}
 	pf->next_vsi = 0;
 	pf->pdev = pdev;
-	pci_set_drvdata(pdev, pf);
 	set_bit(__I40E_DOWN, pf->state);
 
 	hw = &pf->hw;
@@ -15513,17 +15013,31 @@ static int i40e_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	INIT_LIST_HEAD(&pf->l4_flex_pit_list);
 	INIT_LIST_HEAD(&pf->ddp_old_prof);
 
-	/* set up the spinlocks for the AQ, do this only once in probe
+	/* set up the locks for the AQ, do this only once in probe
 	 * and destroy them only once in remove
 	 */
-	i40e_init_spinlock_d(&hw->aq.asq_spinlock);
-	i40e_init_spinlock_d(&hw->aq.arq_spinlock);
+	mutex_init(&hw->aq.asq_mutex);
+	mutex_init(&hw->aq.arq_mutex);
 
-	if (debug != -1)
-		pf->msg_enable = pf->hw.debug_mask = debug;
+	pf->msg_enable = netif_msg_init(debug,
+					NETIF_MSG_DRV |
+					NETIF_MSG_PROBE |
+					NETIF_MSG_LINK);
+	if (debug < -1)
+		pf->hw.debug_mask = debug;
+
+	/* do a special CORER for clearing PXE mode once at init */
+	if (hw->revision_id == 0 &&
+	    (rd32(hw, I40E_GLLAN_RCTL_0) & I40E_GLLAN_RCTL_0_PXE_MODE_MASK)) {
+		wr32(hw, I40E_GLGEN_RTRIG, I40E_GLGEN_RTRIG_CORER_MASK);
+		i40e_flush(hw);
+		msleep(200);
+		pf->corer_count++;
+
+		i40e_clear_pxe_mode(hw);
+	}
 
 	/* Reset here to make sure all is clean and to define PF 'n' */
-	/* have to do the PF reset first to "graceful abort" all queues */
 	i40e_clear_hw(hw);
 
 	err = i40e_set_mac_type(hw);
@@ -15533,9 +15047,11 @@ static int i40e_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 		goto err_pf_reset;
 	}
 
-	err = i40e_handle_resets(pf);
-	if (err)
+	err = i40e_pf_loop_reset(pf);
+	if (err) {
+		dev_info(&pdev->dev, "Initial pf_reset failed: %d\n", err);
 		goto err_pf_reset;
+	}
 
 	i40e_check_recovery_mode(pf);
 
@@ -15576,16 +15092,17 @@ static int i40e_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	}
 	i40e_get_oem_version(hw);
 
-	/* provide nvm, fw, api versions */
-	dev_info(&pdev->dev, "fw %d.%d.%05d api %d.%d nvm %s\n",
+	/* provide nvm, fw, api versions, vendor:device id, subsys vendor:device id */
+	dev_info(&pdev->dev, "fw %d.%d.%05d api %d.%d nvm %s [%04x:%04x] [%04x:%04x]\n",
 		 hw->aq.fw_maj_ver, hw->aq.fw_min_ver, hw->aq.fw_build,
 		 hw->aq.api_maj_ver, hw->aq.api_min_ver,
-		 i40e_nvm_version_str(hw));
+		 i40e_nvm_version_str(hw), hw->vendor_id, hw->device_id,
+		 hw->subsystem_vendor_id, hw->subsystem_device_id);
 
 	if (hw->aq.api_maj_ver == I40E_FW_API_VERSION_MAJOR &&
 	    hw->aq.api_min_ver > I40E_FW_MINOR_VERSION(hw))
-		dev_info(&pdev->dev,
-			 "The driver for the device detected a newer version of the NVM image v%u.%u than expected v%u.%u. Please install the most recent version of the network driver.\n",
+		dev_dbg(&pdev->dev,
+			"The driver for the device detected a newer version of the NVM image v%u.%u than v%u.%u.\n",
 			 hw->aq.api_maj_ver,
 			 hw->aq.api_min_ver,
 			 I40E_FW_API_VERSION_MAJOR,
@@ -15656,15 +15173,9 @@ static int i40e_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (is_valid_ether_addr(hw->mac.port_addr))
 		pf->hw_features |= I40E_HW_PORT_ID_VALID;
 
-#ifdef HAVE_PCI_ERS
+	pci_set_drvdata(pdev, pf);
 	pci_save_state(pdev);
-#endif
-#ifdef CONFIG_DCB
-	status = i40e_get_fw_lldp_status(&pf->hw, &lldp_status);
-	(status == I40E_SUCCESS &&
-	 lldp_status == I40E_GET_FW_LLDP_STATUS_ENABLED) ?
-		(pf->flags &= ~I40E_FLAG_DISABLE_FW_LLDP) :
-		(pf->flags |= I40E_FLAG_DISABLE_FW_LLDP);
+
 	dev_info(&pdev->dev,
 		 (pf->flags & I40E_FLAG_DISABLE_FW_LLDP) ?
 			"FW LLDP is disabled\n" :
@@ -15673,13 +15184,14 @@ static int i40e_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	/* Enable FW to write default DCB config on link-up */
 	i40e_aq_set_dcb_parameters(hw, true, NULL);
 
+#ifdef CONFIG_I40E_DCB
 	err = i40e_init_pf_dcb(pf);
 	if (err) {
 		dev_info(&pdev->dev, "DCB init failed %d, disabled\n", err);
 		pf->flags &= ~(I40E_FLAG_DCB_CAPABLE | I40E_FLAG_DCB_ENABLED);
 		/* Continue without DCB enabled */
 	}
-#endif /* CONFIG_DCB */
+#endif /* CONFIG_I40E_DCB */
 
 	/* set up periodic task facility */
 	timer_setup(&pf->service_timer, i40e_service_timer, 0);
@@ -15690,7 +15202,7 @@ static int i40e_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 
 	/* NVM bit on means WoL disabled for the port */
 	i40e_read_nvm_word(hw, I40E_SR_NVM_WAKE_ON_LAN, &wol_nvm_bits);
-	if (BIT(hw->port) & wol_nvm_bits || hw->partition_id != 1)
+	if (BIT (hw->port) & wol_nvm_bits || hw->partition_id != 1)
 		pf->wol_en = false;
 	else
 		pf->wol_en = true;
@@ -15727,10 +15239,6 @@ static int i40e_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	    !test_bit(__I40E_BAD_EEPROM, pf->state)) {
 		if (pci_num_vf(pdev))
 			pf->flags |= I40E_FLAG_VEB_MODE_ENABLED;
-#if !defined(HAVE_SRIOV_CONFIGURE) && !defined(HAVE_RHEL6_SRIOV_CONFIGURE)
-		else if (pf->num_req_vfs)
-			pf->flags |= I40E_FLAG_VEB_MODE_ENABLED;
-#endif
 	}
 #endif
 	err = i40e_setup_pf_switch(pf, false);
@@ -15738,38 +15246,7 @@ static int i40e_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 		dev_info(&pdev->dev, "setup_pf_switch failed: %d\n", err);
 		goto err_vsis;
 	}
-	if (i40e_is_l4mode_enabled() && hw->pf_id == 0) {
-		u8 l4type = I40E_AQ_SET_SWITCH_L4_TYPE_BOTH;
-
-		switch (l4mode) {
-		case L4_MODE_UDP:
-			l4type = I40E_AQ_SET_SWITCH_L4_TYPE_UDP;
-			break;
-		case L4_MODE_TCP:
-			l4type = I40E_AQ_SET_SWITCH_L4_TYPE_TCP;
-			break;
-		}
-		i40e_set_switch_mode(pf, l4type);
-	}
 	INIT_LIST_HEAD(&pf->vsi[pf->lan_vsi]->ch_list);
-
-	/* Make sure flow control is set according to current settings */
-	err = i40e_set_fc(hw, &set_fc_aq_fail, true);
-	if (set_fc_aq_fail & I40E_SET_FC_AQ_FAIL_GET)
-		dev_dbg(&pf->pdev->dev,
-			"Set fc with err %s aq_err %s on get_phy_cap\n",
-			i40e_stat_str(hw, err),
-			i40e_aq_str(hw, hw->aq.asq_last_status));
-	if (set_fc_aq_fail & I40E_SET_FC_AQ_FAIL_SET)
-		dev_dbg(&pf->pdev->dev,
-			"Set fc with err %s aq_err %s on set_phy_config\n",
-			i40e_stat_str(hw, err),
-			i40e_aq_str(hw, hw->aq.asq_last_status));
-	if (set_fc_aq_fail & I40E_SET_FC_AQ_FAIL_UPDATE)
-		dev_dbg(&pf->pdev->dev,
-			"Set fc with err %s aq_err %s on get_link_info\n",
-			i40e_stat_str(hw, err),
-			i40e_aq_str(hw, hw->aq.asq_last_status));
 
 	/* if FDIR VSI was set up, start it now */
 	for (i = 0; i < pf->num_alloc_vsi; i++) {
@@ -15827,6 +15304,8 @@ static int i40e_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 		if (err) {
 			dev_info(&pdev->dev,
 				 "setup of misc vector failed: %d\n", err);
+			i40e_cloud_filter_exit(pf);
+			i40e_fdir_teardown(pf);
 			goto err_vsis;
 		}
 	}
@@ -15850,15 +15329,6 @@ static int i40e_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 				dev_info(&pdev->dev,
 					 "Error %d allocating resources for existing VFs\n",
 					 err);
-#if !defined(HAVE_SRIOV_CONFIGURE) && !defined(HAVE_RHEL6_SRIOV_CONFIGURE)
-		} else if (pf->num_req_vfs) {
-			err = i40e_alloc_vfs(pf, pf->num_req_vfs);
-			if (err) {
-				pf->flags &= ~I40E_FLAG_SRIOV_ENABLED;
-				dev_info(&pdev->dev,
-					 "failed to alloc vfs: %d\n", err);
-			}
-#endif /* HAVE_SRIOV_CONFIGURE */
 		}
 	}
 #endif /* CONFIG_PCI_IOV */
@@ -15875,7 +15345,6 @@ static int i40e_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 		}
 	}
 
-	pfs_found++;
 	i40e_dbg_pf_init(pf);
 
 	/* tell the firmware that we're starting */
@@ -15892,6 +15361,7 @@ static int i40e_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 			dev_info(&pdev->dev, "Failed to add PF to client API service list: %d\n",
 				 err);
 	}
+
 #define PCI_SPEED_SIZE 8
 #define PCI_WIDTH_SIZE 8
 	/* Devices on the IOSF bus do not have this information
@@ -15971,7 +15441,7 @@ static int i40e_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 						       pf->main_vsi_seid);
 
 	if ((pf->hw.device_id == I40E_DEV_ID_10G_BASE_T) ||
-	    (pf->hw.device_id == I40E_DEV_ID_10G_BASE_T4))
+		(pf->hw.device_id == I40E_DEV_ID_10G_BASE_T4))
 		pf->hw_features |= I40E_HW_PHY_CONTROLS_LEDS;
 	if (pf->hw.device_id == I40E_DEV_ID_SFP_I_X722)
 		pf->hw_features |= I40E_HW_HAVE_CRT_RETIMER;
@@ -15996,10 +15466,7 @@ err_init_lan_hmc:
 err_sw_init:
 err_adminq_setup:
 err_pf_reset:
-	dev_warn(&pdev->dev, "previous errors forcing module to load in debug mode\n");
-	i40e_dbg_pf_init(pf);
-	set_bit(__I40E_DEBUG_MODE, pf->state);
-	return err;
+	iounmap(hw->hw_addr);
 err_ioremap:
 	kfree(pf);
 err_pf_alloc:
@@ -16020,11 +15487,7 @@ err_dma:
  * Hot-Plug event, or because the driver is going to be removed from
  * memory.
  **/
-#ifdef HAVE_CONFIG_HOTPLUG
-static void __devexit i40e_remove(struct pci_dev *pdev)
-#else
 static void i40e_remove(struct pci_dev *pdev)
-#endif
 {
 	struct i40e_pf *pf = pci_get_drvdata(pdev);
 	struct i40e_hw *hw = &pf->hw;
@@ -16032,14 +15495,21 @@ static void i40e_remove(struct pci_dev *pdev)
 	int i;
 
 	i40e_dbg_pf_exit(pf);
-#ifdef HAVE_PTP_1588_CLOCK
+
 	i40e_ptp_stop(pf);
 
 	/* Disable RSS in hw */
 	i40e_write_rx_ctl(hw, I40E_PFQF_HENA(0), 0);
 	i40e_write_rx_ctl(hw, I40E_PFQF_HENA(1), 0);
 
-#endif /* HAVE_PTP_1588_CLOCK */
+	while (test_bit(__I40E_RESET_RECOVERY_PENDING, pf->state))
+		usleep_range(1000, 2000);
+
+	if (pf->flags & I40E_FLAG_SRIOV_ENABLED) {
+		set_bit(__I40E_VF_RESETS_DISABLED, pf->state);
+		i40e_free_vfs(pf);
+		pf->flags &= ~I40E_FLAG_SRIOV_ENABLED;
+	}
 	/* no more scheduling of any task */
 	set_bit(__I40E_SUSPENDED, pf->state);
 	set_bit(__I40E_DOWN, pf->state);
@@ -16047,12 +15517,7 @@ static void i40e_remove(struct pci_dev *pdev)
 		del_timer_sync(&pf->service_timer);
 	if (pf->service_task.func)
 		cancel_work_sync(&pf->service_task);
-	/* Client close must be called explicitly here because the timer
-	 * has been stopped.
-	 */
-	i40e_notify_client_of_netdev_close(pf->vsi[pf->lan_vsi], false);
-	if (test_bit(__I40E_DEBUG_MODE, pf->state))
-		goto debug_mode_clear;
+
 	if (test_bit(__I40E_RECOVERY_MODE, pf->state)) {
 		struct i40e_vsi *vsi = pf->vsi[0];
 
@@ -16062,15 +15527,14 @@ static void i40e_remove(struct pci_dev *pdev)
 		 */
 		unregister_netdev(vsi->netdev);
 		free_netdev(vsi->netdev);
-		vsi->netdev = NULL;
 
 		goto unmap;
 	}
 
-	if (pf->flags & I40E_FLAG_SRIOV_ENABLED) {
-		i40e_free_vfs(pf);
-		pf->flags &= ~I40E_FLAG_SRIOV_ENABLED;
-	}
+	/* Client close must be called explicitly here because the timer
+	 * has been stopped.
+	 */
+	i40e_notify_client_of_netdev_close(pf->vsi[pf->lan_vsi], false);
 
 	i40e_fdir_teardown(pf);
 
@@ -16112,15 +15576,17 @@ static void i40e_remove(struct pci_dev *pdev)
 	}
 
 unmap:
-	/* Free MSI/legacy interrupt 0 when in recovery mode.
-	 * This is normally done in i40e_vsi_free_irq on
-	 * VSI close but since recovery mode doesn't allow to up
-	 * an interface and we do not allocate all Rx/Tx resources
-	 * for it we'll just do it here
-	 */
+	/* Free MSI/legacy interrupt 0 when in recovery mode. */
 	if (test_bit(__I40E_RECOVERY_MODE, pf->state) &&
 	    !(pf->flags & I40E_FLAG_MSIX_ENABLED))
 		free_irq(pf->pdev->irq, pf);
+
+	/* shutdown the adminq */
+	i40e_shutdown_adminq(hw);
+
+	/* destroy the locks only once, here */
+	mutex_destroy(&hw->aq.arq_mutex);
+	mutex_destroy(&hw->aq.asq_mutex);
 
 	/* Clear all dynamic memory lists of rings, q_vectors, and VSIs */
 	rtnl_lock();
@@ -16134,14 +15600,6 @@ unmap:
 		}
 	}
 	rtnl_unlock();
-
-debug_mode_clear:
-	/* shutdown the adminq */
-	i40e_shutdown_adminq(hw);
-
-	/* destroy the locks only once, here */
-	i40e_destroy_spinlock_d(&hw->aq.arq_spinlock);
-	i40e_destroy_spinlock_d(&hw->aq.asq_spinlock);
 
 	for (i = 0; i < I40E_MAX_VEB; i++) {
 		kfree(pf->veb[i]);
@@ -16159,7 +15617,6 @@ debug_mode_clear:
 	pci_disable_device(pdev);
 }
 
-#ifdef HAVE_PCI_ERS
 /**
  * i40e_pci_error_detected - warning that something funky happened in PCI land
  * @pdev: PCI device information struct
@@ -16178,7 +15635,7 @@ static pci_ers_result_t i40e_pci_error_detected(struct pci_dev *pdev,
 
 	if (!pf) {
 		dev_info(&pdev->dev,
-			 "Cannot recover -error happened during device probe\n");
+			 "Cannot recover - error happened during device probe\n");
 		return PCI_ERS_RESULT_DISCONNECT;
 	}
 
@@ -16203,7 +15660,6 @@ static pci_ers_result_t i40e_pci_error_slot_reset(struct pci_dev *pdev)
 {
 	struct i40e_pf *pf = pci_get_drvdata(pdev);
 	pci_ers_result_t result;
-	int err;
 	u32 reg;
 
 	dev_dbg(&pdev->dev, "%s\n", __func__);
@@ -16224,18 +15680,9 @@ static pci_ers_result_t i40e_pci_error_slot_reset(struct pci_dev *pdev)
 			result = PCI_ERS_RESULT_DISCONNECT;
 	}
 
-	err = pci_cleanup_aer_uncorrect_error_status(pdev);
-	if (err) {
-		dev_info(&pdev->dev,
-			 "pci_cleanup_aer_uncorrect_error_status failed 0x%0x\n",
-			 err);
-		/* non-fatal, continue */
-	}
-
 	return result;
 }
 
-#if defined(HAVE_PCI_ERROR_HANDLER_RESET_PREPARE) || defined(HAVE_PCI_ERROR_HANDLER_RESET_NOTIFY) || defined(HAVE_RHEL7_PCI_RESET_NOTIFY)
 /**
  * i40e_pci_error_reset_prepare - prepare device driver for pci reset
  * @pdev: PCI device information struct
@@ -16258,26 +15705,6 @@ static void i40e_pci_error_reset_done(struct pci_dev *pdev)
 	i40e_reset_and_rebuild(pf, false, false);
 }
 
-#endif
-#if defined(HAVE_PCI_ERROR_HANDLER_RESET_NOTIFY) || defined(HAVE_RHEL7_PCI_RESET_NOTIFY)
-/**
- * i40e_pci_error_reset_notify - notify device driver of pci reset
- * @pdev: PCI device information struct
- * @prepare: true if device is about to be reset; false if reset attempt
- * completed
- *
- * Called to perform pf reset when a pci function level reset is triggered
- **/
-static void i40e_pci_error_reset_notify(struct pci_dev *pdev, bool prepare)
-{
-	dev_dbg(&pdev->dev, "%s\n", __func__);
-	if (prepare)
-		i40e_pci_error_reset_prepare(pdev);
-	else
-		i40e_pci_error_reset_done(pdev);
-}
-
-#endif
 /**
  * i40e_pci_error_resume - restart operations after PCI error recovery
  * @pdev: PCI device information struct
@@ -16343,11 +15770,6 @@ static void i40e_enable_mc_magic_wake(struct i40e_pf *pf)
 			"Failed to enable Multicast Magic Packet wake up\n");
 }
 
-/* FW state indicating on X722 that we need to disable WoL to
- * allow adapter to shutdown completely
- */
-#define I40E_GL_FWSTS_FWS0B_STAGE_FW_UPDATE_POR_REQUIRED 0x0F
-
 /**
  * i40e_shutdown - PCI callback for shutting down
  * @pdev: PCI device information struct
@@ -16356,13 +15778,9 @@ static void i40e_shutdown(struct pci_dev *pdev)
 {
 	struct i40e_pf *pf = pci_get_drvdata(pdev);
 	struct i40e_hw *hw = &pf->hw;
-	u32 val = 0;
 
 	set_bit(__I40E_SUSPENDED, pf->state);
 	set_bit(__I40E_DOWN, pf->state);
-
-	if (test_bit(__I40E_DEBUG_MODE, pf->state))
-		goto debug_mode;
 
 	del_timer_sync(&pf->service_timer);
 	cancel_work_sync(&pf->service_task);
@@ -16374,42 +15792,17 @@ static void i40e_shutdown(struct pci_dev *pdev)
 	 */
 	i40e_notify_client_of_netdev_close(pf->vsi[pf->lan_vsi], false);
 
-	val = rd32(hw, I40E_GL_FWSTS) & I40E_GL_FWSTS_FWS0B_MASK;
+	if (pf->wol_en && (pf->hw_features & I40E_HW_WOL_MC_MAGIC_PKT_WAKE))
+		i40e_enable_mc_magic_wake(pf);
 
-	if (pf->hw.mac.type == I40E_MAC_X722) {
-		/* We check here if we need to disable the WoL to allow adapter
-		 * to shutdown completely after a FW update
-		 */
-		if (val != I40E_GL_FWSTS_FWS0B_STAGE_FW_UPDATE_POR_REQUIRED &&
-		    pf->wol_en) {
-			if (pf->hw_features & I40E_HW_WOL_MC_MAGIC_PKT_WAKE)
-				i40e_enable_mc_magic_wake(pf);
+	i40e_prep_for_reset(pf, false);
 
-			i40e_prep_for_reset(pf, false);
+	wr32(hw, I40E_PFPM_APM,
+	     (pf->wol_en ? I40E_PFPM_APM_APME_MASK : 0));
+	wr32(hw, I40E_PFPM_WUFC,
+	     (pf->wol_en ? I40E_PFPM_WUFC_MAG_MASK : 0));
 
-			wr32(hw, I40E_PFPM_APM, I40E_PFPM_APM_APME_MASK);
-			wr32(hw, I40E_PFPM_WUFC, I40E_PFPM_WUFC_MAG_MASK);
-		} else {
-			i40e_prep_for_reset(pf, false);
-
-			wr32(hw, I40E_PFPM_APM, 0);
-			wr32(hw, I40E_PFPM_WUFC, 0);
-		}
-	} else {
-		i40e_prep_for_reset(pf, false);
-
-		wr32(hw, I40E_PFPM_APM,
-		     (pf->wol_en ? I40E_PFPM_APM_APME_MASK : 0));
-		wr32(hw, I40E_PFPM_WUFC,
-		     (pf->wol_en ? I40E_PFPM_WUFC_MAG_MASK : 0));
-	}
-
-	/* Free MSI/legacy interrupt 0 when in recovery mode.
-	 * This is normally done in i40e_vsi_free_irq on
-	 * VSI close but since recovery mode doesn't allow to up
-	 * an interface and we do not allocate all Rx/Tx resources
-	 * for it we'll just do it here
-	 */
+	/* Free MSI/legacy interrupt 0 when in recovery mode. */
 	if (test_bit(__I40E_RECOVERY_MODE, pf->state) &&
 	    !(pf->flags & I40E_FLAG_MSIX_ENABLED))
 		free_irq(pf->pdev->irq, pf);
@@ -16422,27 +15815,19 @@ static void i40e_shutdown(struct pci_dev *pdev)
 	i40e_clear_interrupt_scheme(pf);
 	rtnl_unlock();
 
-debug_mode:
-
-	if (pf->hw.mac.type == I40E_MAC_X722 &&
-	    val == I40E_GL_FWSTS_FWS0B_STAGE_FW_UPDATE_POR_REQUIRED) {
-		pci_wake_from_d3(pdev, false);
-		device_set_wakeup_enable(&pdev->dev, false);
-	} else if (system_state == SYSTEM_POWER_OFF) {
+	if (system_state == SYSTEM_POWER_OFF) {
 		pci_wake_from_d3(pdev, pf->wol_en);
+		pci_set_power_state(pdev, PCI_D3hot);
 	}
-	pci_set_power_state(pdev, PCI_D3hot);
 }
 
-#ifdef CONFIG_PM
 /**
  * i40e_suspend - PM callback for moving to D3
  * @dev: generic device information structure
  **/
-static int i40e_suspend(struct device *dev)
+static int __maybe_unused i40e_suspend(struct device *dev)
 {
-	struct pci_dev *pdev = to_pci_dev(dev);
-	struct i40e_pf *pf = pci_get_drvdata(pdev);
+	struct i40e_pf *pf = dev_get_drvdata(dev);
 	struct i40e_hw *hw = &pf->hw;
 
 	/* If we're already suspended, then there is nothing to do */
@@ -16459,9 +15844,6 @@ static int i40e_suspend(struct device *dev)
 	 * has been stopped.
 	 */
 	i40e_notify_client_of_netdev_close(pf->vsi[pf->lan_vsi], false);
-
-	if (test_bit(__I40E_DEBUG_MODE, pf->state))
-		return 0;
 
 	if (pf->wol_en && (pf->hw_features & I40E_HW_WOL_MC_MAGIC_PKT_WAKE))
 		i40e_enable_mc_magic_wake(pf);
@@ -16493,10 +15875,9 @@ static int i40e_suspend(struct device *dev)
  * i40e_resume - PM callback for waking up from D3
  * @dev: generic device information structure
  **/
-static int i40e_resume(struct device *dev)
+static int __maybe_unused i40e_resume(struct device *dev)
 {
-	struct pci_dev *pdev = to_pci_dev(dev);
-	struct i40e_pf *pf = pci_get_drvdata(pdev);
+	struct i40e_pf *pf = dev_get_drvdata(dev);
 	int err;
 
 	/* If we're not suspended, then there is nothing to do */
@@ -16513,7 +15894,7 @@ static int i40e_resume(struct device *dev)
 	 */
 	err = i40e_restore_interrupt_scheme(pf);
 	if (err) {
-		dev_err(&pdev->dev, "Cannot restore interrupt scheme: %d\n",
+		dev_err(dev, "Cannot restore interrupt scheme: %d\n",
 			err);
 	}
 
@@ -16532,131 +15913,27 @@ static int i40e_resume(struct device *dev)
 	return 0;
 }
 
-#ifdef USE_LEGACY_PM_SUPPORT
-/**
- * i40e_legacy_suspend - PCI callback for moving to D3
- * @pdev: PCI device information struct
- * @state: PCI power state
- *
- * Legacy suspend handler for older kernels which do not support the newer
- * generic callbacks
- **/
-static int i40e_legacy_suspend(struct pci_dev *pdev, pm_message_t state)
-{
-	struct i40e_pf *pf = pci_get_drvdata(pdev);
-	int retval = i40e_suspend(&pdev->dev);
-
-	/* Some older kernels may not handle state correctly for legacy power
-	 * management, so we'll handle it here ourselves
-	 */
-	retval = pci_save_state(pdev);
-	if (retval)
-		return retval;
-
-	pci_disable_device(pdev);
-	pci_wake_from_d3(pdev, pf->wol_en);
-	pci_set_power_state(pdev, PCI_D3hot);
-
-	return retval;
-}
-
-/**
- * i40e_legacy_resume - PCI callback for waking up from D3
- * @pdev: PCI device information struct
- *
- * Legacy resume handler for kernels which do not support the newer generic
- * callbacks.
- **/
-static int i40e_legacy_resume(struct pci_dev *pdev)
-{
-	u32 err;
-
-	pci_set_power_state(pdev, PCI_D0);
-	pci_restore_state(pdev);
-	/* pci_restore_state() clears dev->state_saves, so
-	 * call pci_save_state() again to restore it.
-	 */
-	pci_save_state(pdev);
-
-	err = pci_enable_device_mem(pdev);
-	if (err) {
-		dev_err(pci_dev_to_dev(pdev), "Cannot enable PCI device from suspend\n");
-		return err;
-	}
-	pci_set_master(pdev);
-
-	/* no wakeup events while running */
-	pci_wake_from_d3(pdev, false);
-
-	return i40e_resume(&pdev->dev);
-}
-#endif /* USE_LEGACY_PM_SUPPORT */
-#endif /* CONFIG_PM */
-
-#ifdef HAVE_CONST_STRUCT_PCI_ERROR_HANDLERS
 static const struct pci_error_handlers i40e_err_handler = {
-#else
-static struct pci_error_handlers i40e_err_handler = {
-#endif
 	.error_detected = i40e_pci_error_detected,
 	.slot_reset = i40e_pci_error_slot_reset,
-#ifdef HAVE_PCI_ERROR_HANDLER_RESET_NOTIFY
-	.reset_notify = i40e_pci_error_reset_notify,
-#endif
-#ifdef HAVE_PCI_ERROR_HANDLER_RESET_PREPARE
 	.reset_prepare = i40e_pci_error_reset_prepare,
 	.reset_done = i40e_pci_error_reset_done,
-#endif
 	.resume = i40e_pci_error_resume,
 };
 
-#if defined(HAVE_RHEL6_SRIOV_CONFIGURE) || defined(HAVE_RHEL7_PCI_DRIVER_RH)
-static struct pci_driver_rh i40e_driver_rh = {
-#ifdef HAVE_RHEL6_SRIOV_CONFIGURE
-	.sriov_configure = i40e_pci_sriov_configure,
-#elif defined(HAVE_RHEL7_PCI_RESET_NOTIFY)
-	.reset_notify = i40e_pci_error_reset_notify,
-#endif
-};
-
-#endif
-#endif /* HAVE_PCI_ERS */
-#if defined(CONFIG_PM) && !defined(USE_LEGACY_PM_SUPPORT)
 static SIMPLE_DEV_PM_OPS(i40e_pm_ops, i40e_suspend, i40e_resume);
-#endif /* CONFIG_PM && !USE_LEGACY_PM_SUPPORT */
 
 static struct pci_driver i40e_driver = {
 	.name     = i40e_driver_name,
 	.id_table = i40e_pci_tbl,
 	.probe    = i40e_probe,
-#ifdef HAVE_CONFIG_HOTPLUG
-	.remove   = __devexit_p(i40e_remove),
-#else
 	.remove   = i40e_remove,
-#endif
-#ifdef CONFIG_PM
-#ifdef USE_LEGACY_PM_SUPPORT
-	.suspend  = i40e_legacy_suspend,
-	.resume   = i40e_legacy_resume,
-#else /* USE_LEGACY_PM_SUPPORT */
 	.driver   = {
 		.pm = &i40e_pm_ops,
 	},
-#endif /* !USE_LEGACY_PM_SUPPORT */
-#endif /* CONFIG_PM */
 	.shutdown = i40e_shutdown,
-#ifdef HAVE_PCI_ERS
 	.err_handler = &i40e_err_handler,
-#endif
-#ifdef HAVE_SRIOV_CONFIGURE
 	.sriov_configure = i40e_pci_sriov_configure,
-#endif
-#ifdef HAVE_RHEL6_SRIOV_CONFIGURE
-	.rh_reserved = &i40e_driver_rh,
-#endif
-#ifdef HAVE_RHEL7_PCI_DRIVER_RH
-	.pci_driver_rh = &i40e_driver_rh,
-#endif
 };
 
 /**
@@ -16683,13 +15960,7 @@ static int __init i40e_init_module(void)
 		pr_err("%s: Failed to create workqueue\n", i40e_driver_name);
 		return -ENOMEM;
 	}
-#ifdef HAVE_RHEL7_PCI_DRIVER_RH
-	/* The size member must be initialized in the driver via a call to
-	 * set_pci_driver_rh_size before pci_register_driver is called
-	 */
-	set_pci_driver_rh_size(i40e_driver_rh);
 
-#endif
 	i40e_dbg_init();
 	return pci_register_driver(&i40e_driver);
 }
@@ -16706,8 +15977,5 @@ static void __exit i40e_exit_module(void)
 	pci_unregister_driver(&i40e_driver);
 	destroy_workqueue(i40e_wq);
 	i40e_dbg_exit();
-#ifdef HAVE_KFREE_RCU_BARRIER
-	rcu_barrier();
-#endif
 }
 module_exit(i40e_exit_module);

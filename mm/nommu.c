@@ -1404,9 +1404,7 @@ int split_vma(struct mm_struct *mm, struct vm_area_struct *vma,
 		return -ENOMEM;
 
 #ifdef CONFIG_PID_NS
-	if (mm->map_count >= (max_map_count_isolated ?
-		task_active_pid_ns(current)->max_map_count :
-		sysctl_max_map_count))
+	if (mm->map_count >= task_active_pid_ns(current)->max_map_count)
 #else
 	if (mm->map_count >= sysctl_max_map_count)
 #endif
@@ -1524,6 +1522,8 @@ int do_munmap(struct mm_struct *mm, unsigned long start, size_t len, struct list
 		return -EINVAL;
 	}
 
+	async_fork_fixup_vma(vma);
+
 	/* we're allowed to split an anonymous VMA but not a file-backed one */
 	if (vma->vm_file) {
 		do {
@@ -1590,6 +1590,7 @@ void exit_mmap(struct mm_struct *mm)
 
 	while ((vma = mm->mmap)) {
 		mm->mmap = vma->vm_next;
+		async_fork_fixup_vma(vma);
 		delete_vma_from_mm(vma);
 		delete_vma(mm, vma);
 		cond_resched();
@@ -1714,10 +1715,11 @@ vm_fault_t filemap_fault(struct vm_fault *vmf)
 }
 EXPORT_SYMBOL(filemap_fault);
 
-void filemap_map_pages(struct vm_fault *vmf,
+vm_fault_t filemap_map_pages(struct vm_fault *vmf,
 		pgoff_t start_pgoff, pgoff_t end_pgoff)
 {
 	BUG();
+	return 0;
 }
 EXPORT_SYMBOL(filemap_map_pages);
 

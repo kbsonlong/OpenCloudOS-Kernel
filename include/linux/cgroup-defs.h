@@ -21,6 +21,7 @@
 #include <linux/workqueue.h>
 #include <linux/bpf-cgroup.h>
 #include <linux/psi_types.h>
+#include <linux/rqm.h>
 
 #ifdef CONFIG_CGROUPS
 
@@ -106,6 +107,10 @@ enum {
 	CFTYPE_WORLD_WRITABLE	= (1 << 4),	/* (DON'T USE FOR NEW FILES) S_IWUGO */
 	CFTYPE_DEBUG		= (1 << 5),	/* create when cgroup_debug */
 
+#ifdef CONFIG_BT_SCHED
+	CFTYPE_BT_SHARES        = (1 << 6),     /* BT-sched shares */
+#endif
+
 	/* internal flags, do not use outside cgroup core proper */
 	__CFTYPE_ONLY_ON_DFL	= (1 << 16),	/* only on default hierarchy */
 	__CFTYPE_NOT_ON_DFL	= (1 << 17),	/* not on default hierarchy */
@@ -153,6 +158,11 @@ struct cgroup_subsys_state {
 	 */
 	int id;
 
+#ifdef CONFIG_MEM_QOS
+	/* number of procs under this css and its descendants */
+	int nr_procs;
+#endif
+
 	unsigned int flags;
 
 	/*
@@ -178,6 +188,11 @@ struct cgroup_subsys_state {
 	 * fields of the containing structure.
 	 */
 	struct cgroup_subsys_state *parent;
+
+	KABI_RESERVE(1);
+	KABI_RESERVE(2);
+	KABI_RESERVE(3);
+	KABI_RESERVE(4);
 };
 
 /*
@@ -255,7 +270,8 @@ struct css_set {
 	 * List of csets participating in the on-going migration either as
 	 * source or destination.  Protected by cgroup_mutex.
 	 */
-	struct list_head mg_preload_node;
+	struct list_head mg_src_preload_node;
+	struct list_head mg_dst_preload_node;
 	struct list_head mg_node;
 
 	/*
@@ -313,6 +329,9 @@ struct cgroup_rstat_cpu {
 	 * deltas to propagate to the global counters.
 	 */
 	struct cgroup_base_stat last_bstat;
+
+	struct rqm_group_cpu rqm_stat;
+	struct rqm_group_mem rqm_mem_stat[MAX_ORDER];
 
 	/*
 	 * Child cgroups with stat updates on this cpu since the last read
@@ -422,6 +441,10 @@ struct cgroup {
 	u16 subtree_ss_mask;
 	u16 old_subtree_control;
 	u16 old_subtree_ss_mask;
+	u16 priority;
+#ifdef CONFIG_CGROUPFS
+	u16 role;
+#endif
 
 	/* Private pointers for each registered subsystem */
 	struct cgroup_subsys_state __rcu *subsys[CGROUP_SUBSYS_COUNT];
@@ -478,6 +501,9 @@ struct cgroup {
 	/* used to track pressure stalls */
 	struct psi_group psi;
 
+	/* used to track quality of service*/
+	struct rqm_group rqm;
+
 	/* used to store eBPF programs */
 	struct cgroup_bpf bpf;
 
@@ -496,7 +522,17 @@ struct cgroup {
 	/* sched latency stat */
 	struct sli_schedlat_stat __percpu *sli_schedlat_stat_percpu;
 
+	/* proactive event monitoring structure for cgroup */
+	struct sli_event_monitor *cgrp_event_monitor;
+
+	/* sli notify info */
+	struct sli_notify_ctx *sctx;
 	spinlock_t cgrp_mbuf_lock;
+
+	KABI_RESERVE(1);
+	KABI_RESERVE(2);
+	KABI_RESERVE(3);
+	KABI_RESERVE(4);
 
 	/* ids of the ancestors at each level including self */
 	int ancestor_ids[];
@@ -659,6 +695,7 @@ struct cgroup_subsys {
 	void (*exit)(struct task_struct *task);
 	void (*release)(struct task_struct *task);
 	void (*bind)(struct cgroup_subsys_state *root_css);
+	int (*css_priority_change)(struct cgroup_subsys_state *css, u16 old, u16 new);
 
 	bool early_init:1;
 
@@ -828,6 +865,7 @@ struct sock_cgroup_data {
 #endif
 		u64		val;
 	};
+	void			*cs;
 };
 
 /*

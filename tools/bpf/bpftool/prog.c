@@ -420,6 +420,8 @@ static void print_prog_json(struct bpf_prog_info *info, int fd)
 		}
 		jsonw_end_array(json_wtr);
 	}
+	jsonw_string_field(json_wtr, "loader", info->comm);
+	jsonw_string_field(json_wtr, "parent", info->parent_comm);
 
 	emit_obj_refs_json(&refs_table, info->id, json_wtr);
 
@@ -491,6 +493,7 @@ static void print_prog_plain(struct bpf_prog_info *info, int fd)
 	if (info->btf_id)
 		printf("\n\tbtf_id %d", info->btf_id);
 
+	printf("\n\tloader %s parent %s\n", info->comm, info->parent_comm);
 	emit_obj_refs_plain(&refs_table, info->id, "\n\tpids ");
 
 	printf("\n");

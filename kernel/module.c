@@ -32,6 +32,7 @@
 #include <linux/vermagic.h>
 #include <linux/notifier.h>
 #include <linux/sched.h>
+#include <linux/sched/clock.h>
 #include <linux/device.h>
 #include <linux/string.h>
 #include <linux/mutex.h>
@@ -40,6 +41,7 @@
 #include <asm/cacheflush.h>
 #include <linux/set_memory.h>
 #include <asm/mmu_context.h>
+#include <linux/scatterlist.h>
 #include <linux/license.h>
 #include <asm/sections.h>
 #include <linux/tracepoint.h>
@@ -53,7 +55,10 @@
 #include <linux/bsearch.h>
 #include <linux/dynamic_debug.h>
 #include <linux/audit.h>
+#include <linux/crypto.h>
+#include <crypto/hash.h>
 #include <uapi/linux/module.h>
+#include <linux/sched/mm.h>
 #include "module-internal.h"
 
 #define CREATE_TRACE_POINTS
@@ -62,6 +67,8 @@
 #ifndef ARCH_SHF_SMALL
 #define ARCH_SHF_SMALL 0
 #endif
+
+#define MODULE_ACCOUNT_T_OS	"t_os"
 
 /*
  * Modules' sections will be aligned on page boundaries
@@ -268,8 +275,30 @@ static void module_assert_mutex_or_preempt(void)
 #endif
 }
 
+#ifdef CONFIG_MODULE_SIG
 static bool sig_enforce = IS_ENABLED(CONFIG_MODULE_SIG_FORCE);
-module_param(sig_enforce, bool_enable_only, 0644);
+#ifdef CONFIG_MODULE_SIG_FORCE
+struct module_md5_item
+{
+	struct list_head list;
+	char mod_name[MODULE_NAME_LEN];
+	char sign_account[MODULE_SIGN_ACCOUNT_LEN];
+	u8 md5_data[16];
+	unsigned long time_stamp;
+};
+
+static LIST_HEAD(module_md5_list);
+unsigned long kernel_me = 1;
+#define MODULE_DISABLED_MSG		"module disabled by kernel, please conntact davidxiong <davidxiong@tencent.com>\n"
+#endif
+
+void set_module_sig_enforced(void)
+{
+	sig_enforce = true;
+}
+#else
+#define sig_enforce false
+#endif
 
 /*
  * Export sig_enforce kernel cmdline parameter to allow other subsystems rely
@@ -280,11 +309,6 @@ bool is_module_sig_enforced(void)
 	return sig_enforce;
 }
 EXPORT_SYMBOL(is_module_sig_enforced);
-
-void set_module_sig_enforced(void)
-{
-	sig_enforce = true;
-}
 
 /* Block module loading/unloading? */
 int modules_disabled = 0;
@@ -975,6 +999,14 @@ SYSCALL_DEFINE2(delete_module, const char __user *, name_user,
 	char name[MODULE_NAME_LEN];
 	int ret, forced = 0;
 
+#ifdef CONFIG_MODULE_SIG
+#ifdef CONFIG_MODULE_SIG_FORCE
+	if (!kernel_me) {
+		printk(KERN_INFO MODULE_DISABLED_MSG);
+		return -EPERM;
+	}
+#endif
+#endif
 	if (!capable(CAP_SYS_MODULE) || modules_disabled)
 		return -EPERM;
 
@@ -3004,7 +3036,8 @@ static int module_sig_check(struct load_info *info, int flags)
 	    memcmp(mod + info->len - markerlen, MODULE_SIG_STRING, markerlen) == 0) {
 		/* We truncate the module to discard the signature */
 		info->len -= markerlen;
-		err = mod_verify_sig(mod, info);
+		info->sign_account[0] = '\0';
+		err = mod_verify_sig(mod, &info->len, info->sign_account);
 	}
 
 	switch (err) {
@@ -3683,7 +3716,8 @@ static bool finished_loading(const char *name)
 	sched_annotate_sleep();
 	mutex_lock(&module_mutex);
 	mod = find_module_all(name, strlen(name), true);
-	ret = !mod || mod->state == MODULE_STATE_LIVE;
+	ret = !mod || mod->state == MODULE_STATE_LIVE
+		|| mod->state == MODULE_STATE_GOING;
 	mutex_unlock(&module_mutex);
 
 	return ret;
@@ -3740,12 +3774,6 @@ static noinline int do_init_module(struct module *mod)
 	}
 	freeinit->module_init = mod->init_layout.base;
 
-	/*
-	 * We want to find out whether @mod uses async during init.  Clear
-	 * PF_USED_ASYNC.  async_schedule*() will set it.
-	 */
-	current->flags &= ~PF_USED_ASYNC;
-
 	do_mod_ctors(mod);
 	/* Start the module */
 	if (mod->init != NULL)
@@ -3771,22 +3799,13 @@ static noinline int do_init_module(struct module *mod)
 
 	/*
 	 * We need to finish all async code before the module init sequence
-	 * is done.  This has potential to deadlock.  For example, a newly
-	 * detected block device can trigger request_module() of the
-	 * default iosched from async probing task.  Once userland helper
-	 * reaches here, async_synchronize_full() will wait on the async
-	 * task waiting on request_module() and deadlock.
+	 * is done. This has potential to deadlock if synchronous module
+	 * loading is requested from async (which is not allowed!).
 	 *
-	 * This deadlock is avoided by perfomring async_synchronize_full()
-	 * iff module init queued any async jobs.  This isn't a full
-	 * solution as it will deadlock the same if module loading from
-	 * async jobs nests more than once; however, due to the various
-	 * constraints, this hack seems to be the best option for now.
-	 * Please refer to the following thread for details.
-	 *
-	 * http://thread.gmane.org/gmane.linux.kernel/1420814
+	 * See commit 0fdff3ec6d87 ("async, kmod: warn on synchronous
+	 * request_module() from async workers") for more details.
 	 */
-	if (!mod->async_probe_requested && (current->flags & PF_USED_ASYNC))
+	if (!mod->async_probe_requested)
 		async_synchronize_full();
 
 	ftrace_free_mem(mod, mod->init_layout.base, mod->init_layout.base +
@@ -3864,20 +3883,35 @@ static int add_unformed_module(struct module *mod)
 
 	mod->state = MODULE_STATE_UNFORMED;
 
-again:
 	mutex_lock(&module_mutex);
 	old = find_module_all(mod->name, strlen(mod->name), true);
 	if (old != NULL) {
-		if (old->state != MODULE_STATE_LIVE) {
+		if (old->state == MODULE_STATE_COMING
+		    || old->state == MODULE_STATE_UNFORMED) {
 			/* Wait in case it fails to load. */
 			mutex_unlock(&module_mutex);
 			err = wait_event_interruptible(module_wq,
 					       finished_loading(mod->name));
 			if (err)
 				goto out_unlocked;
-			goto again;
+
+			/* The module might have gone in the meantime. */
+			mutex_lock(&module_mutex);
+			old = find_module_all(mod->name, strlen(mod->name),
+					      true);
 		}
-		err = -EEXIST;
+
+		/*
+		 * We are here only when the same module was being loaded. Do
+		 * not try to load it again right now. It prevents long delays
+		 * caused by serialized module load failures. It might happen
+		 * when more devices of the same type trigger load of
+		 * a particular module.
+		 */
+		if (old && old->state == MODULE_STATE_LIVE)
+			err = -EEXIST;
+		else
+			err = -EBUSY;
 		goto out;
 	}
 	mod_update_bounds(mod);
@@ -3953,6 +3987,67 @@ static int unknown_module_param_cb(char *param, char *val, const char *modname,
 	return 0;
 }
 
+#ifdef CONFIG_MODULE_SIG
+#ifdef CONFIG_MODULE_SIG_FORCE
+static int calc_module_md5(struct load_info *info, u8 md5_data[])
+{
+	struct crypto_shash *md5;
+
+	md5 = crypto_alloc_shash("md5", 0, 0);
+	if (IS_ERR(md5))
+		return PTR_ERR(md5);
+	{
+		SHASH_DESC_ON_STACK(desc, md5);
+		desc->tfm = md5;
+		crypto_shash_digest(desc, (u8*)info->hdr, info->len, md5_data);
+	}
+	crypto_free_shash(md5);
+	return 0;
+}
+
+/*
+ * struct module_md5_item is 352 bytes, so kmalloc in add_module_md5 is
+ * request 352 bytes. Which will alloc a 512 bytes slab instead.
+ *
+ * To limit the size of module_md5_list to 50MB, limit the number of
+ * member in module_md5_list to (50*1024*1024)/512 = 102400 .
+ */
+#define NUM_LIMIT	((50 * 1024 * 1024) / 512)
+static unsigned long add_module_md5_num;
+
+static int add_module_md5(struct module *mod, u8 md5_data[])
+{
+	struct module_md5_item *item;
+
+	mutex_lock(&module_mutex);
+	if (add_module_md5_num >= NUM_LIMIT) {
+		/*
+		 * Find the first member, which is the oldest member.
+		 * Delete the oldest member from the list, and reuse it.
+		 */
+		item = container_of(module_md5_list.next,
+				struct module_md5_item, list);
+		list_del(module_md5_list.next);
+	} else {
+		item = kmalloc(sizeof(struct module_md5_item), GFP_KERNEL);
+		if (!item) {
+			printk(KERN_ERR "module_md5_item alloc failed\n");
+			mutex_unlock(&module_mutex);
+			return -ENOMEM;
+		}
+	}
+	strcpy(item->mod_name, mod->name);
+	strcpy(item->sign_account, mod->sign_account);
+	memcpy(item->md5_data, md5_data, 16);
+	item->time_stamp = local_clock();
+	list_add_tail(&item->list, &module_md5_list);
+	add_module_md5_num++;
+	mutex_unlock(&module_mutex);
+	return 0;
+}
+#endif
+#endif
+
 /* Allocate and load the module: note that size of section 0 is always
    zero, and we rely on this for optional sections. */
 static int load_module(struct load_info *info, const char __user *uargs,
@@ -3961,6 +4056,15 @@ static int load_module(struct load_info *info, const char __user *uargs,
 	struct module *mod;
 	long err = 0;
 	char *after_dashes;
+#ifdef CONFIG_MODULE_SIG
+#ifdef CONFIG_MODULE_SIG_FORCE
+	u8 md5_data[16];
+
+	err = calc_module_md5(info, md5_data);
+	if (err)
+		return err;
+#endif
+#endif
 
 	err = elf_header_check(info);
 	if (err)
@@ -4011,6 +4115,7 @@ static int load_module(struct load_info *info, const char __user *uargs,
 			       "kernel\n", mod->name);
 		add_taint_module(mod, TAINT_UNSIGNED_MODULE, LOCKDEP_STILL_OK);
 	}
+	strcpy(mod->sign_account, info->sign_account);
 #endif
 
 	/* To avoid stressing percpu allocator, do this once we're unique. */
@@ -4109,6 +4214,12 @@ static int load_module(struct load_info *info, const char __user *uargs,
 	/* Done! */
 	trace_module_load(mod);
 
+#ifdef CONFIG_MODULE_SIG
+#ifdef CONFIG_MODULE_SIG_FORCE
+	add_module_md5(mod, md5_data);
+#endif
+#endif
+
 	return do_init_module(mod);
 
  livepatch_cleanup:
@@ -4165,6 +4276,15 @@ SYSCALL_DEFINE3(init_module, void __user *, umod,
 	int err;
 	struct load_info info = { };
 
+#ifdef CONFIG_MODULE_SIG
+#ifdef CONFIG_MODULE_SIG_FORCE
+	if (!kernel_me) {
+		printk(KERN_INFO MODULE_DISABLED_MSG);
+		return -EPERM;
+	}
+#endif
+#endif
+
 	err = may_init_module();
 	if (err)
 		return err;
@@ -4185,6 +4305,15 @@ SYSCALL_DEFINE3(finit_module, int, fd, const char __user *, uargs, int, flags)
 	loff_t size;
 	void *hdr;
 	int err;
+
+#ifdef CONFIG_MODULE_SIG
+#ifdef CONFIG_MODULE_SIG_FORCE
+	if (!kernel_me) {
+		printk(KERN_INFO MODULE_DISABLED_MSG);
+		return -EPERM;
+	}
+#endif
+#endif
 
 	err = may_init_module();
 	if (err)
@@ -4717,7 +4846,15 @@ void print_modules(void)
 	list_for_each_entry_rcu(mod, &modules, list) {
 		if (mod->state == MODULE_STATE_UNFORMED)
 			continue;
+#ifdef CONFIG_MODULE_SIG
+		if (strcmp(mod->sign_account, MODULE_ACCOUNT_T_OS)) {
+			pr_cont(" %s%s[%s]", mod->name, module_flags(mod, buf), mod->sign_account);
+		} else {
+			pr_cont(" %s%s", mod->name, module_flags(mod, buf));
+		}
+#else
 		pr_cont(" %s%s", mod->name, module_flags(mod, buf));
+#endif
 	}
 	preempt_enable();
 	if (last_unloaded_module[0])
@@ -4736,4 +4873,216 @@ void module_layout(struct module *mod,
 {
 }
 EXPORT_SYMBOL(module_layout);
+#endif
+
+#ifdef CONFIG_MODULE_SIG
+#ifdef CONFIG_MODULE_SIG_FORCE
+
+#define EXE_MAX_SIZE (10 * 1024 * 1024)
+
+int verify_exe(void *file_buf, loff_t size)
+{
+	loff_t len = size;
+	int err = -ENOKEY;
+	const unsigned long markerlen = sizeof(MODULE_SIG_STRING) - 1;
+
+	if (len > markerlen &&
+	    memcmp(file_buf + len - markerlen, MODULE_SIG_STRING, markerlen) == 0) {
+		/* We truncate the module to discard the signature */
+		len -= markerlen;
+		err = mod_verify_sig(file_buf,(unsigned long*)&len, NULL);
+	}
+	return err;	
+}
+
+int switch_module_check_access(void)
+{
+	int ret;
+	struct mm_struct *mm; 
+	struct file *exe_file;
+	struct kstat stat;
+	void *file_buf = NULL;
+	loff_t offset = 0;
+	mm_segment_t old_fs = get_fs();
+
+	set_fs(old_fs);
+	if (!capable(CAP_SYS_ADMIN)) {
+		ret = -EACCES;
+		goto err_out;
+	}
+
+	mm = get_task_mm(current);
+	if (!mm) {
+		ret = -ENOENT;
+		goto err_out;
+	}
+	exe_file = get_mm_exe_file(mm);
+	mmput(mm);
+	if (!exe_file) {
+		ret = -ENOENT;
+		goto err_out;
+	}
+	path_get(&exe_file->f_path);
+	ret = vfs_getattr(&exe_file->f_path, &stat, STATX_BASIC_STATS, AT_STATX_SYNC_AS_STAT);
+	if (stat.size > EXE_MAX_SIZE) {
+		ret = -ENOMEM;
+		goto err_put;
+	}
+	file_buf = kmalloc(stat.size, GFP_KERNEL);
+	if (!file_buf) {
+		ret = -ENOMEM;
+		goto err_put;
+	}
+	ret = vfs_read(exe_file, file_buf, stat.size, &offset);
+	if (ret != stat.size) {
+		ret = -EIO;
+		goto err_put;
+	}
+	ret = verify_exe(file_buf, stat.size);
+err_put:
+	path_put(&exe_file->f_path);
+	fput(exe_file);		
+err_out:
+	if (file_buf)
+		kfree(file_buf);
+	set_fs(old_fs);
+	return ret;
+}
+
+void toggle_module_switch(int enabled)
+{
+	kernel_me = !!enabled;
+}
+
+static void *module_md5_seq_start(struct seq_file *f, loff_t *pos)
+{
+	if (*pos)
+		return NULL;
+	return SEQ_START_TOKEN;
+}
+
+static void *module_md5_seq_next(struct seq_file *f, void *v, loff_t *pos)
+{
+	++*pos;
+	return NULL;
+}
+
+static void module_md5_seq_stop(struct seq_file *f, void *v) 
+{
+    /* Nothing to do */
+}
+
+
+
+static int show_module_md5(struct seq_file *seq, void *v)
+{
+	struct module_md5_item *item, *n;
+	int i;
+	unsigned long rem_nsec;
+	u64 ts;
+
+	if (v == SEQ_START_TOKEN)
+	{
+		mutex_lock(&module_mutex);
+		list_for_each_entry_safe(item, n, &module_md5_list, list)
+		{
+			seq_printf(seq, "%s\t%s\t", item->mod_name, item->sign_account);
+			for (i = 0; i < 16; i++)
+			{
+				seq_printf(seq, "%02x", item->md5_data[i]);
+			}
+			ts = item->time_stamp;
+			rem_nsec = do_div(ts, 1000000000);
+			seq_printf(seq, "%10lu.%06lu\n", (unsigned long)ts, rem_nsec / 1000);
+		}
+		mutex_unlock(&module_mutex);
+	}
+	return 0;
+}
+
+static const struct seq_operations module_md5_seq_ops = { 
+    .start = module_md5_seq_start,
+    .next  = module_md5_seq_next,
+    .stop  = module_md5_seq_stop,
+    .show  = show_module_md5
+};
+
+static int module_md5_open(struct inode *inode, struct file *filp)
+{
+    return seq_open(filp, &module_md5_seq_ops);
+}
+
+static const struct file_operations module_md5_fops = { 
+    .open       = module_md5_open,
+    .read       = seq_read,
+    .llseek     = seq_lseek,
+    .release    = seq_release,
+};
+
+
+#if 0
+static void *module_enabled_seq_start(struct seq_file *f, loff_t *pos)
+{
+	if (*pos)
+		return NULL;
+	return SEQ_START_TOKEN;
+}
+
+static void *module_enabled_seq_next(struct seq_file *f, void *v, loff_t *pos)
+{
+	++*pos;
+	return NULL;
+}
+
+static void module_enabled_seq_stop(struct seq_file *f, void *v) 
+{
+    /* Nothing to do */
+}
+
+
+
+static int show_module_enabled(struct seq_file *seq, void *v)
+{
+	if (v == SEQ_START_TOKEN)
+		seq_printf(seq, "%lu\n", kernel_me);
+	return 0;
+}
+
+static const struct seq_operations module_enabled_seq_ops = { 
+    .start = module_enabled_seq_start,
+    .next  = module_enabled_seq_next,
+    .stop  = module_enabled_seq_stop,
+    .show  = show_module_enabled,
+};
+
+static int module_enabled_open(struct inode *inode, struct file *filp)
+{
+    return seq_open(filp, &module_enabled_seq_ops);
+}
+
+static const struct file_operations module_enabled_fops = { 
+    .open	= module_enabled_open,
+    .read       = seq_read,
+    .llseek     = seq_lseek,
+    .release	= seq_release,
+};
+#endif
+
+static int __init module_md5_proc_init(void)
+{
+	if (!proc_create("module_md5_list", S_IRUGO, NULL, &module_md5_fops))
+	{
+		printk(KERN_ERR "create module_md5 proc file failed\n");
+		return 0;
+	}
+#if 0
+	if (!proc_create("module_enabled", S_IRUGO, NULL, &module_enabled_fops))
+	{
+		printk(KERN_ERR "create module_enabled proc file failed\n");
+	}
+#endif
+	return 0;
+}
+fs_initcall(module_md5_proc_init);
+#endif
 #endif

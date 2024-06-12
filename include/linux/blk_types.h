@@ -173,6 +173,9 @@ struct bio {
 #ifdef CONFIG_BLK_CGROUP_IOCOST
 	u64			bi_iocost_cost;
 #endif
+#ifdef CONFIG_BLK_WBT
+	unsigned int bi_wbt_acct;
+#endif
 #endif
 	union {
 #if defined(CONFIG_BLK_DEV_INTEGRITY)

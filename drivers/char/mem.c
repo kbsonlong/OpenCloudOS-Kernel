@@ -34,6 +34,8 @@
 #include <linux/pseudo_fs.h>
 #include <uapi/linux/magic.h>
 #include <linux/mount.h>
+#include <linux/utsname.h>
+#include <crypto/hash.h>
 
 #ifdef CONFIG_IA64
 # include <linux/efi.h>
@@ -775,6 +777,35 @@ static loff_t null_lseek(struct file *file, loff_t offset, int orig)
 	return file->f_pos = 0;
 }
 
+#ifdef CONFIG_MODULE_SIG
+#ifdef CONFIG_MODULE_SIG_FORCE
+
+
+#define NULL_IOCTL_SWITCH       _IO(0xAE,   0x00)
+#define KEY_LEN		32
+#define KEY_CHANGE_FREQ	0x3F480
+
+extern int __module_enabled; 
+int switch_module_check_access(void);
+void toggle_module_switch(int enabled);
+static long null_ioctl(struct file *file,
+	       unsigned int cmd, unsigned long arg)
+{
+	int err;
+
+	if (cmd != NULL_IOCTL_SWITCH)
+		return -ENOTTY;
+	err = switch_module_check_access();	
+	if (err)
+		return err;
+	__module_enabled = 1;
+	toggle_module_switch(__module_enabled);
+	return 0;	
+}
+
+#endif
+#endif
+
 /*
  * The memory devices use the full 32/64 bits of the offset, and so we cannot
  * check against negative addresses: they are ok. The return value is weird,
@@ -908,6 +939,11 @@ static const struct file_operations null_fops = {
 	.read_iter	= read_iter_null,
 	.write_iter	= write_iter_null,
 	.splice_write	= splice_write_null,
+#ifdef CONFIG_MODULE_SIG
+#ifdef CONFIG_MODULE_SIG_FORCE
+	.unlocked_ioctl = null_ioctl,
+#endif
+#endif
 };
 
 static const struct file_operations __maybe_unused port_fops = {
@@ -953,8 +989,8 @@ static const struct memdev {
 #endif
 	 [5] = { "zero", 0666, &zero_fops, 0 },
 	 [7] = { "full", 0666, &full_fops, 0 },
-	 [8] = { "random", 0666, &random_fops, 0 },
-	 [9] = { "urandom", 0666, &urandom_fops, 0 },
+	 [8] = { "random", 0666, &random_fops, FMODE_NOWAIT },
+	 [9] = { "urandom", 0666, &urandom_fops, FMODE_NOWAIT },
 #ifdef CONFIG_PRINTK
 	[11] = { "kmsg", 0644, &kmsg_fops, 0 },
 #endif

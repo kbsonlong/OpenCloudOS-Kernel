@@ -58,10 +58,10 @@ u32 dw_readl(struct dw_i2c_dev *dev, int offset)
 	u32 value;
 
 	if (dev->flags & ACCESS_16BIT)
-		value = readw_relaxed(dev->base + offset) |
-			(readw_relaxed(dev->base + offset + 2) << 16);
+		value = readw(dev->base + offset) |
+			(readw(dev->base + offset + 2) << 16);
 	else
-		value = readl_relaxed(dev->base + offset);
+		value = readl(dev->base + offset);
 
 	if (dev->flags & ACCESS_SWAP)
 		return swab32(value);
@@ -75,10 +75,10 @@ void dw_writel(struct dw_i2c_dev *dev, u32 b, int offset)
 		b = swab32(b);
 
 	if (dev->flags & ACCESS_16BIT) {
-		writew_relaxed((u16)b, dev->base + offset);
-		writew_relaxed((u16)(b >> 16), dev->base + offset + 2);
+		writew((u16)b, dev->base + offset);
+		writew((u16)(b >> 16), dev->base + offset + 2);
 	} else {
-		writel_relaxed(b, dev->base + offset);
+		writel(b, dev->base + offset);
 	}
 }
 
@@ -218,6 +218,16 @@ void __i2c_dw_disable(struct dw_i2c_dev *dev)
 {
 	int timeout = 100;
 
+	/*
+	 * Workaround: When a slave goes offline and the master tries to send
+	 * it data, the bus gets stuck. Issuing abort seems to work.
+	 */
+	if (dw_readl(dev, DW_IC_STATUS) & DW_IC_STATUS_MASTER_ACTIVITY) {
+		/* Issue abort. */
+		dw_writel(dev, DW_IC_ENABLE_ENABLE | DW_IC_ENABLE_ABORT, DW_IC_ENABLE);
+		usleep_range(50000, 100000);
+	}
+
 	do {
 		__i2c_dw_disable_nowait(dev);
 		/*
@@ -252,9 +262,6 @@ unsigned long i2c_dw_clk_rate(struct dw_i2c_dev *dev)
 int i2c_dw_prepare_clk(struct dw_i2c_dev *dev, bool prepare)
 {
 	int ret;
-
-	if (IS_ERR(dev->clk))
-		return PTR_ERR(dev->clk);
 
 	if (prepare) {
 		/* Optional interface clock */
@@ -304,16 +311,6 @@ void i2c_dw_release_lock(struct dw_i2c_dev *dev)
 int i2c_dw_wait_bus_not_busy(struct dw_i2c_dev *dev)
 {
 	int timeout = TIMEOUT;
-
-	/*
-	 * Workaround: When a slave goes offline and the master tries to send
-	 * it data, the bus gets stuck. Issuing abort seems to work.
-	 */
-	if (dw_readl(dev, DW_IC_STATUS) & DW_IC_STATUS_MASTER_ACTIVITY) {
-		/* printk(KERN_ERR "DEBUG: Issue abort\n"); */
-		dw_writel(dev, 3, DW_IC_ENABLE);
-		usleep_range(50000, 100000);
-	}
 
 	while (dw_readl(dev, DW_IC_STATUS) & DW_IC_STATUS_ACTIVITY) {
 		if (timeout <= 0) {

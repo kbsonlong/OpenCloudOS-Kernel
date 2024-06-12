@@ -21,11 +21,7 @@
  * Size of the PCI I/O space. This must remain a power of two so that
  * IO_SPACE_LIMIT acts as a mask for the low bits of I/O addresses.
  */
-#ifdef CONFIG_ARCH_PHYTIUM
-#define PCI_IO_SIZE		SZ_256M
-#else
 #define PCI_IO_SIZE		SZ_16M
-#endif
 
 /*
  * VMEMMAP_SIZE - allows the whole linear region to be covered by
@@ -58,11 +54,7 @@
 #define MODULES_VADDR		(BPF_JIT_REGION_END)
 #define MODULES_VSIZE		(SZ_1G)
 #define VMEMMAP_START		(-VMEMMAP_SIZE - SZ_2M)
-#ifdef CONFIG_ARCH_PHYTIUM
-#define PCI_IO_END		(VMEMMAP_START - SZ_2G)
-#else
 #define PCI_IO_END		(VMEMMAP_START - SZ_2M)
-#endif
 #define PCI_IO_START		(PCI_IO_END - PCI_IO_SIZE)
 #define FIXADDR_TOP		(PCI_IO_START - SZ_2M)
 

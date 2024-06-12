@@ -200,6 +200,11 @@ struct bond_up_slave {
 	struct slave	*arr[0];
 };
 
+struct bond_up_bynd {
+	struct rcu_head rcu;
+	struct bond_up_slave *arr[0];
+};
+
 /*
  * Link pseudo-state only used internally by monitors
  */
@@ -214,7 +219,9 @@ struct bonding {
 	struct   slave __rcu *curr_active_slave;
 	struct   slave __rcu *current_arp_slave;
 	struct   slave __rcu *primary_slave;
-	struct   bond_up_slave __rcu *slave_arr; /* Array of usable slaves */
+	struct   bond_up_bynd __rcu *slave_arr_bynd;
+	struct   bond_up_slave __rcu *usable_slaves; /* Array of usable slaves */
+	bool     bond_localnodefirst_support;
 	bool     force_primary;
 	s32      slave_cnt; /* never change this value outside the attach/detach wrappers */
 	int     (*recv_probe)(const struct sk_buff *, struct bonding *,

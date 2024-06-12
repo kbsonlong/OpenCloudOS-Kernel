@@ -1,6 +1,7 @@
 /* Broadcom NetXtreme-C/E network driver.
  *
- * Copyright (c) 2018 Broadcom Inc
+ * Copyright (c) 2018 Broadcom Limited
+ * Copyright (c) 2018-2022 Broadcom Inc.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -10,7 +11,6 @@
 #ifndef BNXT_COREDUMP_H
 #define BNXT_COREDUMP_H
 
-#if defined(ETHTOOL_GET_DUMP_FLAG) && !defined(GET_ETHTOOL_OP_EXT)
 struct bnxt_coredump_segment_hdr {
 	__u8 signature[4];
 	__le32 component_id;
@@ -64,5 +64,4 @@ struct bnxt_coredump_record {
 	__u8 ioctl_high_version;
 	__le16 rsvd3[313];
 };
-#endif /* defined(ETHTOOL_GET_DUMP_FLAG) && !defined(GET_ETHTOOL_OP_EXT) */
 #endif

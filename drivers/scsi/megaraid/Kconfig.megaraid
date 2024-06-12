@@ -78,6 +78,7 @@ config MEGARAID_LEGACY
 
 config MEGARAID_SAS
 	tristate "LSI Logic MegaRAID SAS RAID Module"
+	depends on THIRDPARTY_MEGARAID_SAS != m && THIRDPARTY_MEGARAID_SAS != y
 	depends on PCI && SCSI
 	select IRQ_POLL
 	help

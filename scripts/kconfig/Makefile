@@ -86,8 +86,21 @@ else
 	$(Q)$(MAKE) -f $(srctree)/Makefile $(KBUILD_DEFCONFIG)
 endif
 
-occonfig: $(obj)/conf
-	$(Q)$< $(silent) --defconfig=arch/$(SRCARCH)/configs/oc.config $(Kconfig)
+tencentconfig: $(obj)/conf
+ifneq ($(wildcard $(srctree)/arch/$(SRCARCH)/configs/tencent.config),)
+	@$(kecho) "*** configuration is based on 'tencent.config'"
+	$(Q)$< $(silent) --defconfig=arch/$(SRCARCH)/configs/tencent.config $(Kconfig)
+else
+	@$(kecho) "*** NO tencentconfig! ERROR "
+endif
+
+centosconfig: $(obj)/conf
+ifneq ($(wildcard $(srctree)/arch/$(SRCARCH)/configs/centos.config),)
+	@$(kecho) "*** configuration is based on 'centos.config'"
+	$(Q)$< $(silent) --defconfig=arch/$(SRCARCH)/configs/centos.config $(Kconfig)
+else
+	@$(kecho) "*** NO centosconfig! ERROR "
+endif
 
 %_defconfig: $(obj)/conf
 	$(Q)$< $(silent) --defconfig=arch/$(SRCARCH)/configs/$@ $(Kconfig)
@@ -98,6 +111,10 @@ configfiles=$(wildcard $(srctree)/kernel/configs/$@ $(srctree)/arch/$(SRCARCH)/c
 	$(if $(call configfiles),, $(error No configuration exists for this target on this architecture))
 	$(Q)$(CONFIG_SHELL) $(srctree)/scripts/kconfig/merge_config.sh -m .config $(configfiles)
 	$(Q)$(MAKE) -f $(srctree)/Makefile olddefconfig
+
+PHONY += notkconfig
+notkconfig: notk.config
+	@:
 
 PHONY += kvmconfig
 kvmconfig: kvm_guest.config
@@ -127,7 +144,6 @@ help:
 	@echo  '  xconfig	  - Update current config utilising a Qt based front-end'
 	@echo  '  gconfig	  - Update current config utilising a GTK+ based front-end'
 	@echo  '  oldconfig	  - Update current config utilising a provided .config as base'
-	@echo  '  occonfig	  - Defconfig configrations for OpencloudOS kernel'
 	@echo  '  localmodconfig  - Update current config disabling modules not loaded'
 	@echo  '  localyesconfig  - Update current config converting local mods to core'
 	@echo  '  defconfig	  - New config with default from ARCH supplied defconfig'
@@ -144,6 +160,7 @@ help:
 	@echo  '  xenconfig       - Enable additional options for xen dom0 and guest kernel support'
 	@echo  '  tinyconfig	  - Configure the tiniest possible kernel'
 	@echo  '  testconfig	  - Run Kconfig unit tests (requires python3 and pytest)'
+	@echo  '  tencentconfig	  - Tencent default configrations'
 
 # ===========================================================================
 # object files used by all kconfig flavours

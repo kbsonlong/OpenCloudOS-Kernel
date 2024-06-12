@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright(c) 2013 - 2020 Intel Corporation. */
+/* Copyright(c) 2013 - 2018 Intel Corporation. */
 
 #ifndef _I40E_DCB_H_
 #define _I40E_DCB_H_
@@ -32,9 +32,6 @@
 #define I40E_CEE_MAX_FEAT_TYPE		3
 #define I40E_LLDP_CURRENT_STATUS_XL710_OFFSET	0x2B
 #define I40E_LLDP_CURRENT_STATUS_X722_OFFSET	0x31
-#define I40E_LLDP_CURRENT_STATUS_OFFSET		1
-#define I40E_LLDP_CURRENT_STATUS_SIZE		1
-
 /* Defines for LLDP TLV header */
 #define I40E_LLDP_TLV_LEN_SHIFT		0
 #define I40E_LLDP_TLV_LEN_MASK		(0x01FF << I40E_LLDP_TLV_LEN_SHIFT)
@@ -80,20 +77,6 @@
 #define I40E_IEEE_APP_PRIO_SHIFT	5
 #define I40E_IEEE_APP_PRIO_MASK		(0x7 << I40E_IEEE_APP_PRIO_SHIFT)
 
-/* TLV definitions for preparing MIB */
-#define I40E_TLV_ID_CHASSIS_ID		0
-#define I40E_TLV_ID_PORT_ID		1
-#define I40E_TLV_ID_TIME_TO_LIVE	2
-#define I40E_IEEE_TLV_ID_ETS_CFG	3
-#define I40E_IEEE_TLV_ID_ETS_REC	4
-#define I40E_IEEE_TLV_ID_PFC_CFG	5
-#define I40E_IEEE_TLV_ID_APP_PRI	6
-#define I40E_TLV_ID_END_OF_LLDPPDU	7
-#define I40E_TLV_ID_START		I40E_IEEE_TLV_ID_ETS_CFG
-
-#define I40E_IEEE_ETS_TLV_LENGTH	25
-#define I40E_IEEE_PFC_TLV_LENGTH	6
-#define I40E_IEEE_APP_TLV_LENGTH	11
 
 #pragma pack(1)
 
@@ -135,11 +118,6 @@ struct i40e_cee_app_prio {
 };
 #pragma pack()
 
-enum i40e_get_fw_lldp_status_resp {
-	I40E_GET_FW_LLDP_STATUS_DISABLED = 0,
-	I40E_GET_FW_LLDP_STATUS_ENABLED = 1
-};
-
 i40e_status i40e_get_dcbx_status(struct i40e_hw *hw,
 					   u16 *status);
 i40e_status i40e_lldp_to_dcb_config(u8 *lldpmib,
@@ -148,12 +126,5 @@ i40e_status i40e_aq_get_dcb_config(struct i40e_hw *hw, u8 mib_type,
 					     u8 bridgetype,
 					     struct i40e_dcbx_config *dcbcfg);
 i40e_status i40e_get_dcb_config(struct i40e_hw *hw);
-i40e_status i40e_init_dcb(struct i40e_hw *hw,
-				    bool enable_mib_change);
-enum i40e_status_code
-i40e_get_fw_lldp_status(struct i40e_hw *hw,
-			enum i40e_get_fw_lldp_status_resp *lldp_status);
-i40e_status i40e_set_dcb_config(struct i40e_hw *hw);
-i40e_status i40e_dcb_config_to_lldp(u8 *lldpmib, u16 *miblen,
-					      struct i40e_dcbx_config *dcbcfg);
+i40e_status i40e_init_dcb(struct i40e_hw *hw, bool enable_mib_change);
 #endif /* _I40E_DCB_H_ */

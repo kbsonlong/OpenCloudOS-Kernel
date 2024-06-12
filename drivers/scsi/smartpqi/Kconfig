@@ -39,6 +39,7 @@
 
 config SCSI_SMARTPQI
 	tristate "Microsemi PQI Driver"
+	depends on THIRDPARTY_SMARTPQI != m
 	depends on PCI && SCSI && !S390
 	select SCSI_SAS_ATTRS
 	select RAID_ATTRS

@@ -45,7 +45,7 @@ prepare_source_info() {
 	LOCALVERSION=$localversion
 }
 
-DEFAULT_DISALBED=" kabichk "
+DEFAULT_DISALBED=" traceevent_dyn "
 while [[ $# -gt 0 ]]; do
 	case $1 in
 		--kernel-config )
@@ -106,10 +106,12 @@ _gen_kerver_spec() {
 	cat << EOF
 %define kernel_majver $KERNEL_MAJVER
 %define kernel_relver $KERNEL_RELVER
-%define kernel_unamer $KERNEL_UNAMER
+%define kernel_variant ${LOCALVERSION:-"%{nil}"}
+%define kernel_unamer_base $KERNEL_UNAMER_BASE
+%define kernel_unamer_force ${KERNEL_UNAMER_FORCE:-"%{nil}"}
 %define rpm_name $KERNEL_NAME
-%define rpm_vendor $(get_dist_makefile_var VENDOR_CAPITALIZED)
-%define rpm_url $(get_dist_makefile_var URL)
+%define rpm_vendor $VENDOR_CAPITALIZED
+%define rpm_url $URL
 EOF
 }
 
@@ -178,18 +180,21 @@ _gen_pkgopt_spec() {
 		bpftool \
 		debuginfo \
 		modsign \
-		kabichk
+		kabichk \
+		traceevent_dyn \
+		ofed \
+		keypkg
 	do
 		case $DEFAULT_DISALBED in
 			*" $opt "* )
 				disabled_opts="$disabled_opts $opt"
 				opts_output="$opts_output
-%define with_$opt	%{?_with_$opt: 1}	%{?!_with_$opt: 0}"
+%define with_$opt	%{?_with_$opt:1}%{?!_with_$opt:0}"
 				;;
 			* )
 				enabled_opts="$enabled_opts $opt"
 				opts_output="$opts_output
-%define with_$opt	%{?_without_$opt: 0}	%{?!_without_$opt: 1}"
+%define with_$opt	%{?_without_$opt:0}%{?!_without_$opt:1}"
 		esac
 	done
 

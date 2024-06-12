@@ -24,6 +24,7 @@
 #include <linux/uaccess.h>
 #include <linux/mm-arch-hooks.h>
 #include <linux/userfaultfd_k.h>
+#include <linux/xfork.h>
 
 #include <asm/cacheflush.h>
 #include <asm/tlbflush.h>
@@ -246,6 +247,9 @@ unsigned long move_page_tables(struct vm_area_struct *vma,
 	struct mmu_notifier_range range;
 	pmd_t *old_pmd, *new_pmd;
 
+	if (!len)
+		return 0;
+
 	old_end = old_addr + len;
 	flush_cache_range(vma, old_addr, old_end);
 
@@ -290,12 +294,10 @@ unsigned long move_page_tables(struct vm_area_struct *vma,
 			 */
 			bool moved;
 
-			if (need_rmap_locks)
-				take_rmap_locks(vma);
+			take_rmap_locks(vma);
 			moved = move_normal_pmd(vma, old_addr, new_addr,
 					old_end, old_pmd, new_pmd);
-			if (need_rmap_locks)
-				drop_rmap_locks(vma);
+			drop_rmap_locks(vma);
 			if (moved)
 				continue;
 #endif
@@ -337,9 +339,7 @@ static unsigned long move_vma(struct vm_area_struct *vma,
 	 * which may split one vma into three before unmapping.
 	 */
 #ifdef CONFIG_PID_NS
-	if (mm->map_count >= (max_map_count_isolated ?
-		task_active_pid_ns(current)->max_map_count :
-		sysctl_max_map_count) - 3)
+	if (mm->map_count >= task_active_pid_ns(current)->max_map_count - 3)
 #else
 	if (mm->map_count >= sysctl_max_map_count - 3)
 #endif
@@ -445,6 +445,9 @@ static struct vm_area_struct *vma_to_resize(unsigned long addr,
 
 	if (!vma || vma->vm_start > addr)
 		return ERR_PTR(-EFAULT);
+
+	xfork_wait_vma_copy_done(vma);
+	async_fork_fixup_vma(vma);
 
 	/*
 	 * !old_len is a special case where an attempt is made to 'duplicate'

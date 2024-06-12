@@ -465,7 +465,7 @@ print_task(struct seq_file *m, struct rq *rq, struct task_struct *p)
 
 	SEQ_printf(m, "%9Ld.%06ld %9Ld.%06ld %9Ld.%06ld",
 		SPLIT_NS(schedstat_val_or_zero(p->se.statistics.wait_sum)),
-		SPLIT_NS(p->se.sum_exec_runtime),
+		SPLIT_NS(TASK_SUM_EXEC_RUNTIME(p)),
 		SPLIT_NS(schedstat_val_or_zero(p->se.statistics.sum_sleep_runtime)));
 
 #ifdef CONFIG_NUMA_BALANCING
@@ -517,7 +517,7 @@ void print_cfs_rq(struct seq_file *m, int cpu, struct cfs_rq *cfs_rq)
 	SEQ_printf(m, "  .%-30s: %Ld.%06ld\n", "exec_clock",
 			SPLIT_NS(cfs_rq->exec_clock));
 
-	raw_spin_lock_irqsave(&rq->lock, flags);
+	raw_spin_rq_lock_irqsave(rq, flags);
 	if (rb_first_cached(&cfs_rq->tasks_timeline))
 		MIN_vruntime = (__pick_first_entity(cfs_rq))->vruntime;
 	last = __pick_last_entity(cfs_rq);
@@ -525,7 +525,7 @@ void print_cfs_rq(struct seq_file *m, int cpu, struct cfs_rq *cfs_rq)
 		max_vruntime = last->vruntime;
 	min_vruntime = cfs_rq->min_vruntime;
 	rq0_min_vruntime = cpu_rq(0)->cfs.min_vruntime;
-	raw_spin_unlock_irqrestore(&rq->lock, flags);
+	raw_spin_rq_unlock_irqrestore(rq, flags);
 	SEQ_printf(m, "  .%-30s: %Ld.%06ld\n", "MIN_vruntime",
 			SPLIT_NS(MIN_vruntime));
 	SEQ_printf(m, "  .%-30s: %Ld.%06ld\n", "min_vruntime",
@@ -576,6 +576,27 @@ void print_cfs_rq(struct seq_file *m, int cpu, struct cfs_rq *cfs_rq)
 	print_cfs_group_stats(m, cpu, cfs_rq->tg);
 #endif
 }
+
+#ifdef CONFIG_BT_SCHED
+void print_bt_rq(struct seq_file *m, int cpu, struct bt_rq *bt_rq)
+{
+
+#ifdef CONFIG_BT_GROUP_SCHED
+	SEQ_printf(m, "\n");
+	SEQ_printf_task_group_path(m, bt_rq->tg, "bt_rq[%d]:%s\n", cpu);
+#else
+	SEQ_printf(m, "\n");
+	SEQ_printf(m, "bt_rq[%d]:\n", cpu);
+#endif
+	SEQ_printf(m, "  .%-30s: %d\n", "bt_nr_running", bt_rq->nr_running);
+	SEQ_printf(m, "  .%-30s: %ld\n", "load", bt_rq->load.weight);
+
+#ifdef CONFIG_BT_BANDWIDTH
+	SEQ_printf(m, "  .%-30s: %d\n", "throttled",
+			bt_rq->bt_throttled);
+#endif
+}
+#endif
 
 void print_rt_rq(struct seq_file *m, int cpu, struct rt_rq *rt_rq)
 {
@@ -669,7 +690,7 @@ do {									\
 
 #ifdef CONFIG_SMP
 #define P64(n) SEQ_printf(m, "  .%-30s: %Ld\n", #n, rq->n);
-	P64(avg_idle);
+	P64(avg_idle_bt);
 	P64(max_idle_balance_cost);
 #undef P64
 #endif
@@ -685,6 +706,9 @@ do {									\
 #undef P
 
 	print_cfs_stats(m, cpu);
+#ifdef CONFIG_BT_SCHED
+	print_bt_stats(m, cpu);
+#endif
 	print_rt_stats(m, cpu);
 	print_dl_stats(m, cpu);
 
@@ -847,17 +871,8 @@ void print_numa_stats(struct seq_file *m, int node, unsigned long tsf,
 static void sched_show_numa(struct task_struct *p, struct seq_file *m)
 {
 #ifdef CONFIG_NUMA_BALANCING
-	struct mempolicy *pol;
-
 	if (p->mm)
 		P(mm->numa_scan_seq);
-
-	task_lock(p);
-	pol = p->mempolicy;
-	if (pol && !(pol->flags & MPOL_F_MORON))
-		pol = NULL;
-	mpol_get(pol);
-	task_unlock(p);
 
 	P(numa_pages_migrated);
 	P(numa_preferred_nid);
@@ -865,7 +880,6 @@ static void sched_show_numa(struct task_struct *p, struct seq_file *m)
 	SEQ_printf(m, "current_node=%d, numa_group_id=%d\n",
 			task_node(p), task_numa_group_id(p));
 	show_numa_stats(p, m);
-	mpol_put(pol);
 #endif
 }
 
@@ -891,11 +905,24 @@ void proc_sched_show_task(struct task_struct *p, struct pid_namespace *ns,
 	SEQ_printf(m, "%-45s:%14Ld.%06ld\n", #F, SPLIT_NS((long long)p->F))
 #define PN_SCHEDSTAT(F) \
 	SEQ_printf(m, "%-45s:%14Ld.%06ld\n", #F, SPLIT_NS((long long)schedstat_val(p->F)))
+#ifdef CONFIG_BT_SCHED
+	if (!task_has_bt_policy(p)) {
+		PN(se.exec_start);
+		PN(se.vruntime);
+	} else {
+		SEQ_printf(m, "%-45s:%14Ld.%06ld\n", "se.exec_start",
+			   SPLIT_NS((long long)p->bt.exec_start));
+		SEQ_printf(m, "%-45s:%14Ld.%06ld\n", "se.vruntime",
+			   SPLIT_NS((long long)p->bt.vruntime));
+	}
+	SEQ_printf(m, "%-45s:%14Ld.%06ld\n", "se.sum_exec_runtime",
+		   SPLIT_NS((long long)(p->se.sum_exec_runtime + p->bt.sum_exec_runtime)));
+#else
 
 	PN(se.exec_start);
 	PN(se.vruntime);
 	PN(se.sum_exec_runtime);
-
+#endif
 	nr_switches = p->nvcsw + p->nivcsw;
 
 	P(se.nr_migrations);
@@ -930,6 +957,12 @@ void proc_sched_show_task(struct task_struct *p, struct pid_namespace *ns,
 		P_SCHEDSTAT(se.statistics.nr_wakeups_affine_attempts);
 		P_SCHEDSTAT(se.statistics.nr_wakeups_passive);
 		P_SCHEDSTAT(se.statistics.nr_wakeups_idle);
+
+		P_SCHEDSTAT(se.statistics.sleep_avg);
+		P_SCHEDSTAT(se.statistics.block_avg);
+		P_SCHEDSTAT(se.statistics.wait_avg);
+		P_SCHEDSTAT(se.statistics.slice_avg);
+		P_SCHEDSTAT(se.statistics.running_avg);
 
 		avg_atom = p->se.sum_exec_runtime;
 		if (nr_switches)
@@ -970,6 +1003,7 @@ void proc_sched_show_task(struct task_struct *p, struct pid_namespace *ns,
 #endif
 	P(policy);
 	P(prio);
+	P(latency_prio);
 	if (task_has_dl_policy(p)) {
 		P(dl.runtime);
 		P(dl.deadline);

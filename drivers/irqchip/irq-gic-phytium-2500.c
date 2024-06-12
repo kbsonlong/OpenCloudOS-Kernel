@@ -121,7 +121,7 @@ static DEFINE_STATIC_KEY_FALSE(supports_pseudo_nmis);
 static refcount_t *ppi_nmi_refs;
 
 static struct gic_kvm_info gic_v3_kvm_info;
-static DEFINE_PER_CPU(bool, has_rss);
+static DEFINE_PER_CPU(bool, phytium_has_rss);
 
 #define MPIDR_RS(mpidr)			(((mpidr) & 0xF0UL) >> 4)
 #define gic_data_rdist()		(this_cpu_ptr(gic_data.rdists.rdist))
@@ -1092,11 +1092,11 @@ static void gic_cpu_sys_reg_init(void)
 	gic_write_grpen1(1);
 
 	/* Keep the RSS capability status in per_cpu variable */
-	per_cpu(has_rss, cpu) = !!(gic_read_ctlr() & ICC_CTLR_EL1_RSS);
+	per_cpu(phytium_has_rss, cpu) = !!(gic_read_ctlr() & ICC_CTLR_EL1_RSS);
 
 	/* Check all the CPUs have capable of sending SGIs to other CPUs */
 	for_each_online_cpu(i) {
-		bool have_rss = per_cpu(has_rss, i) && per_cpu(has_rss, cpu);
+		bool have_rss = per_cpu(phytium_has_rss, i) && per_cpu(phytium_has_rss, cpu);
 
 		need_rss |= MPIDR_RS(cpu_logical_map(i));
 		if (need_rss && (!have_rss))

@@ -6,6 +6,7 @@
  */
 
 #include <linux/memcontrol.h>
+#include <linux/mm_inline.h>
 #include <linux/writeback.h>
 #include <linux/shmem_fs.h>
 #include <linux/pagemap.h>
@@ -156,8 +157,8 @@
  *
  *		Implementation
  *
- * For each node's file LRU lists, a counter for inactive evictions
- * and activations is maintained (node->inactive_age).
+ * For each node's LRU lists, a counter for inactive evictions and
+ * activations is maintained (node->nonresident_age).
  *
  * On eviction, a snapshot of this counter (along with some bits to
  * identify the node) is stored in the now empty page cache
@@ -167,8 +168,10 @@
  * refault distance will immediately activate the refaulting page.
  */
 
+#define WORKINGSET_SHIFT 1
 #define EVICTION_SHIFT	((BITS_PER_LONG - BITS_PER_XA_VALUE) +	\
-			 1 + NODES_SHIFT + MEM_CGROUP_ID_SHIFT)
+			 WORKINGSET_SHIFT + NODES_SHIFT + \
+			 MEM_CGROUP_ID_SHIFT)
 #define EVICTION_MASK	(~0UL >> EVICTION_SHIFT)
 
 /*
@@ -181,14 +184,22 @@
  */
 static unsigned int bucket_order __read_mostly;
 
+/*
+ * MGLRU may reuse some bits of eviction for better accuracy, but
+ * LRU_GEN_WIDTH and LRU_REFS_WIDTH already took some place.
+ */
+#define LRU_GEN_EVICTION_SHIFT		(EVICTION_SHIFT + LRU_GEN_WIDTH + LRU_REFS_WIDTH)
+#define LRU_GEN_EVICTION_MASK		(EVICTION_MASK >> (LRU_GEN_WIDTH + LRU_REFS_WIDTH))
+#define LRU_GEN_EVICTION_GEN_MASK	(LRU_GEN_EVICTION_MASK & ~(LRU_GEN_EVICTION_MASK << (LRU_GEN_WIDTH + LRU_REFS_WIDTH)))
+static unsigned int lru_gen_bucket_order __read_mostly;
+
 static void *pack_shadow(int memcgid, pg_data_t *pgdat, unsigned long eviction,
 			 bool workingset)
 {
-	eviction >>= bucket_order;
 	eviction &= EVICTION_MASK;
 	eviction = (eviction << MEM_CGROUP_ID_SHIFT) | memcgid;
 	eviction = (eviction << NODES_SHIFT) | pgdat->node_id;
-	eviction = (eviction << 1) | workingset;
+	eviction = (eviction << WORKINGSET_SHIFT) | workingset;
 
 	return xa_mk_value(eviction);
 }
@@ -200,8 +211,8 @@ static void unpack_shadow(void *shadow, int *memcgidp, pg_data_t **pgdat,
 	int memcgid, nid;
 	bool workingset;
 
-	workingset = entry & 1;
-	entry >>= 1;
+	workingset = entry & ((1UL << WORKINGSET_SHIFT) - 1);
+	entry >>= WORKINGSET_SHIFT;
 	nid = entry & ((1UL << NODES_SHIFT) - 1);
 	entry >>= NODES_SHIFT;
 	memcgid = entry & ((1UL << MEM_CGROUP_ID_SHIFT) - 1);
@@ -209,32 +220,438 @@ static void unpack_shadow(void *shadow, int *memcgidp, pg_data_t **pgdat,
 
 	*memcgidp = memcgid;
 	*pgdat = NODE_DATA(nid);
-	*evictionp = entry << bucket_order;
+	*evictionp = entry;
 	*workingsetp = workingset;
+}
+
+#ifdef CONFIG_WORKINGSET_EVICT_EVAL
+void workingset_evict_file(struct lruvec *lruvec, unsigned long nr_pages)
+{
+	do {
+		atomic_long_add(nr_pages, &lruvec->evicted_file);
+	} while ((lruvec = parent_lruvec(lruvec)));
+}
+#endif
+
+#ifdef CONFIG_LRU_GEN
+
+static void *lru_gen_eviction(struct page *page)
+{
+	int hist;
+	unsigned long token;
+	unsigned long min_seq;
+	struct lruvec *lruvec;
+	struct lru_gen_struct *lrugen;
+	int type = page_is_file_lru(page);
+	int delta = hpage_nr_pages(page);
+	int refs = page_lru_refs(page);
+	int tier = lru_tier_from_refs(refs);
+	struct mem_cgroup *memcg = page_memcg(page);
+	struct pglist_data *pgdat = page_pgdat(page);
+
+	/* XXX: kasong: during testing period, keep this BUG_ON to catch
+	 * potential tailing page bug due to folio modification, or maybe
+	 * just move this to hpage helpers */
+	VM_BUG_ON_PAGE(PageTail(page), page);
+	BUILD_BUG_ON(LRU_GEN_WIDTH + LRU_REFS_WIDTH > BITS_PER_LONG - EVICTION_SHIFT);
+
+	lruvec = mem_cgroup_lruvec(memcg, pgdat);
+	lrugen = &lruvec->lrugen;
+	min_seq = READ_ONCE(lrugen->min_seq[type]);
+
+	token = atomic_long_read(&lruvec->nonresident_age);
+	token >>= lru_gen_bucket_order;
+	token &= LRU_GEN_EVICTION_MASK;
+	token <<= (LRU_GEN_WIDTH + LRU_REFS_WIDTH);
+	token |= (((min_seq << LRU_REFS_WIDTH) | max(refs - 1, 0)) & LRU_GEN_EVICTION_GEN_MASK);
+
+	hist = lru_hist_from_seq(min_seq);
+	atomic_long_add(delta, &lrugen->evicted[hist][type][tier]);
+
+	/* keep the workingset ticking */
+	workingset_age_nonresident(lruvec, delta);
+#ifdef CONFIG_WORKINGSET_EVICT_EVAL
+	workingset_evict_file(lruvec, delta);
+#endif
+
+	return pack_shadow(mem_cgroup_id(memcg), pgdat, token, refs);
+}
+
+static void lru_gen_refault(struct page *page, void *shadow, unsigned long *eviction)
+{
+	int hist, tier, refs;
+	int memcg_id;
+	bool workingset;
+	unsigned long token;
+	unsigned long min_seq;
+	struct lruvec *lruvec;
+	struct lru_gen_struct *lrugen;
+	struct mem_cgroup *memcg;
+	struct pglist_data *pgdat;
+	int type = page_is_file_lru(page);
+	int delta = hpage_nr_pages(page);
+
+	/* XXX: kasong: during testing period, keep this BUG_ON to catch
+	 * potential tailing page bug due to folio modification, or maybe
+	 * just move this to hpage helpers */
+	VM_BUG_ON_PAGE(PageTail(page), page);
+
+	unpack_shadow(shadow, &memcg_id, &pgdat, &token, &workingset);
+	*eviction = token >> (LRU_GEN_WIDTH + LRU_REFS_WIDTH);
+	*eviction <<= lru_gen_bucket_order;
+	token &= LRU_GEN_EVICTION_GEN_MASK;
+
+	if (pgdat != page_pgdat(page))
+		return;
+
+	rcu_read_lock();
+
+	memcg = page_memcg_rcu(page);
+	if (memcg_id != mem_cgroup_id(memcg))
+		goto unlock;
+
+	lruvec = mem_cgroup_lruvec(memcg, pgdat);
+	lrugen = &lruvec->lrugen;
+
+	min_seq = READ_ONCE(lrugen->min_seq[type]);
+	if ((token >> LRU_REFS_WIDTH) != (min_seq & (BIT(LRU_GEN_WIDTH) - 1)))
+		goto unlock;
+
+	hist = lru_hist_from_seq(min_seq);
+	/* see the comment in page_lru_refs() */
+	refs = (token & (BIT(LRU_REFS_WIDTH) - 1)) + workingset;
+	tier = lru_tier_from_refs(refs);
+
+	atomic_long_add(delta, &lrugen->refaulted[hist][type][tier]);
+	mod_lruvec_state(lruvec, WORKINGSET_REFAULT_BASE + type, delta);
+
+	/*
+	 * Count the following two cases as stalls:
+	 * 1. For pages accessed through page tables, hotter pages pushed out
+	 *    hot pages which refaulted immediately.
+	 * 2. For pages accessed multiple times through file descriptors,
+	 *    numbers of accesses might have been out of the range.
+	 */
+	if (lru_gen_in_fault() || refs == BIT(LRU_REFS_WIDTH)) {
+		SetPageWorkingset(page);
+		mod_lruvec_state(lruvec, WORKINGSET_RESTORE_BASE + type, delta);
+	}
+unlock:
+	rcu_read_unlock();
+}
+
+#else /* !CONFIG_LRU_GEN */
+
+static void *lru_gen_eviction(struct page *page)
+{
+	return NULL;
+}
+
+static void lru_gen_refault(struct page *page, void *shadow, unsigned long *eviction)
+{
+	return;
+}
+
+#endif /* CONFIG_LRU_GEN */
+
+/* Evaluate the effectively evicted file workingset size */
+#ifdef CONFIG_WORKINGSET_EVICT_EVAL
+
+/* Global aggregator work */
+static struct delayed_work avgs_work;
+
+/*
+ * If a page is evicted and never come back, either this page is really cold or it
+ * is deleted on disk.
+ *
+ * For cold page, it could take up all of memory until kswapd start to shrink it.
+ * For deleted page, the shadow will be gone too, so no refault.
+ *
+ * If a page comes back before it's shadow is released, that's a refault, which means
+ * file page reclaim have gone over-aggressive and that page would not have been evicted
+ * if all the page, include it self, stayed in memory.
+ */
+static void workingset_refault_evaluation(struct page *page, struct mem_cgroup *memcg,
+					  struct pglist_data *pgdat, unsigned long eviction)
+{
+	bool file = page_is_file_lru(page);
+	unsigned long refault, refault_distance;
+	unsigned long memcg_limit_pg, memcg_usage_pg;
+	unsigned long balanced_value;
+	unsigned long remain_distance;
+
+	struct lruvec *lruvec;
+
+	/*
+	 * We only track file page, anon page can be simply obtained by reading
+	 * swap device status.
+	 */
+	if (!file)
+		return;
+
+	/* If original memcg is gone, account this to new memcg the page being read from */
+	if (!memcg) {
+		memcg = page_memcg(page);
+		pgdat = page_pgdat(page);
+	}
+
+	lruvec = mem_cgroup_lruvec(memcg, pgdat);
+	/* XXX: memcg can be NULL, go through lruvec */
+	if (!memcg)
+		memcg = lruvec_memcg(lruvec);
+
+	if (!memcg)
+		return;
+
+	/*
+	 * Calc the refault distance and limit by available memory.
+	 */
+	refault = atomic_long_read(&lruvec->nonresident_age);
+	if (lru_gen_enabled())
+		refault_distance = (refault - eviction) & LRU_GEN_EVICTION_MASK;
+	else
+		refault_distance = (refault - eviction) & EVICTION_MASK;
+
+	/* If limit not set, use total ram size */
+	memcg_limit_pg = memcg->memory.max;
+	if (memcg_limit_pg == PAGE_COUNTER_MAX)
+		memcg_limit_pg = totalram_pages();
+
+	/* Get the current memory usage of this cgroup */
+	if (mem_cgroup_is_root(memcg))
+		memcg_usage_pg = memcg_page_state(memcg, NR_FILE_PAGES) + memcg_page_state(memcg, NR_ANON_MAPPED);
+	else
+		memcg_usage_pg = page_counter_read(&memcg->memory);
+
+	remain_distance = memcg_limit_pg - memcg_usage_pg;
+	balanced_value = min(refault_distance, remain_distance);
+
+	do {
+		/*
+		 * Not taking any lock, for better performance, may lead to some
+		 * event got lost, but it's just a estimation anyway.
+		 */
+		WRITE_ONCE(lruvec->eval_count, lruvec->eval_count + 1);
+		WRITE_ONCE(lruvec->total_distance, lruvec->total_distance + balanced_value);
+	} while ((lruvec = parent_lruvec(lruvec)));
+}
+
+#define FSHIFT		12		/* 12 of bits of precision */
+#define FIXED_P		(1 << FSHIFT)	/* fixed-point */
+#define EVAL_FREQ	(10 * HZ + 1 )	/* 10 sec intervals */
+#define EXP_1		3467		/* 1/exp(10sec/1min), caculated with FIXED_P / math.exp(10.0/60) */
+#define EXP_10		4028		/* 1/exp(10sec/10min), same as above */
+#define EXP_30		4073		/* 1/exp(10sec/30min), same as above */
+#define EXP_60		4084		/* 1/exp(10sec/60min), same as above */
+
+/*
+ * a1 = a0 * e + a * (1 - e), same as calc_load.
+ */
+static inline unsigned long
+calc_avg(unsigned long prev_val, unsigned long exp, unsigned long next_val)
+{
+	unsigned long ret;
+
+	ret = prev_val * exp + next_val * (FIXED_P - exp);
+	if (next_val >= prev_val)
+		ret += FIXED_P-1;
+
+	return ret / FIXED_P;
+}
+
+/*
+ * Trigger every 10s (EVAL_FREQ).
+ */
+static void evict_eval_work(struct work_struct *work)
+{
+	struct delayed_work *dwork;
+	struct mem_cgroup *memcg;
+	unsigned long memcg_limit_pg, memcg_usage_pg, memcg_avail_pg;
+
+	/*
+	 * Three things to calculate here:
+	 *
+	 * memcg->workingset_valid_eviction_*:  corrected reading of valid evictions
+	 * (may plus activitions) of a memcg. Indicats the valid amount of memory ever get evicted.
+	 * This value tends to get really large, so correct it in a way to limit it's size.
+	 *
+	 * lruvec->workingset_watermark_*: corrected max value of avg refault distance
+	 * of a memcg.
+	 *
+	 * lruvec->workingset_refault_distance_*: avg refault distance
+	 * of a memcg. Indicats the most recent refault distances.
+	 *
+	 */
+	memcg = mem_cgroup_iter(NULL, NULL, NULL);
+	for (; memcg != NULL; memcg = mem_cgroup_iter(NULL, memcg, NULL)) {
+		int nid;
+		unsigned long lru_period_distance, lru_period_watermark;
+		unsigned long cg_eviction = 0;
+		unsigned long active_page = 0;
+		unsigned long remaining_watermark;
+
+		/* If limit not set, use total ram size */
+		memcg_limit_pg = memcg->memory.max;
+		if (memcg_limit_pg == PAGE_COUNTER_MAX)
+			memcg_limit_pg = totalram_pages();
+
+		/* Get the current memory usage of this cgroup */
+		if (mem_cgroup_is_root(memcg))
+			memcg_usage_pg = memcg_page_state(memcg, NR_FILE_PAGES) + memcg_page_state(memcg, NR_ANON_MAPPED);
+		else
+			memcg_usage_pg = page_counter_read(&memcg->memory);
+
+		/* Get the current available memory of this cgroup, neither valid_eviction or refault should exceed this */
+		memcg_avail_pg = memcg_limit_pg - memcg_usage_pg;
+
+		/* Calculate workingset_refault_distance_* */
+		remaining_watermark = memcg_avail_pg;
+		for_each_node_state(nid, N_MEMORY) {
+			struct lruvec *lruvec = &memcg->nodeinfo[nid]->lruvec;
+
+			/* If refault ever happend, update using new value, else keep momentum using last value */
+			if (lruvec->eval_count) {
+				lru_period_distance = READ_ONCE(lruvec->total_distance) / READ_ONCE(lruvec->eval_count);
+
+				WRITE_ONCE(lruvec->eval_count, 0);
+				WRITE_ONCE(lruvec->total_distance, 0);
+			} else {
+				lru_period_distance = 0;
+			}
+
+			if (lru_period_distance) {
+				lruvec->workingset_refault_distance_last = lru_period_distance;
+				lruvec->workingset_refault_distance_avg[0] = calc_avg(
+						lruvec->workingset_refault_distance_avg[0], EXP_1, lru_period_distance);
+				lruvec->workingset_refault_distance_avg[1] = calc_avg(
+						lruvec->workingset_refault_distance_avg[1], EXP_10, lru_period_distance);
+				lruvec->workingset_refault_distance_avg[2] = calc_avg(
+						lruvec->workingset_refault_distance_avg[2], EXP_30, lru_period_distance);
+			}
+
+			/* Make sure the watermark drops slowly, and consider caches are drained to 0 after 1 more hour of idle */
+			lru_period_watermark = max(lru_period_distance, lruvec->workingset_watermark_last);
+			lru_period_watermark = calc_avg(lru_period_watermark, EXP_60, 0);
+
+			/* Make sure all lruvec's refault distance doesn't add up to a value larger than total memory */
+			lru_period_watermark = min(remaining_watermark, lru_period_watermark);
+
+			lruvec->workingset_watermark_last = lru_period_watermark;
+			lruvec->workingset_watermark_avg[0] = calc_avg(
+					lruvec->workingset_watermark_avg[0], EXP_1, lru_period_watermark);
+			lruvec->workingset_watermark_avg[1] = calc_avg(
+					lruvec->workingset_watermark_avg[1], EXP_10, lru_period_watermark);
+			lruvec->workingset_watermark_avg[2] = calc_avg(
+					lruvec->workingset_watermark_avg[2], EXP_30, lru_period_watermark);
+			remaining_watermark -= lru_period_watermark;
+
+			/* For memcg's workingset_valid_eviction_* */
+			active_page += lruvec_page_state(lruvec, NR_ACTIVE_FILE) + lruvec_page_state(lruvec, NR_ACTIVE_ANON);
+			cg_eviction += atomic_long_read(&lruvec->evicted_file);
+		}
+
+		/* It could soon exceed memcg_avail_pg, balance using max memory and watermark */
+		cg_eviction = min(cg_eviction, memcg_avail_pg);
+
+		/*
+		 * XXX: watermark is legacy only
+		 */
+		if (READ_ONCE(memcg->memory.watermark) > active_page)
+			cg_eviction = min(cg_eviction, READ_ONCE(memcg->memory.watermark) - active_page);
+
+		/* Make it a evict distance of about past hour */
+		memcg->workingset_valid_eviction_last = max(cg_eviction, memcg->workingset_eviction_last) - memcg->workingset_eviction_last;
+		memcg->workingset_eviction_last = calc_avg(memcg->workingset_eviction_last, EXP_60, cg_eviction);
+
+		memcg->workingset_valid_eviction_avg[0] = calc_avg(
+				memcg->workingset_valid_eviction_avg[0], EXP_1, memcg->workingset_valid_eviction_last);
+		memcg->workingset_valid_eviction_avg[1] = calc_avg(
+				memcg->workingset_valid_eviction_avg[1], EXP_10, memcg->workingset_valid_eviction_last);
+		memcg->workingset_valid_eviction_avg[2] = calc_avg(
+				memcg->workingset_valid_eviction_avg[2], EXP_30, memcg->workingset_valid_eviction_last);
+	}
+
+	dwork = to_delayed_work(work);
+	schedule_delayed_work(dwork, EVAL_FREQ + 1);
+}
+
+static int __init workingset_file_eval_init(void)
+{
+	INIT_DELAYED_WORK(&avgs_work, evict_eval_work);
+	schedule_delayed_work(&avgs_work, EVAL_FREQ + 1);
+
+	return 0;
+}
+module_init(workingset_file_eval_init);
+#else
+static void workingset_refault_evaluation(struct page *page, struct mem_cgroup *memcg,
+					  struct pglist_data *pgdat, unsigned long eviction)
+{
+	return;
+}
+#endif /* CONFIG_WORKINGSET_EVICT_EVAL */
+
+/**
+ * workingset_age_nonresident - age non-resident entries as LRU ages
+ * @memcg: the lruvec that was aged
+ * @nr_pages: the number of pages to count
+ *
+ * As in-memory pages are aged, non-resident pages need to be aged as
+ * well, in order for the refault distances later on to be comparable
+ * to the in-memory dimensions. This function allows reclaim and LRU
+ * operations to drive the non-resident aging along in parallel.
+ */
+void workingset_age_nonresident(struct lruvec *lruvec, unsigned long nr_pages)
+{
+	/*
+	 * Reclaiming a cgroup means reclaiming all its children in a
+	 * round-robin fashion. That means that each cgroup has an LRU
+	 * order that is composed of the LRU orders of its child
+	 * cgroups; and every page has an LRU position not just in the
+	 * cgroup that owns it, but in all of that group's ancestors.
+	 *
+	 * So when the physical inactive list of a leaf cgroup ages,
+	 * the virtual inactive lists of all its parents, including
+	 * the root cgroup's, age as well.
+	 */
+	do {
+		atomic_long_add(nr_pages, &lruvec->nonresident_age);
+	} while ((lruvec = parent_lruvec(lruvec)));
 }
 
 /**
  * workingset_eviction - note the eviction of a page from memory
+ * @target_memcg: the cgroup that is causing the reclaim
  * @page: the page being evicted
  *
  * Returns a shadow entry to be stored in @page->mapping->i_pages in place
  * of the evicted @page so that a later refault can be detected.
  */
-void *workingset_eviction(struct page *page)
+void *workingset_eviction(struct page *page, struct mem_cgroup *target_memcg)
 {
 	struct pglist_data *pgdat = page_pgdat(page);
-	struct mem_cgroup *memcg = page_memcg(page);
-	int memcgid = mem_cgroup_id(memcg);
 	unsigned long eviction;
 	struct lruvec *lruvec;
+	int memcgid;
 
 	/* Page is fully exclusive and pins page->mem_cgroup */
 	VM_BUG_ON_PAGE(PageLRU(page), page);
 	VM_BUG_ON_PAGE(page_count(page), page);
 	VM_BUG_ON_PAGE(!PageLocked(page), page);
 
-	lruvec = mem_cgroup_lruvec(pgdat, memcg);
-	eviction = atomic_long_inc_return(&lruvec->inactive_age);
+	if (lru_gen_enabled())
+		return lru_gen_eviction(page);
+
+	lruvec = mem_cgroup_lruvec(target_memcg, pgdat);
+	/* XXX: target_memcg can be NULL, go through lruvec */
+	memcgid = mem_cgroup_id(lruvec_memcg(lruvec));
+	eviction = atomic_long_read(&lruvec->nonresident_age);
+	eviction >>= bucket_order;
+	workingset_age_nonresident(lruvec, thp_nr_pages(page));
+#ifdef CONFIG_WORKINGSET_EVICT_EVAL
+	workingset_evict_file(lruvec, thp_nr_pages(page));
+#endif
+
 	return pack_shadow(memcgid, pgdat, eviction, PageWorkingset(page));
 }
 
@@ -244,13 +661,17 @@ void *workingset_eviction(struct page *page)
  * @shadow: shadow entry of the evicted page
  *
  * Calculates and evaluates the refault distance of the previously
- * evicted page in the context of the node it was allocated in.
+ * evicted page in the context of the node and the memcg whose memory
+ * pressure caused the eviction.
  */
 void workingset_refault(struct page *page, void *shadow)
 {
+	bool file = page_is_file_lru(page);
+	struct mem_cgroup *eviction_memcg;
+	struct lruvec *eviction_lruvec;
 	unsigned long refault_distance;
+	unsigned long workingset_size;
 	struct pglist_data *pgdat;
-	unsigned long active_file;
 	struct mem_cgroup *memcg;
 	unsigned long eviction;
 	struct lruvec *lruvec;
@@ -259,6 +680,13 @@ void workingset_refault(struct page *page, void *shadow)
 	int memcgid;
 
 	unpack_shadow(shadow, &memcgid, &pgdat, &eviction, &workingset);
+	eviction <<= bucket_order;
+
+	if (lru_gen_enabled()) {
+		lru_gen_refault(page, shadow, &eviction);
+		/* Simple diabled the workingset detection below, it's done by MGLRU already */
+		workingset = false;
+	}
 
 	rcu_read_lock();
 	/*
@@ -277,49 +705,82 @@ void workingset_refault(struct page *page, void *shadow)
 	 * would be better if the root_mem_cgroup existed in all
 	 * configurations instead.
 	 */
-	memcg = mem_cgroup_from_id(memcgid);
-	if (!mem_cgroup_disabled() && !memcg)
+	eviction_memcg = mem_cgroup_from_id(memcgid);
+	if (!mem_cgroup_disabled() && !eviction_memcg)
 		goto out;
-	lruvec = mem_cgroup_lruvec(pgdat, memcg);
-	refault = atomic_long_read(&lruvec->inactive_age);
-	active_file = lruvec_lru_size(lruvec, LRU_ACTIVE_FILE, MAX_NR_ZONES);
+	eviction_lruvec = mem_cgroup_lruvec(eviction_memcg, pgdat);
+	refault = atomic_long_read(&eviction_lruvec->nonresident_age);
+
+	/* For CONFIG_WORKINGSET_EVICT_EVAL */
+	workingset_refault_evaluation(page, eviction_memcg, pgdat, eviction);
 
 	/*
 	 * Calculate the refault distance
 	 *
 	 * The unsigned subtraction here gives an accurate distance
-	 * across inactive_age overflows in most cases. There is a
+	 * across nonresident_age overflows in most cases. There is a
 	 * special case: usually, shadow entries have a short lifetime
 	 * and are either refaulted or reclaimed along with the inode
 	 * before they get too old.  But it is not impossible for the
-	 * inactive_age to lap a shadow entry in the field, which can
-	 * then result in a false small refault distance, leading to a
-	 * false activation should this old entry actually refault
-	 * again.  However, earlier kernels used to deactivate
+	 * nonresident_age to lap a shadow entry in the field, which
+	 * can then result in a false small refault distance, leading
+	 * to a false activation should this old entry actually
+	 * refault again.  However, earlier kernels used to deactivate
 	 * unconditionally with *every* reclaim invocation for the
 	 * longest time, so the occasional inappropriate activation
 	 * leading to pressure on the active list is not a problem.
 	 */
-	refault_distance = (refault - eviction) & EVICTION_MASK;
+	if (lru_gen_enabled())
+		refault_distance = (refault - eviction) & LRU_GEN_EVICTION_MASK;
+	else
+		refault_distance = (refault - eviction) & EVICTION_MASK;
 
-	inc_lruvec_state(lruvec, WORKINGSET_REFAULT);
+	/*
+	 * The activation decision for this page is made at the level
+	 * where the eviction occurred, as that is where the LRU order
+	 * during page reclaim is being determined.
+	 *
+	 * However, the cgroup that will own the page is the one that
+	 * is actually experiencing the refault event.
+	 */
+	memcg = page_memcg(page);
+	lruvec = mem_cgroup_lruvec(memcg, pgdat);
+
+	inc_lruvec_state(lruvec, WORKINGSET_REFAULT_BASE + file);
 
 	/*
 	 * Compare the distance to the existing workingset size. We
-	 * don't act on pages that couldn't stay resident even if all
-	 * the memory was available to the page cache.
+	 * don't activate pages that couldn't stay resident even if
+	 * all the memory was available to the workingset. Whether
+	 * workingset competition needs to consider anon or not depends
+	 * on having swap.
 	 */
-	if (refault_distance > active_file)
+	workingset_size = lruvec_page_state(eviction_lruvec, NR_ACTIVE_FILE);
+	if (!file) {
+		workingset_size += lruvec_page_state(eviction_lruvec,
+						     NR_INACTIVE_FILE);
+	}
+	if (mem_cgroup_get_nr_swap_pages(memcg) > 0) {
+		workingset_size += lruvec_page_state(eviction_lruvec,
+						     NR_ACTIVE_ANON);
+		if (file) {
+			workingset_size += lruvec_page_state(eviction_lruvec,
+						     NR_INACTIVE_ANON);
+		}
+	}
+	if (refault_distance > workingset_size)
 		goto out;
 
 	SetPageActive(page);
-	atomic_long_inc(&lruvec->inactive_age);
-	inc_lruvec_state(lruvec, WORKINGSET_ACTIVATE);
+	workingset_age_nonresident(lruvec, thp_nr_pages(page));
+	inc_lruvec_state(lruvec, WORKINGSET_ACTIVATE_BASE + file);
 
 	/* Page was active prior to eviction */
 	if (workingset) {
 		SetPageWorkingset(page);
-		inc_lruvec_state(lruvec, WORKINGSET_RESTORE);
+		/* XXX: Move to lru_cache_add() when it supports new vs putback */
+		lru_note_cost_page(page);
+		inc_lruvec_state(lruvec, WORKINGSET_RESTORE_BASE + file);
 	}
 out:
 	rcu_read_unlock();
@@ -345,8 +806,8 @@ void workingset_activation(struct page *page)
 	memcg = page_memcg_rcu(page);
 	if (!mem_cgroup_disabled() && !memcg)
 		goto out;
-	lruvec = mem_cgroup_lruvec(page_pgdat(page), memcg);
-	atomic_long_inc(&lruvec->inactive_age);
+	lruvec = mem_cgroup_page_lruvec(page, page_pgdat(page));
+	workingset_age_nonresident(lruvec, thp_nr_pages(page));
 out:
 	rcu_read_unlock();
 }
@@ -426,12 +887,14 @@ static unsigned long count_shadow_nodes(struct shrinker *shrinker,
 		struct lruvec *lruvec;
 		int i;
 
-		lruvec = mem_cgroup_lruvec(NODE_DATA(sc->nid), sc->memcg);
+		lruvec = mem_cgroup_lruvec(sc->memcg, NODE_DATA(sc->nid));
 		for (pages = 0, i = 0; i < NR_LRU_LISTS; i++)
 			pages += lruvec_page_state_local(lruvec,
 							 NR_LRU_BASE + i);
-		pages += lruvec_page_state_local(lruvec, NR_SLAB_RECLAIMABLE);
-		pages += lruvec_page_state_local(lruvec, NR_SLAB_UNRECLAIMABLE);
+		pages += lruvec_page_state_local(
+			lruvec, NR_SLAB_RECLAIMABLE_B) >> PAGE_SHIFT;
+		pages += lruvec_page_state_local(
+			lruvec, NR_SLAB_UNRECLAIMABLE_B) >> PAGE_SHIFT;
 	} else
 #endif
 		pages = node_present_pages(sc->nid);
@@ -539,6 +1002,8 @@ static int __init workingset_init(void)
 	unsigned int max_order;
 	int ret;
 
+	unsigned int lru_gen_timestamp_bits;
+
 	BUILD_BUG_ON(BITS_PER_LONG < EVICTION_SHIFT);
 	/*
 	 * Calculate the eviction bucket size to cover the longest
@@ -551,8 +1016,17 @@ static int __init workingset_init(void)
 	max_order = fls_long(totalram_pages() - 1);
 	if (max_order > timestamp_bits)
 		bucket_order = max_order - timestamp_bits;
+
 	pr_info("workingset: timestamp_bits=%d max_order=%d bucket_order=%u\n",
 	       timestamp_bits, max_order, bucket_order);
+
+	BUILD_BUG_ON(BITS_PER_LONG < LRU_GEN_EVICTION_SHIFT);
+	lru_gen_timestamp_bits = BITS_PER_LONG - LRU_GEN_EVICTION_SHIFT;
+	if (max_order > lru_gen_timestamp_bits)
+		lru_gen_bucket_order = max_order - timestamp_bits;
+
+	pr_info("workingset: lru_gen_timestamp_bits=%d max_order=%d lru_gen_bucket_order=%u\n",
+	       lru_gen_timestamp_bits, max_order, lru_gen_bucket_order);
 
 	ret = prealloc_shrinker(&workingset_shadow_shrinker);
 	if (ret)

@@ -106,7 +106,6 @@ static int bpf_trampoline_update(struct bpf_trampoline *tr)
 	void *new_image = tr->image + (tr->selector & 1) * PAGE_SIZE/2;
 	struct bpf_tramp_progs *tprogs;
 	u32 flags = BPF_TRAMP_F_RESTORE_REGS;
-	struct bpf_prog_aux *aux;
 	int err, total;
 
 	tprogs = bpf_trampoline_get_progs(tr, &total);

@@ -27,10 +27,12 @@ the Linux memory management.
 
    concepts
    cma_debugfs
+   damon/index
    hugetlbpage
    idle_page_tracking
    ksm
    memory-hotplug
+   multigen_lru
    numa_memory_policy
    numaperf
    pagemap

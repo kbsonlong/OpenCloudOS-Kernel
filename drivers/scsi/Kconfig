@@ -1151,6 +1151,7 @@ source "drivers/scsi/qedf/Kconfig"
 
 config SCSI_LPFC
 	tristate "Emulex LightPulse Fibre Channel Support"
+	depends on THIRDPARTY_LPFC != m && THIRDPARTY_LPFC != y
 	depends on PCI && SCSI
 	depends on SCSI_FC_ATTRS
 	depends on NVME_TARGET_FC || NVME_TARGET_FC=n
@@ -1162,7 +1163,7 @@ config SCSI_LPFC
 
 config SCSI_LPFC_DEBUG_FS
 	bool "Emulex LightPulse Fibre Channel debugfs Support"
-	depends on SCSI_LPFC && DEBUG_FS
+	depends on (SCSI_LPFC || THIRDPARTY_LPFC)  && DEBUG_FS
 	---help---
 	  This makes debugging information from the lpfc driver
 	  available via the debugfs filesystem.

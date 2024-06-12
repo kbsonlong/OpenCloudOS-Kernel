@@ -31,6 +31,7 @@
 #define MODULE_SUPPORTED_DEVICE(name)
 
 #define MODULE_NAME_LEN MAX_PARAM_PREFIX_LEN
+#define MODULE_SIGN_ACCOUNT_LEN		256
 
 struct modversion_info {
 	unsigned long crc;
@@ -360,6 +361,9 @@ struct module {
 
 	/* Unique handle for this module */
 	char name[MODULE_NAME_LEN];
+#ifdef CONFIG_MODULE_SIG
+	char sign_account[MODULE_SIGN_ACCOUNT_LEN];
+#endif
 
 	/* Sysfs stuff. */
 	struct module_kobject mkobj;
@@ -440,6 +444,11 @@ struct module {
 	/* Section attributes */
 	struct module_sect_attrs *sect_attrs;
 
+	KABI_RESERVE(1);
+	KABI_RESERVE(2);
+	KABI_RESERVE(3);
+	KABI_RESERVE(4);
+
 	/* Notes attributes */
 	struct module_notes_attrs *notes_attrs;
 #endif
@@ -447,11 +456,6 @@ struct module {
 	/* The command line arguments (may be mangled).  People like
 	   keeping pointers to this stuff */
 	char *args;
-
-	KABI_RESERVE(1);
-	KABI_RESERVE(2);
-	KABI_RESERVE(3);
-	KABI_RESERVE(4);
 
 #ifdef CONFIG_SMP
 	/* Per-cpu data. */

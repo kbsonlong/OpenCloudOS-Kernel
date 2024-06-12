@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2013, Intel Corporation. */
+/* Copyright(c) 2013 - 2018 Intel Corporation. */
 
 #include "iavf_status.h"
 #include "iavf_type.h"
@@ -81,7 +81,6 @@ static enum iavf_status iavf_alloc_adminq_arq_ring(struct iavf_hw *hw)
  **/
 static void iavf_free_adminq_asq(struct iavf_hw *hw)
 {
-	iavf_free_virt_mem(hw, &hw->aq.asq.cmd_buf);
 	iavf_free_dma_mem(hw, &hw->aq.asq.desc_buf);
 }
 
@@ -103,9 +102,9 @@ static void iavf_free_adminq_arq(struct iavf_hw *hw)
  **/
 static enum iavf_status iavf_alloc_arq_bufs(struct iavf_hw *hw)
 {
-	enum iavf_status ret_code;
 	struct iavf_aq_desc *desc;
 	struct iavf_dma_mem *bi;
+	enum iavf_status ret_code;
 	int i;
 
 	/* We'll be allocating the buffer info memory first, then we can
@@ -114,7 +113,8 @@ static enum iavf_status iavf_alloc_arq_bufs(struct iavf_hw *hw)
 
 	/* buffer_info structures do not need alignment */
 	ret_code = iavf_allocate_virt_mem(hw, &hw->aq.arq.dma_head,
-		(hw->aq.num_arq_entries * sizeof(struct iavf_dma_mem)));
+					  (hw->aq.num_arq_entries *
+					   sizeof(struct iavf_dma_mem)));
 	if (ret_code)
 		goto alloc_arq_bufs;
 	hw->aq.arq.r.arq_bi = (struct iavf_dma_mem *)hw->aq.arq.dma_head.va;
@@ -170,13 +170,14 @@ unwind_alloc_arq_bufs:
  **/
 static enum iavf_status iavf_alloc_asq_bufs(struct iavf_hw *hw)
 {
-	enum iavf_status ret_code;
 	struct iavf_dma_mem *bi;
+	enum iavf_status ret_code;
 	int i;
 
 	/* No mapped memory needed yet, just the buffer info structures */
 	ret_code = iavf_allocate_virt_mem(hw, &hw->aq.asq.dma_head,
-		(hw->aq.num_asq_entries * sizeof(struct iavf_dma_mem)));
+					  (hw->aq.num_asq_entries *
+					   sizeof(struct iavf_dma_mem)));
 	if (ret_code)
 		goto alloc_asq_bufs;
 	hw->aq.asq.r.asq_bi = (struct iavf_dma_mem *)hw->aq.asq.dma_head.va;
@@ -323,6 +324,7 @@ static enum iavf_status iavf_config_arq_regs(struct iavf_hw *hw)
 static enum iavf_status iavf_init_asq(struct iavf_hw *hw)
 {
 	enum iavf_status ret_code = 0;
+	int i;
 
 	if (hw->aq.asq.count > 0) {
 		/* queue already initialized */
@@ -353,18 +355,19 @@ static enum iavf_status iavf_init_asq(struct iavf_hw *hw)
 	/* initialize base registers */
 	ret_code = iavf_config_asq_regs(hw);
 	if (ret_code)
-		goto init_config_regs;
+		goto init_free_asq_bufs;
 
 	/* success! */
 	hw->aq.asq.count = hw->aq.num_asq_entries;
 	goto init_adminq_exit;
 
+init_free_asq_bufs:
+	for (i = 0; i < hw->aq.num_asq_entries; i++)
+		iavf_free_dma_mem(hw, &hw->aq.asq.r.asq_bi[i]);
+	iavf_free_virt_mem(hw, &hw->aq.asq.dma_head);
+
 init_adminq_free_rings:
 	iavf_free_adminq_asq(hw);
-	return ret_code;
-
-init_config_regs:
-	iavf_free_asq_bufs(hw);
 
 init_adminq_exit:
 	return ret_code;
@@ -386,6 +389,7 @@ init_adminq_exit:
 static enum iavf_status iavf_init_arq(struct iavf_hw *hw)
 {
 	enum iavf_status ret_code = 0;
+	int i;
 
 	if (hw->aq.arq.count > 0) {
 		/* queue already initialized */
@@ -416,12 +420,16 @@ static enum iavf_status iavf_init_arq(struct iavf_hw *hw)
 	/* initialize base registers */
 	ret_code = iavf_config_arq_regs(hw);
 	if (ret_code)
-		goto init_adminq_free_rings;
+		goto init_free_arq_bufs;
 
 	/* success! */
 	hw->aq.arq.count = hw->aq.num_arq_entries;
 	goto init_adminq_exit;
 
+init_free_arq_bufs:
+	for (i = 0; i < hw->aq.num_arq_entries; i++)
+		iavf_free_dma_mem(hw, &hw->aq.arq.r.arq_bi[i]);
+	iavf_free_virt_mem(hw, &hw->aq.arq.dma_head);
 init_adminq_free_rings:
 	iavf_free_adminq_arq(hw);
 
@@ -439,7 +447,7 @@ static enum iavf_status iavf_shutdown_asq(struct iavf_hw *hw)
 {
 	enum iavf_status ret_code = 0;
 
-	iavf_acquire_spinlock(&hw->aq.asq_spinlock);
+	mutex_lock(&hw->aq.asq_mutex);
 
 	if (hw->aq.asq.count == 0) {
 		ret_code = IAVF_ERR_NOT_READY;
@@ -459,7 +467,7 @@ static enum iavf_status iavf_shutdown_asq(struct iavf_hw *hw)
 	iavf_free_asq_bufs(hw);
 
 shutdown_asq_out:
-	iavf_release_spinlock(&hw->aq.asq_spinlock);
+	mutex_unlock(&hw->aq.asq_mutex);
 	return ret_code;
 }
 
@@ -473,7 +481,7 @@ static enum iavf_status iavf_shutdown_arq(struct iavf_hw *hw)
 {
 	enum iavf_status ret_code = 0;
 
-	iavf_acquire_spinlock(&hw->aq.arq_spinlock);
+	mutex_lock(&hw->aq.arq_mutex);
 
 	if (hw->aq.arq.count == 0) {
 		ret_code = IAVF_ERR_NOT_READY;
@@ -493,7 +501,7 @@ static enum iavf_status iavf_shutdown_arq(struct iavf_hw *hw)
 	iavf_free_arq_bufs(hw);
 
 shutdown_arq_out:
-	iavf_release_spinlock(&hw->aq.arq_spinlock);
+	mutex_unlock(&hw->aq.arq_mutex);
 	return ret_code;
 }
 
@@ -520,8 +528,6 @@ enum iavf_status iavf_init_adminq(struct iavf_hw *hw)
 		ret_code = IAVF_ERR_CONFIG;
 		goto init_adminq_exit;
 	}
-	iavf_init_spinlock(&hw->aq.asq_spinlock);
-	iavf_init_spinlock(&hw->aq.arq_spinlock);
 
 	/* Set up register offsets */
 	iavf_adminq_init_regs(hw);
@@ -532,7 +538,7 @@ enum iavf_status iavf_init_adminq(struct iavf_hw *hw)
 	/* allocate the ASQ */
 	ret_code = iavf_init_asq(hw);
 	if (ret_code)
-		goto init_adminq_destroy_spinlocks;
+		goto init_adminq_destroy_locks;
 
 	/* allocate the ARQ */
 	ret_code = iavf_init_arq(hw);
@@ -544,9 +550,7 @@ enum iavf_status iavf_init_adminq(struct iavf_hw *hw)
 
 init_adminq_free_asq:
 	iavf_shutdown_asq(hw);
-init_adminq_destroy_spinlocks:
-	iavf_destroy_spinlock(&hw->aq.asq_spinlock);
-	iavf_destroy_spinlock(&hw->aq.arq_spinlock);
+init_adminq_destroy_locks:
 
 init_adminq_exit:
 	return ret_code;
@@ -565,8 +569,6 @@ enum iavf_status iavf_shutdown_adminq(struct iavf_hw *hw)
 
 	iavf_shutdown_asq(hw);
 	iavf_shutdown_arq(hw);
-	iavf_destroy_spinlock(&hw->aq.asq_spinlock);
-	iavf_destroy_spinlock(&hw->aq.arq_spinlock);
 
 	return ret_code;
 }
@@ -579,7 +581,7 @@ enum iavf_status iavf_shutdown_adminq(struct iavf_hw *hw)
  **/
 static u16 iavf_clean_asq(struct iavf_hw *hw)
 {
-	struct iavf_adminq_ring *asq = &(hw->aq.asq);
+	struct iavf_adminq_ring *asq = &hw->aq.asq;
 	struct iavf_asq_cmd_details *details;
 	u16 ntc = asq->next_to_clean;
 	struct iavf_aq_desc desc_cb;
@@ -594,11 +596,12 @@ static u16 iavf_clean_asq(struct iavf_hw *hw)
 		if (details->callback) {
 			IAVF_ADMINQ_CALLBACK cb_func =
 					(IAVF_ADMINQ_CALLBACK)details->callback;
-			memcpy(&desc_cb, desc, sizeof(struct iavf_aq_desc));
+			desc_cb = *desc;
 			cb_func(hw, &desc_cb);
 		}
-		memset(desc, 0, sizeof(*desc));
-		memset(details, 0, sizeof(*details));
+		memset((void *)desc, 0, sizeof(struct iavf_aq_desc));
+		memset((void *)details, 0,
+		       sizeof(struct iavf_asq_cmd_details));
 		ntc++;
 		if (ntc == asq->count)
 			ntc = 0;
@@ -624,7 +627,6 @@ bool iavf_asq_done(struct iavf_hw *hw)
 	 * timing reliability than DD bit
 	 */
 	return rd32(hw, hw->aq.asq.head) == hw->aq.asq.next_to_use;
-
 }
 
 /**
@@ -639,22 +641,20 @@ bool iavf_asq_done(struct iavf_hw *hw)
  *  queue.  It runs the queue, cleans the queue, etc
  **/
 enum iavf_status iavf_asq_send_command(struct iavf_hw *hw,
-				struct iavf_aq_desc *desc,
-				void *buff, /* can be NULL */
-				u16  buff_size,
-				struct iavf_asq_cmd_details *cmd_details)
+				       struct iavf_aq_desc *desc,
+				       void *buff, /* can be NULL */
+				       u16  buff_size,
+				       struct iavf_asq_cmd_details *cmd_details)
 {
-	enum iavf_status status = 0;
 	struct iavf_dma_mem *dma_buff = NULL;
 	struct iavf_asq_cmd_details *details;
 	struct iavf_aq_desc *desc_on_ring;
 	bool cmd_completed = false;
+	enum iavf_status status = 0;
 	u16  retval = 0;
 	u32  val = 0;
 
-	iavf_acquire_spinlock(&hw->aq.asq_spinlock);
-
-	hw->aq.asq_last_status = IAVF_AQ_RC_OK;
+	mutex_lock(&hw->aq.asq_mutex);
 
 	if (hw->aq.asq.count == 0) {
 		iavf_debug(hw, IAVF_DEBUG_AQ_MESSAGE,
@@ -662,6 +662,8 @@ enum iavf_status iavf_asq_send_command(struct iavf_hw *hw,
 		status = IAVF_ERR_QUEUE_EMPTY;
 		goto asq_send_command_error;
 	}
+
+	hw->aq.asq_last_status = IAVF_AQ_RC_OK;
 
 	val = rd32(hw, hw->aq.asq.head);
 	if (val >= hw->aq.num_asq_entries) {
@@ -673,8 +675,7 @@ enum iavf_status iavf_asq_send_command(struct iavf_hw *hw,
 
 	details = IAVF_ADMINQ_DETAILS(hw->aq.asq, hw->aq.asq.next_to_use);
 	if (cmd_details) {
-		memcpy(details, cmd_details,
-		       sizeof(struct iavf_asq_cmd_details));
+		*details = *cmd_details;
 
 		/* If the cmd_details are defined copy the cookie.  The
 		 * cpu_to_le32 is not needed here because the data is ignored
@@ -730,11 +731,11 @@ enum iavf_status iavf_asq_send_command(struct iavf_hw *hw,
 	desc_on_ring = IAVF_ADMINQ_DESC(hw->aq.asq, hw->aq.asq.next_to_use);
 
 	/* if the desc is available copy the temp desc to the right place */
-	memcpy(desc_on_ring, desc, sizeof(struct iavf_aq_desc));
+	*desc_on_ring = *desc;
 
 	/* if buff is not NULL assume indirect command */
-	if (buff != NULL) {
-		dma_buff = &(hw->aq.asq.r.asq_bi[hw->aq.asq.next_to_use]);
+	if (buff) {
+		dma_buff = &hw->aq.asq.r.asq_bi[hw->aq.asq.next_to_use];
 		/* copy the user buff into the respective DMA buff */
 		memcpy(dma_buff->va, buff, buff_size);
 		desc_on_ring->datalen = cpu_to_le16(buff_size);
@@ -777,8 +778,8 @@ enum iavf_status iavf_asq_send_command(struct iavf_hw *hw,
 
 	/* if ready, copy the desc back to temp */
 	if (iavf_asq_done(hw)) {
-		memcpy(desc, desc_on_ring, sizeof(struct iavf_aq_desc));
-		if (buff != NULL)
+		*desc = *desc_on_ring;
+		if (buff)
 			memcpy(buff, dma_buff->va, buff_size);
 		retval = le16_to_cpu(desc->retval);
 		if (retval != 0) {
@@ -806,8 +807,7 @@ enum iavf_status iavf_asq_send_command(struct iavf_hw *hw,
 
 	/* save writeback aq if requested */
 	if (details->wb_desc)
-		memcpy(details->wb_desc, desc_on_ring,
-		       sizeof(struct iavf_aq_desc));
+		*details->wb_desc = *desc_on_ring;
 
 	/* update the error if time out occurred */
 	if ((!cmd_completed) &&
@@ -824,7 +824,7 @@ enum iavf_status iavf_asq_send_command(struct iavf_hw *hw,
 	}
 
 asq_send_command_error:
-	iavf_release_spinlock(&hw->aq.asq_spinlock);
+	mutex_unlock(&hw->aq.asq_mutex);
 	return status;
 }
 
@@ -835,8 +835,7 @@ asq_send_command_error:
  *
  *  Fill the desc with default values
  **/
-void iavf_fill_default_direct_cmd_desc(struct iavf_aq_desc *desc,
-				       u16 opcode)
+void iavf_fill_default_direct_cmd_desc(struct iavf_aq_desc *desc, u16 opcode)
 {
 	/* zero out the desc */
 	memset((void *)desc, 0, sizeof(struct iavf_aq_desc));
@@ -855,12 +854,12 @@ void iavf_fill_default_direct_cmd_desc(struct iavf_aq_desc *desc,
  *  left to process through 'pending'
  **/
 enum iavf_status iavf_clean_arq_element(struct iavf_hw *hw,
-					     struct iavf_arq_event_info *e,
-					     u16 *pending)
+					struct iavf_arq_event_info *e,
+					u16 *pending)
 {
-	enum iavf_status ret_code = 0;
 	u16 ntc = hw->aq.arq.next_to_clean;
 	struct iavf_aq_desc *desc;
+	enum iavf_status ret_code = 0;
 	struct iavf_dma_mem *bi;
 	u16 desc_idx;
 	u16 datalen;
@@ -871,7 +870,7 @@ enum iavf_status iavf_clean_arq_element(struct iavf_hw *hw,
 	memset(&e->desc, 0, sizeof(e->desc));
 
 	/* take the lock before we start messing with the ring */
-	iavf_acquire_spinlock(&hw->aq.arq_spinlock);
+	mutex_lock(&hw->aq.arq_mutex);
 
 	if (hw->aq.arq.count == 0) {
 		iavf_debug(hw, IAVF_DEBUG_AQ_MESSAGE,
@@ -903,10 +902,10 @@ enum iavf_status iavf_clean_arq_element(struct iavf_hw *hw,
 			   hw->aq.arq_last_status);
 	}
 
-	memcpy(&e->desc, desc, sizeof(struct iavf_aq_desc));
+	e->desc = *desc;
 	datalen = le16_to_cpu(desc->datalen);
 	e->msg_len = min(datalen, e->buf_len);
-	if (e->msg_buf != NULL && (e->msg_len != 0))
+	if (e->msg_buf && (e->msg_len != 0))
 		memcpy(e->msg_buf, hw->aq.arq.r.arq_bi[desc_idx].va,
 		       e->msg_len);
 
@@ -939,11 +938,11 @@ enum iavf_status iavf_clean_arq_element(struct iavf_hw *hw,
 
 clean_arq_element_out:
 	/* Set pending if needed, unlock and return */
-	if (pending != NULL)
+	if (pending)
 		*pending = (ntc > ntu ? hw->aq.arq.count : 0) + (ntu - ntc);
+
 clean_arq_element_err:
-	iavf_release_spinlock(&hw->aq.arq_spinlock);
+	mutex_unlock(&hw->aq.arq_mutex);
 
 	return ret_code;
 }
-

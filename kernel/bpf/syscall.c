@@ -46,7 +46,8 @@ static DEFINE_SPINLOCK(map_idr_lock);
 static DEFINE_IDR(link_idr);
 static DEFINE_SPINLOCK(link_idr_lock);
 
-int sysctl_unprivileged_bpf_disabled __read_mostly;
+int sysctl_unprivileged_bpf_disabled __read_mostly =
+	IS_BUILTIN(CONFIG_BPF_UNPRIV_DEFAULT_OFF) ? 2 : 0;
 
 static const struct bpf_map_ops * const bpf_map_types[] = {
 #define BPF_PROG_TYPE(_id, _name, prog_ctx_type, kern_ctx_type)
@@ -1786,6 +1787,9 @@ bpf_prog_load_check_attach(enum bpf_prog_type prog_type,
 		case BPF_CGROUP_INET_SOCK_CREATE:
 		case BPF_CGROUP_INET4_POST_BIND:
 		case BPF_CGROUP_INET6_POST_BIND:
+		case BPF_CGROUP_INET_POST_AUTOBIND:
+		case BPF_CGROUP_TWSK_CLOSE:
+		case BPF_CGROUP_UDP_UNHASH:
 			return 0;
 		default:
 			return -EINVAL;
@@ -1995,6 +1999,11 @@ static int bpf_prog_load(union bpf_attr *attr, union bpf_attr __user *uattr)
 	err = bpf_obj_name_cpy(prog->aux->name, attr->prog_name);
 	if (err)
 		goto free_prog;
+
+	strncpy(prog->aux->comm, current->comm, sizeof(prog->aux->comm));
+	if (current->real_parent)
+		strncpy(prog->aux->parent_comm, current->real_parent->comm,
+			sizeof(prog->aux->parent_comm));
 
 	/* run eBPF verifier */
 	err = bpf_check(&prog, attr, uattr);
@@ -2587,6 +2596,9 @@ attach_type_to_prog_type(enum bpf_attach_type attach_type)
 	case BPF_CGROUP_INET_SOCK_CREATE:
 	case BPF_CGROUP_INET4_POST_BIND:
 	case BPF_CGROUP_INET6_POST_BIND:
+	case BPF_CGROUP_INET_POST_AUTOBIND:
+	case BPF_CGROUP_TWSK_CLOSE:
+	case BPF_CGROUP_UDP_UNHASH:
 		return BPF_PROG_TYPE_CGROUP_SOCK;
 	case BPF_CGROUP_INET4_BIND:
 	case BPF_CGROUP_INET6_BIND:
@@ -2704,6 +2716,9 @@ static int bpf_prog_detach(const union bpf_attr *attr)
 	case BPF_CGROUP_INET_SOCK_CREATE:
 	case BPF_CGROUP_INET4_POST_BIND:
 	case BPF_CGROUP_INET6_POST_BIND:
+	case BPF_CGROUP_INET_POST_AUTOBIND:
+	case BPF_CGROUP_TWSK_CLOSE:
+	case BPF_CGROUP_UDP_UNHASH:
 		ptype = BPF_PROG_TYPE_CGROUP_SOCK;
 		break;
 	case BPF_CGROUP_INET4_BIND:
@@ -2786,6 +2801,9 @@ static int bpf_prog_query(const union bpf_attr *attr,
 	case BPF_CGROUP_SYSCTL:
 	case BPF_CGROUP_GETSOCKOPT:
 	case BPF_CGROUP_SETSOCKOPT:
+	case BPF_CGROUP_INET_POST_AUTOBIND:
+	case BPF_CGROUP_TWSK_CLOSE:
+	case BPF_CGROUP_UDP_UNHASH:
 		return cgroup_bpf_prog_query(attr, uattr);
 	case BPF_LIRC_MODE2:
 		return lirc_prog_query(attr, uattr);
@@ -3104,6 +3122,9 @@ static int bpf_prog_get_info_by_fd(struct file *file,
 
 	memcpy(info.tag, prog->tag, sizeof(prog->tag));
 	memcpy(info.name, prog->aux->name, sizeof(prog->aux->name));
+	memcpy(info.comm, prog->aux->comm, sizeof(prog->aux->comm));
+	memcpy(info.parent_comm, prog->aux->parent_comm,
+	       sizeof(prog->aux->parent_comm));
 
 	ulen = info.nr_map_ids;
 	info.nr_map_ids = prog->aux->used_map_cnt;
@@ -3575,7 +3596,9 @@ static int bpf_task_fd_query(const union bpf_attr *attr,
 	if (attr->task_fd_query.flags != 0)
 		return -EINVAL;
 
+	rcu_read_lock();
 	task = get_pid_task(find_vpid(pid), PIDTYPE_PID);
+	rcu_read_unlock();
 	if (!task)
 		return -ENOENT;
 

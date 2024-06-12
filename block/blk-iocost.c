@@ -785,9 +785,14 @@ static void calc_lcoefs(u64 bps, u64 seqiops, u64 randiops,
 
 	*page = *seqio = *randio = 0;
 
-	if (bps)
-		*page = DIV64_U64_ROUND_UP(VTIME_PER_SEC,
-					   DIV_ROUND_UP_ULL(bps, IOC_PAGE_SIZE));
+	if (bps) {
+		u64 bps_pages = DIV_ROUND_UP_ULL(bps, IOC_PAGE_SIZE);
+
+		if (bps_pages)
+			*page = DIV64_U64_ROUND_UP(VTIME_PER_SEC, bps_pages);
+		else
+			*page = 1;
+	}
 
 	if (seqiops) {
 		v = DIV64_U64_ROUND_UP(VTIME_PER_SEC, seqiops);
@@ -2123,6 +2128,9 @@ static ssize_t ioc_weight_write(struct kernfs_open_file *of, char *buf,
 	u32 v;
 	int ret;
 
+	if (!sysctl_io_qos_enabled)
+		return -EPERM;
+
 	if (!strchr(buf, ':')) {
 		struct blkcg_gq *blkg;
 
@@ -2234,6 +2242,9 @@ static ssize_t ioc_qos_write(struct kernfs_open_file *of, char *input,
 	bool enable, user;
 	char *p;
 	int ret;
+
+	if (!sysctl_io_qos_enabled)
+		return -EPERM;
 
 	disk = blkcg_conf_get_disk(&input);
 	if (IS_ERR(disk))
@@ -2401,6 +2412,9 @@ static ssize_t ioc_cost_model_write(struct kernfs_open_file *of, char *input,
 	char *p;
 	int ret;
 
+	if (!sysctl_io_qos_enabled)
+		return -EPERM;
+
 	disk = blkcg_conf_get_disk(&input);
 	if (IS_ERR(disk))
 		return PTR_ERR(disk);
@@ -2473,6 +2487,36 @@ err:
 	return ret;
 }
 
+static u64 ioc_stat_prfill(struct seq_file *sf, struct blkg_policy_data *pd,
+			  int off)
+{
+	struct blkcg_gq *blkg = pd->blkg;
+	const char *dname = blkg_dev_name(blkg);
+	struct ioc_gq *iocg = blkg_to_iocg(blkg);
+	struct ioc *ioc = iocg->ioc;
+
+	if (!dname)
+		return 0;
+
+	seq_printf(sf, "%s is_active=%d active=%u inuse=%u " \
+		   "hweight_active=%u hweight_inuse=%u vrate=%llu\n",
+		   dname, !list_empty(&iocg->active_list),
+		   iocg->active, iocg->inuse,
+		   iocg->hweight_active, iocg->hweight_inuse,
+		   (unsigned long long)atomic64_read(&ioc->vtime_rate));
+
+	return 0;
+}
+
+static int ioc_cost_print_stat(struct seq_file *sf, void *v)
+{
+	struct blkcg *blkcg = css_to_blkcg(seq_css(sf));
+
+	blkcg_print_blkgs(sf, blkcg, ioc_stat_prfill,
+			  &blkcg_policy_iocost, seq_cft(sf)->private, false);
+	return 0;
+}
+
 static struct cftype ioc_files[] = {
 	{
 		.name = "weight",
@@ -2495,8 +2539,37 @@ static struct cftype ioc_files[] = {
 	{}
 };
 
+static struct cftype ioc_legacy_files[] = {
+	{
+		.name = "cost.weight",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = ioc_weight_show,
+		.write = ioc_weight_write,
+	},
+	{
+		.name = "cost.qos",
+		.flags = CFTYPE_ONLY_ON_ROOT,
+		.seq_show = ioc_qos_show,
+		.write = ioc_qos_write,
+	},
+	{
+		.name = "cost.model",
+		.flags = CFTYPE_ONLY_ON_ROOT,
+		.seq_show = ioc_cost_model_show,
+		.write = ioc_cost_model_write,
+	},
+	{
+		.name = "cost.stat",
+		.flags = CFTYPE_NOT_ON_ROOT,
+		.seq_show = ioc_cost_print_stat,
+
+	},
+	{}
+};
+
 static struct blkcg_policy blkcg_policy_iocost = {
 	.dfl_cftypes	= ioc_files,
+	.legacy_cftypes = ioc_legacy_files,
 	.cpd_alloc_fn	= ioc_cpd_alloc,
 	.cpd_free_fn	= ioc_cpd_free,
 	.pd_alloc_fn	= ioc_pd_alloc,

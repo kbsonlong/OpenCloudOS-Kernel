@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright (c) 2013, Intel Corporation. */
+/* Copyright(c) 2013 - 2018 Intel Corporation. */
 
 #include <linux/prefetch.h>
+
 #include "iavf.h"
 #include "iavf_trace.h"
 #include "iavf_prototype.h"
@@ -102,9 +103,9 @@ void iavf_free_tx_resources(struct iavf_ring *tx_ring)
 }
 
 /**
- * iavf_get_tx_pending - how many tx descriptors not processed
+ * iavf_get_tx_pending - how many Tx descriptors not processed
  * @ring: the ring of descriptors
- * @in_sw: use SW variables
+ * @in_sw: is tx_pending being checked in SW or HW
  *
  * Since there is no access to the ring head register
  * in XL710, we need to use our local copies
@@ -113,8 +114,11 @@ u32 iavf_get_tx_pending(struct iavf_ring *ring, bool in_sw)
 {
 	u32 head, tail;
 
+	/* underlying hardware might not allow access and/or always return
+	 * 0 for the head/tail registers so just use the cached values
+	 */
 	head = ring->next_to_clean;
-	tail = readl(ring->tail);
+	tail = ring->next_to_use;
 
 	if (head != tail)
 		return (head < tail) ?
@@ -171,7 +175,7 @@ void iavf_detect_recover_hung(struct iavf_vsi *vsi)
 			 */
 			smp_rmb();
 			tx_ring->tx_stats.prev_pkt_ctr =
-			    iavf_get_tx_pending(tx_ring, true) ? packets : -1;
+			  iavf_get_tx_pending(tx_ring, true) ? packets : -1;
 		}
 	}
 }
@@ -207,7 +211,7 @@ static bool iavf_clean_tx_irq(struct iavf_vsi *vsi,
 			break;
 
 		/* prevent any other reads prior to eop_desc */
-		read_barrier_depends();
+		smp_rmb();
 
 		iavf_trace(clean_tx_irq, tx_ring, tx_desc, tx_buf);
 		/* if the descriptor isn't done, no work yet to do */
@@ -222,8 +226,8 @@ static bool iavf_clean_tx_irq(struct iavf_vsi *vsi,
 		total_bytes += tx_buf->bytecount;
 		total_packets += tx_buf->gso_segs;
 
-		/* free the skb/XDP data */
-			napi_consume_skb(tx_buf->skb, napi_budget);
+		/* free the skb */
+		napi_consume_skb(tx_buf->skb, napi_budget);
 
 		/* unmap skb header data */
 		dma_unmap_single(tx_ring->dev,
@@ -298,9 +302,6 @@ static bool iavf_clean_tx_irq(struct iavf_vsi *vsi,
 		    (IAVF_DESC_UNUSED(tx_ring) != tx_ring->count))
 			tx_ring->arm_wb = true;
 	}
-
-	if (ring_is_xdp(tx_ring))
-		return !!budget;
 
 	/* notify netdev of completed buffers */
 	netdev_tx_completed_queue(txring_txq(tx_ring),
@@ -381,19 +382,19 @@ static inline unsigned int iavf_itr_divisor(struct iavf_q_vector *q_vector)
 	unsigned int divisor;
 
 	switch (q_vector->adapter->link_speed) {
-	case VIRTCHNL_LINK_SPEED_40GB:
+	case IAVF_LINK_SPEED_40GB:
 		divisor = IAVF_ITR_ADAPTIVE_MIN_INC * 1024;
 		break;
-	case VIRTCHNL_LINK_SPEED_25GB:
-	case VIRTCHNL_LINK_SPEED_20GB:
+	case IAVF_LINK_SPEED_25GB:
+	case IAVF_LINK_SPEED_20GB:
 		divisor = IAVF_ITR_ADAPTIVE_MIN_INC * 512;
 		break;
 	default:
-	case VIRTCHNL_LINK_SPEED_10GB:
+	case IAVF_LINK_SPEED_10GB:
 		divisor = IAVF_ITR_ADAPTIVE_MIN_INC * 256;
 		break;
-	case VIRTCHNL_LINK_SPEED_1GB:
-	case VIRTCHNL_LINK_SPEED_100MB:
+	case IAVF_LINK_SPEED_1GB:
+	case IAVF_LINK_SPEED_100MB:
 		divisor = IAVF_ITR_ADAPTIVE_MIN_INC * 32;
 		break;
 	}
@@ -608,32 +609,6 @@ clear_counts:
 }
 
 /**
- * iavf_reuse_rx_page - page flip buffer and store it back on the ring
- * @rx_ring: rx descriptor ring to store buffers on
- * @old_buff: donor buffer to have page reused
- *
- * Synchronizes page for reuse by the adapter
- **/
-static void iavf_reuse_rx_page(struct iavf_ring *rx_ring,
-			       struct iavf_rx_buffer *old_buff)
-{
-	struct iavf_rx_buffer *new_buff;
-	u16 nta = rx_ring->next_to_alloc;
-
-	new_buff = &rx_ring->rx_bi[nta];
-
-	/* update, and store next to alloc */
-	nta++;
-	rx_ring->next_to_alloc = (nta < rx_ring->count) ? nta : 0;
-
-	/* transfer page from old buffer to new buffer */
-	new_buff->dma		= old_buff->dma;
-	new_buff->page		= old_buff->page;
-	new_buff->page_offset	= old_buff->page_offset;
-	new_buff->pagecnt_bias	= old_buff->pagecnt_bias;
-}
-
-/**
  * iavf_setup_tx_descriptors - Allocate the Tx descriptors
  * @tx_ring: the tx ring to set up
  *
@@ -742,7 +717,6 @@ void iavf_clean_rx_ring(struct iavf_ring *rx_ring)
 void iavf_free_rx_resources(struct iavf_ring *rx_ring)
 {
 	iavf_clean_rx_ring(rx_ring);
-	rx_ring->xdp_prog = NULL;
 	kfree(rx_ring->rx_bi);
 	rx_ring->rx_bi = NULL;
 
@@ -762,7 +736,6 @@ void iavf_free_rx_resources(struct iavf_ring *rx_ring)
 int iavf_setup_rx_descriptors(struct iavf_ring *rx_ring)
 {
 	struct device *dev = rx_ring->dev;
-	int err = -ENOMEM;
 	int bi_size;
 
 	/* warn if we are about to overwrite the pointer */
@@ -771,13 +744,11 @@ int iavf_setup_rx_descriptors(struct iavf_ring *rx_ring)
 	rx_ring->rx_bi = kzalloc(bi_size, GFP_KERNEL);
 	if (!rx_ring->rx_bi)
 		goto err;
-#ifdef HAVE_NDO_GET_STATS64
 
 	u64_stats_init(&rx_ring->syncp);
-#endif /* HAVE_NDO_GET_STATS64 */
 
 	/* Round up to nearest 4K */
-	rx_ring->size = rx_ring->count * sizeof(union iavf_rx_desc);
+	rx_ring->size = rx_ring->count * sizeof(union iavf_32byte_rx_desc);
 	rx_ring->size = ALIGN(rx_ring->size, 4096);
 	rx_ring->desc = dma_alloc_coherent(dev, rx_ring->size,
 					   &rx_ring->dma, GFP_KERNEL);
@@ -791,11 +762,12 @@ int iavf_setup_rx_descriptors(struct iavf_ring *rx_ring)
 	rx_ring->next_to_alloc = 0;
 	rx_ring->next_to_clean = 0;
 	rx_ring->next_to_use = 0;
+
 	return 0;
 err:
 	kfree(rx_ring->rx_bi);
 	rx_ring->rx_bi = NULL;
-	return err;
+	return -ENOMEM;
 }
 
 /**
@@ -892,42 +864,12 @@ static void iavf_receive_skb(struct iavf_ring *rx_ring,
 			     struct sk_buff *skb, u16 vlan_tag)
 {
 	struct iavf_q_vector *q_vector = rx_ring->q_vector;
-#ifdef HAVE_VLAN_RX_REGISTER
-	struct iavf_vsi *vsi = rx_ring->vsi;
-#endif
 
-#ifdef HAVE_VLAN_RX_REGISTER
-	if (vlan_tag & VLAN_VID_MASK) {
-		if (!vsi->vlgrp)
-			dev_kfree_skb_any(skb);
-		else
-			vlan_gro_receive(&q_vector->napi, vsi->vlgrp,
-					 vlan_tag, skb);
-	} else {
-		napi_gro_receive(&q_vector->napi, skb);
-	}
-#else /* HAVE_VLAN_RX_REGISTER */
-#ifdef NETIF_F_HW_VLAN_CTAG_RX
 	if ((rx_ring->netdev->features & NETIF_F_HW_VLAN_CTAG_RX) &&
 	    (vlan_tag & VLAN_VID_MASK))
-#else
-	if ((rx_ring->netdev->features & NETIF_F_HW_VLAN_RX) &&
-	    (vlan_tag & VLAN_VID_MASK))
-#endif /* NETIF_F_HW_VLAN_CTAG_RX */
 		__vlan_hwaccel_put_tag(skb, htons(ETH_P_8021Q), vlan_tag);
-#ifdef IAVF_ADD_PROBES
-#ifdef NETIF_F_HW_VLAN_CTAG_RX
-	if ((rx_ring->netdev->features & NETIF_F_HW_VLAN_CTAG_RX) &&
-	    (vlan_tag & VLAN_VID_MASK))
-#else
-	if ((rx_ring->netdev->features & NETIF_F_HW_VLAN_RX) &&
-	    (vlan_tag & VLAN_VID_MASK))
-#endif /* NETIF_F_HW_VLAN_CTAG_RX */
-		rx_ring->vsi->back->rx_vlano++;
-#endif /* IAVF_ADD_PROBES */
 
 	napi_gro_receive(&q_vector->napi, skb);
-#endif /* HAVE_VLAN_RX_REGISTER */
 }
 
 /**
@@ -995,44 +937,6 @@ no_buffers:
 	return true;
 }
 
-#ifdef IAVF_ADD_PROBES
-static void iavf_rx_extra_counters(struct iavf_vsi *vsi, u32 rx_error,
-				   const struct iavf_rx_ptype_decoded decoded)
-{
-	bool ipv4;
-
-	ipv4 = (decoded.outer_ip == IAVF_RX_PTYPE_OUTER_IP) &&
-	       (decoded.outer_ip_ver == IAVF_RX_PTYPE_OUTER_IPV4);
-
-	if (ipv4 &&
-	    (rx_error & (BIT(IAVF_RX_DESC_ERROR_IPE_SHIFT) |
-			 BIT(IAVF_RX_DESC_ERROR_EIPE_SHIFT))))
-		vsi->back->rx_ip4_cso_err++;
-
-	if (rx_error & BIT(IAVF_RX_DESC_ERROR_L4E_SHIFT)) {
-		if (decoded.inner_prot == IAVF_RX_PTYPE_INNER_PROT_TCP)
-			vsi->back->rx_tcp_cso_err++;
-		else if (decoded.inner_prot == IAVF_RX_PTYPE_INNER_PROT_UDP)
-			vsi->back->rx_udp_cso_err++;
-		else if (decoded.inner_prot == IAVF_RX_PTYPE_INNER_PROT_SCTP)
-			vsi->back->rx_sctp_cso_err++;
-	}
-
-	if (decoded.outer_ip == IAVF_RX_PTYPE_OUTER_IP &&
-	    decoded.outer_ip_ver == IAVF_RX_PTYPE_OUTER_IPV4)
-		vsi->back->rx_ip4_cso++;
-	if (decoded.inner_prot == IAVF_RX_PTYPE_INNER_PROT_TCP)
-		vsi->back->rx_tcp_cso++;
-	else if (decoded.inner_prot == IAVF_RX_PTYPE_INNER_PROT_UDP)
-		vsi->back->rx_udp_cso++;
-	else if (decoded.inner_prot == IAVF_RX_PTYPE_INNER_PROT_SCTP)
-		vsi->back->rx_sctp_cso++;
-}
-
-#endif /* IAVF_ADD_PROBES */
-#if defined(HAVE_VXLAN_RX_OFFLOAD) || defined(HAVE_GENEVE_RX_OFFLOAD) || defined(HAVE_UDP_ENC_RX_OFFLOAD)
-#define IAVF_TUNNEL_SUPPORT
-#endif
 /**
  * iavf_rx_checksum - Indicate in skb if hw indicated a good cksum
  * @vsi: the VSI we care about
@@ -1062,13 +966,8 @@ static inline void iavf_rx_checksum(struct iavf_vsi *vsi,
 	skb_checksum_none_assert(skb);
 
 	/* Rx csum enabled and ip headers found? */
-#ifdef HAVE_NDO_SET_FEATURES
 	if (!(vsi->netdev->features & NETIF_F_RXCSUM))
 		return;
-#else
-	if (!(vsi->back->flags & IAVF_FLAG_RX_CSUM_ENABLED))
-		return;
-#endif
 
 	/* did the hardware decode the packet and checksum? */
 	if (!(rx_status & BIT(IAVF_RX_DESC_STATUS_L3L4P_SHIFT)))
@@ -1077,19 +976,12 @@ static inline void iavf_rx_checksum(struct iavf_vsi *vsi,
 	/* both known and outer_ip must be set for the below code to work */
 	if (!(decoded.known && decoded.outer_ip))
 		return;
-#ifdef IAVF_ADD_PROBES
-	vsi->back->hw_csum_rx_outer++;
-#endif
 
 	ipv4 = (decoded.outer_ip == IAVF_RX_PTYPE_OUTER_IP) &&
 	       (decoded.outer_ip_ver == IAVF_RX_PTYPE_OUTER_IPV4);
 	ipv6 = (decoded.outer_ip == IAVF_RX_PTYPE_OUTER_IP) &&
 	       (decoded.outer_ip_ver == IAVF_RX_PTYPE_OUTER_IPV6);
 
-#ifdef IAVF_ADD_PROBES
-	iavf_rx_extra_counters(vsi, rx_error, decoded);
-
-#endif /* IAVF_ADD_PROBES */
 	if (ipv4 &&
 	    (rx_error & (BIT(IAVF_RX_DESC_ERROR_IPE_SHIFT) |
 			 BIT(IAVF_RX_DESC_ERROR_EIPE_SHIFT))))
@@ -1118,10 +1010,11 @@ static inline void iavf_rx_checksum(struct iavf_vsi *vsi,
 	case IAVF_RX_PTYPE_INNER_PROT_UDP:
 	case IAVF_RX_PTYPE_INNER_PROT_SCTP:
 		skb->ip_summed = CHECKSUM_UNNECESSARY;
-		/* fall through */
+		/* fall though */
 	default:
 		break;
 	}
+
 	return;
 
 checksum_fail:
@@ -1134,7 +1027,7 @@ checksum_fail:
  *
  * Returns a hash type to be used by skb_set_hash
  **/
-static inline enum pkt_hash_types iavf_ptype_to_htype(u8 ptype)
+static inline int iavf_ptype_to_htype(u8 ptype)
 {
 	struct iavf_rx_ptype_decoded decoded = decode_rx_desc_ptype(ptype);
 
@@ -1163,7 +1056,6 @@ static inline void iavf_rx_hash(struct iavf_ring *ring,
 				struct sk_buff *skb,
 				u8 rx_ptype)
 {
-#ifdef NETIF_F_RXHASH
 	u32 hash;
 	const __le64 rss_mask =
 		cpu_to_le64((u64)IAVF_RX_DESC_FLTSTAT_RSS_HASH <<
@@ -1176,7 +1068,6 @@ static inline void iavf_rx_hash(struct iavf_ring *ring,
 		hash = le32_to_cpu(rx_desc->wb.qword0.hi_dword.rss);
 		skb_set_hash(skb, hash, iavf_ptype_to_htype(rx_ptype));
 	}
-#endif /* NETIF_F_RXHASH */
 }
 
 /**
@@ -1209,7 +1100,6 @@ void iavf_process_skb_fields(struct iavf_ring *rx_ring,
  * iavf_cleanup_headers - Correct empty headers
  * @rx_ring: rx descriptor ring packet is being transacted on
  * @skb: pointer to current skb being fixed
- * @rx_desc: pointer to the EOP Rx descriptor
  *
  * Also address the case where we are pulling data in on pages only
  * and as such no data is present in the skb header.
@@ -1219,29 +1109,39 @@ void iavf_process_skb_fields(struct iavf_ring *rx_ring,
  *
  * Returns true if an error was encountered and skb was freed.
  **/
-static bool iavf_cleanup_headers(struct iavf_ring *rx_ring, struct sk_buff *skb,
-				 union iavf_rx_desc *rx_desc)
+static bool iavf_cleanup_headers(struct iavf_ring *rx_ring, struct sk_buff *skb)
 {
-	/* XDP packets use error pointer so abort at this point */
-	if (IS_ERR(skb))
-		return true;
-
-	/* ERR_MASK will only have valid bits if EOP set, and
-	 * what we are doing here is actually checking
-	 * IAVF_RX_DESC_ERROR_RXE_SHIFT, since it is the zeroth bit in
-	 * the error field
-	 */
-	if (unlikely(iavf_test_staterr(rx_desc,
-				       BIT(IAVF_RXD_QW1_ERROR_SHIFT)))) {
-		dev_kfree_skb_any(skb);
-		return true;
-	}
-
 	/* if eth_skb_pad returns an error the skb was freed */
 	if (eth_skb_pad(skb))
 		return true;
 
 	return false;
+}
+
+/**
+ * iavf_reuse_rx_page - page flip buffer and store it back on the ring
+ * @rx_ring: rx descriptor ring to store buffers on
+ * @old_buff: donor buffer to have page reused
+ *
+ * Synchronizes page for reuse by the adapter
+ **/
+static void iavf_reuse_rx_page(struct iavf_ring *rx_ring,
+			       struct iavf_rx_buffer *old_buff)
+{
+	struct iavf_rx_buffer *new_buff;
+	u16 nta = rx_ring->next_to_alloc;
+
+	new_buff = &rx_ring->rx_bi[nta];
+
+	/* update, and store next to alloc */
+	nta++;
+	rx_ring->next_to_alloc = (nta < rx_ring->count) ? nta : 0;
+
+	/* transfer page from old buffer to new buffer */
+	new_buff->dma		= old_buff->dma;
+	new_buff->page		= old_buff->page;
+	new_buff->page_offset	= old_buff->page_offset;
+	new_buff->pagecnt_bias	= old_buff->pagecnt_bias;
 }
 
 /**
@@ -1308,17 +1208,10 @@ static bool iavf_can_reuse_rx_page(struct iavf_rx_buffer *rx_buffer)
 	 * the pagecnt_bias and page count so that we fully restock the
 	 * number of references the driver holds.
 	 */
-#ifdef HAVE_PAGE_COUNT_BULK_UPDATE
 	if (unlikely(!pagecnt_bias)) {
 		page_ref_add(page, USHRT_MAX);
 		rx_buffer->pagecnt_bias = USHRT_MAX;
 	}
-#else
-	if (likely(!pagecnt_bias)) {
-		get_page(page);
-		rx_buffer->pagecnt_bias = 1;
-	}
-#endif
 
 	return true;
 }
@@ -1343,11 +1236,12 @@ static void iavf_add_rx_frag(struct iavf_ring *rx_ring,
 #if (PAGE_SIZE < 8192)
 	unsigned int truesize = iavf_rx_pg_size(rx_ring) / 2;
 #else
-	unsigned int truesize =	SKB_DATA_ALIGN(size + iavf_rx_offset(rx_ring));
+	unsigned int truesize = SKB_DATA_ALIGN(size + iavf_rx_offset(rx_ring));
 #endif
 
 	if (!size)
 		return;
+
 	skb_add_rx_frag(skb, skb_shinfo(skb)->nr_frags, rx_buffer->page,
 			rx_buffer->page_offset, size, truesize);
 
@@ -1372,10 +1266,10 @@ static struct iavf_rx_buffer *iavf_get_rx_buffer(struct iavf_ring *rx_ring,
 {
 	struct iavf_rx_buffer *rx_buffer;
 
-	if (!size)
-		return NULL;
 	rx_buffer = &rx_ring->rx_bi[rx_ring->next_to_clean];
 	prefetchw(rx_buffer->page);
+	if (!size)
+		return rx_buffer;
 
 	/* we are reusing so sync this buffer for CPU use */
 	dma_sync_single_range_for_cpu(rx_ring->dev,
@@ -1394,7 +1288,7 @@ static struct iavf_rx_buffer *iavf_get_rx_buffer(struct iavf_ring *rx_ring,
  * iavf_construct_skb - Allocate skb and populate it
  * @rx_ring: rx descriptor ring to transact packets on
  * @rx_buffer: rx buffer to pull data from
- * @xdp: xdp_buff pointing to the data
+ * @size: size of buffer to add to skb
  *
  * This function allocates an skb.  It then populates it with the page
  * data from the current receive descriptor, taking care to set up the
@@ -1402,15 +1296,13 @@ static struct iavf_rx_buffer *iavf_get_rx_buffer(struct iavf_ring *rx_ring,
  */
 static struct sk_buff *iavf_construct_skb(struct iavf_ring *rx_ring,
 					  struct iavf_rx_buffer *rx_buffer,
-					  struct xdp_buff *xdp)
+					  unsigned int size)
 {
-	unsigned int size = (u8 *)xdp->data_end - (u8 *)xdp->data;
-
+	void *va;
 #if (PAGE_SIZE < 8192)
 	unsigned int truesize = iavf_rx_pg_size(rx_ring) / 2;
 #else
-	unsigned int truesize = SKB_DATA_ALIGN(sizeof(struct skb_shared_info)) +
-				SKB_DATA_ALIGN(IAVF_SKB_PAD + size);
+	unsigned int truesize = SKB_DATA_ALIGN(size);
 #endif
 	unsigned int headlen;
 	struct sk_buff *skb;
@@ -1418,9 +1310,10 @@ static struct sk_buff *iavf_construct_skb(struct iavf_ring *rx_ring,
 	if (!rx_buffer)
 		return NULL;
 	/* prefetch first cache line of first page */
-	prefetch(xdp->data);
+	va = page_address(rx_buffer->page) + rx_buffer->page_offset;
+	prefetch(va);
 #if L1_CACHE_BYTES < 128
-	prefetch((void *)((u8 *)xdp->data + L1_CACHE_BYTES));
+	prefetch(va + L1_CACHE_BYTES);
 #endif
 
 	/* allocate a skb to store the frags */
@@ -1433,12 +1326,10 @@ static struct sk_buff *iavf_construct_skb(struct iavf_ring *rx_ring,
 	/* Determine available headroom for copy */
 	headlen = size;
 	if (headlen > IAVF_RX_HDR_SIZE)
-		headlen = eth_get_headlen(skb->dev, xdp->data,
-					  IAVF_RX_HDR_SIZE);
+		headlen = eth_get_headlen(skb->dev, va, IAVF_RX_HDR_SIZE);
 
 	/* align pull length to size of long to optimize memcpy performance */
-	memcpy(__skb_put(skb, headlen), xdp->data,
-	       ALIGN(headlen, sizeof(long)));
+	memcpy(__skb_put(skb, headlen), va, ALIGN(headlen, sizeof(long)));
 
 	/* update all of the pointers */
 	size -= headlen;
@@ -1461,46 +1352,43 @@ static struct sk_buff *iavf_construct_skb(struct iavf_ring *rx_ring,
 	return skb;
 }
 
-#ifdef HAVE_SWIOTLB_SKIP_CPU_SYNC
 /**
  * iavf_build_skb - Build skb around an existing buffer
- * @rx_ring: rx descriptor ring to transact packets on
- * @rx_buffer: rx buffer to pull data from
- * @xdp: xdp_buff pointing to the data
+ * @rx_ring: Rx descriptor ring to transact packets on
+ * @rx_buffer: Rx buffer to pull data from
+ * @size: size of buffer to add to skb
  *
  * This function builds an skb around an existing Rx buffer, taking care
  * to set up the skb correctly and avoid any memcpy overhead.
  */
 static struct sk_buff *iavf_build_skb(struct iavf_ring *rx_ring,
 				      struct iavf_rx_buffer *rx_buffer,
-				      struct xdp_buff *xdp)
+				      unsigned int size)
 {
-	unsigned int size = (u8 *)xdp->data_end - (u8 *)xdp->data;
-
+	void *va;
 #if (PAGE_SIZE < 8192)
 	unsigned int truesize = iavf_rx_pg_size(rx_ring) / 2;
 #else
 	unsigned int truesize = SKB_DATA_ALIGN(sizeof(struct skb_shared_info)) +
-				SKB_DATA_ALIGN(xdp->data_end -
-					       xdp->data_hard_start);
+				SKB_DATA_ALIGN(IAVF_SKB_PAD + size);
 #endif
 	struct sk_buff *skb;
 
-	if (!rx_buffer)
+	if (!rx_buffer || !size)
 		return NULL;
-
 	/* prefetch first cache line of first page */
-	prefetch(xdp->data);
+	va = page_address(rx_buffer->page) + rx_buffer->page_offset;
+	prefetch(va);
 #if L1_CACHE_BYTES < 128
-	prefetch(xdp->data + L1_CACHE_BYTES);
+	prefetch(va + L1_CACHE_BYTES);
 #endif
 	/* build an skb around the page buffer */
-	skb = build_skb(xdp->data_hard_start, truesize);
+	skb = build_skb(va - IAVF_SKB_PAD, truesize);
 	if (unlikely(!skb))
 		return NULL;
 
 	/* update pointers within the skb to store the data */
-	skb_reserve(skb, xdp->data - xdp->data_hard_start);
+	skb_reserve(skb, IAVF_SKB_PAD);
 	__skb_put(skb, size);
 
 	/* buffer is used by skb, update page_offset */
@@ -1513,7 +1401,6 @@ static struct sk_buff *iavf_build_skb(struct iavf_ring *rx_ring,
 	return skb;
 }
 
-#endif /* HAVE_SWIOTLB_SKIP_CPU_SYNC */
 /**
  * iavf_put_rx_buffer - Clean up used buffer and either recycle or free
  * @rx_ring: rx descriptor ring to transact packets on
@@ -1578,57 +1465,6 @@ static bool iavf_is_non_eop(struct iavf_ring *rx_ring,
 	return true;
 }
 
-#define IAVF_XDP_PASS          0
-#define IAVF_XDP_CONSUMED      BIT(0)
-#define IAVF_XDP_TX            BIT(1)
-#define IAVF_XDP_REDIR         BIT(2)
-
-/**
- * iavf_run_xdp - run an XDP program
- * @rx_ring: Rx ring being processed
- * @xdp: XDP buffer containing the frame
- **/
-static struct sk_buff *iavf_run_xdp(struct iavf_ring *rx_ring,
-				    struct xdp_buff *xdp)
-{
-	int result = IAVF_XDP_PASS;
-	return (struct sk_buff *)ERR_PTR(-result);
-}
-
-/**
- * iavf_rx_buffer_flip - adjusted rx_buffer to point to an unused region
- * @rx_ring: Rx ring
- * @rx_buffer: Rx buffer to adjust
- * @size: Size of adjustment
- **/
-static void iavf_rx_buffer_flip(struct iavf_ring *rx_ring,
-				struct iavf_rx_buffer *rx_buffer,
-				unsigned int size)
-{
-#if (PAGE_SIZE < 8192)
-	unsigned int truesize = iavf_rx_pg_size(rx_ring) / 2;
-
-	if (!rx_buffer)
-		return;
-	rx_buffer->page_offset ^= truesize;
-#else
-	unsigned int truesize = SKB_DATA_ALIGN(iavf_rx_offset(rx_ring) + size);
-
-	if (!rx_buffer)
-		return;
-	rx_buffer->page_offset += truesize;
-#endif
-}
-
-static inline void iavf_xdp_ring_update_tail(struct iavf_ring *xdp_ring)
-{
-	/* Force memory writes to complete before letting h/w
-	 * know there are new descriptors to fetch.
-	 */
-	wmb();
-	writel_relaxed(xdp_ring->next_to_use, xdp_ring->tail);
-}
-
 /**
  * iavf_clean_rx_irq - Clean completed descriptors from Rx ring - bounce buf
  * @rx_ring: rx descriptor ring to transact packets on
@@ -1646,13 +1482,7 @@ static int iavf_clean_rx_irq(struct iavf_ring *rx_ring, int budget)
 	unsigned int total_rx_bytes = 0, total_rx_packets = 0;
 	struct sk_buff *skb = rx_ring->skb;
 	u16 cleaned_count = IAVF_DESC_UNUSED(rx_ring);
-	unsigned int xdp_xmit = 0;
 	bool failure = false;
-	struct xdp_buff xdp;
-
-#ifdef HAVE_XDP_BUFF_RXQ
-	xdp.rxq = &rx_ring->xdp_rxq;
-#endif
 
 	while (likely(total_rx_packets < (unsigned int)budget)) {
 		struct iavf_rx_buffer *rx_buffer;
@@ -1694,46 +1524,17 @@ static int iavf_clean_rx_irq(struct iavf_ring *rx_ring, int budget)
 		rx_buffer = iavf_get_rx_buffer(rx_ring, size);
 
 		/* retrieve a buffer from the ring */
-		if (!skb) {
-			if (rx_buffer) {
-				xdp.data = page_address(rx_buffer->page) +
-					   rx_buffer->page_offset;
-				xdp_set_data_meta_invalid(&xdp);
-				xdp.data_hard_start = (void *)((u8 *)xdp.data -
-						      iavf_rx_offset(rx_ring));
-				xdp.data_end = (void *)((u8 *)xdp.data + size);
-				skb = iavf_run_xdp(rx_ring, &xdp);
-			} else {
-				break;
-			}
-		}
-
-		if (IS_ERR(skb)) {
-			unsigned int xdp_res = -PTR_ERR(skb);
-
-			if (xdp_res & (IAVF_XDP_TX | IAVF_XDP_REDIR)) {
-				xdp_xmit |= xdp_res;
-				iavf_rx_buffer_flip(rx_ring, rx_buffer, size);
-			} else {
-				if (rx_buffer)
-					rx_buffer->pagecnt_bias++;
-			}
-			total_rx_bytes += size;
-			total_rx_packets++;
-		} else if (skb) {
+		if (skb)
 			iavf_add_rx_frag(rx_ring, rx_buffer, skb, size);
-#ifdef HAVE_SWIOTLB_SKIP_CPU_SYNC
-		} else if (ring_uses_build_skb(rx_ring)) {
-			skb = iavf_build_skb(rx_ring, rx_buffer, &xdp);
-#endif
-		} else {
-			skb = iavf_construct_skb(rx_ring, rx_buffer, &xdp);
-		}
+		else if (ring_uses_build_skb(rx_ring))
+			skb = iavf_build_skb(rx_ring, rx_buffer, size);
+		else
+			skb = iavf_construct_skb(rx_ring, rx_buffer, size);
 
 		/* exit if we failed to retrieve a buffer */
 		if (!skb) {
 			rx_ring->rx_stats.alloc_buff_failed++;
-			if (rx_buffer)
+			if (rx_buffer && size)
 				rx_buffer->pagecnt_bias++;
 			break;
 		}
@@ -1744,7 +1545,18 @@ static int iavf_clean_rx_irq(struct iavf_ring *rx_ring, int budget)
 		if (iavf_is_non_eop(rx_ring, rx_desc, skb))
 			continue;
 
-		if (iavf_cleanup_headers(rx_ring, skb, rx_desc)) {
+		/* ERR_MASK will only have valid bits if EOP set, and
+		 * what we are doing here is actually checking
+		 * IAVF_RX_DESC_ERROR_RXE_SHIFT, since it is the zeroth bit in
+		 * the error field
+		 */
+		if (unlikely(iavf_test_staterr(rx_desc, BIT(IAVF_RXD_QW1_ERROR_SHIFT)))) {
+			dev_kfree_skb_any(skb);
+			skb = NULL;
+			continue;
+		}
+
+		if (iavf_cleanup_headers(rx_ring, skb)) {
 			skb = NULL;
 			continue;
 		}
@@ -1759,6 +1571,7 @@ static int iavf_clean_rx_irq(struct iavf_ring *rx_ring, int budget)
 		/* populate checksum, VLAN, and protocol */
 		iavf_process_skb_fields(rx_ring, rx_desc, skb, rx_ptype);
 
+
 		vlan_tag = (qword & BIT(IAVF_RX_DESC_STATUS_L2TAG1P_SHIFT)) ?
 			   le16_to_cpu(rx_desc->wb.qword0.lo_dword.l2tag1) : 0;
 
@@ -1770,15 +1583,6 @@ static int iavf_clean_rx_irq(struct iavf_ring *rx_ring, int budget)
 		total_rx_packets++;
 	}
 
-	if (xdp_xmit & IAVF_XDP_REDIR)
-		xdp_do_flush_map();
-
-	if (xdp_xmit & IAVF_XDP_TX) {
-		struct iavf_ring *xdp_ring =
-			rx_ring->vsi->xdp_rings[rx_ring->queue_index];
-
-		iavf_xdp_ring_update_tail(xdp_ring);
-	}
 	rx_ring->skb = skb;
 
 	u64_stats_update_begin(&rx_ring->syncp);
@@ -1904,7 +1708,6 @@ int iavf_napi_poll(struct napi_struct *napi, int budget)
 			       container_of(napi, struct iavf_q_vector, napi);
 	struct iavf_vsi *vsi = q_vector->vsi;
 	struct iavf_ring *ring;
-	u64 flags = vsi->back->flags;
 	bool clean_complete = true;
 	bool arm_wb = false;
 	int budget_per_ring;
@@ -1945,15 +1748,8 @@ int iavf_napi_poll(struct napi_struct *napi, int budget)
 			clean_complete = false;
 	}
 
-#ifndef HAVE_NETDEV_NAPI_LIST
-	/* if netdev is disabled we need to stop polling */
-	if (!netif_running(vsi->netdev))
-		clean_complete = true;
-
-#endif
 	/* If work not completed, return budget and polling will return */
 	if (!clean_complete) {
-#ifdef HAVE_IRQ_AFFINITY_NOTIFY
 		int cpu_id = smp_processor_id();
 
 		/* It is possible that the interrupt affinity has changed but,
@@ -1973,7 +1769,6 @@ int iavf_napi_poll(struct napi_struct *napi, int budget)
 			/* Return budget-1 so that polling stops */
 			return budget - 1;
 		}
-#endif /* HAVE_IRQ_AFFINITY_NOTIFY */
 tx_only:
 		if (arm_wb) {
 			q_vector->tx.ring[0].tx_stats.tx_force_wb++;
@@ -1982,15 +1777,16 @@ tx_only:
 		return budget;
 	}
 
-	if (flags & IAVF_TXR_FLAGS_WB_ON_ITR)
+	if (vsi->back->flags & IAVF_TXR_FLAGS_WB_ON_ITR)
 		q_vector->arm_wb_state = false;
 
-	/* Work is done so exit the polling mode and re-enable the interrupt */
-	napi_complete_done(napi, work_done);
+	/* Exit the polling mode, but don't re-enable interrupts if stack might
+	 * poll us due to busy-polling
+	 */
+	if (likely(napi_complete_done(napi, work_done)))
+		iavf_update_enable_itr(vsi, q_vector);
 
-	iavf_update_enable_itr(vsi, q_vector);
-
-	return min_t(int, work_done, budget - 1);
+	return min(work_done, budget - 1);
 }
 
 /**
@@ -2012,13 +1808,8 @@ static inline int iavf_tx_prepare_vlan_flags(struct sk_buff *skb,
 	__be16 protocol = skb->protocol;
 	u32  tx_flags = 0;
 
-#ifdef NETIF_F_HW_VLAN_CTAG_RX
 	if (protocol == htons(ETH_P_8021Q) &&
 	    !(tx_ring->netdev->features & NETIF_F_HW_VLAN_CTAG_TX)) {
-#else
-	if (protocol == htons(ETH_P_8021Q) &&
-	    !(tx_ring->netdev->features & NETIF_F_HW_VLAN_TX)) {
-#endif
 		/* When HW VLAN acceleration is turned off by the user the
 		 * stack sets the protocol to 8021q so that the driver
 		 * can take any steps required to support the SW only
@@ -2052,32 +1843,6 @@ out:
 	return 0;
 }
 
-#ifdef IAVF_ADD_PROBES
-/**
- * iavf_update_gso_counter - update TSO/USO counter
- * @tx_buffer: Tx buffer with necessary data to update counter
- */
-static void iavf_update_gso_counter(struct iavf_tx_buffer *tx_buffer)
-{
-	struct sk_buff *skb = tx_buffer->skb;
-	struct iavf_adapter *adapter =
-		netdev_priv(skb->dev);
-
-	if (skb->csum_offset == offsetof(struct tcphdr, check))
-		adapter->tcp_segs += tx_buffer->gso_segs;
-	else
-		adapter->udp_segs += tx_buffer->gso_segs;
-}
-#endif
-
-#ifndef HAVE_ENCAP_TSO_OFFLOAD
-#define inner_ip_hdr(skb) 0
-#define inner_tcp_hdr(skb) 0
-#define inner_ipv6_hdr(skb) 0
-#define inner_tcp_hdrlen(skb) 0
-#define inner_tcp_hdrlen(skb) 0
-#define skb_inner_transport_header(skb) ((skb)->data)
-#endif /* HAVE_ENCAP_TSO_OFFLOAD */
 /**
  * iavf_tso - set up the tso context descriptor
  * @first:    pointer to first Tx buffer for xmit
@@ -2126,32 +1891,14 @@ static int iavf_tso(struct iavf_tx_buffer *first, u8 *hdr_len,
 		ip.v6->payload_len = 0;
 	}
 
-#ifdef HAVE_ENCAP_TSO_OFFLOAD
 	if (skb_shinfo(skb)->gso_type & (SKB_GSO_GRE |
-#ifdef NETIF_F_GSO_PARTIAL
 					 SKB_GSO_GRE_CSUM |
-#endif
-#ifdef NETIF_F_GSO_IPXIP4
 					 SKB_GSO_IPXIP4 |
-#ifdef NETIF_F_GSO_IPXIP6
 					 SKB_GSO_IPXIP6 |
-#endif
-#else
-#ifdef NETIF_F_GSO_IPIP
-					 SKB_GSO_IPIP |
-#endif
-#ifdef NETIF_F_GSO_SIT
-					 SKB_GSO_SIT |
-#endif
-#endif
 					 SKB_GSO_UDP_TUNNEL |
 					 SKB_GSO_UDP_TUNNEL_CSUM)) {
-#ifndef NETIF_F_GSO_PARTIAL
-		if (skb_shinfo(skb)->gso_type & SKB_GSO_UDP_TUNNEL_CSUM) {
-#else
 		if (!(skb_shinfo(skb)->gso_type & SKB_GSO_PARTIAL) &&
 		    (skb_shinfo(skb)->gso_type & SKB_GSO_UDP_TUNNEL_CSUM)) {
-#endif
 			l4.udp->len = 0;
 
 			/* determine offset of outer transport header */
@@ -2176,36 +1923,21 @@ static int iavf_tso(struct iavf_tx_buffer *first, u8 *hdr_len,
 		}
 	}
 
-#endif /* HAVE_ENCAP_TSO_OFFLOAD */
 	/* determine offset of inner transport header */
 	l4_offset = l4.hdr - skb->data;
+
 	/* remove payload length from inner checksum */
 	paylen = skb->len - l4_offset;
+	csum_replace_by_diff(&l4.tcp->check, (__force __wsum)htonl(paylen));
 
-	if (skb->csum_offset == offsetof(struct tcphdr, check)) {
-		csum_replace_by_diff(&l4.tcp->check,
-				     (__force __wsum)htonl(paylen));
-		/* compute length of TCP segmentation header */
-		*hdr_len = (l4.tcp->doff * 4) + l4_offset;
-	} else {
-		csum_replace_by_diff(&l4.udp->check,
-				     (__force __wsum)htonl(paylen));
-		/* compute length of UDP segmentation header */
-		*hdr_len = sizeof(l4.udp) + l4_offset;
-	}
+	/* compute length of segmentation header */
+	*hdr_len = (l4.tcp->doff * 4) + l4_offset;
 
 	/* pull values out of skb_shinfo */
 	gso_size = skb_shinfo(skb)->gso_size;
 	gso_segs = skb_shinfo(skb)->gso_segs;
 
-#ifndef HAVE_NDO_FEATURES_CHECK
-	/* too small a TSO segment size causes problems */
-	if (gso_size < 64) {
-		gso_size = 64;
-		gso_segs = DIV_ROUND_UP(skb->len - *hdr_len, 64);
-	}
-#endif
-	/* update gso size and bytecount with header size */
+	/* update GSO size and bytecount with header size */
 	first->gso_segs = gso_segs;
 	first->bytecount += (first->gso_segs - 1) * *hdr_len;
 
@@ -2216,9 +1948,6 @@ static int iavf_tso(struct iavf_tx_buffer *first, u8 *hdr_len,
 	*cd_type_cmd_tso_mss |= (cd_cmd << IAVF_TXD_CTX_QW1_CMD_SHIFT) |
 				(cd_tso_len << IAVF_TXD_CTX_QW1_TSO_LEN_SHIFT) |
 				(cd_mss << IAVF_TXD_CTX_QW1_MSS_SHIFT);
-#ifdef IAVF_ADD_PROBES
-	iavf_update_gso_counter(first);
-#endif
 	return 1;
 }
 
@@ -2260,7 +1989,6 @@ static int iavf_tx_enable_csum(struct sk_buff *skb, u32 *tx_flags,
 	/* compute outer L2 header size */
 	offset = ((ip.hdr - skb->data) / 2) << IAVF_TX_DESC_LENGTH_MACLEN_SHIFT;
 
-#ifdef HAVE_ENCAP_CSUM_OFFLOAD
 	if (skb->encapsulation) {
 		u32 tunnel = 0;
 		/* define outer network header type */
@@ -2284,29 +2012,17 @@ static int iavf_tx_enable_csum(struct sk_buff *skb, u32 *tx_flags,
 		switch (l4_proto) {
 		case IPPROTO_UDP:
 			tunnel |= IAVF_TXD_CTX_UDP_TUNNELING;
-			*tx_flags |= IAVF_TX_FLAGS_TUNNEL;
+			*tx_flags |= IAVF_TX_FLAGS_VXLAN_TUNNEL;
 			break;
-#ifdef HAVE_GRE_ENCAP_OFFLOAD
 		case IPPROTO_GRE:
 			tunnel |= IAVF_TXD_CTX_GRE_TUNNELING;
-			*tx_flags |= IAVF_TX_FLAGS_TUNNEL;
-			/* There was a long-standing issue in GRE where GSO
-			 * was not setting the outer transport header unless
-			 * a GRE checksum was requested. This was fixed in
-			 * the 4.6 version of the kernel.  In the 4.7 kernel
-			 * support for GRE over IPv6 was added to GSO.  So we
-			 * can assume this workaround for all IPv4 headers
-			 * without impacting later versions of the GRE.
-			 */
-			if (ip.v4->version == 4)
-				l4.hdr = ip.hdr + (ip.v4->ihl * 4);
+			*tx_flags |= IAVF_TX_FLAGS_VXLAN_TUNNEL;
 			break;
 		case IPPROTO_IPIP:
 		case IPPROTO_IPV6:
-			*tx_flags |= IAVF_TX_FLAGS_TUNNEL;
+			*tx_flags |= IAVF_TX_FLAGS_VXLAN_TUNNEL;
 			l4.hdr = skb_inner_network_header(skb);
 			break;
-#endif
 		default:
 			if (*tx_flags & IAVF_TX_FLAGS_TSO)
 				return -1;
@@ -2315,11 +2031,6 @@ static int iavf_tx_enable_csum(struct sk_buff *skb, u32 *tx_flags,
 			return 0;
 		}
 
-#ifdef IAVF_ADD_PROBES
-		if (*tx_flags & IAVF_TX_FLAGS_IPV4)
-			if (*tx_flags & IAVF_TX_FLAGS_TSO)
-				tx_ring->vsi->back->tx_ip4_cso++;
-#endif
 		/* compute outer L3 header size */
 		tunnel |= ((l4.hdr - ip.hdr) / 4) <<
 			  IAVF_TXD_CTX_QW0_EXT_IPLEN_SHIFT;
@@ -2333,9 +2044,7 @@ static int iavf_tx_enable_csum(struct sk_buff *skb, u32 *tx_flags,
 
 		/* indicate if we need to offload outer UDP header */
 		if ((*tx_flags & IAVF_TX_FLAGS_TSO) &&
-#ifdef NETIF_F_GSO_PARTIAL
 		    !(skb_shinfo(skb)->gso_type & SKB_GSO_PARTIAL) &&
-#endif
 		    (skb_shinfo(skb)->gso_type & SKB_GSO_UDP_TUNNEL_CSUM))
 			tunnel |= IAVF_TXD_CTX_QW0_L4T_CS_MASK;
 
@@ -2353,21 +2062,16 @@ static int iavf_tx_enable_csum(struct sk_buff *skb, u32 *tx_flags,
 		if (ip.v6->version == 6)
 			*tx_flags |= IAVF_TX_FLAGS_IPV6;
 	}
-#endif /* HAVE_ENCAP_CSUM_OFFLOAD */
 
 	/* Enable IP checksum offloads */
 	if (*tx_flags & IAVF_TX_FLAGS_IPV4) {
 		l4_proto = ip.v4->protocol;
-#ifdef IAVF_ADD_PROBES
-		tx_ring->vsi->back->tx_ip4_cso++;
-#endif
 		/* the stack computes the IP header already, the only time we
 		 * need the hardware to recompute it is in the case of TSO.
 		 */
 		cmd |= (*tx_flags & IAVF_TX_FLAGS_TSO) ?
 		       IAVF_TX_DESC_CMD_IIPT_IPV4_CSUM :
 		       IAVF_TX_DESC_CMD_IIPT_IPV4;
-#ifdef NETIF_F_IPV6_CSUM
 	} else if (*tx_flags & IAVF_TX_FLAGS_IPV6) {
 		cmd |= IAVF_TX_DESC_CMD_IIPT_IPV6;
 
@@ -2376,7 +2080,6 @@ static int iavf_tx_enable_csum(struct sk_buff *skb, u32 *tx_flags,
 		if (l4.hdr != exthdr)
 			ipv6_skip_exthdr(skb, exthdr - skb->data,
 					 &l4_proto, &frag_off);
-#endif
 	}
 
 	/* compute inner L3 header size */
@@ -2388,29 +2091,18 @@ static int iavf_tx_enable_csum(struct sk_buff *skb, u32 *tx_flags,
 		/* enable checksum offloads */
 		cmd |= IAVF_TX_DESC_CMD_L4T_EOFT_TCP;
 		offset |= l4.tcp->doff << IAVF_TX_DESC_LENGTH_L4_FC_LEN_SHIFT;
-#ifdef IAVF_ADD_PROBES
-		tx_ring->vsi->back->tx_tcp_cso++;
-#endif
 		break;
 	case IPPROTO_SCTP:
 		/* enable SCTP checksum offload */
-#ifdef HAVE_SCTP
 		cmd |= IAVF_TX_DESC_CMD_L4T_EOFT_SCTP;
 		offset |= (sizeof(struct sctphdr) >> 2) <<
 			  IAVF_TX_DESC_LENGTH_L4_FC_LEN_SHIFT;
-#ifdef IAVF_ADD_PROBES
-			tx_ring->vsi->back->tx_sctp_cso++;
-#endif
-#endif /* HAVE_SCTP */
 		break;
 	case IPPROTO_UDP:
 		/* enable UDP checksum offload */
 		cmd |= IAVF_TX_DESC_CMD_L4T_EOFT_UDP;
 		offset |= (sizeof(struct udphdr) >> 2) <<
 			  IAVF_TX_DESC_LENGTH_L4_FC_LEN_SHIFT;
-#ifdef IAVF_ADD_PROBES
-			tx_ring->vsi->back->tx_udp_cso++;
-#endif
 		break;
 	default:
 		if (*tx_flags & IAVF_TX_FLAGS_TSO)
@@ -2454,29 +2146,6 @@ static void iavf_create_tx_ctx(struct iavf_ring *tx_ring,
 	context_desc->l2tag2 = cpu_to_le16(cd_l2tag2);
 	context_desc->rsvd = cpu_to_le16(0);
 	context_desc->type_cmd_tso_mss = cpu_to_le64(cd_type_cmd_tso_mss);
-}
-
-/**
- * __iavf_maybe_stop_tx - 2nd level check for tx stop conditions
- * @tx_ring: the ring to be checked
- * @size:    the size buffer we want to assure is available
- *
- * Returns -EBUSY if a stop is needed, else 0
- **/
-int __iavf_maybe_stop_tx(struct iavf_ring *tx_ring, int size)
-{
-	netif_stop_subqueue(tx_ring->netdev, tx_ring->queue_index);
-	/* Memory barrier before checking head and tail */
-	smp_mb();
-
-	/* Check again in a case another CPU has just made room available. */
-	if (likely(IAVF_DESC_UNUSED(tx_ring) < size))
-		return -EBUSY;
-
-	/* A reprieve! - use start_queue because it doesn't call schedule */
-	netif_start_subqueue(tx_ring->netdev, tx_ring->queue_index);
-	++tx_ring->tx_stats.restart_queue;
-	return 0;
 }
 
 /**
@@ -2564,6 +2233,29 @@ bool __iavf_chk_linearize(struct sk_buff *skb)
 }
 
 /**
+ * __iavf_maybe_stop_tx - 2nd level check for tx stop conditions
+ * @tx_ring: the ring to be checked
+ * @size:    the size buffer we want to assure is available
+ *
+ * Returns -EBUSY if a stop is needed, else 0
+ **/
+int __iavf_maybe_stop_tx(struct iavf_ring *tx_ring, int size)
+{
+	netif_stop_subqueue(tx_ring->netdev, tx_ring->queue_index);
+	/* Memory barrier before checking head and tail */
+	smp_mb();
+
+	/* Check again in a case another CPU has just made room available. */
+	if (likely(IAVF_DESC_UNUSED(tx_ring) < size))
+		return -EBUSY;
+
+	/* A reprieve! - use start_queue because it doesn't call schedule */
+	netif_start_subqueue(tx_ring->netdev, tx_ring->queue_index);
+	++tx_ring->tx_stats.restart_queue;
+	return 0;
+}
+
+/**
  * iavf_tx_map - Build the Tx descriptor
  * @tx_ring:  ring to send buffer on
  * @skb:      send buffer
@@ -2572,12 +2264,10 @@ bool __iavf_chk_linearize(struct sk_buff *skb)
  * @hdr_len:  size of the packet header
  * @td_cmd:   the command field in the descriptor
  * @td_offset: offset for checksum or crc
- *
- * Returns 0 on success, negative error code on DMA failure.
  **/
-static inline int iavf_tx_map(struct iavf_ring *tx_ring, struct sk_buff *skb,
-			      struct iavf_tx_buffer *first, u32 tx_flags,
-			      const u8 hdr_len, u32 td_cmd, u32 td_offset)
+static inline void iavf_tx_map(struct iavf_ring *tx_ring, struct sk_buff *skb,
+			       struct iavf_tx_buffer *first, u32 tx_flags,
+			       const u8 hdr_len, u32 td_cmd, u32 td_offset)
 {
 	unsigned int data_len = skb->data_len;
 	unsigned int size = skb_headlen(skb);
@@ -2592,9 +2282,6 @@ static inline int iavf_tx_map(struct iavf_ring *tx_ring, struct sk_buff *skb,
 		td_cmd |= IAVF_TX_DESC_CMD_IL2TAG1;
 		td_tag = (tx_flags & IAVF_TX_FLAGS_VLAN_MASK) >>
 			 IAVF_TX_FLAGS_VLAN_SHIFT;
-#ifdef IAVF_ADD_PROBES
-		tx_ring->vsi->back->tx_vlano++;
-#endif
 	}
 
 	first->tx_flags = tx_flags;
@@ -2676,9 +2363,6 @@ static inline int iavf_tx_map(struct iavf_ring *tx_ring, struct sk_buff *skb,
 	tx_desc->cmd_type_offset_bsz =
 			build_ctob(td_cmd, td_offset, size, td_tag);
 
-	/* timestamp the skb as late as possible, just prior to notifying
-	 * the MAC that it should transmit this packet
-	 */
 	skb_tx_timestamp(skb);
 
 	/* Force memory writes to complete before letting h/w know there
@@ -2693,39 +2377,11 @@ static inline int iavf_tx_map(struct iavf_ring *tx_ring, struct sk_buff *skb,
 	first->next_to_watch = tx_desc;
 
 	/* notify HW of packet */
-#ifdef HAVE_SKB_XMIT_MORE
 	if (netif_xmit_stopped(txring_txq(tx_ring)) || !netdev_xmit_more()) {
 		writel(i, tx_ring->tail);
-
-#ifndef SPIN_UNLOCK_IMPLIES_MMIOWB
-		/* We need this mmiowb on IA64/Altix systems where wmb() isn't
-		 * guaranteed to synchronize I/O.
-		 *
-		 * Note that mmiowb() only provides a guarantee about ordering
-		 * when in conjunction with a spin_unlock(). This barrier is
-		 * used to guarantee the I/O ordering with respect to a spin
-		 * lock in the networking core code.
-		 */
-		mmiowb();
-#endif /* SPIN_UNLOCK_IMPLIES_MMIOWB */
 	}
-#else
-	writel(i, tx_ring->tail);
 
-#ifndef SPIN_UNLOCK_IMPLIES_MMIOWB
-	/* We need this mmiowb on IA64/Altix systems where wmb() isn't
-	 * guaranteed to synchronize I/O.
-	 *
-	 * Note that mmiowb() only provides a guarantee about ordering when in
-	 * conjunction with a spin_unlock(). This barrier is used to guarantee
-	 * the I/O ordering with respect to a spin lock in the networking core
-	 * code.
-	 */
-	mmiowb();
-#endif /* SPIN_UNLOCK_IMPLIES_MMIOWB */
-#endif /* HAVE_XMIT_MORE */
-
-	return 0;
+	return;
 
 dma_error:
 	dev_info(tx_ring->dev, "TX DMA map failed\n");
@@ -2742,11 +2398,7 @@ dma_error:
 	}
 
 	tx_ring->next_to_use = i;
-
-	return -EIO;
 }
-
-
 
 /**
  * iavf_xmit_frame_ring - Sends buffer on Tx ring
@@ -2835,9 +2487,6 @@ static netdev_tx_t iavf_xmit_frame_ring(struct sk_buff *skb,
 	iavf_tx_map(tx_ring, skb, first, tx_flags, hdr_len,
 		    td_cmd, td_offset);
 
-#ifndef HAVE_TRANS_START_IN_QUEUE
-	tx_ring->netdev->trans_start = jiffies;
-#endif
 	return NETDEV_TX_OK;
 
 out_drop:
@@ -2848,13 +2497,13 @@ out_drop:
 }
 
 /**
- * iavf_lan_xmit_frame - Selects the correct VSI and Tx queue to send buffer
+ * iavf_xmit_frame - Selects the correct VSI and Tx queue to send buffer
  * @skb:    send buffer
  * @netdev: network interface device structure
  *
  * Returns NETDEV_TX_OK if sent, else an error code
  **/
-netdev_tx_t iavf_lan_xmit_frame(struct sk_buff *skb, struct net_device *netdev)
+netdev_tx_t iavf_xmit_frame(struct sk_buff *skb, struct net_device *netdev)
 {
 	struct iavf_adapter *adapter = netdev_priv(netdev);
 	struct iavf_ring *tx_ring = &adapter->tx_rings[skb->queue_mapping];
@@ -2862,9 +2511,12 @@ netdev_tx_t iavf_lan_xmit_frame(struct sk_buff *skb, struct net_device *netdev)
 	/* hardware can't handle really short frames, hardware padding works
 	 * beyond this point
 	 */
-	if (skb_put_padto(skb, IAVF_MIN_TX_LEN))
-		return NETDEV_TX_OK;
+	if (unlikely(skb->len < IAVF_MIN_TX_LEN)) {
+		if (skb_pad(skb, IAVF_MIN_TX_LEN - skb->len))
+			return NETDEV_TX_OK;
+		skb->len = IAVF_MIN_TX_LEN;
+		skb_set_tail_pointer(skb, IAVF_MIN_TX_LEN);
+	}
 
 	return iavf_xmit_frame_ring(skb, tx_ring);
 }
-

@@ -123,6 +123,7 @@ check_dup_configs() {
 # param: config.file.old config.file
 check_diff_configs() {
 	local ALL_CONFIGS
+	local ret
 
 	[[ -x "$TOPDIR"/scripts/diffconfig ]] || die "This command rely on linux's in-tree diffconfig script"
 
@@ -190,10 +191,12 @@ check_diff_configs() {
 			fi
 			echo
 		done
+		ret=1
 		echo
 	}
 
 	for_each_config_product _check_diff_configs "$@"
+	return $ret
 }
 
 CMD=$1; shift

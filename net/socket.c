@@ -93,6 +93,7 @@
 #include <net/compat.h>
 #include <net/wext.h>
 #include <net/cls_cgroup.h>
+#include <net/mptcp.h>
 
 #include <net/sock.h>
 #include <linux/netfilter.h>
@@ -103,24 +104,7 @@
 #include <linux/sockios.h>
 #include <net/busy_poll.h>
 #include <linux/errqueue.h>
-
-#define HOOK_FUN_NUM 4
-typedef void (*GET_INFO_HOOK_FUNC)(struct socket *sock, int fd, struct sockaddr_storage *address, int err);
-static GET_INFO_HOOK_FUNC get_info_func[HOOK_FUN_NUM];
-enum get_infotype { CONNECT_INFO, ACCEPT_INFO, SENDTO_INFO, RECVFROM_INFO };
-
-static DEFINE_PER_CPU(long, sendto_count) = { 0 };
-static DEFINE_PER_CPU(long, recvfrom_count) = { 0 };
-static DEFINE_PER_CPU(long, connect_count) = { 0 };
-static DEFINE_PER_CPU(long, accept_count) = { 0 };
-
-extern int connect_info_flag;
-extern int accept_info_flag;
-extern int sendto_info_flag;
-extern int recvfrom_info_flag;
-
-int hook_info_flag;
-EXPORT_SYMBOL(hook_info_flag);
+#include <linux/hook_frame.h>
 
 #ifdef CONFIG_NET_RX_BUSY_POLL
 unsigned int sysctl_net_busy_read __read_mostly;
@@ -175,41 +159,6 @@ static const struct file_operations socket_file_ops = {
 
 static DEFINE_SPINLOCK(net_family_lock);
 static const struct net_proto_family __rcu *net_families[NPROTO] __read_mostly;
-
-long nr_hook_count(int flag)
-{
-	int cpu;
-	long total = 0;
-	flag &= 0x1111;
-
-	for_each_possible_cpu(cpu)
-	{
-		if (flag & 0x0001)
-			total += per_cpu(connect_count, cpu);
-		if (flag & 0x0010)
-			total += per_cpu(accept_count, cpu);
-		if (flag & 0x0100)
-			total += per_cpu(sendto_count, cpu);
-		if (flag & 0x1000)
-			total += per_cpu(recvfrom_count, cpu);
-	}
-	return total;
-}
-EXPORT_SYMBOL(nr_hook_count);
-
-int set_get_info_func(GET_INFO_HOOK_FUNC func_addr[], int num)
-{
-	int i;
-
-	if (num > HOOK_FUN_NUM || hook_info_flag != 0 || nr_hook_count(0x1111) != 0)
-		return -EINVAL;
-
-	for (i = 0; i < num; i++)
-		get_info_func[i] = func_addr[i];
-
-	return 0;
-}
-EXPORT_SYMBOL(set_get_info_func);
 
 /*
  * Support routines.
@@ -1106,7 +1055,7 @@ static long sock_do_ioctl(struct net *net, struct socket *sock,
 		rtnl_unlock();
 		if (!err && copy_to_user(argp, &ifc, sizeof(struct ifconf)))
 			err = -EFAULT;
-	} else {
+	} else if (is_socket_ioctl_cmd(cmd)) {
 		struct ifreq ifr;
 		bool need_copyout;
 		if (copy_from_user(&ifr, argp, sizeof(struct ifreq)))
@@ -1115,6 +1064,8 @@ static long sock_do_ioctl(struct net *net, struct socket *sock,
 		if (!err && need_copyout)
 			if (copy_to_user(argp, &ifr, sizeof(struct ifreq)))
 				return -EFAULT;
+	} else {
+		err = -ENOTTY;
 	}
 	return err;
 }
@@ -1123,19 +1074,6 @@ static long sock_do_ioctl(struct net *net, struct socket *sock,
  *	With an ioctl, arg may well be a user mode pointer, but we don't know
  *	what to do with it - that's up to the protocol still.
  */
-
-/**
- *	get_net_ns - increment the refcount of the network namespace
- *	@ns: common namespace (net)
- *
- *	Returns the net's common namespace.
- */
-
-struct ns_common *get_net_ns(struct ns_common *ns)
-{
-	return &get_net(container_of(ns, struct net, ns))->ns;
-}
-EXPORT_SYMBOL_GPL(get_net_ns);
 
 static long sock_ioctl(struct file *file, unsigned cmd, unsigned long arg)
 {
@@ -1423,6 +1361,9 @@ int __sock_create(struct net *net, int family, int type, int protocol,
 		family = PF_PACKET;
 	}
 
+	if (mptcp_convert_tcp(net, kern, family, type, protocol))
+		protocol = IPPROTO_MPTCP;
+
 	err = security_socket_create(family, type, protocol, kern);
 	if (err)
 		return err;
@@ -1471,6 +1412,11 @@ int __sock_create(struct net *net, int family, int type, int protocol,
 	err = pf->create(net, sock, protocol, kern);
 	if (err < 0)
 		goto out_module_put;
+
+#ifdef CONFIG_SECURITY_MONITOR
+	if (sock->sk)
+		sock->sk->pid = task_tgid_nr(current);
+#endif
 
 	/*
 	 * Now to bump the refcnt of the [loadable] module that owns this
@@ -1725,7 +1671,7 @@ int __sys_listen(int fd, int backlog)
 
 	sock = sockfd_lookup_light(fd, &err, &fput_needed);
 	if (sock) {
-		somaxconn = sock_net(sock->sk)->core.sysctl_somaxconn;
+		somaxconn = READ_ONCE(sock_net(sock->sk)->core.sysctl_somaxconn);
 		if ((unsigned int)backlog > somaxconn)
 			backlog = somaxconn;
 
@@ -1808,12 +1754,12 @@ int __sys_accept4(int fd, struct sockaddr __user *upeer_sockaddr,
 	if (err < 0)
 		goto out_fd;
 
-	if (accept_info_flag && hook_info_flag) {
-		__this_cpu_inc(accept_count);
-		if (get_info_func[ACCEPT_INFO] != NULL)
-			get_info_func[ACCEPT_INFO](newsock, newfd, NULL, err);
-		__this_cpu_dec(accept_count);
-	}
+#ifdef CONFIG_SECURITY_MONITOR
+	if (newsock->sk)
+		newsock->sk->pid = task_tgid_nr(current);
+#endif
+
+	accept_hook_check(newsock, newfd, &address, err);
 
 	if (upeer_sockaddr) {
 		len = newsock->ops->getname(newsock,
@@ -1888,12 +1834,7 @@ int __sys_connect(int fd, struct sockaddr __user *uservaddr, int addrlen)
 	err = sock->ops->connect(sock, (struct sockaddr *)&address, addrlen,
 				 sock->file->f_flags);
 
-	if (connect_info_flag && hook_info_flag) {
-		__this_cpu_inc(connect_count);
-		if (get_info_func[CONNECT_INFO] != NULL)
-			get_info_func[CONNECT_INFO](sock, fd, &address, err);
-		__this_cpu_dec(connect_count);
-	}
+	connect_hook_check(sock, fd, &address, err);
 
 out_put:
 	fput_light(sock->file, fput_needed);
@@ -2019,12 +1960,7 @@ int __sys_sendto(int fd, void __user *buff, size_t len, unsigned int flags,
 	msg.msg_flags = flags;
 	err = sock_sendmsg(sock, &msg);
 
-	if (sendto_info_flag && hook_info_flag && err >= 0) {
-		__this_cpu_inc(sendto_count);
-		if (get_info_func[SENDTO_INFO] != NULL)
-			get_info_func[SENDTO_INFO](sock, fd, &address, err);
-		__this_cpu_dec(sendto_count);
-	}
+	sendto_hook_check(sock, fd, &address, err);
 
 out_put:
 	fput_light(sock->file, fput_needed);
@@ -2090,12 +2026,7 @@ int __sys_recvfrom(int fd, void __user *ubuf, size_t size, unsigned int flags,
 			err = err2;
 	}
 
-	if (recvfrom_info_flag && hook_info_flag && err >= 0) {
-		__this_cpu_inc(recvfrom_count);
-		if (get_info_func[RECVFROM_INFO] != NULL)
-			get_info_func[RECVFROM_INFO](sock, fd, &address, err);
-		__this_cpu_dec(recvfrom_count);
-	}
+	recvfrom_hook_check(sock, fd, &address, err);
 
 	fput_light(sock->file, fput_needed);
 out:
@@ -2117,6 +2048,17 @@ SYSCALL_DEFINE4(recv, int, fd, void __user *, ubuf, size_t, size,
 		unsigned int, flags)
 {
 	return __sys_recvfrom(fd, ubuf, size, flags, NULL, NULL);
+}
+
+static bool sock_use_custom_sol_socket(const struct socket *sock)
+{
+	const struct sock *sk = sock->sk;
+
+	/* Use sock->ops->setsockopt() for MPTCP */
+	return IS_ENABLED(CONFIG_MPTCP) &&
+	       sk->sk_protocol == IPPROTO_MPTCP &&
+	       sk->sk_type == SOCK_STREAM &&
+	       (sk->sk_family == AF_INET || sk->sk_family == AF_INET6);
 }
 
 /*
@@ -2157,10 +2099,12 @@ static int __sys_setsockopt(int fd, int level, int optname,
 			optval = (char __user __force *)kernel_optval;
 		}
 
-		if (level == SOL_SOCKET)
+		if (level == SOL_SOCKET && !sock_use_custom_sol_socket(sock))
 			err =
 			    sock_setsockopt(sock, level, optname, optval,
 					    optlen);
+		else if (unlikely(!sock->ops->setsockopt))
+			err = -EOPNOTSUPP;
 		else
 			err =
 			    sock->ops->setsockopt(sock, level, optname, optval,
@@ -3323,6 +3267,8 @@ static int compat_ifr_data_ioctl(struct net *net, unsigned int cmd,
 	struct ifreq ifreq;
 	u32 data32;
 
+	if (!is_socket_ioctl_cmd(cmd))
+		return -ENOTTY;
 	if (copy_from_user(ifreq.ifr_name, u_ifreq32->ifr_name, IFNAMSIZ))
 		return -EFAULT;
 	if (get_user(data32, &u_ifreq32->ifr_data))

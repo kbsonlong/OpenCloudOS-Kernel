@@ -836,6 +836,7 @@ static bool sysrq_handle_keypress(struct sysrq_state *sysrq,
 
 			break;
 		}
+		fallthrough;
 	default:
 		if (sysrq->active && value && value != 2) {
 			sysrq->need_reinject = false;

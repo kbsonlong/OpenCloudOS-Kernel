@@ -10,6 +10,7 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/time.h>
+#include <linux/time_namespace.h>
 #include <linux/irqnr.h>
 #include <linux/sched/cputime.h>
 #include <linux/tick.h>
@@ -23,7 +24,7 @@
 
 #ifdef arch_idle_time
 
-static u64 get_idle_time(struct kernel_cpustat *kcs, int cpu)
+u64 get_idle_time(struct kernel_cpustat *kcs, int cpu)
 {
 	u64 idle;
 
@@ -33,7 +34,7 @@ static u64 get_idle_time(struct kernel_cpustat *kcs, int cpu)
 	return idle;
 }
 
-static u64 get_iowait_time(struct kernel_cpustat *kcs, int cpu)
+u64 get_iowait_time(struct kernel_cpustat *kcs, int cpu)
 {
 	u64 iowait;
 
@@ -45,7 +46,7 @@ static u64 get_iowait_time(struct kernel_cpustat *kcs, int cpu)
 
 #else
 
-static u64 get_idle_time(struct kernel_cpustat *kcs, int cpu)
+u64 get_idle_time(struct kernel_cpustat *kcs, int cpu)
 {
 	u64 idle, idle_usecs = -1ULL;
 
@@ -61,7 +62,7 @@ static u64 get_idle_time(struct kernel_cpustat *kcs, int cpu)
 	return idle;
 }
 
-static u64 get_iowait_time(struct kernel_cpustat *kcs, int cpu)
+u64 get_iowait_time(struct kernel_cpustat *kcs, int cpu)
 {
 	u64 iowait, iowait_usecs = -1ULL;
 
@@ -92,7 +93,7 @@ static void show_irq_gap(struct seq_file *p, unsigned int gap)
 	}
 }
 
-static void show_all_irqs(struct seq_file *p)
+void show_all_irqs(struct seq_file *p)
 {
 	unsigned int i, next = 0;
 
@@ -118,6 +119,8 @@ static int show_stat(struct seq_file *p, void *v)
 		irq = softirq = steal = 0;
 	guest = guest_nice = 0;
 	getboottime64(&boottime);
+	/* shift boot timestamp according to the timens offset */
+	timens_sub_boottime(&boottime);
 
 	for_each_possible_cpu(i) {
 		struct kernel_cpustat *kcs = &kcpustat_cpu(i);

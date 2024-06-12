@@ -273,6 +273,31 @@ static bool rw_hint_valid(enum rw_hint hint)
 	}
 }
 
+static long fcntl_rw_hook(struct file *file, unsigned int cmd,
+			  unsigned long arg)
+{
+	u64 *argp = (u64 __user *)arg;
+	u64 flags;
+
+	switch (cmd) {
+	case F_GET_FILE_HOOK_FLAG:
+		flags = file->hook_flags;
+		if (copy_to_user(argp, &flags, sizeof(*argp)))
+			return -EFAULT;
+		return 0;
+	case F_SET_FILE_HOOK_FLAG:
+		if (copy_from_user(&flags, argp, sizeof(flags)))
+			return -EFAULT;
+
+		spin_lock(&file->f_lock);
+		file->hook_flags = flags;
+		spin_unlock(&file->f_lock);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
 static long fcntl_rw_hint(struct file *file, unsigned int cmd,
 			  unsigned long arg)
 {
@@ -425,6 +450,10 @@ static long do_fcntl(int fd, unsigned int cmd, unsigned long arg,
 	case F_GET_FILE_RW_HINT:
 	case F_SET_FILE_RW_HINT:
 		err = fcntl_rw_hint(filp, cmd, arg);
+		break;
+	case F_SET_FILE_HOOK_FLAG:
+	case F_GET_FILE_HOOK_FLAG:
+		err = fcntl_rw_hook(filp, cmd, arg);
 		break;
 	default:
 		break;
@@ -993,13 +1022,14 @@ static void kill_fasync_rcu(struct fasync_struct *fa, int sig, int band)
 {
 	while (fa) {
 		struct fown_struct *fown;
+		unsigned long flags;
 
 		if (fa->magic != FASYNC_MAGIC) {
 			printk(KERN_ERR "kill_fasync: bad magic number in "
 			       "fasync_struct!\n");
 			return;
 		}
-		read_lock(&fa->fa_lock);
+		read_lock_irqsave(&fa->fa_lock, flags);
 		if (fa->fa_file) {
 			fown = &fa->fa_file->f_owner;
 			/* Don't send SIGURG to processes which have not set a
@@ -1008,7 +1038,7 @@ static void kill_fasync_rcu(struct fasync_struct *fa, int sig, int band)
 			if (!(sig == SIGURG && fown->signum == 0))
 				send_sigio(fown, fa->fa_fd, band);
 		}
-		read_unlock(&fa->fa_lock);
+		read_unlock_irqrestore(&fa->fa_lock, flags);
 		fa = rcu_dereference(fa->fa_next);
 	}
 }

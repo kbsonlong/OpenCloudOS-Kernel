@@ -137,14 +137,23 @@ struct ghes_arr {
 	unsigned int count;
 };
 
+static inline bool is_hest_blacklisted(struct acpi_hest_header *hest_hdr)
+{
+#ifdef X86_VENDOR_AMD
+	return boot_cpu_data.x86_vendor == X86_VENDOR_AMD &&
+             (hest_hdr->source_id & 0xF000) != 0;
+#else
+	return 0;
+#endif
+}
+
 static int __init hest_parse_ghes_count(struct acpi_hest_header *hest_hdr, void *data)
 {
 	int *count = data;
 
 	if ((hest_hdr->type == ACPI_HEST_TYPE_GENERIC_ERROR ||
 	     hest_hdr->type == ACPI_HEST_TYPE_GENERIC_ERROR_V2) &&
-	    (boot_cpu_data.x86_vendor != X86_VENDOR_AMD ||
-	     !(hest_hdr->source_id &0xF000)))
+	    !is_hest_blacklisted(hest_hdr))
 		(*count)++;
 	return 0;
 }
@@ -157,8 +166,7 @@ static int __init hest_parse_ghes(struct acpi_hest_header *hest_hdr, void *data)
 
 	if ((hest_hdr->type != ACPI_HEST_TYPE_GENERIC_ERROR &&
 	     hest_hdr->type != ACPI_HEST_TYPE_GENERIC_ERROR_V2) ||
-	    ((hest_hdr->source_id & 0xF000) &&
-	     boot_cpu_data.x86_vendor == X86_VENDOR_AMD))
+	    is_hest_blacklisted(hest_hdr))
 		return 0;
 
 	if (!((struct acpi_hest_generic *)hest_hdr)->enabled)
@@ -223,7 +231,7 @@ err:
 static int __init setup_hest_disable(char *str)
 {
 	hest_disable = HEST_DISABLED;
-	return 0;
+	return 1;
 }
 
 __setup("hest_disable", setup_hest_disable);

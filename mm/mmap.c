@@ -47,6 +47,7 @@
 #include <linux/pkeys.h>
 #include <linux/oom.h>
 #include <linux/sched/mm.h>
+#include <linux/xfork.h>
 
 #include <linux/uaccess.h>
 #include <asm/cacheflush.h>
@@ -509,6 +510,13 @@ static inline void
 anon_vma_interval_tree_pre_update_vma(struct vm_area_struct *vma)
 {
 	struct anon_vma_chain *avc;
+
+#ifdef CONFIG_XFORK
+	WARN_ON_ONCE(get_xfork_vma(vma));
+#endif
+#ifdef CONFIG_ASYNC_FORK
+	WARN_ON_ONCE(vma->async_fork_vma);
+#endif
 
 	list_for_each_entry(avc, &vma->anon_vma_chain, same_vma)
 		anon_vma_interval_tree_remove(avc, &avc->anon_vma->rb_root);
@@ -1151,12 +1159,20 @@ struct vm_area_struct *vma_merge(struct mm_struct *mm,
 		return NULL;
 
 	if (prev)
+		async_fork_fixup_vma(prev);
+	if (prev) {
 		next = prev->vm_next;
-	else
+		xfork_wait_vma_copy_done(prev);
+	} else
 		next = mm->mmap;
 	area = next;
 	if (area && area->vm_end == end)		/* cases 6, 7, 8 */
 		next = next->vm_next;
+	if (next)
+		xfork_wait_vma_copy_done(next);
+
+	if (next)
+		async_fork_fixup_vma(next);
 
 	/* verify some invariant that must be enforced by the caller */
 	VM_WARN_ON(prev && addr <= prev->vm_start);
@@ -1428,9 +1444,7 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
 
 	/* Too many mappings? */
 #ifdef CONFIG_PID_NS
-	if (mm->map_count > (max_map_count_isolated ?
-		task_active_pid_ns(current)->max_map_count :
-		sysctl_max_map_count))
+	if (mm->map_count > task_active_pid_ns(current)->max_map_count)
 #else
 	if (mm->map_count > sysctl_max_map_count)
 #endif
@@ -1685,8 +1699,12 @@ int vma_wants_writenotify(struct vm_area_struct *vma, pgprot_t vm_page_prot)
 	    pgprot_val(vm_pgprot_modify(vm_page_prot, vm_flags)))
 		return 0;
 
-	/* Do we need to track softdirty? */
-	if (IS_ENABLED(CONFIG_MEM_SOFT_DIRTY) && !(vm_flags & VM_SOFTDIRTY))
+	/*
+	 * Do we need to track softdirty? hugetlb does not support softdirty
+	 * tracking yet.
+	 */
+	if (IS_ENABLED(CONFIG_MEM_SOFT_DIRTY) && !(vm_flags & VM_SOFTDIRTY) &&
+	    !is_vm_hugetlb_page(vma))
 		return 1;
 
 	/* Specialty mapping? */
@@ -1866,7 +1884,6 @@ unmap_and_free_vma:
 
 	/* Undo any partial mapping done by a device driver. */
 	unmap_region(mm, vma, prev, vma->vm_start, vma->vm_end);
-	charged = 0;
 	if (vm_flags & VM_SHARED)
 		mapping_unmap_writable(file->f_mapping);
 allow_write_and_free_vma:
@@ -2082,14 +2099,6 @@ found_highest:
 	return gap_end;
 }
 
-
-#ifndef arch_get_mmap_end
-#define arch_get_mmap_end(addr)	(TASK_SIZE)
-#endif
-
-#ifndef arch_get_mmap_base
-#define arch_get_mmap_base(addr, base) (base)
-#endif
 
 /* Get an address range which is currently unmapped.
  * For shmat() with addr=0.
@@ -2339,6 +2348,27 @@ static int acct_stack_growth(struct vm_area_struct *vma,
 	return 0;
 }
 
+void vma_simulate_notifier_init(struct vma_simulate_notifier *notifier,
+                                enum simulate_result (*vma_simulate)(struct vm_area_struct *vma, unsigned long addr,
+                                                                     unsigned long reg))
+{
+        INIT_HLIST_NODE(&notifier->link);
+        notifier->vma_simulate = vma_simulate;
+}
+EXPORT_SYMBOL(vma_simulate_notifier_init);
+
+void vma_simulate_notifier_register(struct vm_area_struct *vma, struct vma_simulate_notifier *notifier)
+{
+        hlist_add_head(&notifier->link, &vma->vma_simulate_notifiers);
+}
+EXPORT_SYMBOL(vma_simulate_notifier_register);
+
+void vma_simulate_notifier_unregister(struct vma_simulate_notifier *notifier)
+{
+        hlist_del(&notifier->link);
+}
+EXPORT_SYMBOL(vma_simulate_notifier_unregister);
+
 #if defined(CONFIG_STACK_GROWSUP) || defined(CONFIG_IA64)
 /*
  * PA-RISC uses this for its stack; IA64 for its Register Backing Store.
@@ -2368,8 +2398,7 @@ int expand_upwards(struct vm_area_struct *vma, unsigned long address)
 		gap_addr = TASK_SIZE;
 
 	next = vma->vm_next;
-	if (next && next->vm_start < gap_addr &&
-			(next->vm_flags & (VM_WRITE|VM_READ|VM_EXEC))) {
+	if (next && next->vm_start < gap_addr && vma_is_accessible(next)) {
 		if (!(next->vm_flags & VM_GROWSUP))
 			return -ENOMEM;
 		/* Check that both stack segments have the same anon_vma? */
@@ -2378,6 +2407,9 @@ int expand_upwards(struct vm_area_struct *vma, unsigned long address)
 	/* We must make sure the anon_vma is allocated. */
 	if (unlikely(anon_vma_prepare(vma)))
 		return -ENOMEM;
+
+	xfork_wait_vma_copy_done(vma);
+	async_fork_fixup_vma(vma);
 
 	/*
 	 * vma->vm_start/vm_end cannot change under us because the caller
@@ -2450,7 +2482,7 @@ int expand_downwards(struct vm_area_struct *vma,
 	prev = vma->vm_prev;
 	/* Check that both stack segments have the same anon_vma? */
 	if (prev && !(prev->vm_flags & VM_GROWSDOWN) &&
-			(prev->vm_flags & (VM_WRITE|VM_READ|VM_EXEC))) {
+			vma_is_accessible(prev)) {
 		if (address - prev->vm_end < stack_guard_gap)
 			return -ENOMEM;
 	}
@@ -2458,6 +2490,9 @@ int expand_downwards(struct vm_area_struct *vma,
 	/* We must make sure the anon_vma is allocated. */
 	if (unlikely(anon_vma_prepare(vma)))
 		return -ENOMEM;
+
+	xfork_wait_vma_copy_done(vma);
+	async_fork_fixup_vma(vma);
 
 	/*
 	 * vma->vm_start/vm_end cannot change under us because the caller
@@ -2521,7 +2556,7 @@ static int __init cmdline_parse_stack_guard_gap(char *p)
 	if (!*endptr)
 		stack_guard_gap = val << PAGE_SHIFT;
 
-	return 0;
+	return 1;
 }
 __setup("stack_guard_gap=", cmdline_parse_stack_guard_gap);
 
@@ -2616,11 +2651,28 @@ static void unmap_region(struct mm_struct *mm,
 {
 	struct vm_area_struct *next = prev ? prev->vm_next : mm->mmap;
 	struct mmu_gather tlb;
+	struct vm_area_struct *cur_vma;
 
 	lru_add_drain();
 	tlb_gather_mmu(&tlb, mm, start, end);
 	update_hiwater_rss(mm);
 	unmap_vmas(&tlb, vma, start, end);
+
+	/*
+	 * Ensure we have no stale TLB entries by the time this mapping is
+	 * removed from the rmap.
+	 * Note that we don't have to worry about nested flushes here because
+	 * we're holding the mm semaphore for removing the mapping - so any
+	 * concurrent flush in this region has to be coming through the rmap,
+	 * and we synchronize against that using the rmap lock.
+	 */
+	for (cur_vma = vma; cur_vma; cur_vma = cur_vma->vm_next) {
+		if ((cur_vma->vm_flags & (VM_PFNMAP|VM_MIXEDMAP)) != 0) {
+			tlb_flush_mmu(&tlb);
+			break;
+		}
+	}
+
 	free_pgtables(&tlb, vma, prev ? prev->vm_end : FIRST_USER_ADDRESS,
 				 next ? next->vm_start : USER_PGTABLES_CEILING);
 	tlb_finish_mmu(&tlb, start, end);
@@ -2640,6 +2692,8 @@ detach_vmas_to_be_unmapped(struct mm_struct *mm, struct vm_area_struct *vma,
 	insertion_point = (prev ? &prev->vm_next : &mm->mmap);
 	vma->vm_prev = NULL;
 	do {
+		xfork_wait_vma_copy_done(vma);
+		async_fork_fixup_vma(vma);
 		vma_rb_erase(vma, &mm->mm_rb);
 		mm->map_count--;
 		tail_vma = vma;
@@ -2677,6 +2731,9 @@ int __split_vma(struct mm_struct *mm, struct vm_area_struct *vma,
 {
 	struct vm_area_struct *new;
 	int err;
+
+	xfork_wait_vma_copy_done(vma);
+	async_fork_fixup_vma(vma);
 
 	if (vma->vm_ops && vma->vm_ops->split) {
 		err = vma->vm_ops->split(vma, addr);
@@ -2740,9 +2797,7 @@ int split_vma(struct mm_struct *mm, struct vm_area_struct *vma,
 	      unsigned long addr, int new_below)
 {
 #ifdef CONFIG_PID_NS
-	if (mm->map_count >= (max_map_count_isolated ?
-		task_active_pid_ns(current)->max_map_count :
-		sysctl_max_map_count))
+	if (mm->map_count >= task_active_pid_ns(current)->max_map_count)
 #else
 	if (mm->map_count >= sysctl_max_map_count)
 #endif
@@ -2804,10 +2859,7 @@ int __do_munmap(struct mm_struct *mm, unsigned long start, size_t len,
 		 * its limit temporarily, to help free resources as expected.
 		 */
 #ifdef CONFIG_PID_NS
-		if (end < vma->vm_end && mm->map_count >=
-			(max_map_count_isolated ?
-			task_active_pid_ns(current)->max_map_count :
-			sysctl_max_map_count))
+		if (end < vma->vm_end && mm->map_count >= task_active_pid_ns(current)->max_map_count)
 #else
 		if (end < vma->vm_end && mm->map_count >= sysctl_max_map_count)
 #endif
@@ -3057,9 +3109,7 @@ static int do_brk_flags(unsigned long addr, unsigned long len, unsigned long fla
 		return -ENOMEM;
 
 #ifdef CONFIG_PID_NS
-	if (mm->map_count > (max_map_count_isolated ?
-		task_active_pid_ns(current)->max_map_count :
-		sysctl_max_map_count))
+	if (mm->map_count > task_active_pid_ns(current)->max_map_count)
 #else
 	if (mm->map_count > sysctl_max_map_count)
 #endif
@@ -3176,6 +3226,7 @@ void exit_mmap(struct mm_struct *mm)
 		}
 	}
 
+	async_fork_fixup_vmas(mm);
 	arch_exit_mmap(mm);
 
 	vma = mm->mmap;
@@ -3393,6 +3444,8 @@ static const struct vm_operations_struct special_mapping_vmops = {
 	.fault = special_mapping_fault,
 	.mremap = special_mapping_mremap,
 	.name = special_mapping_name,
+	/* vDSO code relies that VVAR can't be accessed remotely */
+	.access = NULL,
 };
 
 static const struct vm_operations_struct legacy_special_mapping_vmops = {

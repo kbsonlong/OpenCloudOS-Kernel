@@ -23,6 +23,7 @@
 #include <linux/kthread.h>
 #include <linux/fs.h>
 #include <linux/kabi.h>
+#include <linux/blkdev.h>
 
 /* percpu_counter batch for blkg_[rw]stats, per-cpu drift doesn't matter */
 #define BLKG_STAT_CPU_BATCH	(INT_MAX / 2)
@@ -55,6 +56,17 @@ struct blkcg_dkstats {
 	struct rcu_head			rcu_head;
 };
 
+struct disk_stats_sum {
+	struct disk_stats		dkstats;
+	struct hd_struct		*part;
+	struct list_head		list_node;
+};
+
+struct blkcg_dkstats_block {
+	char				disk_name[DISK_NAME_LEN];
+	struct list_head		list_node;
+};
+
 struct blkcg_gq;
 
 struct blkcg {
@@ -72,9 +84,21 @@ struct blkcg {
 	struct list_head		cgwb_list;
 	refcount_t			cgwb_refcnt;
 #endif
+
+#ifdef CONFIG_BLK_DEV_THROTTLING
+	struct percpu_counter		nr_dirtied;
+	unsigned long			bw_time_stamp;
+	unsigned long			dirtied_stamp;
+	unsigned long			dirty_ratelimit;
+	unsigned long long		buffered_write_bps;
+#endif
+
+	unsigned int			readwrite_dynamic_ratio;
+
 	/* disk_stats for per blkcg */
 	unsigned int			dkstats_on;
 	struct list_head		dkstats_list;
+	struct list_head		dkstats_block_list;
 	struct blkcg_dkstats		*dkstats_hint;
 
 	KABI_RESERVE(1);
@@ -338,6 +362,11 @@ static inline struct cgroup_subsys_state *blkcg_css(void)
 static inline struct blkcg *css_to_blkcg(struct cgroup_subsys_state *css)
 {
 	return css ? container_of(css, struct blkcg, css) : NULL;
+}
+
+static inline struct blkcg *task_blkcg(struct task_struct *tsk)
+{
+        return container_of(blkcg_css(), struct blkcg, css);
 }
 
 /**
@@ -847,6 +876,21 @@ static inline void blkcg_use_delay(struct blkcg_gq *blkg)
 		atomic_inc(&blkg->blkcg->css.cgroup->congestion_count);
 }
 
+/**
+ * blk_cgroup_mergeable - Determine whether to allow or disallow merges
+ * @rq: request to merge into
+ * @bio: bio to merge
+ *
+ * @bio and @rq should belong to the same cgroup and their issue_as_root should
+ * match. The latter is necessary as we don't want to throttle e.g. a metadata
+ * update because it happens to be next to a regular IO.
+ */
+static inline bool blk_cgroup_mergeable(struct request *rq, struct bio *bio)
+{
+	return rq->bio->bi_blkg == bio->bi_blkg &&
+		bio_issue_as_root_blkg(rq->bio) == bio_issue_as_root_blkg(bio);
+}
+
 static inline int blkcg_unuse_delay(struct blkcg_gq *blkg)
 {
 	int old = atomic_read(&blkg->use_delay);
@@ -894,6 +938,19 @@ static inline void blkcg_clear_delay(struct blkcg_gq *blkg)
 void blkcg_add_delay(struct blkcg_gq *blkg, u64 now, u64 delta);
 void blkcg_schedule_throttle(struct request_queue *q, bool use_memdelay);
 void blkcg_maybe_throttle_current(void);
+
+#ifdef CONFIG_BLK_DEV_THROTTLING
+static inline uint64_t blkcg_buffered_write_bps(struct blkcg *blkcg)
+{
+	return blkcg->buffered_write_bps;
+}
+
+static inline unsigned long blkcg_dirty_ratelimit(struct blkcg *blkcg)
+{
+	return blkcg->dirty_ratelimit;
+}
+#endif
+
 #else	/* CONFIG_BLK_CGROUP */
 
 struct blkcg {
@@ -947,6 +1004,7 @@ static inline bool blkcg_punt_bio_submit(struct bio *bio) { return false; }
 static inline void blkcg_bio_issue_init(struct bio *bio) { }
 static inline bool blkcg_bio_issue_check(struct request_queue *q,
 					 struct bio *bio) { return true; }
+static inline bool blk_cgroup_mergeable(struct request *rq, struct bio *bio) { return true; }
 
 #define blk_queue_for_each_rl(rl, q)	\
 	for ((rl) = &(q)->root_rl; (rl); (rl) = NULL)

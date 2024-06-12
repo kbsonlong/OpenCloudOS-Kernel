@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright (c) 2013, Intel Corporation. */
+/* Copyright(c) 2013 - 2018 Intel Corporation. */
 
 #ifndef _IAVF_TXRX_H_
 #define _IAVF_TXRX_H_
@@ -16,7 +16,7 @@
 #define IAVF_ITR_DYNAMIC	0x8000	/* use top bit as a flag */
 #define IAVF_ITR_MASK		0x1FFE	/* mask for ITR register value */
 #define IAVF_MIN_ITR		     2	/* reg uses 2 usec resolution */
-#define IAVF_ITR_100K		    10  /* all values below must be even */
+#define IAVF_ITR_100K		    10	/* all values below must be even */
 #define IAVF_ITR_50K		    20
 #define IAVF_ITR_20K		    50
 #define IAVF_ITR_18K		    60
@@ -26,8 +26,8 @@
 #define ITR_REG_ALIGN(setting) __ALIGN_MASK(setting, ~IAVF_ITR_MASK)
 #define ITR_IS_DYNAMIC(setting) (!!((setting) & IAVF_ITR_DYNAMIC))
 
-#define IAVF_ITR_RX_DEF            (IAVF_ITR_20K | IAVF_ITR_DYNAMIC)
-#define IAVF_ITR_TX_DEF            (IAVF_ITR_20K | IAVF_ITR_DYNAMIC)
+#define IAVF_ITR_RX_DEF		(IAVF_ITR_20K | IAVF_ITR_DYNAMIC)
+#define IAVF_ITR_TX_DEF		(IAVF_ITR_20K | IAVF_ITR_DYNAMIC)
 
 /* 0x40 is the enable bit for interrupt rate limiting, and must be set if
  * the value of the rate limit is non-zero
@@ -35,21 +35,7 @@
 #define INTRL_ENA                  BIT(6)
 #define IAVF_MAX_INTRL             0x3B    /* reg uses 4 usec resolution */
 #define INTRL_REG_TO_USEC(intrl) ((intrl & ~INTRL_ENA) << 2)
-
-/**
- * iavf_intrl_usec_to_reg - convert interrupt rate limit to register
- * @intrl: interrupt rate limit to convert
- *
- * This function converts a decimal interrupt rate limit to the appropriate
- * register format expected by the firmware when setting interrupt rate limit.
- */
-static inline u16 iavf_intrl_usec_to_reg(int intrl)
-{
-	if (intrl >> 2)
-		return ((intrl >> 2) | INTRL_ENA);
-	else
-		return 0;
-}
+#define INTRL_USEC_TO_REG(set) ((set) ? ((set) >> 2) | INTRL_ENA : 0)
 #define IAVF_INTRL_8K              125     /* 8000 ints/sec */
 #define IAVF_INTRL_62K             16      /* 62500 ints/sec */
 #define IAVF_INTRL_83K             12      /* 83333 ints/sec */
@@ -95,7 +81,6 @@ enum iavf_dyn_idx_t {
 	BIT_ULL(IAVF_FILTER_PCTYPE_NONF_UNICAST_IPV6_UDP) | \
 	BIT_ULL(IAVF_FILTER_PCTYPE_NONF_MULTICAST_IPV6_UDP))
 
-
 /* Supported Rx Buffer Sizes (a multiple of 128) */
 #define IAVF_RXBUFFER_256   256
 #define IAVF_RXBUFFER_1536  1536  /* 128B aligned standard Ethernet frame */
@@ -114,12 +99,8 @@ enum iavf_dyn_idx_t {
 #define IAVF_PACKET_HDR_PAD (ETH_HLEN + ETH_FCS_LEN + (VLAN_HLEN * 2))
 #define iavf_rx_desc iavf_32byte_rx_desc
 
-#ifdef HAVE_STRUCT_DMA_ATTRS
-#define IAVF_RX_DMA_ATTR NULL
-#else
 #define IAVF_RX_DMA_ATTR \
 	(DMA_ATTR_SKIP_CPU_SYNC | DMA_ATTR_WEAK_ORDERING)
-#endif
 
 /* Attempt to maximize the headroom available for incoming frames.  We
  * use a 2K buffer for receives and need 1536/1534 to store the data for
@@ -270,7 +251,7 @@ static inline unsigned int iavf_txd_use_count(unsigned int size)
 #define IAVF_TX_FLAGS_FCCRC		BIT(6)
 #define IAVF_TX_FLAGS_FSO		BIT(7)
 #define IAVF_TX_FLAGS_FD_SB		BIT(9)
-#define IAVF_TX_FLAGS_TUNNEL		BIT(10)
+#define IAVF_TX_FLAGS_VXLAN_TUNNEL	BIT(10)
 #define IAVF_TX_FLAGS_VLAN_MASK		0xffff0000
 #define IAVF_TX_FLAGS_VLAN_PRIO_MASK	0xe0000000
 #define IAVF_TX_FLAGS_VLAN_PRIO_SHIFT	29
@@ -279,7 +260,6 @@ static inline unsigned int iavf_txd_use_count(unsigned int size)
 struct iavf_tx_buffer {
 	struct iavf_tx_desc *next_to_watch;
 	union {
-		struct xdp_frame *xdpf;
 		struct sk_buff *skb;
 		void *raw_buf;
 	};
@@ -314,6 +294,7 @@ struct iavf_tx_queue_stats {
 	u64 tx_linearize;
 	u64 tx_force_wb;
 	int prev_pkt_ctr;
+	u64 tx_lost_interrupt;
 };
 
 struct iavf_rx_queue_stats {
@@ -347,7 +328,6 @@ struct iavf_ring {
 	void *desc;			/* Descriptor ring memory */
 	struct device *dev;		/* Used for DMA mapping */
 	struct net_device *netdev;	/* netdev ring maps to */
-	struct bpf_prog *xdp_prog;
 	union {
 		struct iavf_tx_buffer *tx_bi;
 		struct iavf_rx_buffer *rx_bi;
@@ -357,7 +337,7 @@ struct iavf_ring {
 	u8 dcb_tc;			/* Traffic class of ring */
 	u8 __iomem *tail;
 
-	/* high bit set means dynamic, use accessor routines to read/write.
+	/* high bit set means dynamic, use accessors routines to read/write.
 	 * hardware only supports 2us resolution for the ITR registers.
 	 * these values always store the USER setting, and must be converted
 	 * before programming to a register.
@@ -382,13 +362,10 @@ struct iavf_ring {
 	u16 flags;
 #define IAVF_TXR_FLAGS_WB_ON_ITR		BIT(0)
 #define IAVF_RXR_FLAGS_BUILD_SKB_ENABLED	BIT(1)
-#define IAVF_TXR_FLAGS_XDP			BIT(2)
 
 	/* stats structs */
 	struct iavf_queue_stats	stats;
-#ifdef HAVE_NDO_GET_STATS64
 	struct u64_stats_sync syncp;
-#endif
 	union {
 		struct iavf_tx_queue_stats tx_stats;
 		struct iavf_rx_queue_stats rx_stats;
@@ -410,11 +387,6 @@ struct iavf_ring {
 					 * iavf_clean_rx_ring_irq() is called
 					 * for this ring.
 					 */
-
-	struct iavf_channel *ch;
-#ifdef HAVE_XDP_BUFF_RXQ
-	struct xdp_rxq_info xdp_rxq;
-#endif
 } ____cacheline_internodealigned_in_smp;
 
 static inline bool ring_uses_build_skb(struct iavf_ring *ring)
@@ -432,22 +404,12 @@ static inline void clear_ring_build_skb_enabled(struct iavf_ring *ring)
 	ring->flags &= ~IAVF_RXR_FLAGS_BUILD_SKB_ENABLED;
 }
 
-#define IAVF_ITR_ADAPTIVE_MIN_INC       0x0002
-#define IAVF_ITR_ADAPTIVE_MIN_USECS     0x0002
-#define IAVF_ITR_ADAPTIVE_MAX_USECS     0x007e
-#define IAVF_ITR_ADAPTIVE_LATENCY       0x8000
-#define IAVF_ITR_ADAPTIVE_BULK          0x0000
+#define IAVF_ITR_ADAPTIVE_MIN_INC	0x0002
+#define IAVF_ITR_ADAPTIVE_MIN_USECS	0x0002
+#define IAVF_ITR_ADAPTIVE_MAX_USECS	0x007e
+#define IAVF_ITR_ADAPTIVE_LATENCY	0x8000
+#define IAVF_ITR_ADAPTIVE_BULK		0x0000
 #define ITR_IS_BULK(x) (!((x) & IAVF_ITR_ADAPTIVE_LATENCY))
-
-static inline bool ring_is_xdp(struct iavf_ring *ring)
-{
-	return !!(ring->flags & IAVF_TXR_FLAGS_XDP);
-}
-
-static inline void set_ring_xdp(struct iavf_ring *ring)
-{
-	ring->flags |= IAVF_TXR_FLAGS_XDP;
-}
 
 struct iavf_ring_container {
 	struct iavf_ring *ring;		/* pointer to linked list of ring(s) */
@@ -475,7 +437,7 @@ static inline unsigned int iavf_rx_pg_order(struct iavf_ring *ring)
 #define iavf_rx_pg_size(_ring) (PAGE_SIZE << iavf_rx_pg_order(_ring))
 
 bool iavf_alloc_rx_buffers(struct iavf_ring *rxr, u16 cleaned_count);
-netdev_tx_t iavf_lan_xmit_frame(struct sk_buff *skb, struct net_device *netdev);
+netdev_tx_t iavf_xmit_frame(struct sk_buff *skb, struct net_device *netdev);
 void iavf_clean_tx_ring(struct iavf_ring *tx_ring);
 void iavf_clean_rx_ring(struct iavf_ring *rx_ring);
 int iavf_setup_tx_descriptors(struct iavf_ring *tx_ring);
@@ -488,14 +450,6 @@ u32 iavf_get_tx_pending(struct iavf_ring *ring, bool in_sw);
 void iavf_detect_recover_hung(struct iavf_vsi *vsi);
 int __iavf_maybe_stop_tx(struct iavf_ring *tx_ring, int size);
 bool __iavf_chk_linearize(struct sk_buff *skb);
-#ifdef HAVE_XDP_FRAME_STRUCT
-int iavf_xdp_xmit(struct net_device *dev, int n, struct xdp_frame **frames,
-		  u32 flags);
-#else
-int iavf_xdp_xmit(struct net_device *dev, struct xdp_buff *xdp);
-#endif
-void iavf_xdp_flush(struct net_device *dev);
-
 
 /**
  * iavf_xmit_descriptor_count - calculate number of Tx descriptors needed
@@ -559,9 +513,7 @@ static inline bool iavf_chk_linearize(struct sk_buff *skb, int count)
 	/* we can support up to 8 data buffers for a single send */
 	return count != IAVF_MAX_BUFFER_TXD;
 }
-
 /**
- * txring_txq - Find the netdev Tx ring based on the iavf Tx ring
  * @ring: Tx ring to find the netdev equivalent of
  **/
 static inline struct netdev_queue *txring_txq(const struct iavf_ring *ring)

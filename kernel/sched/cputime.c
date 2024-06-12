@@ -3,6 +3,7 @@
  * Simple CPU accounting cgroup controller
  */
 #include "sched.h"
+#include <linux/sli.h>
 
 #ifdef CONFIG_IRQ_TIME_ACCOUNTING
 
@@ -105,8 +106,21 @@ static inline void task_group_account_field(struct task_struct *p, int index,
 	 *
 	 */
 	__this_cpu_add(kernel_cpustat.cpustat[index], tmp);
+#ifdef  CONFIG_BT_SCHED
+	if(p->sched_class == &bt_sched_class) {
+		int bt_index = index + CPUTIME_BT_USER - CPUTIME_USER;
 
+		__this_cpu_add(kernel_cpustat.cpustat[bt_index], tmp);
+		__this_cpu_add(kernel_cpustat.cpustat[CPUTIME_BT], tmp);
+}
+#endif
 	cgroup_account_cputime_field(p, index, tmp);
+
+#ifdef CONFIG_CGROUP_SLI
+	/* Collect the irq cputime for cgroup(used for sli) */
+	if (index == CPUTIME_SOFTIRQ || index == CPUTIME_IRQ)
+		sli_schedlat_stat(p, SCHEDLAT_IRQTIME, tmp);
+#endif
 }
 
 /*
@@ -147,10 +161,10 @@ void account_guest_time(struct task_struct *p, u64 cputime)
 
 	/* Add guest time to cpustat. */
 	if (task_nice(p) > 0) {
-		cpustat[CPUTIME_NICE] += cputime;
+		task_group_account_field(p, CPUTIME_NICE, cputime);
 		cpustat[CPUTIME_GUEST_NICE] += cputime;
 	} else {
-		cpustat[CPUTIME_USER] += cputime;
+		task_group_account_field(p, CPUTIME_USER, cputime);
 		cpustat[CPUTIME_GUEST] += cputime;
 	}
 }
@@ -269,7 +283,7 @@ static inline u64 account_other_time(u64 max)
 #ifdef CONFIG_64BIT
 static inline u64 read_sum_exec_runtime(struct task_struct *t)
 {
-	return t->se.sum_exec_runtime;
+	return TASK_SUM_EXEC_RUNTIME(t);
 }
 #else
 static u64 read_sum_exec_runtime(struct task_struct *t)
@@ -279,7 +293,7 @@ static u64 read_sum_exec_runtime(struct task_struct *t)
 	struct rq *rq;
 
 	rq = task_rq_lock(t, &rf);
-	ns = t->se.sum_exec_runtime;
+	ns = TASK_SUM_EXEC_RUNTIME(t);
 	task_rq_unlock(rq, t, &rf);
 
 	return ns;
@@ -663,7 +677,7 @@ out:
 void task_cputime_adjusted(struct task_struct *p, u64 *ut, u64 *st)
 {
 	struct task_cputime cputime = {
-		.sum_exec_runtime = p->se.sum_exec_runtime,
+		.sum_exec_runtime = TASK_SUM_EXEC_RUNTIME(p),
 	};
 
 	task_cputime(p, &cputime.utime, &cputime.stime);

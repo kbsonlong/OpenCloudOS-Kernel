@@ -25,3 +25,7 @@ Linux Tracing Technologies
    sys-t
    coresight
    coresight-cpu-debug
+   coresight/index
+   user_events
+   rv/index
+   hisi-ptt

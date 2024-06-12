@@ -22,6 +22,18 @@ MODULE_DESCRIPTION("In-software asymmetric public-key subtype");
 MODULE_AUTHOR("Red Hat, Inc.");
 MODULE_LICENSE("GPL");
 
+const char *const pkey_hash_algo[PKEY_HASH__LAST] = {
+	[PKEY_HASH_MD4]		= "md4",
+	[PKEY_HASH_MD5]		= "md5",
+	[PKEY_HASH_SHA1]	= "sha1",
+	[PKEY_HASH_RIPE_MD_160]	= "rmd160",
+	[PKEY_HASH_SHA256]	= "sha256",
+	[PKEY_HASH_SHA384]	= "sha384",
+	[PKEY_HASH_SHA512]	= "sha512",
+	[PKEY_HASH_SHA224]	= "sha224",
+};
+EXPORT_SYMBOL_GPL(pkey_hash_algo);
+
 /*
  * Provide a part of a description of the key for /proc/keys.
  */
@@ -256,7 +268,8 @@ int public_key_verify_signature(const struct public_key *pkey,
 	struct crypto_akcipher *tfm;
 	struct akcipher_request *req;
 	struct scatterlist src_sg[2];
-	char alg_name[CRYPTO_MAX_ALG_NAME];
+	const char *alg_name;
+	char alg_name_buf[CRYPTO_MAX_ALG_NAME];
 	char *key, *ptr;
 	int ret;
 
@@ -266,11 +279,30 @@ int public_key_verify_signature(const struct public_key *pkey,
 	BUG_ON(!sig);
 	BUG_ON(!sig->s);
 
-	ret = software_key_determine_akcipher(sig->encoding,
-					      sig->hash_algo,
-					      pkey, alg_name);
-	if (ret < 0)
-		return ret;
+	if (!sig->digest)
+		return -ENOPKG;
+
+	if (sig->pkey_algo) {
+		alg_name = sig->pkey_algo;
+		if (strcmp(sig->pkey_algo, "rsa") == 0) {
+			/* The data wangled by the RSA algorithm is typically padded
+			 * and encoded in some manner, such as EMSA-PKCS1-1_5 [RFC3447
+			 * sec 8.2].
+			 */
+			if (snprintf(alg_name_buf, CRYPTO_MAX_ALG_NAME,
+				     "pkcs1pad(rsa,%s)", sig->hash_algo
+				      ) >= CRYPTO_MAX_ALG_NAME)
+				return -EINVAL;
+			alg_name = alg_name_buf;
+		}
+	} else {
+		ret = software_key_determine_akcipher(sig->encoding,
+						sig->hash_algo,
+						pkey, alg_name_buf);
+		if (ret < 0)
+			return ret;
+		alg_name = alg_name_buf;
+	}
 
 	tfm = crypto_alloc_akcipher(alg_name, 0, 0);
 	if (IS_ERR(tfm))

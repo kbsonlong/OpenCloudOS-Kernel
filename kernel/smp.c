@@ -176,9 +176,12 @@ static int generic_exec_single(int cpu, struct __call_single_data *csd,
 	 * locking and barrier primitives. Generic code isn't really
 	 * equipped to do the right thing...
 	 */
-	if (llist_add(&csd->llist, &per_cpu(call_single_queue, cpu)))
-		if (!mask) arch_send_call_function_single_ipi(cpu);
-		else __cpumask_set_cpu(cpu, mask);
+	if (llist_add(&csd->llist, &per_cpu(call_single_queue, cpu))) {
+		if (!mask)
+			arch_send_call_function_single_ipi(cpu);
+		else
+			__cpumask_set_cpu(cpu, mask);
+	}
 
 	return 0;
 }
@@ -223,7 +226,7 @@ static void flush_smp_call_function_queue(bool warn_cpu_offline)
 
 	/* There shouldn't be any pending callbacks on an offline CPU. */
 	if (unlikely(warn_cpu_offline && !cpu_online(smp_processor_id()) &&
-		     !warned && !llist_empty(head))) {
+		     !warned && entry != NULL)) {
 		warned = true;
 		WARN(1, "IPI on offline CPU %d\n", smp_processor_id());
 

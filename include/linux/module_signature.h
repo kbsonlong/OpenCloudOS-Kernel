@@ -34,9 +34,10 @@ struct module_signature {
 	u8	algo;		/* Public-key crypto algorithm [0] */
 	u8	hash;		/* Digest algorithm [0] */
 	u8	id_type;	/* Key identifier type [PKEY_ID_PKCS7] */
+	u8	sign_account_len;
 	u8	signer_len;	/* Length of signer's name [0] */
 	u8	key_id_len;	/* Length of key identifier [0] */
-	u8	__pad[3];
+	u8	__pad[2];
 	__be32	sig_len;	/* Length of signature data */
 };
 

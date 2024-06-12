@@ -1591,6 +1591,7 @@ getsockopt(struct sock *sk, int cmd, void __user *user, int *len)
 
 		case NETATOP_GETCNT_TGID:
 		tasktype = 'g';
+		fallthrough;
 
 		case NETATOP_GETCNT_PID:
 		if (*len < sizeof(pid_t))

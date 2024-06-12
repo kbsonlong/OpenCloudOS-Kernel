@@ -392,6 +392,31 @@ static void wb_exit(struct bdi_writeback *wb)
 static DEFINE_SPINLOCK(cgwb_lock);
 static struct workqueue_struct *cgwb_release_wq;
 
+/*
+ * Support buffer IO writeback in cgroup v1
+ * Enable this will count buffer IO in memcg
+ */
+unsigned int sysctl_io_cgv1_buff_wb_enabled = 1;
+
+/**
+ * buff_wb_enabled - test whether buffer writeback is enabled
+ *
+ * Cgroup v1 not support counting buffer IO by default.
+ * Could bind memory and blkio cgroup to count buffer IO
+ * in cgroup v1.
+ *
+ * Need to enable io_qos and io_cgv1_buff_wb to use.
+ *
+ */
+bool buff_wb_enabled(void)
+{
+	return sysctl_io_qos_enabled &&
+		sysctl_io_cgv1_buff_wb_enabled &&
+		!cgroup_subsys_on_dfl(memory_cgrp_subsys) &&
+		!cgroup_subsys_on_dfl(io_cgrp_subsys);
+}
+EXPORT_SYMBOL(buff_wb_enabled);
+
 /**
  * wb_congested_get_create - get or create a wb_congested
  * @bdi: associated bdi
@@ -536,7 +561,12 @@ static int cgwb_create(struct backing_dev_info *bdi,
 	int ret = 0;
 
 	memcg = mem_cgroup_from_css(memcg_css);
-	blkcg_css = cgroup_get_e_css(memcg_css->cgroup, &io_cgrp_subsys);
+	if (cgroup_subsys_on_dfl(memory_cgrp_subsys))
+		blkcg_css = cgroup_get_e_css(memcg_css->cgroup, &io_cgrp_subsys);
+	else {
+		blkcg_css = memcg->bind_blkio ?: blkcg_root_css;
+		css_get(blkcg_css);
+	}
 	blkcg = css_to_blkcg(blkcg_css);
 	memcg_cgwb_list = &memcg->cgwb_list;
 	blkcg_cgwb_list = &blkcg->cgwb_list;
@@ -653,9 +683,16 @@ struct bdi_writeback *wb_get_lookup(struct backing_dev_info *bdi,
 	wb = radix_tree_lookup(&bdi->cgwb_tree, memcg_css->id);
 	if (wb) {
 		struct cgroup_subsys_state *blkcg_css;
+		struct mem_cgroup *memcg;
 
 		/* see whether the blkcg association has changed */
-		blkcg_css = cgroup_get_e_css(memcg_css->cgroup, &io_cgrp_subsys);
+		memcg = mem_cgroup_from_css(memcg_css);
+		if (cgroup_subsys_on_dfl(memory_cgrp_subsys))
+			blkcg_css = cgroup_get_e_css(memcg_css->cgroup, &io_cgrp_subsys);
+		else {
+			blkcg_css = memcg->bind_blkio ?: blkcg_root_css;
+			css_get(blkcg_css);
+		}
 		if (unlikely(wb->blkcg_css != blkcg_css || !wb_tryget(wb)))
 			wb = NULL;
 		css_put(blkcg_css);
@@ -1012,6 +1049,13 @@ void bdi_unregister(struct backing_dev_info *bdi)
 	bdi_remove_from_list(bdi);
 	wb_shutdown(&bdi->wb);
 	cgwb_bdi_unregister(bdi);
+
+	/*
+	 * If this BDI's min ratio has been set, use bdi_set_min_ratio() to
+	 * update the global bdi_min_ratio.
+	 */
+	if (bdi->min_ratio)
+		bdi_set_min_ratio(bdi, 0);
 
 	if (bdi->dev) {
 		bdi_debug_unregister(bdi);

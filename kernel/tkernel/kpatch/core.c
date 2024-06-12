@@ -682,6 +682,7 @@ static int kpatch_find_external_symbol(const char *objname, const char *name,
 	return kpatch_find_object_symbol(objname, name, sympos, addr);
 }
 
+#ifdef	CONFIG_X86
 static int kpatch_write_relocations(struct kpatch_module *kpmod,
 				    struct kpatch_object *object)
 {
@@ -793,7 +794,9 @@ static int kpatch_write_relocations(struct kpatch_module *kpmod,
 	return 0;
 }
 
-static int kpatch_write_relocations_arm64(struct kpatch_module *kpmod,
+#elif defined(CONFIG_ARM64)
+
+static int kpatch_write_relocations(struct kpatch_module *kpmod,
 					struct kpatch_object *object)
 {
 	struct module *mod = kpmod->mod;
@@ -833,6 +836,17 @@ static int kpatch_write_relocations_arm64(struct kpatch_module *kpmod,
 	module_enable_ro(mod, true);
 	return 0;
 }
+
+#else
+
+static int kpatch_write_relocations(struct kpatch_module *kpmod,
+					struct kpatch_object *object)
+{
+	pr_err("Not support this arch relocations\n");
+	return -EINVAL;
+}
+
+#endif
 
 static int kpatch_unlink_object(struct kpatch_object *object)
 {
@@ -892,14 +906,7 @@ static int kpatch_link_object(struct kpatch_module *kpmod,
 		object->mod = mod;
 	}
 
-#ifdef	CONFIG_X86
 	ret = kpatch_write_relocations(kpmod, object);
-#elif defined(CONFIG_ARM64)
-	ret = kpatch_write_relocations_arm64(kpmod, object);
-#else
-	pr_err("Not support this arch relocations\n");
-	ret = -EINVAL;
-#endif
 	if (ret)
 		goto err_put;
 

@@ -94,7 +94,7 @@ config NF_CONNTRACK_MARK
 config NF_CONNTRACK_SECMARK
 	bool  'Connection tracking security mark support'
 	depends on NETWORK_SECMARK
-	default m if NETFILTER_ADVANCED=n
+	default y if NETFILTER_ADVANCED=n
 	help
 	  This option enables security markings to be applied to
 	  connections.  Typically they are copied to connections from
@@ -118,7 +118,6 @@ config NF_CONNTRACK_ZONES
 
 config NF_CONNTRACK_PROCFS
 	bool "Supply CT list in procfs (OBSOLETE)"
-	default y
 	depends on PROC_FS
 	---help---
 	This option enables for the list of known conntrack entries
@@ -195,6 +194,18 @@ config NF_CT_PROTO_UDPLITE
 	help
 	  With this option enabled, the layer 3 independent connection
 	  tracking code will be able to do state tracking on UDP-Lite
+	  connections.
+
+	  If unsure, say Y.
+
+config NF_CT_PROTO_MPTCP
+	bool 'MPTCP protocol connection tracking support'
+	depends on MPTCP
+	depends on NETFILTER_ADVANCED
+	default y
+	help
+	  With this option enabled, the layer 3 independent connection
+	  tracking code will be able to do state tracking on MPTCP
 	  connections.
 
 	  If unsure, say Y.
@@ -412,6 +423,11 @@ config NF_NAT_FTP
 	tristate
 	depends on NF_CONNTRACK && NF_NAT
 	default NF_NAT && NF_CONNTRACK_FTP
+
+config NF_NAT_MPTCP
+	tristate
+	depends on NF_CT_PROTO_MPTCP && NF_NAT
+	default NF_NAT && NF_CT_PROTO_MPTCP
 
 config NF_NAT_IRC
 	tristate

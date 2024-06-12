@@ -20,6 +20,9 @@ config GCC_VERSION
 config CC_IS_CLANG
 	def_bool $(success,$(CC) --version | head -n 1 | grep -q clang)
 
+config LD_IS_LLD
+	def_bool $(success,$(LD) -v | head -n 1 | grep -q LLD)
+
 config CLANG_VERSION
 	int
 	default $(shell,$(srctree)/scripts/clang-version.sh $(CC))
@@ -29,6 +32,15 @@ config CC_CAN_LINK
 
 config CC_HAS_ASM_GOTO
 	def_bool $(success,$(srctree)/scripts/gcc-goto.sh $(CC))
+
+config CC_HAS_ASM_GOTO_TIED_OUTPUT
+	depends on CC_HAS_ASM_GOTO_OUTPUT
+	# Detect buggy gcc and clang, fixed in gcc-11 clang-14.
+	def_bool $(success,echo 'int foo(int *x) { asm goto (".long (%l[bar]) - .": "+m"(*x) ::: bar); return *x; bar: return 0; }' | $CC -x c - -c -o /dev/null)
+
+config CC_HAS_ASM_GOTO_OUTPUT
+	depends on CC_HAS_ASM_GOTO
+	def_bool $(success,echo 'int foo(int x) { asm goto ("": "=r"(x) ::: bar); return x; bar: return 0; }' | $(CC) -x c - -c -o /dev/null)
 
 config TOOLS_SUPPORT_RELR
 	def_bool $(success,env "CC=$(CC)" "LD=$(LD)" "NM=$(NM)" "OBJCOPY=$(OBJCOPY)" $(srctree)/scripts/tools-support-relr.sh)
@@ -279,6 +291,20 @@ config SWAP
 	  used to provide more virtual memory than the actual RAM present
 	  in your computer.  If unsure say Y.
 
+config FORCE_SWAPPINESS
+	bool "Prevent kswapd from reclaim any anon pages"
+	depends on SWAP
+	default y
+	help
+	  This option will prevent kswapd from reclaim any anon pages when
+	  when swappiness is set to 0.
+
+	  By default, to prevent system-wide OOM, kswapd will reclaim anon
+	  pages for root cgroup even if swappiness is set to 0. This overrides
+	  this behaviour.
+
+	  If unsure say N.
+
 config SYSVIPC
 	bool "System V IPC"
 	---help---
@@ -520,6 +546,19 @@ config PSI
 	  which aggregate pressure stalls for the grouped tasks only.
 
 	  For more details see Documentation/accounting/psi.rst.
+
+	  Say N if unsure.
+
+config RQM
+	bool "Resource Quality Monitor"
+	depends on PSI
+	help
+	  Collect metrics that indicate how the CPU, memory, IO and net scores
+	  are in the system.
+
+	  If you say Y here, the kernel will create /proc/rue/qulity with the scores
+	  files CPU, memory, IO and  network. And you can get the specific cgroup's
+	  quality metrics from the cgroup directory(cgroupv2 only).
 
 	  Say N if unsure.
 
@@ -808,30 +847,84 @@ config MEMCG
 	help
 	  Provides control over the memory footprint of tasks in a cgroup.
 
-config MEMCG_SWAP
-	bool "Swap controller"
-	depends on MEMCG && SWAP
-	help
-	  Provides control over the swap space consumed by tasks in a cgroup.
-
-config MEMCG_SWAP_ENABLED
-	bool "Swap controller enabled by default"
-	depends on MEMCG_SWAP
+config EMM_MEMORY_RECLAIM
+	bool "Enhanced memory relcaim interface for EMM."
+	depends on MEMCG
 	default y
 	help
-	  Memory Resource Controller Swap Extension comes with its price in
-	  a bigger memory consumption. General purpose distribution kernels
-	  which want to enable the feature but keep it disabled by default
-	  and let the user enable it by swapaccount=1 boot command line
-	  parameter should have this option unselected.
-	  For those who want to have the feature enabled by default should
-	  select this option (if, for some reason, they need to disable it
-	  then swapaccount=0 does the trick).
+	  This enables enhanced memory reclaim interface for EMM, which inlcudes:
+
+	  - memory.emm.lru_gen (For MGLRU)
+	  Same as lru_gen in debugfs, but for specific cgroup only.
+
+	  - memory.emm.age:
+	  Usage: echo "nr_pages swappiness" > memory.emm.age;
+	  Only do proactive age operation on this memcg.
+
+	  - memory.emm.reclaim:
+	  Usage: echo "nr_pages swappiness" > memory.emm.reclaim;
+	  Only do proactive reclaim operation on this memcg
+
+	  MGLRU and Active Inactive LRU could behave very differently on these three
+	  interfaces.
+
+	  Despite the different behavior, they share the same parameter format:
+
+	  nr_pages: [0, UNSIGNED_LONG_MAX], how many pages to age.
+	    - 0: Atomatically decide how much memory to age. Recommanded for most
+	      cases. Usually the mm system will just age a accetalb amount of active
+              memory page.
+	    - <Any INT>: Try to age given amount of pages, may not work as expected,
+	      depend on the underlaying implementation.
+
+	    For MGLRU's emm.memory_age: Only 0 or "max" makes sense since MGLRU simply increase
+	    the max generation for all. 0 means generation aging will be more adaptive (skip
+	    potentially idle mm, don't gen more than 3 gens, etc), "max" means force a full scan.
+
+	  swappiness: [0, 201], one time swappiness to use.
+	    - [0, 200]: Same as the daily used swappiness, 0 means that only file
+	      pages will be scanned, 200 means anon pages will be considered first.
+	    - 201: An extended value for EMM, only anon pages will be scanned.
+
+	    For MGLRU's emm.memory_age: Only 0 or 201 makes sense since MGLRU simply increase
+	    the max generation for all.
+
+
+config MEMCG_SWAP
+	bool
+	depends on MEMCG && SWAP
+	default y
 
 config MEMCG_KMEM
 	bool
 	depends on MEMCG && !SLOB
 	default y
+
+config MEMCG_KMEM_DEFAULT_OFF
+	bool "Disable kernel memory cgroup accounting by default"
+	depends on MEMCG_KMEM
+	help
+	  Disable kernel memory cgroup accounting by default, since it
+	  have extra overhead. User may override this at boot time
+	  kmem by passing cgroup.memory=nokmem or cgroup.memory=kmem
+	  to kernel cmdline.
+
+	  If unsure, say N.
+
+config MEM_QOS
+	bool "Memory QoS based on memcg priority"
+	depends on MEMCG && RQM
+
+config MEM_SPEED_THROTTLE
+	bool "Memory allocation speed throttle for memcg"
+	depends on MEMCG && MEM_QOS
+	help
+	  This enables memory allocation speed throttle feature for memcg.
+	  It can be used to limit the memory allocation speed(bps) for memcg,
+	  and only works under memory pressure.
+
+config NEED_MEMCG_ZRAM
+	bool
 
 config BLK_CGROUP
 	bool "IO controller"
@@ -895,6 +988,11 @@ config RT_GROUP_SCHED
 	  schedule realtime tasks for non-root users until you allocate
 	  realtime bandwidth for them.
 	  See Documentation/scheduler/sched-rt-group.rst for more information.
+
+config BT_GROUP_SCHED
+	bool "Group scheduling for SCHED_BT"
+	depends on CGROUP_SCHED && BT_SCHED
+	default CGROUP_SCHED
 
 endif #CGROUP_SCHED
 
@@ -1024,6 +1122,33 @@ config CGROUP_BPF
 	  BPF_CGROUP_INET_INGRESS will be executed on the ingress path of
 	  inet sockets.
 
+config CGROUP_V1_BPF
+	bool "Support for eBPF program attached to cgroup v1"
+	default n
+	depends on CGROUP_BPF
+	help
+	  eBPF programs is not supported by cgroup v1, as v1 can have
+	  multiple hierarchy, and kernel does not know which one to use.
+
+	  To use eBPF programs in cgroup v1, simply attach eBPF programs
+	  to the default hierarchy when v1 is used. This means that eBPF
+	  programs can only attached to the cgroup root, and that is
+	  current solution.
+
+config CGROUP_MISC
+	bool "Misc resource controller"
+	default n
+	help
+	  Provides a controller for miscellaneous resources on a host.
+
+	  Miscellaneous scalar resources are the resources on the host system
+	  which cannot be abstracted like the other cgroups. This controller
+	  tracks and limits the miscellaneous resources used by a process
+	  attached to a cgroup hierarchy.
+
+	  For more information, please check misc cgroup section in
+	  /Documentation/admin-guide/cgroup-v2.rst.
+
 config CGROUP_DEBUG
 	bool "Debug controller"
 	default n
@@ -1039,6 +1164,17 @@ config CGROUP_DEBUG
 config SOCK_CGROUP_DATA
 	bool
 	default n
+
+config CGROUP_SLI
+	bool "Service level indicator"
+	depends on MEMCG
+	default n
+	help
+	  This option enables the SLI feature for cgroups. SLI is a
+	  lightweight and high efficient mechanism that could help
+	  users to monitor the cgroup's performance. And we can
+	  combine SLI with mbuf, then we can acquire the detail
+	  stack information that figure out who cause this interference.
 
 endif # CGROUPS
 
@@ -1060,6 +1196,14 @@ config UTS_NS
 	help
 	  In this namespace tasks see different info provided with the
 	  uname() system call
+
+config TIME_NS
+	bool "TIME namespace"
+	depends on GENERIC_VDSO_TIME_NS
+	default y
+	help
+	  In this namespace boottime and monotonic clocks can be set.
+	  The time will keep going with the same pace.
 
 config IPC_NS
 	bool "IPC namespace"
@@ -1101,6 +1245,12 @@ config NET_NS
 
 endif # NAMESPACES
 
+config SECURITY_MONITOR
+	bool "security monitor"
+	default y
+	help
+		Allow user to add security monitor
+
 config CHECKPOINT_RESTORE
 	bool "Checkpoint/restore support"
 	select PROC_CHILDREN
@@ -1112,6 +1262,32 @@ config CHECKPOINT_RESTORE
 	  entries.
 
 	  If unsure, say N here.
+
+config BT_SCHED
+	bool "offline sched class"
+	default n
+	help
+		Allow user to create offline task
+choice
+	prompt "BT bandwidth control strategy"
+	depends on BT_SCHED
+
+config BT_BANDWIDTH
+	bool "Implement percpu bandwidth control for SCHED_BT"
+
+config BT_SHARE_CFS_BANDWIDTH
+	bool "Implement bandwidth control of BT based on cfs_bandwidth"
+	depends on CFS_BANDWIDTH
+
+endchoice
+
+config HT_ISOLATE
+	bool "Hyper-Threading isolate"
+	depends on (SCHED_SMT && BT_GROUP_SCHED)
+	default n
+	help
+	  Eliminate the performance degradation of the process on the cpu
+	  due to the impact of the process on hyperthreading
 
 config SCHED_AUTOGROUP
 	bool "Automatic process group scheduling"
@@ -1617,6 +1793,16 @@ config BPF_JIT_ALWAYS_ON
 	help
 	  Enables BPF JIT and removes BPF interpreter to avoid
 	  speculative execution of BPF instructions by the interpreter
+
+config BPF_UNPRIV_DEFAULT_OFF
+	bool "Disable unprivileged BPF by default"
+	depends on BPF_SYSCALL
+	help
+	  Disables unprivileged BPF by default by setting the corresponding
+	  /proc/sys/kernel/unprivileged_bpf_disabled knob to 2. An admin can
+	  still reenable it by setting it to 0 later on, or permanently
+	  disable it by setting it to 1 (from which no other transition to
+	  0 is possible anymore).
 
 config USERFAULTFD
 	bool "Enable userfaultfd() system call"
@@ -2220,6 +2406,7 @@ config ASN1
 	  functions to call on what tags.
 
 source "kernel/Kconfig.locks"
+source "kernel/Kconfig.tkernel"
 
 config ARCH_HAS_SYNC_CORE_BEFORE_USERMODE
 	bool

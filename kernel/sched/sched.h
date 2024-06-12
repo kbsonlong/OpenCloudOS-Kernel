@@ -22,6 +22,7 @@
 #include <linux/sched/numa_balancing.h>
 #include <linux/sched/prio.h>
 #include <linux/sched/rt.h>
+#include <linux/sched/batch.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/smt.h>
 #include <linux/sched/stat.h>
@@ -65,6 +66,7 @@
 #include <linux/syscalls.h>
 #include <linux/task_work.h>
 #include <linux/tsacct_kern.h>
+#include <linux/rqm.h>
 
 #include <asm/tlb.h>
 
@@ -92,6 +94,10 @@ extern __read_mostly int scheduler_running;
 
 extern unsigned long calc_load_update;
 extern atomic_long_t calc_load_tasks;
+#ifdef CONFIG_BT_SCHED
+extern atomic_long_t calc_bt_load_tasks;
+extern long calc_bt_load_fold_active(struct rq *this_rq, long adjust);
+#endif
 
 extern void calc_global_load_tick(struct rq *this_rq);
 extern long calc_load_fold_active(struct rq *this_rq, long adjust);
@@ -100,6 +106,35 @@ extern long calc_load_fold_active(struct rq *this_rq, long adjust);
  * Helpers for converting nanosecond timing to jiffy resolution
  */
 #define NS_TO_JIFFIES(TIME)	((unsigned long)(TIME) / (NSEC_PER_SEC / HZ))
+
+/*
+  * Latency nice is meant to provide scheduler hints about the relative
+  * latency requirements of a task with respect to other tasks.
+  * Thus a task with latency_nice == 19 can be hinted as the task with no
+  * latency requirements, in contrast to the task with latency_nice == -20
+  * which should be given priority in terms of lower latency.
+  */
+#define MAX_LATENCY_NICE	19
+#define MIN_LATENCY_NICE	-20
+
+#define LATENCY_NICE_WIDTH	\
+	(MAX_LATENCY_NICE - MIN_LATENCY_NICE + 1)
+
+/*
+ * Default tasks should be treated as a task with latency_nice = 0.
+ */
+#define DEFAULT_LATENCY_NICE	0
+#define DEFAULT_LATENCY_PRIO	(DEFAULT_LATENCY_NICE + LATENCY_NICE_WIDTH/2)
+
+/*
+ * Convert user-nice values [ -20 ... 0 ... 19 ]
+ * to static latency [ 0..39 ],
+ * and back.
+ */
+#define NICE_TO_LATENCY(nice)	((nice) + DEFAULT_LATENCY_PRIO)
+#define LATENCY_TO_NICE(prio)	((prio) - DEFAULT_LATENCY_PRIO)
+#define NICE_LATENCY_SHIFT	(SCHED_FIXEDPOINT_SHIFT)
+#define NICE_LATENCY_WEIGHT_MAX	(1L << NICE_LATENCY_SHIFT)
 
 /*
  * Increase resolution of nice-level calculations for 64-bit architectures.
@@ -131,6 +166,22 @@ extern long calc_load_fold_active(struct rq *this_rq, long adjust);
 # define scale_load_down(w)	(w)
 #endif
 
+
+#ifdef CONFIG_BT_SCHED
+#define NICE_TO_BT_PRIO(nice)  (MAX_RT_PRIO + (nice) + 20 + 40)
+#define BT_PRIO_TO_NICE(prio)  ((prio) - MAX_RT_PRIO - 20 - 40)
+#define BT_TASK_NICE(p)		BT_PRIO_TO_NICE((p)->static_prio)
+#endif
+
+/* BT uses the same nice value range as CFS and also encodes
+ * its static priority in task_struct's static_prio field
+ */
+#ifdef CONFIG_BT_SCHED
+#define BT_USER_PRIO(p)            ((p)-MAX_RT_PRIO-40)
+#define BT_TASK_USER_PRIO(p)       BT_USER_PRIO((p)->static_prio)
+#endif
+
+
 /*
  * Task weight (visible to users) and its load (invisible to users) have
  * independent resolution, but they should be well calibrated. We use
@@ -154,6 +205,27 @@ extern long calc_load_fold_active(struct rq *this_rq, long adjust);
  */
 #define RUNTIME_INF		((u64)~0ULL)
 
+#ifdef CONFIG_BT_SCHED
+static inline int bt_policy(int policy)
+{
+	if (policy == SCHED_BT)
+		return 1;
+	return 0;
+}
+
+static inline int task_has_bt_policy(const struct task_struct *p)
+{
+	return bt_policy(p->policy);
+}
+
+#define RQ_CFS_NR_RUNNING(rq)	\
+	((rq)->nr_running - (rq)->bt_nr_running)
+#else
+
+#define RQ_CFS_NR_RUNNING(rq)	\
+	((rq)->nr_running)
+#endif
+
 static inline int idle_policy(int policy)
 {
 	return policy == SCHED_IDLE;
@@ -175,6 +247,9 @@ static inline int dl_policy(int policy)
 static inline bool valid_policy(int policy)
 {
 	return idle_policy(policy) || fair_policy(policy) ||
+#ifdef	CONFIG_BT_SCHED
+		bt_policy(policy) ||
+#endif
 		rt_policy(policy) || dl_policy(policy);
 }
 
@@ -208,6 +283,8 @@ static inline int task_has_dl_policy(struct task_struct *p)
  * SUGOV stands for SchedUtil GOVernor.
  */
 #define SCHED_FLAG_SUGOV	0x10000000
+
+#define SCHED_DL_FLAGS (SCHED_FLAG_RECLAIM | SCHED_FLAG_DL_OVERRUN | SCHED_FLAG_SUGOV)
 
 static inline bool dl_entity_is_special(struct sched_dl_entity *dl_se)
 {
@@ -243,7 +320,11 @@ struct rt_bandwidth {
 	u64			rt_runtime;
 	struct hrtimer		rt_period_timer;
 	unsigned int		rt_period_active;
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 void __dl_clear_params(struct task_struct *p);
 
@@ -280,7 +361,11 @@ struct dl_bw {
 	raw_spinlock_t		lock;
 	u64			bw;
 	u64			total_bw;
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 static inline void __dl_update(struct dl_bw *dl_b, s64 bw);
 
@@ -325,6 +410,9 @@ extern bool dl_cpu_busy(unsigned int cpu);
 
 struct cfs_rq;
 struct rt_rq;
+#ifdef CONFIG_BT_SCHED
+struct bt_rq;
+#endif
 
 extern struct list_head task_groups;
 
@@ -355,7 +443,18 @@ struct cfs_bandwidth {
 	u64			throttled_time;
 	u64			burst_time;
 #endif
+#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
+	u64			runtime_bt;
+	u64			bt_suppress_percent;
+	struct list_head	throttled_bt_rq;
+	u8			idle_bt;
+	u8			distribute_running_bt;
+#endif
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 /* Task group related information */
 struct task_group {
@@ -367,6 +466,7 @@ struct task_group {
 	/* runqueue "owned" by this group on each CPU */
 	struct cfs_rq		**cfs_rq;
 	unsigned long		shares;
+	int			latency_prio;
 
 #ifdef	CONFIG_SMP
 	/*
@@ -375,7 +475,20 @@ struct task_group {
 	 * will also be accessed at each tick.
 	 */
 	atomic_long_t		load_avg ____cacheline_aligned;
+#ifdef CONFIG_HT_ISOLATE
+	int			ht_sensi_type;
 #endif
+#endif
+#endif
+
+#ifdef CONFIG_BT_GROUP_SCHED
+	struct sched_bt_entity 	**bt;
+	struct bt_rq 		**bt_rq;
+	unsigned long 		bt_shares;
+
+	atomic64_t bt_load_avg;
+	int 			offline;
+	struct mutex offline_mutex;
 #endif
 
 #ifdef CONFIG_RT_GROUP_SCHED
@@ -409,7 +522,11 @@ struct task_group {
 
 	KABI_RESERVE(1);
 	KABI_RESERVE(2);
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
 #define ROOT_TASK_GROUP_LOAD	NICE_0_LOAD
@@ -424,6 +541,13 @@ struct task_group {
  */
 #define MIN_SHARES		(1UL <<  1)
 #define MAX_SHARES		(1UL << 18)
+#endif
+
+#ifdef CONFIG_BT_GROUP_SCHED
+#define ROOT_TASK_GROUP_BT_LOAD	NICE_0_LOAD
+#define MIN_BT_SHARES		(1UL <<  1)
+#define MAX_BT_SHARES		(1UL << 18)
+#define CGROUP_BT_PRIORITY 7
 #endif
 
 typedef int (*tg_visitor)(struct task_group *, void *);
@@ -456,6 +580,23 @@ extern void init_cfs_bandwidth(struct cfs_bandwidth *cfs_b);
 extern void start_cfs_bandwidth(struct cfs_bandwidth *cfs_b, int init);
 extern void unthrottle_cfs_rq(struct cfs_rq *cfs_rq);
 
+#ifdef CONFIG_BT_SCHED
+extern void free_bt_sched_group(struct task_group *tg);
+extern int alloc_bt_sched_group(struct task_group *tg, struct task_group *parent);
+extern int sched_group_set_bt_shares(struct task_group *tg, unsigned long shares);
+extern void unregister_bt_sched_group(struct task_group *tg);
+extern void init_tg_bt_entry(struct task_group *tg, struct bt_rq *bt_rq,
+			     struct sched_bt_entity *se, int cpu,
+			     struct sched_bt_entity *parent);
+extern int sched_bt_can_attach(struct task_group *tg, struct task_struct *tsk);
+#endif
+
+#ifdef CONFIG_BT_GROUP_SCHED
+#ifdef CONFIG_BT_BANDWIDTH
+extern void online_bt_sched_group(struct task_group *tg);
+#endif
+#endif
+
 extern void free_rt_sched_group(struct task_group *tg);
 extern int alloc_rt_sched_group(struct task_group *tg, struct task_group *parent);
 extern void init_tg_rt_entry(struct task_group *tg, struct rt_rq *rt_rq,
@@ -477,6 +618,7 @@ extern void sched_move_task(struct task_struct *tsk);
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
 extern int sched_group_set_shares(struct task_group *tg, unsigned long shares);
+extern int sched_group_set_latency(struct task_group *tg, long latency);
 
 #ifdef CONFIG_SMP
 extern void set_task_rq_fair(struct sched_entity *se,
@@ -486,6 +628,10 @@ static inline void set_task_rq_fair(struct sched_entity *se,
 			     struct cfs_rq *prev, struct cfs_rq *next) { }
 #endif /* CONFIG_SMP */
 #endif /* CONFIG_FAIR_GROUP_SCHED */
+
+#ifdef CONFIG_BT_GROUP_SCHED
+extern int sched_group_set_bt_shares(struct task_group *tg, unsigned long shares);
+#endif
 
 #else /* CONFIG_CGROUP_SCHED */
 
@@ -503,6 +649,11 @@ struct cfs_rq {
 
 	u64			exec_clock;
 	u64			min_vruntime;
+#ifdef CONFIG_SCHED_CORE
+	unsigned int		forceidle_seq;
+	u64			min_vruntime_fi;
+#endif
+
 #ifndef CONFIG_64BIT
 	u64			min_vruntime_copy;
 #endif
@@ -575,16 +726,89 @@ struct cfs_rq {
 	s64			runtime_remaining;
 
 	u64			throttled_clock;
-	u64			throttled_clock_task;
-	u64			throttled_clock_task_time;
+	u64			throttled_clock_pelt;
+	u64			throttled_clock_pelt_time;
 	int			throttled;
 	int			throttle_count;
 	struct list_head	throttled_list;
 #endif /* CONFIG_CFS_BANDWIDTH */
 #endif /* CONFIG_FAIR_GROUP_SCHED */
+
 	KABI_RESERVE(1);
 	KABI_RESERVE(2);
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
+
+#ifdef CONFIG_BT_BANDWIDTH
+struct bt_bandwidth {
+	raw_spinlock_t  bt_runtime_lock;
+	ktime_t		bt_period;
+	u64		bt_runtime;
+	struct hrtimer  bt_period_timer;
+	int		timer_active;
+	unsigned int    bt_period_active;
+};
+#endif
+
+#ifdef CONFIG_BT_SCHED
+struct bt_rq {
+	struct load_weight load;
+	unsigned int nr_running, h_nr_running;
+	unsigned long nr_uninterruptible;
+
+	u64 min_vruntime;
+#ifndef CONFIG_64BIT
+	u64 min_vruntime_copy;
+#endif
+
+	struct rb_root tasks_timeline;
+	struct rb_node *rb_leftmost;
+	struct sched_bt_entity *curr;
+#ifdef CONFIG_BT_BANDWIDTH
+	int bt_throttled;
+	u64 bt_time;
+	u64 bt_runtime;
+	raw_spinlock_t bt_runtime_lock;
+	u64 throttled_clock, throttled_clock_task;
+	u64 throttled_clock_task_time;
+#endif
+#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
+	int runtime_enabled;
+	s64 runtime_remaining;
+	u64 throttled_clock_bt;
+	int throttled;
+	struct list_head throttled_list;
+#endif
+#ifdef CONFIG_SMP
+	/*
+	 * BT Load tracking
+	 */
+	struct sched_avg_bt avg;
+	u64 runnable_load_sum;
+	unsigned long runnable_load_avg;
+
+#ifdef CONFIG_BT_GROUP_SCHED
+	unsigned long tg_load_avg_contrib;
+#endif /* CONFIG_BT_GROUP_SCHED */
+	atomic_long_t removed_load_avg, removed_util_avg;
+#ifndef CONFIG_64BIT
+	u64 load_last_update_time_copy;
+#endif
+	unsigned long h_load;
+#endif /* CONFIG_SMP */
+
+#ifdef CONFIG_BT_GROUP_SCHED
+	struct rq *rq;  /* cpu runqueue to which this bt_rq is attached */
+
+	int on_list;
+	struct list_head leaf_bt_rq_list;
+	struct task_group *tg;  /* group that "owns" this runqueue */
+#endif /* CONFIG_BT_GROUP_SCHED */
+};
+#endif
 
 static inline int rt_bandwidth_enabled(void)
 {
@@ -630,7 +854,11 @@ struct rt_rq {
 	struct rq		*rq;
 	struct task_group	*tg;
 #endif
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 static inline bool rt_rq_is_runnable(struct rt_rq *rt_rq)
 {
@@ -692,7 +920,11 @@ struct dl_rq {
 	 * by the GRUB algorithm.
 	 */
 	u64			bw_ratio;
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
 /* An entity is a task if it doesn't "own" a runqueue */
@@ -751,6 +983,9 @@ struct root_domain {
 	 * - Running task is misfit
 	 */
 	int			overload;
+#ifdef CONFIG_BT_SCHED
+	int			overload_bt;
+#endif
 
 	/* Indicate one or more cpus over-utilized (tipping point) */
 	int			overutilized;
@@ -796,7 +1031,11 @@ struct root_domain {
 	KABI_RESERVE(2);
 	KABI_RESERVE(3);
 	KABI_RESERVE(4);
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 extern void init_defrootdomain(void);
 extern int sched_init_domains(const struct cpumask *cpu_map);
@@ -862,13 +1101,17 @@ DECLARE_STATIC_KEY_FALSE(sched_uclamp_used);
  */
 struct rq {
 	/* runqueue lock: */
-	raw_spinlock_t		lock;
+	raw_spinlock_t		__lock;
 
 	/*
 	 * nr_running and cpu_load should be in the same cacheline because
 	 * remote CPUs use both these fields when doing load calculation.
 	 */
 	unsigned int		nr_running;
+#ifdef	CONFIG_BT_SCHED
+	unsigned int		bt_nr_running;
+	u64			bt_blocked_clock;
+#endif
 #ifdef CONFIG_NUMA_BALANCING
 	unsigned int		nr_numa_running;
 	unsigned int		nr_preferred_running;
@@ -879,6 +1122,10 @@ struct rq {
 	unsigned long		last_load_update_tick;
 	unsigned long		last_blocked_load_update_tick;
 	unsigned int		has_blocked_load;
+#ifdef CONFIG_HT_ISOLATE
+	int			core_curr_stat;
+	int 			ht_sensi_type;
+#endif
 #endif /* CONFIG_SMP */
 	unsigned int		nohz_tick_stopped;
 	atomic_t nohz_flags;
@@ -886,6 +1133,11 @@ struct rq {
 
 	unsigned long		nr_load_updates;
 	u64			nr_switches;
+
+#ifdef CONFIG_BT_SCHED
+	struct load_weight      bt_load;
+	unsigned long           nr_bt_load_updates;
+#endif
 
 #ifdef CONFIG_UCLAMP_TASK
 	/* Utilization clamp values based on CPU's RUNNABLE tasks */
@@ -895,6 +1147,9 @@ struct rq {
 #endif
 
 	struct cfs_rq		cfs;
+#ifdef	CONFIG_BT_SCHED
+	struct bt_rq		bt;
+#endif
 	struct rt_rq		rt;
 	struct dl_rq		dl;
 
@@ -903,6 +1158,10 @@ struct rq {
 	struct list_head	leaf_cfs_rq_list;
 	struct list_head	*tmp_alone_branch;
 #endif /* CONFIG_FAIR_GROUP_SCHED */
+
+#ifdef CONFIG_BT_GROUP_SCHED
+	struct list_head leaf_bt_rq_list;
+#endif /* CONFIG_BT_GROUP_SCHED */
 
 	/*
 	 * This is part of a global counter where only the total sum
@@ -916,6 +1175,9 @@ struct rq {
 	struct task_struct	*idle;
 	struct task_struct	*stop;
 	unsigned long		next_balance;
+#ifdef CONFIG_BT_SCHED
+	unsigned long           last_balance_bt;
+#endif
 	struct mm_struct	*prev_mm;
 
 	unsigned int		clock_update_flags;
@@ -954,14 +1216,21 @@ struct rq {
 	int			online;
 
 	struct list_head cfs_tasks;
+#ifdef CONFIG_BT_SCHED
+	struct list_head bt_tasks;
+#endif
 
 	struct sched_avg	avg_rt;
 	struct sched_avg	avg_dl;
 #ifdef CONFIG_HAVE_SCHED_AVG_IRQ
 	struct sched_avg	avg_irq;
 #endif
+	u64			idle_bt_stamp;
+	u64			avg_idle_bt;
+#ifdef CONFIG_BT_SCHED
 	u64			idle_stamp;
 	u64			avg_idle;
+#endif
 
 	/* This is used to determine avg_idle's max value */
 	u64			max_idle_balance_cost;
@@ -980,6 +1249,9 @@ struct rq {
 	/* calc_load related fields */
 	unsigned long		calc_load_update;
 	long			calc_load_active;
+#ifdef CONFIG_BT_SCHED
+	long			calc_bt_load_active;
+#endif
 
 #ifdef CONFIG_SCHED_HRTICK
 #ifdef CONFIG_SMP
@@ -1012,14 +1284,38 @@ struct rq {
 	struct llist_head	wake_list;
 #endif
 
+#ifdef CONFIG_MEM_QOS
+	struct list_head        exp_reclaim_list;
+#endif
+
 #ifdef CONFIG_CPU_IDLE
 	/* Must be inspected within a rcu lock section */
 	struct cpuidle_state	*idle_state;
 #endif
 
+#ifdef CONFIG_SCHED_CORE
+	/* per rq */
+	struct rq		*core;
+	struct task_struct	*core_pick;
+	unsigned int		core_enabled;
+	unsigned int		core_sched_seq;
+	struct rb_root		core_tree;
+
+	/* shared state */
+	unsigned int		core_task_seq;
+	unsigned int		core_pick_seq;
+	unsigned long		core_cookie;
+	unsigned char		core_forceidle;
+	unsigned int		core_forceidle_seq;
+#endif
+
 	KABI_RESERVE(1);
 	KABI_RESERVE(2);
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
 
@@ -1046,6 +1342,200 @@ static inline int cpu_of(struct rq *rq)
 #endif
 }
 
+struct sched_group;
+#ifdef CONFIG_SCHED_CORE
+static inline struct cpumask *sched_group_span(struct sched_group *sg);
+
+DECLARE_STATIC_KEY_FALSE(__sched_core_enabled);
+
+static inline bool sched_core_enabled(struct rq *rq)
+{
+	return static_branch_unlikely(&__sched_core_enabled) && rq->core_enabled;
+}
+
+static inline bool sched_core_disabled(void)
+{
+	return !static_branch_unlikely(&__sched_core_enabled);
+}
+
+static inline raw_spinlock_t *rq_lockp(struct rq *rq)
+{
+	if (sched_core_enabled(rq))
+		return &rq->core->__lock;
+
+	return &rq->__lock;
+}
+
+static inline raw_spinlock_t *__rq_lockp(struct rq *rq)
+{
+	if (rq->core_enabled)
+		return &rq->core->__lock;
+
+	return &rq->__lock;
+}
+
+bool cfs_prio_less(struct task_struct *a, struct task_struct *b, bool fi);
+
+/*
+ * Helpers to check if the CPU's core cookie matches with the task's cookie
+ * when core scheduling is enabled.
+ * A special case is that the task's cookie always matches with CPU's core
+ * cookie if the CPU is in an idle core.
+ */
+static inline bool sched_cpu_cookie_match(struct rq *rq, struct task_struct *p)
+{
+	/* Ignore cookie match if core scheduler is not enabled on the CPU. */
+	if (!sched_core_enabled(rq))
+		return true;
+
+	return rq->core->core_cookie == p->core_cookie;
+}
+
+static inline bool sched_core_cookie_match(struct rq *rq, struct task_struct *p)
+{
+	bool idle_core = true;
+	int cpu;
+
+	/* Ignore cookie match if core scheduler is not enabled on the CPU. */
+	if (!sched_core_enabled(rq))
+		return true;
+
+	for_each_cpu(cpu, cpu_smt_mask(cpu_of(rq))) {
+		if (!available_idle_cpu(cpu)) {
+			idle_core = false;
+			break;
+		}
+	}
+
+	/*
+	 * A CPU in an idle core is always the best choice for tasks with
+	 * cookies.
+	 */
+	return idle_core || rq->core->core_cookie == p->core_cookie;
+}
+
+static inline bool sched_group_cookie_match(struct rq *rq,
+					    struct task_struct *p,
+					    struct sched_group *group)
+{
+	int cpu;
+
+	/* Ignore cookie match if core scheduler is not enabled on the CPU. */
+	if (!sched_core_enabled(rq))
+		return true;
+
+	for_each_cpu_and(cpu, sched_group_span(group), p->cpus_ptr) {
+		if (sched_core_cookie_match(rq, p))
+			return true;
+	}
+	return false;
+}
+
+extern void queue_core_balance(struct rq *rq);
+
+static inline bool sched_core_enqueued(struct task_struct *p)
+{
+	return !RB_EMPTY_NODE(&p->core_node);
+}
+
+extern void sched_core_enqueue(struct rq *rq, struct task_struct *p);
+extern void sched_core_dequeue(struct rq *rq, struct task_struct *p);
+
+extern void sched_core_get(void);
+extern void sched_core_put(void);
+
+extern unsigned long sched_core_alloc_cookie(void);
+extern void sched_core_put_cookie(unsigned long cookie);
+extern unsigned long sched_core_get_cookie(unsigned long cookie);
+extern unsigned long sched_core_update_cookie(struct task_struct *p, unsigned long cookie);
+#else /* !CONFIG_SCHED_CORE */
+
+static inline bool sched_core_enabled(struct rq *rq)
+{
+	return false;
+}
+
+static inline bool sched_core_disabled(void)
+{
+	return true;
+}
+
+static inline raw_spinlock_t *rq_lockp(struct rq *rq)
+{
+	return &rq->__lock;
+}
+
+static inline raw_spinlock_t *__rq_lockp(struct rq *rq)
+{
+	return &rq->__lock;
+}
+
+static inline bool sched_cpu_cookie_match(struct rq *rq, struct task_struct *p)
+{
+	return true;
+}
+
+static inline bool sched_core_cookie_match(struct rq *rq, struct task_struct *p)
+{
+	return true;
+}
+
+static inline bool sched_group_cookie_match(struct rq *rq,
+					    struct task_struct *p,
+					    struct sched_group *group)
+{
+	return true;
+}
+
+static inline void queue_core_balance(struct rq *rq)
+{
+}
+#endif /* CONFIG_SCHED_CORE */
+
+static inline void lockdep_assert_rq_held(struct rq *rq)
+{
+	lockdep_assert_held(__rq_lockp(rq));
+}
+
+extern void raw_spin_rq_lock_nested(struct rq *rq, int subclass);
+extern bool raw_spin_rq_trylock(struct rq *rq);
+extern void raw_spin_rq_unlock(struct rq *rq);
+
+static inline void raw_spin_rq_lock(struct rq *rq)
+{
+	raw_spin_rq_lock_nested(rq, 0);
+}
+
+static inline void raw_spin_rq_lock_irq(struct rq *rq)
+{
+	local_irq_disable();
+	raw_spin_rq_lock(rq);
+}
+
+static inline void raw_spin_rq_unlock_irq(struct rq *rq)
+{
+	raw_spin_rq_unlock(rq);
+	local_irq_enable();
+}
+
+static inline unsigned long _raw_spin_rq_lock_irqsave(struct rq *rq)
+{
+	unsigned long flags;
+	local_irq_save(flags);
+	raw_spin_rq_lock(rq);
+	return flags;
+}
+
+static inline void raw_spin_rq_unlock_irqrestore(struct rq *rq, unsigned long flags)
+{
+	raw_spin_rq_unlock(rq);
+	local_irq_restore(flags);
+}
+
+#define raw_spin_rq_lock_irqsave(rq, flags)	\
+do {						\
+	flags = _raw_spin_rq_lock_irqsave(rq);	\
+} while (0)
 
 #ifdef CONFIG_SCHED_SMT
 extern void __update_idle_core(struct rq *rq);
@@ -1067,6 +1557,57 @@ DECLARE_PER_CPU_SHARED_ALIGNED(struct rq, runqueues);
 #define task_rq(p)		cpu_rq(task_cpu(p))
 #define cpu_curr(cpu)		(cpu_rq(cpu)->curr)
 #define raw_rq()		raw_cpu_ptr(&runqueues)
+
+#ifdef CONFIG_FAIR_GROUP_SCHED
+static inline struct task_struct *task_of(struct sched_entity *se)
+{
+	SCHED_WARN_ON(!entity_is_task(se));
+	return container_of(se, struct task_struct, se);
+}
+
+static inline struct cfs_rq *task_cfs_rq(struct task_struct *p)
+{
+	return p->se.cfs_rq;
+}
+
+/* runqueue on which this entity is (to be) queued */
+static inline struct cfs_rq *cfs_rq_of(struct sched_entity *se)
+{
+	return se->cfs_rq;
+}
+
+/* runqueue "owned" by this group */
+static inline struct cfs_rq *group_cfs_rq(struct sched_entity *grp)
+{
+	return grp->my_q;
+}
+
+#else
+
+static inline struct task_struct *task_of(struct sched_entity *se)
+{
+	return container_of(se, struct task_struct, se);
+}
+
+static inline struct cfs_rq *task_cfs_rq(struct task_struct *p)
+{
+	return &task_rq(p)->cfs;
+}
+
+static inline struct cfs_rq *cfs_rq_of(struct sched_entity *se)
+{
+	struct task_struct *p = task_of(se);
+	struct rq *rq = task_rq(p);
+
+	return &rq->cfs;
+}
+
+/* runqueue "owned" by this group */
+static inline struct cfs_rq *group_cfs_rq(struct sched_entity *grp)
+{
+	return NULL;
+}
+#endif
 
 extern void update_rq_clock(struct rq *rq);
 
@@ -1113,7 +1654,7 @@ static inline void assert_clock_updated(struct rq *rq)
 
 static inline u64 rq_clock(struct rq *rq)
 {
-	lockdep_assert_held(&rq->lock);
+	lockdep_assert_rq_held(rq);
 	assert_clock_updated(rq);
 
 	return rq->clock;
@@ -1121,7 +1662,7 @@ static inline u64 rq_clock(struct rq *rq)
 
 static inline u64 rq_clock_task(struct rq *rq)
 {
-	lockdep_assert_held(&rq->lock);
+	lockdep_assert_rq_held(rq);
 	assert_clock_updated(rq);
 
 	return rq->clock_task;
@@ -1129,7 +1670,7 @@ static inline u64 rq_clock_task(struct rq *rq)
 
 static inline void rq_clock_skip_update(struct rq *rq)
 {
-	lockdep_assert_held(&rq->lock);
+	lockdep_assert_rq_held(rq);
 	rq->clock_update_flags |= RQCF_REQ_SKIP;
 }
 
@@ -1139,7 +1680,7 @@ static inline void rq_clock_skip_update(struct rq *rq)
  */
 static inline void rq_clock_cancel_skipupdate(struct rq *rq)
 {
-	lockdep_assert_held(&rq->lock);
+	lockdep_assert_rq_held(rq);
 	rq->clock_update_flags &= ~RQCF_REQ_SKIP;
 }
 
@@ -1158,7 +1699,7 @@ struct rq_flags {
 
 static inline void rq_pin_lock(struct rq *rq, struct rq_flags *rf)
 {
-	rf->cookie = lockdep_pin_lock(&rq->lock);
+	rf->cookie = lockdep_pin_lock(__rq_lockp(rq));
 
 #ifdef CONFIG_SCHED_DEBUG
 	rq->clock_update_flags &= (RQCF_REQ_SKIP|RQCF_ACT_SKIP);
@@ -1173,12 +1714,12 @@ static inline void rq_unpin_lock(struct rq *rq, struct rq_flags *rf)
 		rf->clock_update_flags = RQCF_UPDATED;
 #endif
 
-	lockdep_unpin_lock(&rq->lock, rf->cookie);
+	lockdep_unpin_lock(__rq_lockp(rq), rf->cookie);
 }
 
 static inline void rq_repin_lock(struct rq *rq, struct rq_flags *rf)
 {
-	lockdep_repin_lock(&rq->lock, rf->cookie);
+	lockdep_repin_lock(__rq_lockp(rq), rf->cookie);
 
 #ifdef CONFIG_SCHED_DEBUG
 	/*
@@ -1199,7 +1740,7 @@ static inline void __task_rq_unlock(struct rq *rq, struct rq_flags *rf)
 	__releases(rq->lock)
 {
 	rq_unpin_lock(rq, rf);
-	raw_spin_unlock(&rq->lock);
+	raw_spin_rq_unlock(rq);
 }
 
 static inline void
@@ -1208,7 +1749,7 @@ task_rq_unlock(struct rq *rq, struct task_struct *p, struct rq_flags *rf)
 	__releases(p->pi_lock)
 {
 	rq_unpin_lock(rq, rf);
-	raw_spin_unlock(&rq->lock);
+	raw_spin_rq_unlock(rq);
 	raw_spin_unlock_irqrestore(&p->pi_lock, rf->flags);
 }
 
@@ -1216,7 +1757,7 @@ static inline void
 rq_lock_irqsave(struct rq *rq, struct rq_flags *rf)
 	__acquires(rq->lock)
 {
-	raw_spin_lock_irqsave(&rq->lock, rf->flags);
+	raw_spin_rq_lock_irqsave(rq, rf->flags);
 	rq_pin_lock(rq, rf);
 }
 
@@ -1224,7 +1765,7 @@ static inline void
 rq_lock_irq(struct rq *rq, struct rq_flags *rf)
 	__acquires(rq->lock)
 {
-	raw_spin_lock_irq(&rq->lock);
+	raw_spin_rq_lock_irq(rq);
 	rq_pin_lock(rq, rf);
 }
 
@@ -1232,7 +1773,7 @@ static inline void
 rq_lock(struct rq *rq, struct rq_flags *rf)
 	__acquires(rq->lock)
 {
-	raw_spin_lock(&rq->lock);
+	raw_spin_rq_lock(rq);
 	rq_pin_lock(rq, rf);
 }
 
@@ -1240,7 +1781,7 @@ static inline void
 rq_relock(struct rq *rq, struct rq_flags *rf)
 	__acquires(rq->lock)
 {
-	raw_spin_lock(&rq->lock);
+	raw_spin_rq_lock(rq);
 	rq_repin_lock(rq, rf);
 }
 
@@ -1249,7 +1790,7 @@ rq_unlock_irqrestore(struct rq *rq, struct rq_flags *rf)
 	__releases(rq->lock)
 {
 	rq_unpin_lock(rq, rf);
-	raw_spin_unlock_irqrestore(&rq->lock, rf->flags);
+	raw_spin_rq_unlock_irqrestore(rq, rf->flags);
 }
 
 static inline void
@@ -1257,7 +1798,7 @@ rq_unlock_irq(struct rq *rq, struct rq_flags *rf)
 	__releases(rq->lock)
 {
 	rq_unpin_lock(rq, rf);
-	raw_spin_unlock_irq(&rq->lock);
+	raw_spin_rq_unlock_irq(rq);
 }
 
 static inline void
@@ -1265,7 +1806,7 @@ rq_unlock(struct rq *rq, struct rq_flags *rf)
 	__releases(rq->lock)
 {
 	rq_unpin_lock(rq, rf);
-	raw_spin_unlock(&rq->lock);
+	raw_spin_rq_unlock(rq);
 }
 
 static inline struct rq *
@@ -1330,7 +1871,7 @@ queue_balance_callback(struct rq *rq,
 		       struct callback_head *head,
 		       void (*func)(struct rq *rq))
 {
-	lockdep_assert_held(&rq->lock);
+	lockdep_assert_rq_held(rq);
 
 	if (unlikely(head->next))
 		return;
@@ -1440,7 +1981,11 @@ struct sched_group {
 	 * depending on how many CPUs the kernel has booted up with)
 	 */
 	unsigned long		cpumask[0];
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 static inline struct cpumask *sched_group_span(struct sched_group *sg)
 {
@@ -1518,7 +2063,8 @@ static inline struct task_group *task_group(struct task_struct *p)
 /* Change a task's cfs_rq and parent entity if it moves across CPUs/groups */
 static inline void set_task_rq(struct task_struct *p, unsigned int cpu)
 {
-#if defined(CONFIG_FAIR_GROUP_SCHED) || defined(CONFIG_RT_GROUP_SCHED)
+#if defined(CONFIG_FAIR_GROUP_SCHED) || defined(CONFIG_RT_GROUP_SCHED) || \
+    defined(CONFIG_BT_GROUP_SCHED)
 	struct task_group *tg = task_group(p);
 #endif
 
@@ -1526,6 +2072,11 @@ static inline void set_task_rq(struct task_struct *p, unsigned int cpu)
 	set_task_rq_fair(&p->se, p->se.cfs_rq, tg->cfs_rq[cpu]);
 	p->se.cfs_rq = tg->cfs_rq[cpu];
 	p->se.parent = tg->se[cpu];
+#endif
+
+#ifdef CONFIG_BT_GROUP_SCHED
+	p->bt.bt_rq = tg->bt_rq[cpu];
+	p->bt.parent = tg->bt[cpu];
 #endif
 
 #ifdef CONFIG_RT_GROUP_SCHED
@@ -1644,6 +2195,13 @@ static inline u64 global_rt_runtime(void)
 	return (u64)sysctl_sched_rt_runtime * NSEC_PER_USEC;
 }
 
+#ifdef CONFIG_BT_BANDWIDTH
+static inline u64 global_bt_period(void)
+{
+	return (u64)sysctl_sched_bt_period * NSEC_PER_USEC;
+}
+#endif
+
 static inline int task_current(struct rq *rq, struct task_struct *p)
 {
 	return rq->curr == p;
@@ -1675,6 +2233,24 @@ static inline int task_on_rq_migrating(struct task_struct *p)
 #define WF_FORK			0x02		/* Child wakeup after fork */
 #define WF_MIGRATED		0x4		/* Internal use, task got migrated */
 
+static inline void update_load_add(struct load_weight *lw, unsigned long inc)
+{
+	lw->weight += inc;
+	lw->inv_weight = 0;
+}
+
+static inline void update_load_sub(struct load_weight *lw, unsigned long dec)
+{
+	lw->weight -= dec;
+	lw->inv_weight = 0;
+}
+
+static inline void update_load_set(struct load_weight *lw, unsigned long w)
+{
+	lw->weight = w;
+	lw->inv_weight = 0;
+}
+
 /*
  * To aid in avoiding the subversion of "niceness" due to uneven distribution
  * of tasks with abnormal "nice" values across CPUs the contribution that
@@ -1689,6 +2265,7 @@ static inline int task_on_rq_migrating(struct task_struct *p)
 
 extern const int		sched_prio_to_weight[40];
 extern const u32		sched_prio_to_wmult[40];
+extern const int		sched_latency_to_weight[40];
 
 /*
  * {de,en}queue flags:
@@ -1763,6 +2340,7 @@ struct sched_class {
 #ifdef CONFIG_SMP
 	int (*balance)(struct rq *rq, struct task_struct *prev, struct rq_flags *rf);
 	int  (*select_task_rq)(struct task_struct *p, int task_cpu, int sd_flag, int flags);
+	struct task_struct * (*pick_task)(struct rq *rq);
 	void (*migrate_task_rq)(struct task_struct *p, int new_cpu);
 
 	void (*task_woken)(struct rq *this_rq, struct task_struct *task);
@@ -1796,14 +2374,19 @@ struct sched_class {
 #define TASK_SET_GROUP		0
 #define TASK_MOVE_GROUP		1
 
-#ifdef CONFIG_FAIR_GROUP_SCHED
+#if defined(CONFIG_FAIR_GROUP_SCHED) || defined(CONFIG_BT_GROUP_SCHED)
 	void (*task_change_group)(struct task_struct *p, int type);
 #endif
+
 	KABI_RESERVE(1);
 	KABI_RESERVE(2);
 	KABI_RESERVE(3);
 	KABI_RESERVE(4);
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 static inline void put_prev_task(struct rq *rq, struct task_struct *prev)
 {
@@ -1813,7 +2396,6 @@ static inline void put_prev_task(struct rq *rq, struct task_struct *prev)
 
 static inline void set_next_task(struct rq *rq, struct task_struct *next)
 {
-	WARN_ON_ONCE(rq->curr != next);
 	next->sched_class->set_next_task(rq, next, false);
 }
 
@@ -1834,6 +2416,9 @@ extern const struct sched_class dl_sched_class;
 extern const struct sched_class rt_sched_class;
 extern const struct sched_class fair_sched_class;
 extern const struct sched_class idle_sched_class;
+#ifdef CONFIG_BT_SCHED
+extern const struct sched_class bt_sched_class;
+#endif
 
 static inline bool sched_stop_runnable(struct rq *rq)
 {
@@ -1860,8 +2445,19 @@ static inline bool sched_fair_runnable(struct rq *rq)
 extern void update_group_capacity(struct sched_domain *sd, int cpu);
 
 extern void trigger_load_balance(struct rq *rq);
+#ifdef CONFIG_BT_SCHED
+extern void trigger_load_balance_bt(struct rq *rq);
+#endif
 
 extern void set_cpus_allowed_common(struct task_struct *p, const struct cpumask *new_mask);
+
+#if defined(CONFIG_BT_GROUP_SCHED)
+extern void idle_enter_bt(struct rq *this_rq);
+extern void idle_exit_bt(struct rq *this_rq);
+#else
+static inline void idle_enter_bt(struct rq *this_rq) {}
+static inline void idle_exit_bt(struct rq *this_rq) {}
+#endif
 
 #endif
 
@@ -1899,6 +2495,12 @@ extern void update_max_interval(void);
 extern void init_sched_dl_class(void);
 extern void init_sched_rt_class(void);
 extern void init_sched_fair_class(void);
+#ifdef CONFIG_BT_SCHED
+extern void init_sched_bt_class(void);
+extern void update_idle_cpu_bt_load(struct rq *this_rq);
+extern void init_bt_entity_runnable_average(struct sched_bt_entity *se);
+extern void post_init_bt_entity_util_avg(struct sched_bt_entity *se);
+#endif
 
 extern void reweight_task(struct task_struct *p, int prio);
 
@@ -1907,6 +2509,21 @@ extern void resched_cpu(int cpu);
 
 extern struct rt_bandwidth def_rt_bandwidth;
 extern void init_rt_bandwidth(struct rt_bandwidth *rt_b, u64 period, u64 runtime);
+
+#ifdef CONFIG_BT_BANDWIDTH
+extern struct bt_bandwidth def_bt_bandwidth;
+extern void init_bt_bandwidth(struct bt_bandwidth *bt_b, u64 period, u64 runtime);
+#endif
+
+#ifdef CONFIG_BT_SHARE_CFS_BANDWIDTH
+extern void do_sched_bt_slack_timer(struct cfs_bandwidth *cfs_b);
+extern int do_sched_bt_period_timer_share(struct cfs_bandwidth *cfs_b, unsigned long flags);
+extern void __refill_cfs_bandwidth_runtime_bt(struct cfs_bandwidth *cfs_b);
+extern void unthrottle_bt_rq_share(struct bt_rq *bt_rq);
+extern void start_cfs_slack_bandwidth(struct cfs_bandwidth *cfs_b);
+extern int runtime_refresh_within(struct cfs_bandwidth *cfs_b, u64 min_expire);
+extern bool cfs_bandwidth_used(void);
+#endif
 
 extern struct dl_bandwidth def_dl_bandwidth;
 extern void init_dl_bandwidth(struct dl_bandwidth *dl_b, u64 period, u64 runtime);
@@ -1957,15 +2574,22 @@ static inline void sched_update_tick_dependency(struct rq *rq) { }
 
 static inline void add_nr_running(struct rq *rq, unsigned count)
 {
-	unsigned prev_nr = rq->nr_running;
+	unsigned prev_nr = RQ_CFS_NR_RUNNING(rq);
 
-	rq->nr_running = prev_nr + count;
+	rq->nr_running += count;
 
 #ifdef CONFIG_SMP
-	if (prev_nr < 2 && rq->nr_running >= 2) {
+	if (prev_nr < 2 && RQ_CFS_NR_RUNNING(rq) >= 2) {
 		if (!READ_ONCE(rq->rd->overload))
 			WRITE_ONCE(rq->rd->overload, 1);
 	}
+
+#ifdef CONFIG_BT_SCHED
+	if (rq->bt_nr_running >= 2) {
+		if (!READ_ONCE(rq->rd->overload_bt))
+			WRITE_ONCE(rq->rd->overload_bt, 1);
+	}
+#endif
 #endif
 
 	sched_update_tick_dependency(rq);
@@ -2022,9 +2646,35 @@ unsigned long arch_scale_freq_capacity(int cpu)
 #endif
 
 #ifdef CONFIG_SMP
-#ifdef CONFIG_PREEMPTION
 
-static inline void double_rq_lock(struct rq *rq1, struct rq *rq2);
+static inline bool rq_order_less(struct rq *rq1, struct rq *rq2)
+{
+#ifdef CONFIG_SCHED_CORE
+	/*
+	 * In order to not have {0,2},{1,3} turn into into an AB-BA,
+	 * order by core-id first and cpu-id second.
+	 *
+	 * Notably:
+	 *
+	 *	double_rq_lock(0,3); will take core-0, core-1 lock
+	 *	double_rq_lock(1,2); will take core-1, core-0 lock
+	 *
+	 * when only cpu-id is considered.
+	 */
+	if (rq1->core->cpu < rq2->core->cpu)
+		return true;
+	if (rq1->core->cpu > rq2->core->cpu)
+		return false;
+
+	/*
+	 * __sched_core_flip() relies on SMT having cpu-id lock order.
+	 */
+#endif
+	return rq1->cpu < rq2->cpu;
+}
+
+extern void double_rq_lock(struct rq *rq1, struct rq *rq2);
+#ifdef CONFIG_PREEMPTION
 
 /*
  * fair double_lock_balance: Safely acquires both rq->locks in a fair
@@ -2039,7 +2689,7 @@ static inline int _double_lock_balance(struct rq *this_rq, struct rq *busiest)
 	__acquires(busiest->lock)
 	__acquires(this_rq->lock)
 {
-	raw_spin_unlock(&this_rq->lock);
+	raw_spin_rq_unlock(this_rq);
 	double_rq_lock(this_rq, busiest);
 
 	return 1;
@@ -2058,22 +2708,22 @@ static inline int _double_lock_balance(struct rq *this_rq, struct rq *busiest)
 	__acquires(busiest->lock)
 	__acquires(this_rq->lock)
 {
-	int ret = 0;
+	if (__rq_lockp(this_rq) == __rq_lockp(busiest))
+		return 0;
 
-	if (unlikely(!raw_spin_trylock(&busiest->lock))) {
-		if (busiest < this_rq) {
-			raw_spin_unlock(&this_rq->lock);
-			raw_spin_lock(&busiest->lock);
-			raw_spin_lock_nested(&this_rq->lock,
-					      SINGLE_DEPTH_NESTING);
-			ret = 1;
-		} else
-			raw_spin_lock_nested(&busiest->lock,
-					      SINGLE_DEPTH_NESTING);
+	if (likely(raw_spin_rq_trylock(busiest)))
+		return 0;
+
+	if (rq_order_less(this_rq, busiest)) {
+		raw_spin_rq_lock_nested(busiest, SINGLE_DEPTH_NESTING);
+		return 0;
 	}
-	return ret;
-}
 
+	raw_spin_rq_unlock(this_rq);
+	double_rq_lock(this_rq, busiest);
+
+	return 1;
+}
 #endif /* CONFIG_PREEMPTION */
 
 /*
@@ -2081,20 +2731,16 @@ static inline int _double_lock_balance(struct rq *this_rq, struct rq *busiest)
  */
 static inline int double_lock_balance(struct rq *this_rq, struct rq *busiest)
 {
-	if (unlikely(!irqs_disabled())) {
-		/* printk() doesn't work well under rq->lock */
-		raw_spin_unlock(&this_rq->lock);
-		BUG_ON(1);
-	}
-
+	lockdep_assert_irqs_disabled();
 	return _double_lock_balance(this_rq, busiest);
 }
 
 static inline void double_unlock_balance(struct rq *this_rq, struct rq *busiest)
 	__releases(busiest->lock)
 {
-	raw_spin_unlock(&busiest->lock);
-	lock_set_subclass(&this_rq->lock.dep_map, 0, _RET_IP_);
+	if (__rq_lockp(this_rq) != __rq_lockp(busiest))
+		raw_spin_rq_unlock(busiest);
+	lock_set_subclass(&__rq_lockp(this_rq)->dep_map, 0, _RET_IP_);
 }
 
 static inline void double_lock(spinlock_t *l1, spinlock_t *l2)
@@ -2125,31 +2771,6 @@ static inline void double_raw_lock(raw_spinlock_t *l1, raw_spinlock_t *l2)
 }
 
 /*
- * double_rq_lock - safely lock two runqueues
- *
- * Note this does not disable interrupts like task_rq_lock,
- * you need to do so manually before calling.
- */
-static inline void double_rq_lock(struct rq *rq1, struct rq *rq2)
-	__acquires(rq1->lock)
-	__acquires(rq2->lock)
-{
-	BUG_ON(!irqs_disabled());
-	if (rq1 == rq2) {
-		raw_spin_lock(&rq1->lock);
-		__acquire(rq2->lock);	/* Fake it out ;) */
-	} else {
-		if (rq1 < rq2) {
-			raw_spin_lock(&rq1->lock);
-			raw_spin_lock_nested(&rq2->lock, SINGLE_DEPTH_NESTING);
-		} else {
-			raw_spin_lock(&rq2->lock);
-			raw_spin_lock_nested(&rq1->lock, SINGLE_DEPTH_NESTING);
-		}
-	}
-}
-
-/*
  * double_rq_unlock - safely unlock two runqueues
  *
  * Note this does not restore interrupts like task_rq_unlock,
@@ -2159,11 +2780,11 @@ static inline void double_rq_unlock(struct rq *rq1, struct rq *rq2)
 	__releases(rq1->lock)
 	__releases(rq2->lock)
 {
-	raw_spin_unlock(&rq1->lock);
-	if (rq1 != rq2)
-		raw_spin_unlock(&rq2->lock);
+	if (__rq_lockp(rq1) != __rq_lockp(rq2))
+		raw_spin_rq_unlock(rq2);
 	else
 		__release(rq2->lock);
+	raw_spin_rq_unlock(rq1);
 }
 
 extern void set_rq_online (struct rq *rq);
@@ -2184,7 +2805,7 @@ static inline void double_rq_lock(struct rq *rq1, struct rq *rq2)
 {
 	BUG_ON(!irqs_disabled());
 	BUG_ON(rq1 != rq2);
-	raw_spin_lock(&rq1->lock);
+	raw_spin_rq_lock(rq1);
 	__acquire(rq2->lock);	/* Fake it out ;) */
 }
 
@@ -2199,7 +2820,7 @@ static inline void double_rq_unlock(struct rq *rq1, struct rq *rq2)
 	__releases(rq2->lock)
 {
 	BUG_ON(rq1 != rq2);
-	raw_spin_unlock(&rq1->lock);
+	raw_spin_rq_unlock(rq1);
 	__release(rq2->lock);
 }
 
@@ -2229,6 +2850,16 @@ print_numa_stats(struct seq_file *m, int node, unsigned long tsf,
 extern void init_cfs_rq(struct cfs_rq *cfs_rq);
 extern void init_rt_rq(struct rt_rq *rt_rq);
 extern void init_dl_rq(struct dl_rq *dl_rq);
+#ifdef CONFIG_BT_SCHED
+extern void init_bt_rq(struct bt_rq *bt_rq);
+#endif
+
+#ifdef CONFIG_SCHED_DEBUG
+#ifdef CONFIG_BT_SCHED
+extern void print_bt_stats(struct seq_file *m, int cpu);
+extern void print_bt_rq(struct seq_file *m, int cpu, struct bt_rq *bt_rq);
+#endif
+#endif
 
 extern void cfs_bandwidth_usage_inc(void);
 extern void cfs_bandwidth_usage_dec(void);

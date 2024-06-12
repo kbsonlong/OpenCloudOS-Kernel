@@ -157,6 +157,7 @@ config IXGB
 	  will be called ixgb.
 
 config IXGBE
+	depends on THIRDPARTY_IXGBE != m
 	tristate "Intel(R) 10GbE PCI Express adapters support"
 	depends on PCI
 	select MDIO
@@ -212,6 +213,7 @@ config IXGBE_IPSEC
 	  Enable support for IPSec offload in ixgbe.ko
 
 config IXGBEVF
+	depends on THIRDPARTY_IXGBEVF != m
 	tristate "Intel(R) 10GbE PCI Express Virtual Function Ethernet support"
 	depends on PCI_MSI
 	---help---
@@ -239,6 +241,7 @@ config IXGBEVF_IPSEC
 
 config I40E
 	tristate "Intel(R) Ethernet Controller XL710 Family support"
+	depends on THIRDPARTY_I40E != m
 	imply PTP_1588_CLOCK
 	depends on PCI
 	---help---
@@ -268,9 +271,11 @@ config I40E_DCB
 # so that CONFIG_IAVF symbol will always mirror the state of CONFIG_I40EVF
 config IAVF
 	tristate
+	depends on THIRDPARTY_IAVF != m
 config I40EVF
 	tristate "Intel(R) Ethernet Adaptive Virtual Function support"
 	select IAVF
+	depends on THIRDPARTY_IAVF != m
 	depends on PCI_MSI
 	---help---
 	  This driver supports virtual functions for Intel XL710,
@@ -292,6 +297,7 @@ config I40EVF
 
 config ICE
 	tristate "Intel(R) Ethernet Connection E800 Series Support"
+	depends on THIRDPARTY_ICE != m
 	default n
 	depends on PCI_MSI
 	---help---

@@ -69,6 +69,9 @@
 #include <linux/mount.h>
 #include <linux/userfaultfd_k.h>
 #include <linux/trackgpu.h>
+#include <linux/blkdev.h>
+#include <linux/backing-dev.h>
+#include <linux/memcontrol.h>
 
 #include "../lib/kstrtox.h"
 
@@ -102,6 +105,10 @@
 #include <linux/nmi.h>
 #endif
 
+#ifdef CONFIG_PAGE_REPORTING
+#include <linux/page_reporting.h>
+#endif
+
 #if defined(CONFIG_SYSCTL)
 
 /* External variables not in a header file. */
@@ -112,6 +119,9 @@ extern int core_uses_pid;
 extern char core_pattern[];
 extern unsigned int core_pipe_limit;
 #endif
+#ifdef CONFIG_HT_ISOLATE
+extern int sysctl_ht_isolate;
+#endif
 extern int pid_max;
 extern int pid_max_min, pid_max_max;
 extern int percpu_pagelist_fraction;
@@ -121,18 +131,41 @@ extern unsigned int sysctl_nr_open_min, sysctl_nr_open_max;
 extern int sysctl_nr_trim_pages;
 #endif
 
+#ifdef CONFIG_MEM_QOS
+extern unsigned int sysctl_clean_dying_memcg_async;
+extern int sysctl_memory_exp_reclaim;
+extern int sysctl_vm_memory_qos;
+extern int sysctl_vm_qos_highest_reclaim_prio;
+extern void memory_qos_update(void);
+static int vm_lowest_prio = CGROUP_PRIORITY_MAX;
+extern unsigned int sysctl_vm_qos_prio_reclaim_ratio;
+extern int memory_qos_prio_reclaim_ratio_update(void);
+#endif
+
+#ifdef CONFIG_FORCE_SWAPPINESS
+extern int sysctl_vm_force_swappiness;
+#endif
+
 extern int sysctl_qos_mbuf_enable;
+int sysctl_gpu_qos = 0;
+EXPORT_SYMBOL(sysctl_gpu_qos);
+
+#ifdef CONFIG_RQM
+extern unsigned int sysctl_rqm;
+#endif
 extern int sysctl_min_epoll_wait_time;
-extern unsigned int sysctl_softirq_accel_target;
-extern int sysctl_softirq_accel_mask;
-extern int min_softirq_accel_mask;
-extern int max_softirq_accel_mask;
+
+#ifdef CONFIG_KILL_BLOCK
+extern int sysctl_sig_kill_block;
+#endif
 
 /* Constants used for minimum and  maximum */
 #ifdef CONFIG_LOCKUP_DETECTOR
 static int sixty = 60;
 #endif
-
+#if defined(CONFIG_MEMCG) && defined(CONFIG_BLK_CGROUP)
+extern unsigned int sysctl_allow_memcg_migrate_ignore_blkio_bind;
+#endif
 static int __maybe_unused neg_one = -1;
 static int __maybe_unused two = 2;
 static int __maybe_unused four = 4;
@@ -140,13 +173,19 @@ static unsigned long zero_ul;
 static unsigned long one_ul = 1;
 static unsigned long long_max = LONG_MAX;
 static int one_hundred = 100;
+static int two_hundred = 200;
 static int one_thousand = 1000;
+#ifdef CONFIG_MEM_QOS
+static int twenty = 20;
+#endif
 #ifdef CONFIG_PRINTK
 static int ten_thousand = 10000;
 #endif
 #ifdef CONFIG_PERF_EVENTS
 static int six_hundred_forty_kb = 640 * 1024;
 #endif
+
+extern unsigned long sysctl_async_mem_free_pages;
 
 /* this is needed for the proc_doulongvec_minmax of vm_dirty_bytes */
 static unsigned long dirty_bytes_min = 2 * PAGE_SIZE;
@@ -283,6 +322,114 @@ static int sysrq_use_leftctrl_sysctl_handler(struct ctl_table * table ,int write
 
 #endif
 
+#ifdef CONFIG_MODULE_SIG
+#ifdef CONFIG_MODULE_SIG_FORCE
+int switch_module_check_access(void);
+void toggle_module_switch(int enabled);
+int __module_enabled = 1;
+static int switch_module_enabled_handler(struct ctl_table *table, int write,
+		void __user *buffer, size_t *lenp,
+		loff_t *ppos)
+{
+	int error;
+	int old_module_enabled = __module_enabled;
+
+	if (write)
+	{
+		error = switch_module_check_access();
+		if (error)
+			return error;
+	}
+	error = proc_dointvec(table, write, buffer, lenp, ppos);
+	if (write)
+	{
+		__module_enabled = !!__module_enabled;
+		if (!old_module_enabled && __module_enabled)
+		{
+			__module_enabled = old_module_enabled;
+			*lenp = 0;
+			*ppos = 0;
+			return -EPERM;
+		}
+		toggle_module_switch(__module_enabled);
+	}
+	return error;
+}
+#endif
+#endif
+
+#ifdef CONFIG_MEM_QOS
+int memory_qos_sysctl_handler(struct ctl_table *table, int write,
+		void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	int error;
+
+	error = proc_dointvec_minmax(table, write, buffer, lenp, ppos);
+	if (error)
+		return error;
+
+	if (write)
+		memory_qos_update();
+
+	return 0;
+}
+
+int memory_qos_sysctl_prio_reclaim_ratio_handler(struct ctl_table *table,
+			int write, void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	int error;
+	unsigned int old;
+
+	old = sysctl_vm_qos_prio_reclaim_ratio;
+	error = proc_dointvec_minmax(table, write, buffer, lenp, ppos);
+	if (error)
+		return error;
+
+	if (old == sysctl_vm_qos_prio_reclaim_ratio)
+		return 0;
+
+	if (write) {
+		error = memory_qos_prio_reclaim_ratio_update();
+		if (error) {
+			sysctl_vm_qos_prio_reclaim_ratio = old;
+			return -EINVAL;
+		}
+	}
+
+	return 0;
+}
+#endif
+
+#ifdef CONFIG_BPF_SYSCALL
+
+void __weak unpriv_ebpf_notify(int new_state)
+{
+}
+
+static int bpf_unpriv_handler(struct ctl_table *table, int write,
+                             void *buffer, size_t *lenp, loff_t *ppos)
+{
+	int ret, unpriv_enable = *(int *)table->data;
+	bool locked_state = unpriv_enable == 1;
+	struct ctl_table tmp = *table;
+
+	if (write && !capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
+	tmp.data = &unpriv_enable;
+	ret = proc_dointvec_minmax(&tmp, write, buffer, lenp, ppos);
+	if (write && !ret) {
+		if (locked_state && unpriv_enable != 1)
+			return -EPERM;
+		*(int *)table->data = unpriv_enable;
+	}
+
+	unpriv_ebpf_notify(unpriv_enable);
+
+	return ret;
+}
+#endif
+
 static struct ctl_table kern_table[];
 static struct ctl_table vm_table[];
 static struct ctl_table fs_table[];
@@ -302,12 +449,19 @@ extern struct ctl_table firmware_config_table[];
 int sysctl_legacy_va_layout;
 #endif
 
-int connect_info_flag;
-int accept_info_flag;
-int sendto_info_flag;
-int recvfrom_info_flag;
-int execve_info_flag;
+#ifdef CONFIG_SECURITY_MONITOR
+unsigned long connect_info_flag;
+unsigned long accept_info_flag;
+unsigned long sendto_info_flag;
+unsigned long recvfrom_info_flag;
+unsigned long execve_info_flag;
+unsigned long sock_info_flag;
+unsigned long fork_info_flag;
+unsigned long exit_info_flag;
+#endif
 extern int container_cpuquota_aware;
+extern int cgroupfs_stat_show_cpuacct_info;
+int cgroupfs_mounted = 0;
 
 /* The default sysctl tables: */
 
@@ -347,11 +501,11 @@ static struct ctl_table sysctl_base_table[] = {
 	{ }
 };
 
+static int min_wakeup_granularity_ns;			/* 0 usecs */
+static int max_wakeup_granularity_ns = NSEC_PER_SEC;	/* 1 second */
 #ifdef CONFIG_SCHED_DEBUG
 static int min_sched_granularity_ns = 100000;		/* 100 usecs */
 static int max_sched_granularity_ns = NSEC_PER_SEC;	/* 1 second */
-static int min_wakeup_granularity_ns;			/* 0 usecs */
-static int max_wakeup_granularity_ns = NSEC_PER_SEC;	/* 1 second */
 #ifdef CONFIG_SMP
 static int min_sched_tunable_scaling = SCHED_TUNABLESCALING_NONE;
 static int max_sched_tunable_scaling = SCHED_TUNABLESCALING_END-1;
@@ -363,6 +517,31 @@ static int min_extfrag_threshold;
 static int max_extfrag_threshold = 1000;
 #endif
 
+#ifdef CONFIG_BT_SCHED
+static unsigned int min_sched_bt_lb_ms = 64;
+static unsigned int max_sched_bt_lb_ms = 1024;
+extern int sysctl_remove_bt_load;
+#endif
+
+#ifdef CONFIG_SECURITY_MONITOR
+#include <linux/hook_frame.h>
+unsigned long security_switch_min = 0x0 | SYSCTL_SET_MAGIC;
+unsigned long security_switch_max = 0xffffffff | SYSCTL_SET_MAGIC;
+
+int security_switch_handler(struct ctl_table *table, int write,
+		void __user *buffer, size_t *lenp,
+		loff_t *ppos)
+{
+	int ret;
+
+	ret = proc_doulongvec_minmax(table, write, buffer, lenp, ppos);
+	if (ret)
+		return ret;
+	if (write)
+		*(unsigned long *)(table->data) = (*(unsigned long *)(table->data)) & 0xffffffff;
+	return ret;
+}
+#endif
 
 #ifdef CONFIG_BPF_SYSCALL
 static int bpf_stats_handler(struct ctl_table *table, int write,
@@ -399,11 +578,21 @@ static int bpf_stats_handler(struct ctl_table *table, int write,
 #endif
 
 static struct ctl_table kern_table[] = {
+#ifdef CONFIG_SECURITY_MONITOR
+#ifdef CONFIG_CGROUPS
 	{
-		.procname       = "container_cpuquota_aware",
-		.data           = &container_cpuquota_aware,
+		.procname       = "cgroupfs_stat_show_cpuacct_info",
+		.data           = &cgroupfs_stat_show_cpuacct_info,
 		.maxlen         = sizeof(unsigned int),
 		.mode           = 0644,
+		.proc_handler   = proc_dointvec,
+	},
+#endif
+	{
+		.procname       = "cgroupfs_mounted",
+		.data           = &cgroupfs_mounted,
+		.maxlen         = sizeof(unsigned int),
+		.mode           = 0444,
 		.proc_handler   = proc_dointvec,
 	},
 	{
@@ -411,52 +600,83 @@ static struct ctl_table kern_table[] = {
 		.data		= &connect_info_flag,
 		.maxlen		= sizeof(connect_info_flag),
 		.mode		= 0644,
-		.proc_handler	= &proc_dointvec,
+		.proc_handler	= &security_switch_handler,
+		.extra1         = &security_switch_min,
+		.extra2         = &security_switch_max,
 	},
 	{
 		.procname	= "accept_info_switch",
 		.data		= &accept_info_flag,
 		.maxlen		= sizeof(accept_info_flag),
 		.mode		= 0644,
-		.proc_handler	= &proc_dointvec,
+		.proc_handler	= &security_switch_handler,
+		.extra1         = &security_switch_min,
+		.extra2         = &security_switch_max,
 	},
 	{
 		.procname	= "sendto_info_switch",
 		.data		= &sendto_info_flag,
 		.maxlen		= sizeof(sendto_info_flag),
 		.mode		= 0644,
-		.proc_handler	= &proc_dointvec,
+		.proc_handler	= &security_switch_handler,
+		.extra1         = &security_switch_min,
+		.extra2         = &security_switch_max,
 	},
 	{
 		.procname	= "recvfrom_info_switch",
 		.data		= &recvfrom_info_flag,
 		.maxlen		= sizeof(recvfrom_info_flag),
 		.mode		= 0644,
-		.proc_handler	= &proc_dointvec,
+		.proc_handler	= &security_switch_handler,
+		.extra1         = &security_switch_min,
+		.extra2         = &security_switch_max,
 	},
 	{
 		.procname	= "execve_info_switch",
 		.data		= &execve_info_flag,
 		.maxlen		= sizeof(execve_info_flag),
 		.mode		= 0644,
-		.proc_handler	= &proc_dointvec,
+		.proc_handler	= &security_switch_handler,
+		.extra1         = &security_switch_min,
+		.extra2         = &security_switch_max,
 	},
 	{
-		.procname	= "softirq_accel_target_us",
-		.data		= &sysctl_softirq_accel_target,
-		.maxlen		= sizeof(unsigned int),
+		.procname	= "sock_info_switch",
+		.data		= &sock_info_flag,
+		.maxlen		= sizeof(sock_info_flag),
 		.mode		= 0644,
-		.proc_handler	= proc_dointvec,
+		.proc_handler	= &security_switch_handler,
+		.extra1         = &security_switch_min,
+		.extra2         = &security_switch_max,
 	},
 	{
-		.procname	= "softirq_accel_mask",
-		.data		= &sysctl_softirq_accel_mask,
-		.maxlen		= sizeof(int),
+		.procname	= "fork_info_switch",
+		.data		= &fork_info_flag,
+		.maxlen		= sizeof(fork_info_flag),
 		.mode		= 0644,
-		.proc_handler	= proc_dointvec_minmax,
-		.extra1		= &min_softirq_accel_mask,
-		.extra2		= &max_softirq_accel_mask,
+		.proc_handler	= &security_switch_handler,
+		.extra1         = &security_switch_min,
+		.extra2         = &security_switch_max,
 	},
+	{
+		.procname	= "exit_info_switch",
+		.data		= &exit_info_flag,
+		.maxlen		= sizeof(exit_info_flag),
+		.mode		= 0644,
+		.proc_handler	= &security_switch_handler,
+		.extra1         = &security_switch_min,
+		.extra2         = &security_switch_max,
+	},
+#endif
+#ifdef CONFIG_CGROUPS
+	{
+		.procname       = "container_cpuquota_aware",
+		.data           = &container_cpuquota_aware,
+		.maxlen         = sizeof(unsigned int),
+		.mode           = 0644,
+		.proc_handler   = proc_dointvec,
+	},
+#endif
 #ifdef CONFIG_RPS
 	{
 		.procname	= "rps_using_pvipi",
@@ -476,15 +696,6 @@ static struct ctl_table kern_table[] = {
 		.mode		= 0644,
 		.proc_handler	= proc_dointvec,
 	},
-	{
-		.procname       = "isolate_max_map_count",
-		.data           = &max_map_count_isolated,
-		.maxlen         = sizeof(max_map_count_isolated),
-		.mode           = 0644,
-		.proc_handler   = proc_dointvec_minmax,
-		.extra1         = SYSCTL_ZERO,
-		.extra2         = SYSCTL_ONE,
-	},
 #endif
 	{
 		.procname	= "sched_child_runs_first",
@@ -494,12 +705,21 @@ static struct ctl_table kern_table[] = {
 		.proc_handler	= proc_dointvec,
 	},
 	{
+		.procname       = "async_mem_free_pages",
+		.data           = &sysctl_async_mem_free_pages,
+		.maxlen         = sizeof(sysctl_async_mem_free_pages),
+		.mode           = 0644,
+		.proc_handler   = proc_doulongvec_minmax,
+	},
+#ifdef CONFIG_CGROUPS
+	{
 		.procname	= "cpuset_cpuinfo_show_realinfo",
 		.data		= &cpuset_cpuinfo_show_realinfo,
 		.maxlen		= sizeof(int),
 		.mode		= 0644,
 		.proc_handler	= proc_dointvec,
 	},
+#endif
 #ifdef CONFIG_SCHED_DEBUG
 	{
 		.procname	= "sched_min_granularity_ns",
@@ -619,6 +839,15 @@ static struct ctl_table kern_table[] = {
 		.mode		= 0644,
 		.proc_handler	= sched_rt_handler,
 	},
+#ifdef CONFIG_BT_BANDWIDTH
+	{
+		.procname	= "sched_bt_period_us",
+		.data		= &sysctl_sched_bt_period,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= sched_bt_handler,
+	},
+#endif
 	{
 		.procname	= "sched_rr_timeslice_ms",
 		.data		= &sysctl_sched_rr_timeslice,
@@ -626,6 +855,115 @@ static struct ctl_table kern_table[] = {
 		.mode		= 0644,
 		.proc_handler	= sched_rr_handler,
 	},
+	{
+		.procname	= "cpu_qos_recoup_granularity_ns",
+		.data		= &sysctl_cpu_qos_recoup_granularity,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &min_wakeup_granularity_ns,
+		.extra2		= &max_wakeup_granularity_ns,
+	},
+	{
+		.procname	= "cpu_qos_tick_granularity_ns",
+		.data		= &sysctl_cpu_qos_tick_granularity,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &min_wakeup_granularity_ns,
+		.extra2		= &max_wakeup_granularity_ns,
+	},
+	{
+		.procname	= "cpu_qos_latency_diff",
+		.data		= &sysctl_cpu_qos_latency_diff,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2 	= SYSCTL_ONE,
+	},
+	{
+		.procname	= "cpu_qos_latency_gran",
+		.data		= &sysctl_cpu_qos_latency_gran,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2 	= SYSCTL_ONE,
+	},
+	{
+		.procname	= "cpu_qos_tick_gran",
+		.data		= &sysctl_cpu_qos_tick_gran,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec,
+	},
+	{
+		.procname	= "cpu_qos_latency_recoup",
+		.data		= &sysctl_cpu_qos_latency_recoup,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2 	= SYSCTL_ONE,
+	},
+#ifdef CONFIG_BT_SCHED
+	{
+		.procname	= "cpu_qos",
+		.data		= &sysctl_cpu_qos,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= sched_bt_disable_handler,
+		.extra1		= SYSCTL_ZERO,
+		.extra2 	= SYSCTL_ONE,
+	},
+	{
+		.procname	= "sched_bt_load_balance_interval_min_ms",
+		.data		= &sysctl_sched_bt_load_balance_interval_min_ms,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &min_sched_bt_lb_ms,
+		.extra2		= &max_sched_bt_lb_ms,
+	},
+	{
+		.procname	= "sched_bt_load_balance_interval_max_ms",
+		.data		= &sysctl_sched_bt_load_balance_interval_max_ms,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= &min_sched_bt_lb_ms,
+		.extra2		= &max_sched_bt_lb_ms,
+	},
+	{
+		.procname	= "sched_bt_migration_cost_ns",
+		.data		= &sysctl_idle_balance_bt_cost,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec,
+	},
+	{
+		.procname	= "cpu_qos_remove_bt_load",
+		.data		= &sysctl_remove_bt_load,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2 	= SYSCTL_ONE,
+	},
+#ifdef CONFIG_HT_ISOLATE
+	{
+		.procname	= "cpu_qos_ht_isolate",
+		.data		= &sysctl_ht_isolate,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2 	= SYSCTL_ONE,
+	},
+#endif
+#endif
+
 #ifdef CONFIG_UCLAMP_TASK
 	{
 		.procname	= "sched_util_clamp_min",
@@ -891,16 +1229,6 @@ static struct ctl_table kern_table[] = {
 		.mode		= 0644,
 		.proc_handler	= proc_dostring,
 	},
-	{
-		.procname	= "modules_disabled",
-		.data		= &modules_disabled,
-		.maxlen		= sizeof(int),
-		.mode		= 0644,
-		/* only handle a transition from default "0" to "1" */
-		.proc_handler	= proc_dointvec_minmax,
-		.extra1		= SYSCTL_ONE,
-		.extra2		= SYSCTL_ONE,
-	},
 #endif
 #ifdef CONFIG_UEVENT_HELPER
 	{
@@ -945,6 +1273,17 @@ static struct ctl_table kern_table[] = {
 		.proc_handler   = sysrq_use_leftctrl_sysctl_handler,
 
 	},
+#endif
+#ifdef CONFIG_MODULE_SIG
+#ifdef CONFIG_MODULE_SIG_FORCE
+	{
+		.procname       = "module_switch",
+		.data           = &__module_enabled,
+		.maxlen         = sizeof (int),
+		.mode           = 0644,
+		.proc_handler   = switch_module_enabled_handler,
+	},
+#endif
 #endif
 #ifdef CONFIG_PROC_SYSCTL
 	{
@@ -1448,10 +1787,9 @@ static struct ctl_table kern_table[] = {
 		.data		= &sysctl_unprivileged_bpf_disabled,
 		.maxlen		= sizeof(sysctl_unprivileged_bpf_disabled),
 		.mode		= 0644,
-		/* only handle a transition from default "0" to "1" */
-		.proc_handler	= proc_dointvec_minmax,
-		.extra1		= SYSCTL_ONE,
-		.extra2		= SYSCTL_ONE,
+		.proc_handler	= bpf_unpriv_handler,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= &two,
 	},
 	{
 		.procname	= "bpf_stats_enabled",
@@ -1483,6 +1821,7 @@ static struct ctl_table kern_table[] = {
 		.extra2		= SYSCTL_ONE,
 	},
 #endif
+#ifdef CONFIG_TRACK_GPU
 	{
 		.procname       = "track_gpu",
 		.data           = &sysctl_track_gpu,
@@ -1492,6 +1831,7 @@ static struct ctl_table kern_table[] = {
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= SYSCTL_ONE,
 	},
+#endif
 	{
 		.procname       = "nvidia_smi_trap",
 		.data           = &sysctl_nvidia_smi_trap,
@@ -1501,6 +1841,40 @@ static struct ctl_table kern_table[] = {
 		.extra1         = SYSCTL_ZERO,
 		.extra2         = SYSCTL_ONE,
 	},
+#if defined(CONFIG_MEMCG) && defined(CONFIG_BLK_CGROUP)
+	{
+		.procname	= "io_qos",
+		.data		= &sysctl_io_qos_enabled,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2 	= SYSCTL_ONE,
+	},
+#endif
+#if defined(CONFIG_MEMCG) && defined(CONFIG_BLK_CGROUP)
+	{
+		.procname	= "allow_memcg_migrate_ignore_blkio_bind",
+		.data		= &sysctl_allow_memcg_migrate_ignore_blkio_bind,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2 	= SYSCTL_ONE,
+	},
+#endif
+#ifdef CONFIG_CGROUP_WRITEBACK
+	{
+		.procname	= "io_cgv1_buff_wb",
+		.data		= &sysctl_io_cgv1_buff_wb_enabled,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2 	= SYSCTL_ONE,
+	},
+#endif
+#ifdef CONFIG_CGROUPS
 	{
 		.procname	= "qos_mbuf_enable",
 		.data		= &sysctl_qos_mbuf_enable,
@@ -1510,8 +1884,48 @@ static struct ctl_table kern_table[] = {
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= SYSCTL_ONE,
 	},
+#endif
+	{
+		.procname	= "gpu_qos",
+		.data		= &sysctl_gpu_qos,
+		.maxlen		= sizeof(int),
+		.mode		= 0600,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
+#ifdef CONFIG_RQM
+	{
+		.procname	= "rqm",
+		.data		= &sysctl_rqm,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0600,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
+#endif
+#ifdef CONFIG_KILL_BLOCK
+	{
+		.procname	= "sig_kill_block",
+		.data		= &sysctl_sig_kill_block,
+		.maxlen		= sizeof(int),
+		.mode		= 0600,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
+#endif
 	{ }
 };
+
+#ifdef CONFIG_MEM_QOS
+static int clean_dying_memcg_async_handler(struct ctl_table *table, int write,
+			void __user *buffer, size_t *lenp, loff_t *ppos);
+
+static int clean_dying_memcg_threshold_handler(struct ctl_table *table,
+		 int write, void __user *buffer, size_t *lenp, loff_t *ppos);
+#endif
 
 static int pc_limit_proc_dointvec(struct ctl_table *table, int write,
 		     void __user *buffer, size_t *lenp, loff_t *ppos);
@@ -1522,6 +1936,13 @@ static int pc_reclaim_limit_proc_dointvec(struct ctl_table *table, int write,
 static int pc_limit_async_handler(struct ctl_table *table, int write,
  		     void __user *buffer, size_t *lenp, loff_t *ppos);
 
+unsigned int vm_memcg_latency_histogram = 0;
+unsigned int vm_memcg_page_cache_hit = 0;
+
+unsigned long vm_pagecacache_system_usage = 0;
+extern int proc_pagecacache_system_usage(struct ctl_table *table, int write,
+					void __user *buffer, size_t *lenp, loff_t *ppos);
+unsigned int vm_emm;
 static struct ctl_table vm_table[] = {
 	{
 		.procname	= "overcommit_memory",
@@ -1540,6 +1961,15 @@ static struct ctl_table vm_table[] = {
 		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= &two,
+	},
+	{
+		.procname	= "oom_kill_largest_task",
+		.data		= &sysctl_oom_kill_largest_task,
+		.maxlen		= sizeof(sysctl_oom_kill_largest_task),
+		.mode		= 0644,
+		.proc_handler	= &proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
 	},
 	{
 		.procname	= "oom_kill_allocating_task",
@@ -1641,7 +2071,7 @@ static struct ctl_table vm_table[] = {
 		.mode		= 0644,
 		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= SYSCTL_ZERO,
-		.extra2		= &one_hundred,
+		.extra2		= &two_hundred,
 	},
 	{
 		.procname	= "pagecache_limit_ratio",
@@ -1682,6 +2112,7 @@ static struct ctl_table vm_table[] = {
 		.mode		= 0644,
 		.proc_handler	= &proc_dointvec,
 	},
+#ifdef CONFIG_MEM_QOS
 	{
 		.procname	= "pagecache_limit_global",
 		.data		= &vm_pagecache_limit_global,
@@ -1695,11 +2126,68 @@ static struct ctl_table vm_table[] = {
 		.procname	= "pagecache_limit_retry_times",
 		.data		= &vm_pagecache_limit_retry_times,
 		.maxlen		= sizeof(vm_pagecache_limit_retry_times),
+		.mode           = 0644,
+		.proc_handler   = &proc_dointvec_minmax,
+		.extra1         = SYSCTL_ZERO,
+		.extra2         = &maxolduid,
+	},
+	{
+		.procname	= "pagecacache_system_usage",
+		.data		= &vm_pagecacache_system_usage,
+		.maxlen		= sizeof(unsigned long),
+		.mode		= 0444,
+		.proc_handler	= proc_pagecacache_system_usage,
+	},
+	{
+		.procname       = "memcg_latency_histogram",
+		.data           = &vm_memcg_latency_histogram,
+		.maxlen         = sizeof(vm_memcg_latency_histogram),
+		.mode           = 0644,
+		.proc_handler   = &proc_dointvec_minmax,
+		.extra1         = SYSCTL_ZERO,
+		.extra2         = SYSCTL_ONE,
+	},
+	{
+		.procname       = "memcg_page_cache_hit",
+		.data           = &vm_memcg_page_cache_hit,
+		.maxlen         = sizeof(vm_memcg_page_cache_hit),
+		.mode           = 0644,
+		.proc_handler   = &proc_dointvec_minmax,
+		.extra1         = SYSCTL_ZERO,
+		.extra2         = SYSCTL_ONE,
+	},
+	{
+		.procname       = "wujing_enable",
+		.data		= &vm_emm,
+		.maxlen		= sizeof(vm_emm),
 		.mode		= 0644,
 		.proc_handler	= &proc_dointvec_minmax,
 		.extra1		= SYSCTL_ZERO,
-		.extra2		= &one_hundred,
+		.extra2		= SYSCTL_ONE,
 	},
+#endif
+#ifdef CONFIG_NUMA
+	{
+		.procname	= "numa_stat",
+		.data		= &sysctl_vm_numa_stat,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= sysctl_vm_numa_stat_handler,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
+#endif
+#ifdef CONFIG_FORCE_SWAPPINESS
+	{
+		.procname       = "force_swappiness",
+		.data           = &sysctl_vm_force_swappiness,
+		.maxlen         = sizeof(int),
+		.mode           = 0644,
+		.proc_handler   = proc_dointvec_minmax,
+		.extra1         = SYSCTL_ZERO,
+		.extra2         = SYSCTL_ONE,
+	},
+#endif
 #ifdef CONFIG_HUGETLB_PAGE
 	{
 		.procname	= "nr_hugepages",
@@ -1715,15 +2203,6 @@ static struct ctl_table vm_table[] = {
 		.maxlen         = sizeof(unsigned long),
 		.mode           = 0644,
 		.proc_handler   = &hugetlb_mempolicy_sysctl_handler,
-	},
-	{
-		.procname		= "numa_stat",
-		.data			= &sysctl_vm_numa_stat,
-		.maxlen			= sizeof(int),
-		.mode			= 0644,
-		.proc_handler	= sysctl_vm_numa_stat_handler,
-		.extra1			= SYSCTL_ZERO,
-		.extra2			= SYSCTL_ONE,
 	},
 #endif
 	 {
@@ -1764,6 +2243,15 @@ static struct ctl_table vm_table[] = {
 		.maxlen		= sizeof(int),
 		.mode		= 0200,
 		.proc_handler	= sysctl_compaction_handler,
+	},
+	{
+		.procname	= "compaction_proactiveness",
+		.data		= &sysctl_compaction_proactiveness,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= &one_hundred,
 	},
 	{
 		.procname	= "extfrag_threshold",
@@ -1816,6 +2304,14 @@ static struct ctl_table vm_table[] = {
 		.maxlen		= sizeof(percpu_pagelist_fraction),
 		.mode		= 0644,
 		.proc_handler	= percpu_pagelist_fraction_sysctl_handler,
+		.extra1		= SYSCTL_ZERO,
+	},
+	{
+		.procname	= "page_lock_unfairness",
+		.data		= &sysctl_page_lock_unfairness,
+		.maxlen		= sizeof(sysctl_page_lock_unfairness),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= SYSCTL_ZERO,
 	},
 #ifdef CONFIG_MMU
@@ -1980,6 +2476,60 @@ static struct ctl_table vm_table[] = {
 		.extra2		= SYSCTL_ONE,
 	},
 #endif
+#ifdef CONFIG_MEM_QOS
+	{
+		.procname	= "clean_dying_memcg_async",
+		.data		= &sysctl_clean_dying_memcg_async,
+		.maxlen		= sizeof(sysctl_clean_dying_memcg_async),
+		.mode		= 0644,
+		.proc_handler	= clean_dying_memcg_async_handler,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
+	{
+		.procname	= "clean_dying_memcg_threshold",
+		.data		= &sysctl_clean_dying_memcg_threshold,
+		.maxlen		= sizeof(sysctl_clean_dying_memcg_threshold),
+		.mode		= 0644,
+		.proc_handler	= clean_dying_memcg_threshold_handler,
+	},
+	{
+		.procname       = "memory_qos",
+		.data           = &sysctl_vm_memory_qos,
+		.maxlen         = sizeof(int),
+		.mode           = 0644,
+		.proc_handler   = memory_qos_sysctl_handler,
+		.extra1         = SYSCTL_ZERO,
+		.extra2         = SYSCTL_ONE,
+	},
+	{
+		.procname       = "qos_highest_reclaim_prio",
+		.data           = &sysctl_vm_qos_highest_reclaim_prio,
+		.maxlen         = sizeof(int),
+		.mode           = 0644,
+		.proc_handler   = memory_qos_sysctl_handler,
+		.extra1         = SYSCTL_ONE,
+		.extra2         = &vm_lowest_prio,
+	},
+	{
+		.procname       = "qos_prio_reclaim_ratio",
+		.data           = &sysctl_vm_qos_prio_reclaim_ratio,
+		.maxlen         = sizeof(int),
+		.mode           = 0644,
+		.proc_handler   = memory_qos_sysctl_prio_reclaim_ratio_handler,
+		.extra1         = SYSCTL_ONE,
+		.extra2         = &twenty,
+	},
+	{
+		.procname       = "memory_exp_reclaim",
+		.data           = &sysctl_memory_exp_reclaim,
+		.maxlen         = sizeof(int),
+		.mode           = 0644,
+		.proc_handler   = proc_dointvec_minmax,
+		.extra1         = SYSCTL_ZERO,
+		.extra2         = SYSCTL_ONE,
+	},
+#endif
 	{
 		.procname	= "user_reserve_kbytes",
 		.data		= &sysctl_user_reserve_kbytes,
@@ -2025,6 +2575,22 @@ static struct ctl_table vm_table[] = {
 		.proc_handler	= proc_dointvec_minmax,
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= SYSCTL_ONE,
+	},
+#endif
+#ifdef CONFIG_PAGE_REPORTING
+	{
+		.procname	= "page_reporting_enable",
+		.data		= &sysctl_page_reporting_enable.key,
+		.maxlen		= sizeof(sysctl_page_reporting_enable),
+		.mode		= 0644,
+		.proc_handler	= proc_do_static_key,
+	},
+	{
+		.procname	= "page_reporting_supported",
+		.data		= &page_reporting_enabled,
+		.maxlen 	= sizeof(page_reporting_enabled),
+		.mode		= 0444,
+		.proc_handler	= proc_dointvec,
 	},
 #endif
 	{ }
@@ -2411,13 +2977,14 @@ int proc_dostring(struct ctl_table *table, int write,
 			       (char __user *)buffer, lenp, ppos);
 }
 
-static size_t proc_skip_spaces(char **buf)
+static void proc_skip_spaces(char **buf, size_t *size)
 {
-	size_t ret;
-	char *tmp = skip_spaces(*buf);
-	ret = tmp - *buf;
-	*buf = tmp;
-	return ret;
+	while (*size) {
+		if (!isspace(**buf))
+			break;
+		(*size)--;
+		(*buf)++;
+	}
 }
 
 static void proc_skip_char(char **buf, size_t *size, const char v)
@@ -2486,13 +3053,12 @@ static int proc_get_long(char **buf, size_t *size,
 			  unsigned long *val, bool *neg,
 			  const char *perm_tr, unsigned perm_tr_len, char *tr)
 {
-	int len;
 	char *p, tmp[TMPBUFLEN];
+	ssize_t len = *size;
 
-	if (!*size)
+	if (len <= 0)
 		return -EINVAL;
 
-	len = *size;
 	if (len > TMPBUFLEN - 1)
 		len = TMPBUFLEN - 1;
 
@@ -2655,7 +3221,7 @@ static int __do_proc_dointvec(void *tbl_data, struct ctl_table *table,
 		bool neg;
 
 		if (write) {
-			left -= proc_skip_spaces(&p);
+			proc_skip_spaces(&p, &left);
 
 			if (!left)
 				break;
@@ -2686,7 +3252,7 @@ static int __do_proc_dointvec(void *tbl_data, struct ctl_table *table,
 	if (!write && !first && left && !err)
 		err = proc_put_char(&buffer, &left, '\n');
 	if (write && !err && left)
-		left -= proc_skip_spaces(&p);
+		proc_skip_spaces(&p, &left);
 	if (write) {
 		kfree(kbuf);
 		if (first)
@@ -2800,7 +3366,7 @@ static int do_proc_douintvec_w(unsigned int *tbl_data,
 	if (IS_ERR(kbuf))
 		return -EINVAL;
 
-	left -= proc_skip_spaces(&p);
+	proc_skip_spaces(&p, &left);
 	if (!left) {
 		err = -EINVAL;
 		goto out_free;
@@ -2820,7 +3386,7 @@ static int do_proc_douintvec_w(unsigned int *tbl_data,
 	}
 
 	if (!err && left)
-		left -= proc_skip_spaces(&p);
+		proc_skip_spaces(&p, &left);
 
 out_free:
 	kfree(kbuf);
@@ -3069,14 +3635,15 @@ int proc_dointvec_max_map_count(struct ctl_table *table, int write,
 		     void __user *buffer, size_t *lenp, loff_t *ppos)
 {
 
-#ifdef CONFIG_PID_NS
-	table->data = max_map_count_isolated ?
-		&task_active_pid_ns(current)->max_map_count : &sysctl_max_map_count;
-#endif
 	struct do_proc_dointvec_minmax_conv_param param = {
 		.min = (int *) table->extra1,
 		.max = (int *) table->extra2,
 	};
+
+#ifdef CONFIG_PID_NS
+	table->data = &task_active_pid_ns(current)->max_map_count;
+#endif
+
 	return do_proc_dointvec(table, write, buffer, lenp, ppos,
 			do_proc_dointvec_minmax_conv, &param);
 }
@@ -3149,6 +3716,52 @@ int proc_douintvec_minmax(struct ctl_table *table, int write,
 	return do_proc_douintvec(table, write, buffer, lenp, ppos,
 				 do_proc_douintvec_minmax_conv, &param);
 }
+
+#ifdef CONFIG_MEM_QOS
+static int clean_dying_memcg_async_handler(struct ctl_table *table, int write,
+				void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	int ret = proc_douintvec_minmax(table, write, buffer, lenp, ppos);
+
+	if (write && (sysctl_vm_memory_qos == 0 ||
+			 sysctl_clean_dying_memcg_threshold == 0))
+		return -EINVAL;
+
+	if (write && !ret) {
+		if (sysctl_clean_dying_memcg_async > 0) {
+			if (kclean_dying_memcg_run()) {
+				sysctl_clean_dying_memcg_async = 0;
+				return -EINVAL;
+			}
+		} else
+			kclean_dying_memcg_stop();
+	}
+
+	return ret;
+}
+
+static int clean_dying_memcg_threshold_handler(struct ctl_table *table,
+		int write, void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	unsigned int old_val = sysctl_clean_dying_memcg_threshold;
+	int ret = proc_douintvec_minmax(table, write, buffer, lenp, ppos);
+
+	if (write && (sysctl_vm_memory_qos == 0))
+		return -EINVAL;
+
+	if (write && !ret) {
+		if (old_val != sysctl_clean_dying_memcg_threshold) {
+			if (atomic_long_read(&dying_memcgs_count) >=
+					sysctl_clean_dying_memcg_threshold) {
+				atomic_long_set(&dying_memcgs_count, 0);
+				wakeup_kclean_dying_memcg();
+			}
+		}
+	}
+
+	return ret;
+}
+#endif
 
 static int do_proc_dopipe_max_size_conv(unsigned long *lvalp,
 					unsigned int *valp,
@@ -3250,7 +3863,7 @@ static int __do_proc_doulongvec_minmax(void *data, struct ctl_table *table, int 
 		if (write) {
 			bool neg;
 
-			left -= proc_skip_spaces(&p);
+			proc_skip_spaces(&p, &left);
 			if (!left)
 				break;
 
@@ -3283,7 +3896,7 @@ static int __do_proc_doulongvec_minmax(void *data, struct ctl_table *table, int 
 	if (!write && !first && left && !err)
 		err = proc_put_char(&buffer, &left, '\n');
 	if (write && !err)
-		left -= proc_skip_spaces(&p);
+		proc_skip_spaces(&p, &left);
 	if (write) {
 		kfree(kbuf);
 		if (first)
@@ -3678,6 +4291,178 @@ int proc_do_large_bitmap(struct ctl_table *table, int write,
 	return err;
 }
 
+static int netcls_put_char(void **buf, size_t *size, char c)
+{
+	if (*size) {
+		char **buffer = (char **)buf;
+		memcpy(*buffer, &c, 1);
+		(*size)--, (*buffer)++;
+		*buf = *buffer;
+	}
+	return 0;
+}
+
+static int netcls_put_long(void **buf, size_t *size, unsigned long val,
+			  bool neg)
+{
+	int len;
+	char tmp[22], *p = tmp;
+
+	sprintf(p, "%s%lu", neg ? "-" : "", val);
+	len = strlen(tmp);
+	if (len > *size)
+		len = *size;
+	memcpy(*buf, tmp, len);
+	*size -= len;
+	*buf += len;
+	return 0;
+}
+
+int netcls_do_large_bitmap(struct ctl_table *table, int write,
+			 void *buffer, size_t *lenp, loff_t *ppos)
+{
+	int err = 0;
+	bool first = 1;
+	size_t left = *lenp;
+	unsigned long bitmap_len = table->maxlen;
+	unsigned long *bitmap = *(unsigned long **) table->data;
+	unsigned long *tmp_bitmap = NULL;
+	char tr_a[] = { '-', ',', '\n' }, tr_b[] = { ',', '\n', 0 }, c;
+
+	if (!bitmap || !bitmap_len || !left || (*ppos && !write)) {
+		*lenp = 0;
+		return 0;
+	}
+
+	if (write) {
+		char *kbuf, *p;
+		size_t skipped = 0;
+
+		if (left > PAGE_SIZE - 1) {
+			left = PAGE_SIZE - 1;
+			/* How much of the buffer we'll skip this pass */
+			skipped = *lenp - left;
+		}
+
+		p = kbuf = buffer;
+		if (IS_ERR(kbuf))
+			return PTR_ERR(kbuf);
+
+		tmp_bitmap = bitmap_zalloc(bitmap_len, GFP_KERNEL);
+		if (!tmp_bitmap)
+			return -ENOMEM;
+
+		proc_skip_char(&p, &left, '\n');
+		while (!err && left) {
+			unsigned long val_a, val_b;
+			bool neg;
+			size_t saved_left;
+
+			/* In case we stop parsing mid-number, we can reset */
+			saved_left = left;
+			err = proc_get_long(&p, &left, &val_a, &neg, tr_a,
+					     sizeof(tr_a), &c);
+			/*
+			 * If we consumed the entirety of a truncated buffer or
+			 * only one char is left (may be a "-"), then stop here,
+			 * reset, & come back for more.
+			 */
+			if ((left <= 1) && skipped) {
+				left = saved_left;
+				break;
+			}
+
+			if (err)
+				break;
+			if (val_a >= bitmap_len || neg) {
+				err = -EINVAL;
+				break;
+			}
+
+			val_b = val_a;
+			if (left) {
+				p++;
+				left--;
+			}
+
+			if (c == '-') {
+				err = proc_get_long(&p, &left, &val_b,
+						     &neg, tr_b, sizeof(tr_b),
+						     &c);
+				/*
+				 * If we consumed all of a truncated buffer or
+				 * then stop here, reset, & come back for more.
+				 */
+				if (!left && skipped) {
+					left = saved_left;
+					break;
+				}
+
+				if (err)
+					break;
+				if (val_b >= bitmap_len || neg ||
+				    val_a > val_b) {
+					err = -EINVAL;
+					break;
+				}
+				if (left) {
+					p++;
+					left--;
+				}
+			}
+
+			bitmap_set(tmp_bitmap, val_a, val_b - val_a + 1);
+			first = 0;
+			proc_skip_char(&p, &left, '\n');
+		}
+		left += skipped;
+	} else {
+		unsigned long bit_a, bit_b = 0;
+
+		while (left) {
+			bit_a = find_next_bit(bitmap, bitmap_len, bit_b);
+			if (bit_a >= bitmap_len)
+				break;
+			bit_b = find_next_zero_bit(bitmap, bitmap_len,
+						   bit_a + 1) - 1;
+
+			if (!first) {
+				err = netcls_put_char(&buffer, &left, ',');
+				if (err)
+					break;
+			}
+			err = netcls_put_long(&buffer, &left, bit_a, false);
+			if (err)
+				break;
+			if (bit_a != bit_b) {
+				err = netcls_put_char(&buffer, &left, '-');
+				if (err)
+					break;
+				err = netcls_put_long(&buffer, &left, bit_b, false);
+				if (err)
+					break;
+			}
+
+			first = 0; bit_b++;
+		}
+		if (!err)
+			err = netcls_put_char(&buffer, &left, '\n');
+	}
+
+	if (!err) {
+		if (write) {
+			if (*ppos)
+				bitmap_or(bitmap, bitmap, tmp_bitmap, bitmap_len);
+			else
+				bitmap_copy(bitmap, tmp_bitmap, bitmap_len);
+		}
+		*lenp -= left;
+		*ppos += *lenp;
+	}
+
+	bitmap_free(tmp_bitmap);
+	return err;
+}
 #else /* CONFIG_PROC_SYSCTL */
 
 int proc_dostring(struct ctl_table *table, int write,

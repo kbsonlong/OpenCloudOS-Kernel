@@ -193,23 +193,6 @@ static int __init set_bf_sort(const struct dmi_system_id *d)
 	return 0;
 }
 
-static void __init read_dmi_type_b1(const struct dmi_header *dm,
-				    void *private_data)
-{
-	u8 *data = (u8 *)dm + 4;
-
-	if (dm->type != 0xB1)
-		return;
-	if ((((*(u32 *)data) >> 9) & 0x03) == 0x01)
-		set_bf_sort((const struct dmi_system_id *)private_data);
-}
-
-static int __init find_sort_method(const struct dmi_system_id *d)
-{
-	dmi_walk(read_dmi_type_b1, (void *)d);
-	return 0;
-}
-
 /*
  * Enable renumbering of PCI bus# ranges to reach all PCI busses (Cardbus)
  */

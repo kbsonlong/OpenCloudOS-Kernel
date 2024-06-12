@@ -371,14 +371,16 @@ int static_relocate(struct module *me, int type, void *loc,
 			ovf = reloc_insn_imm(RELOC_OP_PREL, loc, val, 0, 21,
 					     AARCH64_INSN_IMM_ADR);
 			break;
+#ifdef CONFIG_KPATCH
 		case R_AARCH64_ADR_PREL_PG_HI21_NC:
 			overflow_check = false;
 			/* Fall through */
-                case R_AARCH64_ADR_PREL_PG_HI21:
-                        ovf = reloc_insn_adrp(me, me->kpatch_info->sechdrs, loc, val);
-                        if (ovf && ovf != -ERANGE)
-                                return ovf;
-                        break;
+		case R_AARCH64_ADR_PREL_PG_HI21:
+			ovf = reloc_insn_adrp(me, me->kpatch_info->sechdrs, loc, val);
+			if (ovf && ovf != -ERANGE)
+					return ovf;
+			break;
+#endif
 		case R_AARCH64_ADD_ABS_LO12_NC:
 		case R_AARCH64_LDST8_ABS_LO12_NC:
 			overflow_check = false;
@@ -417,7 +419,7 @@ int static_relocate(struct module *me, int type, void *loc,
 		case R_AARCH64_CALL26:
 			ovf = reloc_insn_imm(RELOC_OP_PREL, loc, val, 2, 26,
 					     AARCH64_INSN_IMM_26);
-
+#ifdef CONFIG_KPATCH
 			if (IS_ENABLED(CONFIG_ARM64_MODULE_PLTS) &&
 			    ovf == -ERANGE) {
 				val = module_emit_plt_entry_kpatch(me, me->kpatch_info->sechdrs, loc, val);
@@ -426,6 +428,7 @@ int static_relocate(struct module *me, int type, void *loc,
 				ovf = reloc_insn_imm(RELOC_OP_PREL, loc, val, 2,
 						     26, AARCH64_INSN_IMM_26);
 			}
+#endif
 			break;
 
 		default:

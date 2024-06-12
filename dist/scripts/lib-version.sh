@@ -97,7 +97,7 @@ KPREMERGEWINDOW=
 # Set to true if this is a rolling build tracks upstream
 KROLLING=
 # Set to 1 to allow git tag force override uname
-KFORCEUNAMER=
+KFORCEUNAMER=1
 
 # git snapshot versioning
 KGIT_SNAPSHOT=
@@ -114,13 +114,16 @@ KGIT_RELEASE_NUM=
 KGIT_SUB_RELEASE_NUM=
 
 ### The formal kernel version and release
-# Simulate `uname -r` output, which is always "$KVERSION.$KPATCHLEVEL.$KSUBLEVEL$KEXTRAVERSION"
-export KERNEL_UNAMER=
+# Simulate base part of uname output, which is always "$KVERSION.$KPATCHLEVEL.$KSUBLEVEL$KEXTRAVERSION"
+# The full `uname -r` will also include <dist>.<arch>[+<flavor>]
+export KERNEL_UNAMER_BASE=
+# Force set a value for `uname -r`, see KFORCEUNAMER.
+export KERNEL_UNAMER_FORCE=
 # Basically: $KVERSION.$KPATCHLEVEL.$KSUBLEVEL (eg. 5.17.0, 5.16.3)
 export KERNEL_MAJVER=
 # Release version (eg. 1, 0.rc0, 0.20220329gita11bf64a6e8f), see comments at the beginning of this file
 export KERNEL_RELVER=
-# Kernel distro variable (eg. tks, tlinux4, <none>), with any leading "." or "-" removed, see comments at the beginning of this file
+# Kernel dist repo variable (eg. tks, tlinux4, <none>), with any leading "." or "-" removed, see comments at the beginning of this file
 export KERNEL_DIST=
 # Only used for make-release sub command, get latest release tag of current commit
 export KERNEL_PREV_RELREASE_TAG=
@@ -179,7 +182,7 @@ _get_git_describe_of() {
 	if [[ -n "$gitdesc" ]]; then
 		echo "$gitdesc"
 	else
-		git "$@" describe --tags --abbrev=12 "$gitref"
+		git "$@" describe --always --tags --abbrev=12 "$gitref"
 	fi
 }
 
@@ -193,7 +196,7 @@ _get_last_git_tag_of() {
 	gittag=$(_get_git_tag_of "$gitref" "$@")
 
 	if [[ -z "$gittag" ]]; then
-		git "$@" describe --tags --abbrev=0 "$gitref"
+		git "$@" describe --always --tags --abbrev=0 "$gitref"
 		return 0
 	else
 		echo "$gittag"
@@ -216,17 +219,18 @@ get_kernel_code_version() {
 		return 1
 	fi
 
-	KVERSION=$(sed -nE '/^VERSION\s*:?=\s*/{s///;p;q}' <<< "$makefile")
-	KPATCHLEVEL=$(sed -nE '/^PATCHLEVEL\s*:?=\s*/{s///;p;q}' <<< "$makefile")
-	KSUBLEVEL=$(sed -nE '/^SUBLEVEL\s*:?=\s*/{s///;p;q}' <<< "$makefile")
-	KEXTRAVERSION=$(sed -nE '/^EXTRAVERSION\s*:?=\s*/{s///;p;q}' <<< "$makefile")
+	KVERSION=$(get_makefile_var VERSION <<< "$makefile")
+	KPATCHLEVEL=$(get_makefile_var PATCHLEVEL <<< "$makefile")
+	KSUBLEVEL=$(get_makefile_var SUBLEVEL <<< "$makefile")
+	KEXTRAVERSION=$(get_makefile_var EXTRAVERSION <<< "$makefile")
 	# Replace '-' in KEXTRAVERSION
 	KEXTRAVERSION=${KEXTRAVERSION//-/.}
 	KEXTRAVERSION=${KEXTRAVERSION#.}
 
 	if [[ -z "$KVERSION" ]] || [[ -z "$KPATCHLEVEL" ]] || [[ -z "$KSUBLEVEL" ]]; then
-		die "Invalid VERSION, PATCHLEVEL or SUBLEVEL in Makefile"
-		return 1
+		error "Invalid VERSION, PATCHLEVEL or SUBLEVEL in Makefile:"
+		error "$KVERSION.$KPATCHLEVEL.$KSUBLEVEL:"
+		exit 1
 	fi
 
 	if [[ "$KEXTRAVERSION" == "rc"* ]] || [[ $KEXTRAVERSION == "-rc"* ]]; then
@@ -304,9 +308,9 @@ _check_strip_kernel_majver() {
 	# Update VERSION/PATCHLEVEL/SUBLEVEL using target Makefile, because y upstream
 	# changes them very frequently and may out of sync with previous tag.
 	if makefile=$(git show "$tag:Makefile" 2>/dev/null); then
-		_kversion=$(sed -nE '/^VERSION\s*:?=\s*/{s///;p;q}' <<< "$makefile")
-		_kpatchlevel=$(sed -nE '/^PATCHLEVEL\s*:?=\s*/{s///;p;q}' <<< "$makefile")
-		_ksublevel=$(sed -nE '/^SUBLEVEL\s*:?=\s*/{s///;p;q}' <<< "$makefile")
+		_kversion=$(get_makefile_var VERSION <<< "$makefile")
+		_kpatchlevel=$(get_makefile_var PATCHLEVEL <<< "$makefile")
+		_ksublevel=$(get_makefile_var SUBLEVEL <<< "$makefile")
 	fi
 
 	if rel=$(KVERSION=$_kversion KPATCHLEVEL=$_kpatchlevel KSUBLEVEL=$_ksublevel _do_strip_kernel_majver "$tag"); then
@@ -381,24 +385,27 @@ _get_rel_info_from_tag() {
 }
 
 _search_for_release_tag() {
-	local tag=$1
-	local repo=$2
+	local gitref=$1; shift
+	local tag
 
-	# Look back for 5 commits for a valid tag
-	local limit=5
-	while :; do
+	# Look back for 10 commits for a valid tag
+	local limit=10
+	while [[ $limit -gt 0 ]]; do
+		# Check if any tag is eligible as a release tag
+		for tag in $(git "$@" tag --points-at "$gitref"); do
+			if _get_rel_info_from_tag "$tag" > /dev/null; then
+				echo "$tag"
+				return 0
+			fi
+		done
+
+		# Find a previous tagged commit
+		gitref=$(git "$@" describe --first-parent --tags --abbrev=0 "$gitref^" 2>/dev/null) || break
 		limit=$((limit - 1))
-
-		if [[ $limit -le 0 ]] || ! tag=$(git -C "$repo" describe --tags --abbrev=0 "$tag" 2>/dev/null); then
-			warn "No valid tag found that are eligible for versioning, please fix your repo and tag it properly."
-			return 1
-		fi
-
-		if _get_rel_info_from_tag "$tag" > /dev/null; then
-			echo "$tag"
-			return 0
-		fi
 	done
+
+	warn "No valid tag found that are eligible for versioning, please fix your repo and tag it properly."
+	return 1
 }
 
 # Get release info from git tag
@@ -449,7 +456,7 @@ get_kernel_git_version()
 		release_tag=$last_tag
 	else
 		warn "Latest git tag '$last_tag' is not a release tag, it does't match Makefile version '$KVERSION.$KPATCHLEVEL.$KSUBLEVEL-$KEXTRAVERSION'"
-		if release_tag=$(_search_for_release_tag "$last_tag" "$repo"); then
+		if release_tag=$(_search_for_release_tag HEAD -C "$repo"); then
 			warn "Found release tag '$release_tag'."
 		fi
 	fi
@@ -499,7 +506,7 @@ get_kernel_git_version()
 			fi
 
 			# If current tag is release tag, previous release tag should be another one
-			KERNEL_PREV_RELREASE_TAG=$(_search_for_release_tag ${release_tag}^ "$repo")
+			KERNEL_PREV_RELREASE_TAG=$(_search_for_release_tag ${release_tag}^ -C "$repo")
 
 		elif [[ "$last_tag" == "$git_desc" ]]; then
 			# It's tagged, but the tag is not a release tag
@@ -632,18 +639,29 @@ prepare_kernel_ver() {
 		fi
 	fi
 
+	case $krelease in
+		*.* )
+			;;
+		*)
+			krelease=0.$krelease
+			;;
+	esac
+
 	KERNEL_NAME="kernel${KDIST:+-$KDIST}"
-	KERNEL_MAJVER="$KVERSION.$KPATCHLEVEL.$KSUBLEVEL"
-	KERNEL_RELVER="$krelease"
-	KERNEL_UNAMER="$KERNEL_MAJVER-$KERNEL_RELVER${KDIST:+.$KDIST}"
-
-	if [[ $KFORCEUNAMER ]] && [[ $KGIT_TAG_RELEASE_INFO_RAW ]]; then
-		KERNEL_UNAMER="$KERNEL_MAJVER$KGIT_TAG_RELEASE_INFO_RAW"
-	fi
-
 	if [[ $localversion ]]; then
 		KERNEL_NAME="$KERNEL_NAME-$localversion"
-		KERNEL_UNAMER="$KERNEL_UNAMER+$localversion"
+	fi
+
+	KERNEL_MAJVER="$KVERSION.$KPATCHLEVEL.$KSUBLEVEL"
+	KERNEL_RELVER="$krelease"
+	KERNEL_UNAMER_BASE="$KERNEL_MAJVER-$KERNEL_RELVER${KDIST:+.$KDIST}"
+
+	if [[ $KFORCEUNAMER ]] && [[ $KGIT_TAG_RELEASE_INFO_RAW ]]; then
+		KERNEL_UNAMER_FORCE="$KERNEL_MAJVER$KGIT_TAG_RELEASE_INFO_RAW"
+
+		if [[ $localversion ]]; then
+			KERNEL_UNAMER_FORCE="$KERNEL_UNAMER_FORCE+$localversion"
+		fi
 	fi
 }
 

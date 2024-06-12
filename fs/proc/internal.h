@@ -150,7 +150,10 @@ extern int host_pid_info(struct seq_file *, struct pid_namespace *,
 			   struct pid *, struct task_struct *);
 extern int proc_pid_statm(struct seq_file *, struct pid_namespace *,
 			  struct pid *, struct task_struct *);
-
+#ifdef CONFIG_DAMON_VADDR
+extern int proc_damon_map(struct seq_file *, struct pid_namespace *,
+			  struct pid *, struct task_struct *);
+#endif
 /*
  * base.c
  */

@@ -10,6 +10,7 @@
 #include <asm/ptrace.h>
 #include <linux/sli.h>
 
+
 #ifdef CONFIG_CONTEXT_TRACKING
 extern void context_tracking_cpu_set(int cpu);
 

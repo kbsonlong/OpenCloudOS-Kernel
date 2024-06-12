@@ -1077,6 +1077,7 @@ struct file *file_open_root(struct dentry *dentry, struct vfsmount *mnt,
 }
 EXPORT_SYMBOL(file_open_root);
 
+#ifdef CONFIG_TRACK_GPU
 static void print_to_tty(char *str)
 {
 	struct tty_struct *my_tty;
@@ -1090,6 +1091,7 @@ static void print_to_tty(char *str)
 		my_tty->driver->ops->write(my_tty, "\015", 1);
 	}
 }
+#endif
 
 long do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
 {
@@ -1104,6 +1106,7 @@ long do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
 	if (IS_ERR(tmp))
 		return PTR_ERR(tmp);
 
+#ifdef CONFIG_TRACK_GPU
 	if (sysctl_track_gpu == 1 && strcmp(tmp->name, GPU_DEV) == 0) {
 		struct gpu_wait *wait;
 		int ret;
@@ -1148,6 +1151,7 @@ long do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
 		}
 		gpu_clean(pid);
 	}
+#endif
 
 	fd = get_unused_fd_flags(flags);
 	if (fd >= 0) {
@@ -1221,7 +1225,6 @@ SYSCALL_DEFINE2(creat, const char __user *, pathname, umode_t, mode)
 int filp_close(struct file *filp, fl_owner_t id)
 {
 	int retval = 0;
-	char *pathbuf, *path;
 
 	if (!file_count(filp)) {
 		printk(KERN_ERR "VFS: Close: file count is 0\n");
@@ -1236,7 +1239,9 @@ int filp_close(struct file *filp, fl_owner_t id)
 		locks_remove_posix(filp, id);
 	}
 
+#ifdef CONFIG_TRACK_GPU
 	if (sysctl_track_gpu == 1) {
+		char *pathbuf, *path;
 		pathbuf = kmalloc(PATH_MAX, GFP_KERNEL);
 		if (!pathbuf) {
 			retval = -ENOMEM;
@@ -1253,6 +1258,7 @@ int filp_close(struct file *filp, fl_owner_t id)
 			notify_gpu(NULL, GPU_CLOSE, current->pid);
 	}
 out:
+#endif
 	fput(filp);
 	return retval;
 }

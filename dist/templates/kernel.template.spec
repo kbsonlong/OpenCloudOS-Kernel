@@ -4,14 +4,22 @@
 # kernel config styles, and build different components.
 ### Kenrel version relation macros
 # Following variables filled by automation scripts:
-# %%{kernel_unamer}: `uname -r` output, needed by scriptlets so prepare it early, eg. 5.18.19-2207.2.1.tks, 5.18.19-2207.2.1.tks+debug, 5.4.119-1-0009.1
 # %%{kernel_majver}: Kernel RPM package version, eg. 5.15.0, 5.15.3, 5.16.0
 # %%{kernel_relver}: Kernel RPM package release, eg. 2207.1, 0.20211115git1135ec008ef3.rc0.2207, 0009.11
+# %%{kernel_variant}: Kernel RPM package release, eg. 2207.1, 0.20211115git1135ec008ef3.rc0.2207, 0009.11
+# %%{kernel_unamer_base}: base part of `uname -r` output, used to generate %%kernel_unamer, needed by scriptlets so prepare it early. eg. 5.18.19-2207.2.1.tks, 5.18.19-2207.2.1.tks+debug, 5.4.119-1-0009.1
+# %%{kernel_unamer_force}: force use a unamer, usually for historical reason.
 # %%{rpm_name}: Kernel RPM package name, eg. kernel, kernel-tlinux4, kernel-stream kernel-stream-debug
 # %%{rpm_vendor}: RPM package vendor
 # %%{rpm_url}: RPM url
 # TODO: kernel_unamer don't have distro mark
 {{VERSIONSPEC}}
+
+%if "%{kernel_unamer_force}" == ""
+%define kernel_unamer %{kernel_unamer_base}%{?dist}.%{_target_cpu}%{kernel_variant}
+%else
+%define kernel_unamer %{kernel_unamer_force}
+%endif
 
 # TODO: We have a fixed tar name, might be better to include KDIST in tarname
 %define kernel_tarname kernel-%{kernel_majver}-%{kernel_relver}
@@ -44,6 +52,19 @@
 # with_debuginfo: debuginfo for all packages
 # with_modsign: if mod should be signed
 # with_kabichk: if kabi check is needed at the end of build
+# with_keypkg: package the signing key for user, CAUTION: this package allows
+#              users to be able to sign their modules using kernel trusted key.
+#
+# TODO: Remove with_traceevent_dyn
+# This is added since some distro pack libtraceevent with kernel, and have to
+# stay that way.
+# When disabled, dist build system will build and pack it.
+# When enabled, dist build system will build using dynamic libtraceevent lib.
+# with_traceevent_dyn: build and install libtraceevent
+#
+# TODO: XXX: HACK: with_ofed
+# If doable, we really should make it a standlone package instead
+# of glueing it here.
 {{PKGPARAMSPEC}}
 
 # Only use with cross build, don't touch it unless you know what you are doing
@@ -96,6 +117,9 @@
 # We may patch `crash` to fix that or find a better way, since this stops the unique
 # debug file renaming for userspace packages too.
 %undefine _unique_debug_names
+# Build id
+%undefine _unique_build_ids
+%global _no_recompute_build_ids 1
 # Pass --reloc-debug-sections to eu-strip, .ko files are ET_REL files. So they have relocation
 # sections for debug sections. Those sections will not be relinked. This help create .debug files
 # that has cross debug section relocations resolved.
@@ -123,18 +147,27 @@ BuildRequires: make, gcc, binutils, system-rpm-config, hmaccalc, bison, flex, gc
 BuildRequires: bzip2, xz, findutils, gzip, perl-interpreter, perl-Carp, perl-devel
 BuildRequires: net-tools, hostname, bc
 BuildRequires: dwarves
-BuildRequires: python3-devel, openssl-devel, elfutils-devel
+BuildRequires: openssl-devel, elfutils-devel
+# Required by multiple kernel tools
+BuildRequires: python3-devel, python3-setuptools
 BuildRequires: openssl
 BuildRequires: gcc-plugin-devel
 # glibc-static is required for a consistent build environment (specifically
 # CONFIG_CC_CAN_LINK_STATIC=y).
 BuildRequires: glibc-static
+%ifarch x86_64
+# To compile the mlnx driver
+BuildRequires: autoconf, automake, libtool
+%endif
 
 %if %{with_perf}
 BuildRequires: zlib-devel binutils-devel newt-devel perl(ExtUtils::Embed) bison flex xz-devel
 BuildRequires: audit-libs-devel
 BuildRequires: java-devel
 BuildRequires: libbabeltrace-devel
+%if %{with_traceevent_dyn}
+BuildRequires: libtraceevent-devel
+%endif
 %ifnarch aarch64
 BuildRequires: numactl-devel
 %endif
@@ -142,7 +175,7 @@ BuildRequires: numactl-devel
 
 %if %{with_tools}
 BuildRequires: gettext ncurses-devel
-BuildRequires: pciutils-devel libcap-devel libnl3-devel
+BuildRequires: pciutils-devel libcap-devel libnl3-devel libtool
 %endif
 
 %if %{with_doc}
@@ -162,7 +195,7 @@ BuildRequires: rsync
 
 ###### Kernel packages sources #################################################
 ### Kernel tarball
-Source0: %{kernel_tarname}.tar
+Source0: %{kernel_tarname}.tar.gz
 
 ### Build time scripts
 # Script used to assist kernel building
@@ -182,6 +215,18 @@ Source30: check-kabi
 # Start from Source2000 to Source2999, for userspace tools
 Source2000: cpupower.service
 Source2001: cpupower.config
+# TK4 Legacy CCISS naming rule
+Source2002: tlinux_cciss_link_compat.modules
+
+### TK4 Legacy MLNX OFED
+Source3000: MLNX_OFED_SRC-5.8-2.0.3.0.tgz
+%ifarch x86_64
+Source3001: MLNX_OFED_LINUX-5.8-3.0.7.0-rhel7.9-x86_64.tgz
+Source3002: install.sh
+%endif
+
+### TK4 Tools Key
+Source4000: tools_key.pub
 
 ###### Kernel package definations ##############################################
 ### Main meta package
@@ -191,7 +236,6 @@ Version: %{kernel_majver}
 Release: %{kernel_relver}%{?dist}
 License: GPLv2
 URL: %{rpm_url}
-Vendor: ${rpm_vendor}
 
 # We can't let RPM do the dependencies automatic because it'll then pick up
 # a correct but undesirable perl dependency from the module headers which
@@ -217,7 +261,9 @@ This is the meta package of %{?rpm_vendor:%{rpm_vendor} }Linux kernel, the core 
 Summary: %{rpm_vendor} Linux Kernel
 Provides: installonlypkg(kernel)
 Provides: kernel-core = %{version}-%{release}
-Provides: kernel-uname-r = %{kernel_unamer}
+# TK4-UNAME-R: Due to historical reason we don't want to touch TK4's uname style yet,
+# so the uname-r providing below looks different from TKS.
+Provides: kernel-uname-r = %{version}-%{release}
 Requires(pre): coreutils
 Requires(post): coreutils kmod dracut
 Requires(preun): coreutils kmod
@@ -252,6 +298,32 @@ Requires(postun): kmod
 %description modules
 This package provides commonly used kernel modules for the %{?2:%{2}-}core kernel package.
 
+### Kernel removable media module package
+%package modules-public-removable-media
+Summary: %{rpm_vendor} Kernel removable modules to match the %{rpm_name}-core kernel
+Provides: installonlypkg(kernel-module-public-removable-media)
+Requires: %{rpm_name} = %{version}-%{release}
+AutoReq: no
+AutoProv: yes
+Requires(pre): kmod
+Requires(postun): kmod
+%description modules-public-removable-media
+This package provides drivers for removable media, e.g. USB disks and CD-ROM,
+for %{name} of version %{version}-%{release}.
+
+### Kernel module public package
+%package modules-public
+Summary: %{rpm_vendor} Kernel modules public to match the %{rpm_name}-core kernel
+Provides: installonlypkg(kernel-module-public)
+Requires: %{rpm_name} = %{version}-%{release}
+AutoReq: no
+AutoProv: yes
+Requires(pre): kmod
+Requires(postun): kmod
+%description modules-public
+This package provides drivers for public release, e.g. nouveau.ko,
+for %{name} of version %{version}-%{release}.
+
 ### Kernel devel package
 %package devel
 Summary: Development package for building kernel modules to match the %{version}-%{release} kernel
@@ -259,17 +331,35 @@ Release: %{release}
 Provides: installonlypkg(kernel)
 Provides: kernel-devel = %{version}-%{release}
 Provides: kernel-devel-%{_target_cpu} = %{version}-%{release}
-Provides: kernel-devel-uname-r = %{kernel_unamer}
+# TK4-UNAME-R: Due to historical reason we don't want to touch TK4's uname style yet,
+# so the uname-r providing below looks different from TKS.
+Provides: kernel-devel-uname-r = %{version}-%{release}
 AutoReqprov: no
 %description devel
 This package provides kernel headers and makefiles sufficient to build modules
 against the %{version}-%{release} kernel package.
 
+### Kernel module package
+%if %{with_keypkg}
+%package signing-keys
+Summary: %{rpm_vendor} Kernel signing key
+Provides: installonlypkg(kernel)
+Requires: %{rpm_name}-core = %{version}-%{release}
+AutoReq: no
+AutoProv: yes
+%description signing-keys
+This package provides kernel signing key for the %{?2:%{2}-}core kernel package.
+%endif
+
 %if %{with_debuginfo}
 ### Kernel debuginfo package
 %package debuginfo
 Summary: Debug information for package %{rpm_name}
-Requires: %{rpm_name}-debuginfo-common-%{_target_cpu}
+# TK: Break the chain of dependency, to allow independent distribution of debuginfo/debuginfo-common
+# debuginfo-common contains source code, and because of how `crash` utility works, it's included in
+# this -common package instead of standalone debugsource (which is usually distributed in standlone
+# repo, and causes trouble for uses)
+# Requires: %%{rpm_name}-debuginfo-common = %%{version}-%%{release}
 Provides: installonlypkg(kernel)
 Provides: kernel-debuginfo = %{version}-%{release}
 AutoReqProv: no
@@ -285,7 +375,7 @@ This is required to use SystemTap with %{rpm_name}.
 %endif
 # Debuginfo file list for main kernel package
 # The (\+.*)? is used to match all variant kernel
-%global _find_debuginfo_opts %{_find_debuginfo_opts} -p '.*\/usr\/src\/kernels/.*|XXX' -o ignored-debuginfo.list -p $(echo '/.*/%{kernel_unamer}/.*|/.*%{kernel_unamer}(\.debug)?' | sed 's/+/[+]/g') -o debuginfo.list
+%global _find_debuginfo_opts %{_find_debuginfo_opts} -p '.*\/usr\/src\/kernels/.*|XXX' -o ignored-debuginfo.list -p $(echo '.*/%{kernel_unamer}/.*|.*/%{kernel_unamer}(\.debug)?' | sed 's/+/[+]/g') -o debuginfo.list
 # with_debuginfo
 %endif
 # with_core
@@ -293,11 +383,11 @@ This is required to use SystemTap with %{rpm_name}.
 
 %if %{with_debuginfo}
 ### Common debuginfo package
-%package debuginfo-common-%{_target_cpu}
+%package debuginfo-common
 Summary: Kernel source files used by %{rpm_name}-debuginfo packages
 Provides: installonlypkg(kernel)
 Provides: kernel-debuginfo-common = %{version}-%{release}
-%description debuginfo-common-%{_target_cpu}
+%description debuginfo-common
 This package is required by %{rpm_name}-debuginfo subpackages.
 It provides the kernel source files common to all builds.
 # No need to define extra debuginfo search rule here, use debugfiles.list
@@ -330,7 +420,8 @@ of the Linux kernel.
 
 %package -n perf-debuginfo
 Summary: Debug information for package perf
-Requires: %{rpm_name}-debuginfo-common-%{_target_cpu} = %{version}-%{release}
+# TK: Break the chain of dependency, see comments above
+# Requires: %%{rpm_name}-debuginfo-common = %%{version}-%%{release}
 AutoReqProv: no
 %description -n perf-debuginfo
 This package provides debug information for the perf package.
@@ -339,7 +430,7 @@ This package provides debug information for the perf package.
 # symlinks because of the trailing nonmatching alternation and
 # the leading .*, because of find-debuginfo.sh's buggy handling
 # of matching the pattern against the symlinks file.
-%global _find_debuginfo_opts %{_find_debuginfo_opts} -p '.*%{_bindir}/perf(.*\.debug)?|.*%{_libexecdir}/perf-core/.*|.*%{_libdir}/libperf-jvmti.so(.*\.debug)?|XXX' -o perf-debuginfo.list
+%global _find_debuginfo_opts %{_find_debuginfo_opts} -p '.*%{_bindir}/perf(.*\.debug)?|.*%{_libexecdir}/perf-core/.*|.*%{_libdir}/libperf-jvmti.so(.*\.debug)?|.*%{_libdir}/traceevent/(.*\.debug)?|XXX' -o perf-debuginfo.list
 
 %package -n python3-perf
 Summary: Python bindings for apps which will manipulate perf events
@@ -350,7 +441,8 @@ to manipulate perf events.
 
 %package -n python3-perf-debuginfo
 Summary: Debug information for package perf python bindings
-Requires: %{rpm_name}-debuginfo-common-%{_target_cpu} = %{version}-%{release}
+# TK: Break the chain of dependency, see comments above
+# Requires: %%{rpm_name}-debuginfo-common = %%{version}-%%{release}
 AutoReqProv: no
 %description -n python3-perf-debuginfo
 This package provides debug information for the perf python bindings.
@@ -401,7 +493,8 @@ the kernel source.
 
 %package -n kernel-tools-debuginfo
 Summary: Debug information for package kernel-tools
-Requires: %{rpm_name}-debuginfo-common-%{_target_cpu} = %{version}-%{release}
+# TK: Break the chain of dependency, see comments above
+# Requires: %%{rpm_name}-debuginfo-common = %%{version}-%%{release}
 AutoReqProv: no
 %description -n kernel-tools-debuginfo
 This package provides debug information for package kernel-tools.
@@ -424,13 +517,25 @@ manipulation of eBPF programs and maps.
 
 %package -n bpftool-debuginfo
 Summary: Debug information for package bpftool
-Requires: %{rpm_name}-debuginfo-common-%{_target_cpu} = %{version}-%{release}
+# TK: Break the chain of dependency, see comments above
+# Requires: %%{rpm_name}-debuginfo-common = %%{version}-%%{release}
 AutoReqProv: no
 %description -n bpftool-debuginfo
 This package provides debug information for the bpftool package.
 # debuginfo search rule
 %global _find_debuginfo_opts %{_find_debuginfo_opts} -p '.*%{_sbindir}/bpftool(.*\.debug)?|XXX' -o bpftool-debuginfo.list
 # with_bpftool
+%endif
+
+#%if %{with_ofed}
+%if 0
+%ifarch x86_64
+%package -n mlnx-ofed-dist
+Summary: Mellonax ofed rpms installation
+License: GPLv2
+%description -n mlnx-ofed-dist
+This package contains all the signed ko files.
+%endif
 %endif
 
 ###### common macros for build and install #####################################
@@ -483,6 +588,9 @@ find scripts/ tools/ Documentation/ \
 		-name "*.py" -or \( -not -name "*.*" -exec grep -Iq '^#!.*python' {} \; \) \
 	\) \
 	-exec pathfix.py -i "%{__python3} %{py3_shbang_opts}" -p -n {} \+;
+
+# Make a copy and add suffix for kernel licence to prevent conflict of multi kernel package installation
+cp $_KernSrc/COPYING $_KernSrc/COPYING.%{kernel_unamer}
 
 # Update kernel version and suffix info to make uname consistent with RPM version
 # PATCHLEVEL inconsistent only happen on first merge window, but patch them all just in case
@@ -538,10 +646,17 @@ case $KernUnameR in
 %global kernel_make_opts INSTALL_HDR_PATH=%{buildroot}/usr INSTALL_MOD_PATH=%{buildroot} KERNELRELEASE=$KernUnameR
 %global tools_make_opts DESTDIR="%{buildroot}" prefix=%{_prefix} lib=%{_lib} PYTHON=%{__python3} INSTALL_ROOT="%{buildroot}"
 
+# TK4: Workaround, Makefile fails with mass parallel build
+%global tools_make_opts %{tools_make_opts} -j1
+
 ## Cross compile flags
 %if %{with_crossbuild}
 %global kernel_make_opts %{kernel_make_opts} CROSS_COMPILE=%{_cross_compile} ARCH=%{kernel_arch}
+# make for host tool, reset arch and flags for native host bulid, also limit to 1 job for better stability
+%global host_make CFLAGS= LDFLAGS= ARCH= %{make} -j1
 %global __strip %{_build_arch}-linux-gnu-strip
+%else
+%global host_make CFLAGS= LDFLAGS= %{make} -j1
 %endif
 
 # Drop host cflags for crossbuild, arch options from build target will break host compiler
@@ -549,19 +664,16 @@ case $KernUnameR in
 %global kernel_make_opts %{kernel_make_opts} HOSTCFLAGS="%{?build_cflags}" HOSTLDFLAGS="%{?build_ldflags}"
 %endif
 
-## make for host tool, reset arch and flags for native host bulid
-%global host_make CFLAGS= LDFLAGS= ARCH= %{make}
+%if %{with_traceevent_dyn}
+%define _libtraceevent_dynamic 1
+%endif
 
 ## make for kernel
 %global kernel_make %{make} %{kernel_make_opts}
-
 ## make for tools
 %global tools_make CFLAGS="${RPM_OPT_FLAGS}" LDFLAGS="%{__global_ldflags}" %{make} %{tools_make_opts}
-%global perf_make EXTRA_CFLAGS="${RPM_OPT_FLAGS}" LDFLAGS="%{__global_ldflags}" WERROR=0 NO_LIBUNWIND=1 HAVE_CPLUS_DEMANGLE=1 NO_GTK2=1 NO_STRLCPY=1 NO_BIONIC=1 %{make} %{tools_make_opts}
-%global bpftool_make EXTRA_CFLAGS="${RPM_OPT_FLAGS}" EXTRA_LDFLAGS="%{__global_ldflags}" VMLINUX_H="$_KernVmlinuxH" %{make} %{tools_make_opts}
-
-# TK4: Workaround, Makefile fails with mass parallel build
-%global tools_make %{tools_make} -j1
+%global perf_make EXTRA_CFLAGS="${RPM_OPT_FLAGS}" LDFLAGS="%{__global_ldflags}" WERROR=0 NO_LIBUNWIND=1 HAVE_CPLUS_DEMANGLE=1 NO_GTK2=1 NO_STRLCPY=1 NO_BIONIC=1 LIBTRACEEVENT_DYNAMIC=%{?_libtraceevent_dynamic} %{make} %{tools_make_opts}
+%global bpftool_make EXTRA_CFLAGS="${RPM_OPT_FLAGS}" EXTRA_LDFLAGS="%{__global_ldflags}" %{make} %{tools_make_opts} $([ -e "$_KernVmlinuxH" ] && echo VMLINUX_H="$_KernVmlinuxH")
 
 ### Real make
 %{prepare_buildvar}
@@ -590,7 +702,7 @@ BuildConfig() {
 
 	%if %{with_modsign}
 	# Don't use Kbuild's signing, use %%{_module_signer} instead, be compatible with debuginfo and compression
-	sed -i -e "s/^CONFIG_MODULE_SIG_ALL.*/# CONFIG_MODULE_SIG_ALL is not set/" .config
+	sed -i -e "s/^CONFIG_MODULE_SIG_ALL=.*/# CONFIG_MODULE_SIG_ALL is not set/" .config
 	%else
 	# Not signing, unset all signing related configs
 	sed -i -e "s/^CONFIG_MODULE_SIG_ALL=.*/# CONFIG_MODULE_SIG_ALL is not set/" .config
@@ -611,11 +723,28 @@ BuildKernel() {
 	mkdir -p $_KernBuild
 	pushd $_KernBuild
 
+	# TK4: Prepare tools key
+	cp %{SOURCE4000} ./
+
 	%if %{with_modsign}
 	# Call keygen here, if it generate the module keys, it should come before kbuild,
 	# so kbuild may avoid regenerate cert keys.
-	%{_module_keygen} "$KernUnameR" "$_KernBuild"
+	%{_module_keygen} "$KernUnameR" "$_KernBuild" "%{buildroot}" x509
 	%endif
+
+# TK4: Use use_builtin_module_keygen as indicator that tencent-signer is not be used.
+# Use use_builtin_module_signer should be also fine here.
+%if %{use_builtin_module_keygen}
+	# TK: abort non-signed build for non-snapshot
+	case "%{kernel_relver}" in 0.*) ;; *.nosign) ;; *)
+		echo "!!! ERROR: This build is not a snapshot/test/nosign build and it's being build with kernel's build time key, aborting. !!!"
+		echo "!!! ERROR: You are probably building the RPM without tencent-signer intalled. !!!"
+		echo "!!! ERROR: You can build use a test tag, eg. 'git tag <sometag> HEAD; make dist-rpm TAG=<sometag>', !!!"
+		echo "!!! ERROR: or issue a nosigned release, with the '.nosign' suffix added to release string, !!!"
+		echo "!!! ERROR: or submit your SRPM to koji and use signed koji build target for a signed build. !!!"
+		exit 1
+	;; esac
+%endif
 
 	# Build vmlinux
 	%{kernel_make} all
@@ -624,26 +753,6 @@ BuildKernel() {
 	# CONFIG_KERNEL_HEADER_TEST generates some extra files in the process of
 	# testing so just delete
 	find . -name *.h.s -delete
-
-	%if %{with_bpftool}
-	echo "*** Building bootstrap bpftool and extrace vmlinux.h"
-	if ! [ -s $_KernVmlinuxH ]; then
-		# Precompile a minimized bpftool without vmlinux.h, use it to extract vmlinux.h
-		# for bootstraping the full feature bpftool
-		%{host_make} -C $_KernSrc/tools/bpf/bpftool/ VMLINUX_BTF= VMLINUX_H=
-		# Prefer to extract the vmlinux.h from the vmlinux that were just compiled
-		# fallback to use host's vmlinux
-		# Skip this if bpftools is too old and doesn't support BTF dump
-		if $_KernSrc/tools/bpf/bpftool/bpftool btf help 2>&1 | grep -q "\bdump\b"; then
-			if grep -q "CONFIG_DEBUG_INFO_BTF=y" ".config"; then
-				$_KernSrc/tools/bpf/bpftool/bpftool btf dump file vmlinux format c > $_KernVmlinuxH
-			else
-				$_KernSrc/tools/bpf/bpftool/bpftool btf dump file /sys/kernel/btf/vmlinux format c > $_KernVmlinuxH
-			fi
-		fi
-		%{host_make} -C $_KernSrc/tools/bpf/bpftool/ clean
-	fi
-	%endif
 
 	popd
 }
@@ -670,6 +779,25 @@ BuildTools() {
 }
 
 BuildBpfTool() {
+	echo "*** Building bootstrap bpftool and extrace vmlinux.h"
+	if ! [ -s $_KernVmlinuxH ]; then
+		# Precompile a minimized bpftool without vmlinux.h, use it to extract vmlinux.h
+		# for bootstraping the full feature bpftool
+		%{host_make} -C tools/bpf/bpftool/ VMLINUX_BTF= VMLINUX_H=
+		# Prefer to extract the vmlinux.h from the vmlinux that were just compiled
+		# fallback to use host's vmlinux
+		# Skip this if bpftools is too old and doesn't support BTF dump
+		if tools/bpf/bpftool/bpftool btf help 2>&1 | grep -q "\bdump\b"; then
+			if grep -q "CONFIG_DEBUG_INFO_BTF=y" "$_KernBuild/.config" && [ -s "$_KernBuild/vmlinux" ]; then
+				tools/bpf/bpftool/bpftool btf dump file "$_KernBuild/vmlinux" format c > $_KernVmlinuxH
+			else
+				tools/bpf/bpftool/bpftool btf dump file /sys/kernel/btf/vmlinux format c > $_KernVmlinuxH
+			fi
+		fi
+		%{host_make} -C tools/bpf/bpftool/ clean
+	fi
+
+	echo "*** Building bpftool"
 	%{bpftool_make} -C tools/bpf/bpftool
 }
 
@@ -759,33 +887,69 @@ InstKernelBasic() {
 
 	# NOTE: If we need to sign the vmlinuz, this is the place to do it.
 	%ifarch aarch64
+	INSTALL_DTB_ARCH_PATH=$_KernBuild/arch/arm64/boot/dts
 	install -m 644 $_KernBuild/arch/arm64/boot/Image vmlinuz
 	%endif
 
 	%ifarch riscv64
-	mkdir dtb
-	cp $_KernBuild/arch/riscv/boot/dts/*/*.dtb dtb/
+	INSTALL_DTB_ARCH_PATH=$_KernBuild/arch/riscv/boot/dts
 	install -m 644 $_KernBuild/arch/riscv/boot/Image vmlinuz
 	%endif
 
 	%ifarch x86_64
+	INSTALL_DTB_ARCH_PATH=
 	install -m 644 $_KernBuild/arch/x86/boot/bzImage vmlinuz
 	%endif
 
 	%ifarch loongarch64
+	INSTALL_DTB_ARCH_PATH=
 	install -m 644 $_KernBuild/vmlinuz vmlinuz
 	%endif
 
+	# Install Arch DTB if exists
+	if [ -n "$INSTALL_DTB_ARCH_PATH" ]; then
+		pushd $INSTALL_DTB_ARCH_PATH || :
+		find . -name "*.dtb" | while read -r dtb; do
+			mkdir -p %{buildroot}/boot/dtb-$KernUnameR/$(dirname $dtb)
+			cp $dtb %{buildroot}/boot/dtb-$KernUnameR/$(dirname $dtb)
+		done
+		popd
+	fi
+
+	# Sign the vmlinuz for supporting secure boot feature only when
+	# external efi secure boot signer provided.
+	%if 0%{?_sb_signer:1}
+	%{_sb_signer vmlinuz vmlinuz.signed}
+	mv vmlinuz.signed vmlinuz
+	%endif
+
+	# Install Arch vmlinuz
 	install -m 644 vmlinuz %{buildroot}/boot/vmlinuz-$KernUnameR
 
 	sha512hmac %{buildroot}/boot/vmlinuz-$KernUnameR | sed -e "s,%{buildroot},," > .vmlinuz.hmac
 	cp .vmlinuz.hmac %{buildroot}/boot/.vmlinuz-$KernUnameR.hmac
+
+	###### Doc and certs #############################
+	mkdir -p %{buildroot}/%{_datadir}/doc/kernel-keys/$KernUnameR
+	if [ -e $_KernBuild/certs/signing_key.x509 ]; then
+		install -m 0644 $_KernBuild/certs/signing_key.x509 %{buildroot}/%{_datadir}/doc/kernel-keys/$KernUnameR/kernel-signing-ca.cer
+%if %{with_keypkg}
+		if [ -e $_KernBuild/certs/signing_key.pem ]; then
+			install -m 0644 $_KernBuild/certs/signing_key.pem %{buildroot}/%{_datadir}/doc/kernel-keys/$KernUnameR/kernel-signing-ca.pem
+		fi
+%endif
+	fi
 
 	###### kABI checking and packaging #############################
 	# Always create the kABI metadata for use in packaging
 	echo "**** GENERATING kernel ABI metadata ****"
 	gzip -c9 < $_KernBuild/Module.symvers > symvers.gz
 	cp symvers.gz %{buildroot}/boot/symvers-$KernUnameR.gz
+
+%ifarch x86_64
+	mkdir -p %{buildroot}%{_sysconfdir}/sysconfig/modules
+	install -m755 %{SOURCE2002} %{buildroot}%{_sysconfdir}/sysconfig/modules
+%endif
 
 	###### End of installing kernel modules and core
 	popd
@@ -824,7 +988,7 @@ InstKernelDevel() {
 	pushd $KernDevel
 
 	# First copy everything
-	(cd $_KernSrc; cp --parents $(find . -type f -name "Makefile*" -o -name "Kconfig*") $KernDevel/)
+	(cd $_KernSrc; cp --parents $(find . -type f -name "Makefile*" -o -name "Kconfig*" -o -name "Kbuild*") $KernDevel/)
 	# Copy built config and sym files
 	cp $_KernBuild/Module.symvers .
 	cp $_KernBuild/System.map .
@@ -840,7 +1004,6 @@ InstKernelDevel() {
 	rm -rf scripts
 	cp -a $_KernSrc/scripts .
 	cp -a $_KernBuild/scripts .
-	find scripts -iname "*.o" -o -iname "*.cmd" -delete
 
 	# Include files
 	rm -rf include
@@ -859,6 +1022,13 @@ InstKernelDevel() {
 	mkdir -p arch/$Arch
 	cp -a $_KernSrc/arch/$Arch/include arch/$Arch/
 	cp -a $_KernBuild/arch/$Arch/include arch/$Arch/
+
+%ifarch loongarch64
+	if [ -f $_KernSrc/arch/$Arch/la64/Platform ]; then
+		mkdir -p arch/$Arch/la64
+		cp -a $_KernSrc/arch/$Arch/la64/Platform arch/$Arch/la64
+	fi
+%endif
 
 	if [ -d $_KernBuild/arch/$Arch/scripts ]; then
 		cp -a $_KernBuild/arch/$Arch/scripts arch/$Arch/ || :
@@ -886,14 +1056,25 @@ InstKernelDevel() {
 
 	# Copy include/asm-$Arch for better compatibility with some old system
 	cp -a $_KernSrc/arch/$Arch include/asm-$Arch
-
-	# Delete obj files
-	find include -iname "*.o" -o -iname "*.cmd" -delete
+	[ -e "include/asm" ] || ln -srf include/asm-$Arch include/asm
 
 	# Make sure the Makefile and version.h have a matching timestamp so that
 	# external modules can be built
 	touch -r Makefile include/generated/uapi/linux/version.h
 	touch -r .config include/linux/autoconf.h
+
+	# If we have with_modsign, the key should be installed under _datadir, make a symlink here:
+	if [ -e %{buildroot}/%{_datadir}/doc/kernel-keys/$KernUnameR/kernel-signing-ca.cer ]; then
+		mkdir -p certs
+		ln -sf %{_datadir}/doc/kernel-keys/$KernUnameR/kernel-signing-ca.cer signing_key.x509
+		ln -sf %{_datadir}/doc/kernel-keys/$KernUnameR/kernel-signing-ca.cer certs/signing_key.x509
+		ln -sf %{_datadir}/doc/kernel-keys/$KernUnameR/kernel-signing-ca.pem signing_key.pem
+		ln -sf %{_datadir}/doc/kernel-keys/$KernUnameR/kernel-signing-ca.pem certs/signing_key.pem
+	fi
+
+
+	# Delete obj files
+	find . -iname "*.o" -o -iname "*.cmd" -delete
 
 	# Done
 	popd
@@ -907,10 +1088,23 @@ InstKernelHeaders () {
 }
 
 InstPerf () {
+%if %{with_traceevent_dyn}
+	%{perf_make} -C tools/perf install-bin install-python_ext install-man
+%else
 	%{perf_make} -C tools/perf install-bin install-traceevent-plugins install-python_ext install-man
+%endif
 
 	# remove the 'trace' symlink.
 	rm -f %{buildroot}%{_bindir}/trace
+
+%if %{with_traceevent_dyn}
+	# Be just like CentOS:
+	# remove any tracevent files, eg. its plugins still gets built and installed,
+	# even if we build against system's libtracevent during perf build (by setting
+	# LIBTRACEEVENT_DYNAMIC=1 above in perf_make macro). Those files should already
+	# ship with libtraceevent package.
+	rm -rf %{buildroot}%{_libdir}/traceevent
+%endif
 }
 
 InstTools() {
@@ -957,23 +1151,185 @@ CollectKernelFile() {
 	###### Collect file list #########################################
 	pushd %{buildroot}
 
-	# Collect all module files and dirs
-	(find lib/modules/$KernUnameR/ -not -type d | sed -e 's/^lib*/\/lib/';
-	 find lib/modules/$KernUnameR/ -type d | sed -e 's/^lib*/%dir \/lib/') | sort -n > core.list
+	# Collect all module files, dtb files, and dirs
+	{
+		# Install certs in core package if found
+		echo "%%dir %{_datadir}/doc/kernel-keys"
+		if [ -e "%{buildroot}/%{_datadir}/doc/kernel-keys/%{kernel_unamer}/kernel-signing-ca.cer" ]; then
+			echo %{_datadir}/doc/kernel-keys/%{kernel_unamer}/kernel-signing-ca.cer
+		fi
+
+		find lib/modules/$KernUnameR/ boot/dtb-$KernUnameR/ -not -type d -printf '/%%p\n' 2>/dev/null
+		find lib/modules/$KernUnameR/ boot/dtb-$KernUnameR/ -type d -printf '%%%%dir /%%p\n' 2>/dev/null
+	} | sort -u > core.list
+
+%if %{with_keypkg}
+	# Install private key in cert package if found
+	# Echo a dir so it don't fail as a empty list if signing is disabled.
+	echo "%%dir %{_datadir}/doc/kernel-keys" > signing-keys.list
+	if [ -e "%{buildroot}/%{_datadir}/doc/kernel-keys/%{kernel_unamer}/kernel-signing-ca.pem" ]; then
+		echo %{_datadir}/doc/kernel-keys/%{kernel_unamer}/kernel-signing-ca.pem >> signing-keys.list
+	fi
+%endif
 
 	# Do module splitting, filter-modules.sh will generate a list of
 	# modules to be split into external module package
 	# Rest of the modules stay in core package
 	%SOURCE10 "%{buildroot}" "$KernUnameR" "%{_target_cpu}" "$_KernBuild/System.map" non-core-modules >> modules.list || exit $?
 
+	# Do module splitting for removable-media-modules
+	%SOURCE10 "%{buildroot}" "$KernUnameR" "%{_target_cpu}" "$_KernBuild/System.map" modules-public-removable-media >> modules-public-removable-media.list || exit $?
+
+	# Do module splitting for public release modules
+	%SOURCE10 "%{buildroot}" "$KernUnameR" "%{_target_cpu}" "$_KernBuild/System.map" modules-public >> modules-public.list || exit $?
+
 	comm -23 core.list modules.list > core.list.tmp
+	mv core.list.tmp core.list
+
+	comm -23 core.list modules-public-removable-media.list > core.list.tmp
+	mv core.list.tmp core.list
+
+	comm -23 core.list modules-public.list > core.list.tmp
 	mv core.list.tmp core.list
 
 	popd
 
 	# Make these file list usable in rpm build dir
-	mv %{buildroot}/core.list ../
-	mv %{buildroot}/modules.list ../
+	mv %{buildroot}/*.list ../
+}
+
+# TK4 Legacy MLNX OFED
+BuildInstMLNXOFED() {
+	inst_mod() {
+		src_mod=$1
+		src_mod_name=$(basename "$src_mod")
+		dest=""
+
+		# Replace old module
+		for mod in $(find $KernModule -name "*$src_mod_name*"); do
+			echo "MLNX_OFED: REPLACING: kernel module $mod"
+			dest=$(dirname "$mod")
+			rm -f "$mod"
+		done
+
+		# Install new module
+		if [ ! -d "$dest" ]; then
+			echo "MLNX_OFED: NEW: kernel module $dest/$mod"
+			dest="$KernModule/kernel/drivers/ofed_addon"
+			mkdir -p $dest
+		fi
+
+		cp -f "$src_mod" "$dest/"
+	}
+
+	handle_rpm() {
+		rm -rf extracted
+		mkdir -p extracted && pushd extracted
+
+		rpm2cpio $1 | cpio -id
+		find . -name "*.ko" -or -name "*.ko.xz" | while read -r mod; do
+			inst_mod "$mod"
+		done
+		# find . -name "*.debug" | while read -r mod; do
+		#       inst_debuginfo "$mod"
+		# done
+
+		popd
+	}
+
+	mkdir mlnx-ofed
+	pushd mlnx-ofed
+
+	tar -xzvf %{SOURCE3000}
+	pushd MLNX_OFED_SRC*
+
+	# Unset $HOME, when doing koji build, koji insert special macros into ~/.rpmmacros that will break MLNX installer:
+	# Koji sets _rpmfilename  %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm,
+	# But the installer assumes "_rpmfilename %{_build_name_fmt}" so it will fail to find the built rpm.
+	DISTRO=$(echo "%{?dist}" | sed "s/\.//g")
+	HOME= ./install.pl --build-only --kernel-only --without-depcheck --distro $DISTRO \
+	--kernel $KernUnameR --kernel-sources $KernDevel \
+	--without-mlx5_fpga_tools --without-mlnx-rdma-rxe --without-mlnx-nfsrdma \
+	--without-mlnx-nvme --without-isert --without-iser --without-srp --without-rshim --without-mdev \
+	--disable-kmp
+
+	# get all kernel module rpms that were built against target kernel
+	find RPMS -name "*.rpm" -type f | while read -r pkg; do
+		if rpm -qlp $pkg | grep "\.ko"; then
+			handle_rpm "$(realpath $pkg)"
+		fi
+	done
+
+	popd
+
+	%if %{with_modsign}
+	%ifarch x86_64
+	# The purpose is to reorgnise the mlnx tgz files for our TencentOS
+	# Build the full packages of mlnx ofed.
+	tar -xzvf %{SOURCE3001}
+	# change to build/
+	tmp=%{buildroot}/tmp
+	mkdir $tmp
+	tmppath=$(realpath $tmp)
+
+	pushd MLNX_OFED_LINUX-*
+	# We need to jump the root privilege because we'll assign a normal tmpdir
+	sed -i 's/$UID -ne 0/! -z $JUMP_ROOT/g' mlnx_add_kernel_support.sh
+	# unset home
+	#HOME= ./mlnx_add_kernel_support.sh -m ./ --distro $DISTRO --make-tgz -y \
+	HOME= ./mlnx_add_kernel_support.sh -m ./ --distro rhel7.9 --make-tgz -y \
+	--kernel $KernUnameR --kernel-sources $KernDevel --skip-repo --tmpdir $tmppath --without-depcheck
+	popd # MLNX_OFED_LINUX-*
+	rm -rf MLNX_OFED_LINUX-*
+
+	# Prepare first
+	pushd $tmppath
+	tar -xzvf MLNX_OFED_LINUX-*
+	touch ko.location
+	# compatible with module signer script
+	signed=ko_files/lib/modules/$KernUnameR
+	mkdir -p workdir $signed
+
+	# Extract all the rpms containing ko files to workdir
+	rpm_rp=$(realpath MLNX_OFED_LINUX-*/RPMS)
+	pushd workdir
+	find $rpm_rp -name "*.rpm" -type f | while read -r pkg; do
+		if rpm -qlp $pkg | grep "\.ko$" | grep "5.4" >> ../ko.location; then
+			rpm_bn=$(basename $pkg)
+			mkdir $rpm_bn && pushd $rpm_bn
+			rpm2cpio $rpm_rp/$rpm_bn | cpio -id
+			popd # $rpm_bn
+		fi
+	done
+	popd # workdir
+
+	# Start collecting all the ko files
+	find workdir/ -name "*.ko" | while read -r mod; do
+		mv $mod $signed/
+	done
+
+	# Now we're about to sign them.
+	%{_module_signer} "$KernUnameR" "$_KernBuild" "ko_files" x509 || exit $?
+
+	# Compress it into a new tgz file.
+	mlnxfulname=$(basename %{SOURCE3001})
+	mlnxrelease=${mlnxfulname%.*}
+	mv $mlnxrelease-ext  $mlnxrelease-ext.$KernUnameR/
+	# Turn it back to the original file
+	sed -i 's/! -z $JUMP_ROOT/$UID -ne 0/g' $mlnxrelease-ext.$KernUnameR/mlnx_add_kernel_support.sh
+	cp -r $signed $mlnxrelease-ext.$KernUnameR/ko_files.signed
+	sed -i "s/KERNELMODULE_REPLACE/$KernUnameR/g" %{SOURCE3002}
+	cp -r ko.location %{SOURCE3002} $mlnxrelease-ext.$KernUnameR/
+	tar -zcvf $mlnxrelease-ext.$KernUnameR.tgz $mlnxrelease-ext.$KernUnameR
+	mkdir %{buildroot}/mlnx/
+	install -m 755 $mlnxrelease-ext.$KernUnameR.tgz %{buildroot}/mlnx/
+
+	popd # $tmppath
+	rm -rf $tmppath
+	%endif # arch x86_64
+	%endif # with_modsign
+
+	popd
 }
 
 ###### Start Kernel Install
@@ -992,6 +1348,14 @@ InstKernelDevel
 InstKernelHeaders
 %endif
 
+# MLNXOFED driver's Makefile doesn't support cross build.
+#%if %{with_ofed}
+%if 0
+%if !%{with_crossbuild}
+BuildInstMLNXOFED
+%endif
+%endif
+
 %if %{with_perf}
 InstPerf
 %endif
@@ -1004,7 +1368,9 @@ InstTools
 InstBpfTool
 %endif
 
+%if %{with_core}
 CollectKernelFile
+%endif
 
 ###### Debuginfo ###############################################################
 %if %{with_debuginfo}
@@ -1015,6 +1381,7 @@ mkdir -p %{buildroot}%{debuginfo_dir}/lib/modules/$KernUnameR
 cp -rpf $_KernBuild/vmlinux %{buildroot}%{debuginfo_dir}/lib/modules/$KernUnameR/vmlinux
 ln -sf %{debuginfo_dir}/lib/modules/$KernUnameR/vmlinux %{buildroot}/boot/vmlinux-$KernUnameR
 %endif
+#with_core
 
 # All binary installation are done here, so run __debug_install_post, then undefine it.
 # This triggers find-debuginfo.sh, undefine prevents it from being triggered again
@@ -1025,13 +1392,12 @@ ln -sf %{debuginfo_dir}/lib/modules/$KernUnameR/vmlinux %{buildroot}/boot/vmlinu
 # Delete the debuginfo for kernel-devel files
 rm -rf %{buildroot}%{debuginfo_dir}/usr/src
 
-%endif
 %undefine __debug_install_post
 
 ###### Finally, module sign and compress ######
-%if %{with_modsign}
+%if %{with_modsign} && %{with_core}
 ### Sign after debuginfo extration, extraction breaks signature
-%{_module_signer} "$KernUnameR" "$_KernBuild" "%{buildroot}" || exit $?
+%{_module_signer} "$KernUnameR" "$_KernBuild" "%{buildroot}" x509 || exit $?
 %endif
 
 ### Compression after signing, compressed module can't be signed
@@ -1045,6 +1411,9 @@ find "$KernModule" -type f -name '*.ko' -print0 | xargs -0r -P${NPROC} -n4 xz -T
 for list in ../*.list; do
 	sed -i -e 's/\.ko$/\.ko.xz/' $list
 done
+
+%endif
+#with_debuginfo
 
 ###### RPM scriptslets #########################################################
 ### Core package
@@ -1076,10 +1445,44 @@ elif command -v new-kernel-pkg > /dev/null; then
 else
 	echo "NOTICE: No available kernel install handler found. Please make sure boot loader and initramfs are properly configured after the installation." > /dev/stderr
 fi
+
+# If match, the selinux will be disabled.
+is_set_selinux=0
+if [ -e /proc/config.gz ]; then
+    zcat /proc/config.gz | grep -q "^CONFIG_SECURITY_SELINUX=y"
+    is_set_selinux=$?
+elif [ -e /boot/config-$(uname -r) ]; then
+    cat /boot/config-$(uname -r) | grep -q "^CONFIG_SECURITY_SELINUX=y"
+    is_set_selinux=$?
+elif [ -e /proc/kallsyms ]; then
+    cat /proc/kallsyms | grep -q " selinux_init$"
+    is_set_selinux=$?
+else
+    echo "Ignore selinux adjustments"
+fi
+
+# if CONFIG_SECURITY_SELINUX is not set, we should disable selinux.
+[ $is_set_selinux -ne 0 ] && {
+    echo "Selinux is not supported by current running kernel, disabling SELinux globally to avoid potential system failure."
+    echo "Please update /etc/selinux/config manually after testing SELinux functionality. Now setting SELINUX=disabled"
+    grep -q "^SELINUX *= *.*$" /etc/selinux/config && sed -ri "s/^ *SELINUX *= *enforcing *$/SELINUX=disabled/" /etc/selinux/config || echo "SELINUX=disabled" >> /etc/selinux/config
+}
+
 # Just in case kernel-install didn't depmod
 depmod -A %{kernel_unamer}
 # Core install done
 rm -f %{_localstatedir}/lib/rpm-state/%{name}-%{version}-%{version}%{?dist}.installing_core
+
+# Some system still expect us to setup vmlinuz manually, vmlinuz is listed
+# as ghost file to detect such systems
+if [ ! -e /boot/vmlinuz-%{kernel_unamer} ]; then
+	cp /lib/modules/%{kernel_unamer}/vmlinuz /boot/vmlinuz-%{kernel_unamer}
+	cp /lib/modules/%{kernel_unamer}/config /boot/config-%{kernel_unamer}
+	cp /lib/modules/%{kernel_unamer}/System.map /boot/System.map-%{kernel_unamer}
+	ln -srf /boot/vmlinuz-%{kernel_unamer} /boot/vmlinuz
+	ln -srf /boot/config-%{kernel_unamer} /boot/config
+	ln -srf /boot/System.map-%{kernel_unamer} /boot/System.map
+fi
 
 %preun core
 # Boot entry and depmod files
@@ -1110,6 +1513,19 @@ if [ -f %{_localstatedir}/lib/rpm-state/%{name}-%{version}-%{version}%{?dist}.ne
 fi
 
 %postun modules
+depmod -a %{kernel_unamer}
+
+### Module package
+%post modules-public-removable-media
+depmod -a %{kernel_unamer}
+
+%postun modules-public-removable-media
+depmod -a %{kernel_unamer}
+
+%post modules-public
+depmod -a %{kernel_unamer}
+
+%postun modules-public
 depmod -a %{kernel_unamer}
 
 ### Devel package
@@ -1149,8 +1565,10 @@ fi
 /boot/config-%{kernel_unamer}
 /boot/symvers-%{kernel_unamer}.gz
 # Initramfs will be generated after install
-%ghost /boot/initramfs-%{kernel_unamer}%{?dist}.img
+%ghost /boot/initramfs-%{kernel_unamer}.img
+%ghost /boot/initramfs-%{kernel_unamer}kdump.img
 # Make depmod files ghost files of the core package
+%dir /lib/modules/%{kernel_unamer}
 %ghost /lib/modules/%{kernel_unamer}/modules.alias
 %ghost /lib/modules/%{kernel_unamer}/modules.alias.bin
 %ghost /lib/modules/%{kernel_unamer}/modules.builtin.bin
@@ -1161,9 +1579,27 @@ fi
 %ghost /lib/modules/%{kernel_unamer}/modules.softdep
 %ghost /lib/modules/%{kernel_unamer}/modules.symbols
 %ghost /lib/modules/%{kernel_unamer}/modules.symbols.bin
+%{!?_licensedir:%global license %%doc}
+%license %{kernel_tarname}/COPYING.%{kernel_unamer}
 
 %files modules -f modules.list
+%ifarch x86_64
+# TK4 Legacy CCISS naming rule
+#
+# This might be duplicated with tlinux_cciss_link.modules from the old kernel-tlinux package,
+# but that's fine since the script itself checks if it's neccessary to re-apply the workaround
+%{_sysconfdir}/sysconfig/modules/tlinux_cciss_link_compat.modules
+%endif
 %defattr(-,root,root)
+
+%files modules-public-removable-media -f modules-public-removable-media.list
+
+%files modules-public -f modules-public.list
+
+%if %{with_keypkg}
+%files signing-keys -f signing-keys.list
+%defattr(-,root,root)
+%endif
 
 %files devel
 %defattr(-,root,root)
@@ -1178,7 +1614,7 @@ fi
 %endif
 
 %if %{with_debuginfo}
-%files debuginfo-common-%{_target_cpu} -f debugfiles.list
+%files debuginfo-common -f debugfiles.list
 %defattr(-,root,root)
 %endif
 
@@ -1192,8 +1628,10 @@ fi
 %files -n perf
 %defattr(-,root,root)
 %{_bindir}/perf*
+%if !%{with_traceevent_dyn}
 %dir %{_libdir}/traceevent/
 %{_libdir}/traceevent/*
+%endif
 %{_libdir}/libperf-jvmti.so
 %dir %{_prefix}/lib/perf
 %{_prefix}/lib/perf/*
@@ -1279,6 +1717,14 @@ fi
 %defattr(-,root,root)
 %endif
 # with_bpftool
+%endif
+
+#%if %{with_ofed}
+%if 0
+%ifarch x86_64
+%files -n mlnx-ofed-dist
+/mlnx/MLNX_OFED_LINUX-5.8-3.0.7.0-rhel7.9-x86_64-ext.%{kernel_unamer}.tgz
+%endif
 %endif
 
 ###### Changelog ###############################################################

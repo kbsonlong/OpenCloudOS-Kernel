@@ -13,7 +13,11 @@ struct cpudl {
 	int			size;
 	cpumask_var_t		free_cpus;
 	struct cpudl_item	*elements;
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 #ifdef CONFIG_SMP
 int  cpudl_find(struct cpudl *cp, struct task_struct *p, struct cpumask *later_mask);

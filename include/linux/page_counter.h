@@ -23,6 +23,20 @@ struct page_counter {
 	atomic_long_t low_usage;
 	atomic_long_t children_low_usage;
 
+#ifdef CONFIG_MEM_QOS
+	/* async reclaim threshold */
+	unsigned long async_low;
+	unsigned long async_high;
+#endif
+
+#ifdef CONFIG_MEM_SPEED_THROTTLE
+	/* allocation speed throttle */
+	atomic_long_t total_chg;
+	atomic_long_t mem_spd_max;
+	atomic_long_t prev_spd_jifs;
+	atomic_long_t prev_total_chg;
+#endif
+
 	/* legacy */
 	unsigned long watermark;
 	unsigned long failcnt;
@@ -59,6 +73,12 @@ int page_counter_set_max(struct page_counter *counter, unsigned long nr_pages);
 int page_counter_memparse(const char *buf, const char *max,
 			  unsigned long *nr_pages);
 
+#ifdef CONFIG_MEM_QOS
+void page_counter_set_async_high(struct page_counter *counter,
+				 unsigned long nr_pages);
+void page_counter_set_async_low(struct page_counter *counter,
+				unsigned long nr_pages);
+#endif
 static inline void page_counter_reset_watermark(struct page_counter *counter)
 {
 	counter->watermark = page_counter_read(counter);

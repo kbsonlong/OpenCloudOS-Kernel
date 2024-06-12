@@ -61,6 +61,8 @@ v1 is available under Documentation/admin-guide/cgroup-v1/.
      5-6. Device
      5-7. RDMA
        5-7-1. RDMA Interface Files
+     5-8. HugeTLB
+       5.8-1. HugeTLB Interface Files
      5-8. Misc
        5-8-1. perf_event
      5-N. Non-normative information
@@ -1162,6 +1164,92 @@ PAGE_SIZE multiple when read back.
 	high limit is used and monitored properly, this limit's
 	utility is limited to providing the final safety net.
 
+  memory.reclaim
+	A write-only nested-keyed file which exists for all cgroups.
+
+	This is a simple interface to trigger memory reclaim in the
+	target cgroup.
+
+	This file accepts a single key, the number of bytes to reclaim.
+	No nested keys are currently supported.
+
+	Example::
+
+	  echo "1G" > memory.reclaim
+
+	The interface can be later extended with nested keys to
+	configure the reclaim behavior. For example, specify the
+	type of memory to reclaim from (anon, file, ..).
+
+	Please note that the kernel can over or under reclaim from
+	the target cgroup. If less bytes are reclaimed than the
+	specified amount, -EAGAIN is returned.
+
+  memory.async_ratio
+	A read-write single value file which exists on non-root
+	cgroups.  The default is 0.
+
+	Memory usage water mark for async reclaim. Valid value is from 0
+	to 100, which represents percentage of memory.high, the actual value
+	of percentage * memory.high will be asigned to async_high. When
+	charge pages to memory cgroup, it will schedule a work to reclaim
+	pages when the memory usage exceed the async_high.
+
+	0 means async reclaim is disabled, both async_low and async_high
+	would be max, which is the default value, and the mechanism takes
+        effect when CONFIG_MEM_QOS is set.
+
+  memory.async_high
+	A read-only single value file which exists on non-root cgroups.
+	The default is max.
+
+	Memory usage high water mark for async reclaim, if a cgroup's
+	memory usage exceeds this limit will trigger the async reclaim
+	logic.
+
+  memory.async_low
+	A read-only single value file which exists on non-root cgroups.
+	The default is max.
+
+	Memory usage low water mark for async reclaim, if a reclaim work
+	is scheduled, it will try to reclaim (async_high - async_low)
+	pages.
+
+  memory.async_distance_factor
+	A read-write single value file which exists on non-root cgroups.
+	The default is 1.
+
+	Define the distance between async_high and async_low.  Valid value is
+	from 1 to 150000, the unit is in fractions of 1000000. The default value of
+	1 means the distance between async_high and async_low is 0.01% of memory.high
+	of the cgroup.  The maximum value is 150000, which 15% of memory.high.
+
+  memory.async_ratio_delta
+	A read-write single value file which exists on non-root
+	cgroups.  The default is -1.
+
+	Memory usage watermark calculation factor for async reclaim. Valid
+	value is from 1	to 10, which will be used to calculate the memory.async_ratio
+	relay on cgroup priority, async_ratio = 100 - (MAX_PRIORITY - cgroup_prio) *
+	async_ratio_delta, and the result will be used to calculate the
+	async reclaim wmark.
+
+	Default value -1 is a show stop value which means the async reclaim wmark
+	calculation will not relay on the cgroup priority, it only depends on the
+	async_ratio value we manully set. And the mechanism takes effect when
+	CONFIG_MEM_QOS is set.
+
+  memory.async_distance_delta
+	A read-write single value file which exists on non-root cgroups.
+	The default is 1.
+
+	Per cgroup prioirty factor to define the distance between async_high
+	and async_low.  Valid value is from 1 to 50, The formula is
+	async_distance_factor = async_distance_delta * (cgroup_priority_value + 1).
+	Async reclaim mechanism will use the result for reclaim distance
+	cacluation. And when async_ratio_delta == -1, this value won't
+	take effect either when cgroup priority changes.
+
   memory.oom.group
 	A read-write single value file which exists on non-root
 	cgroups.  The default value is "0".
@@ -1312,6 +1400,10 @@ PAGE_SIZE multiple when read back.
 
 		Number of refaulted pages that were immediately activated
 
+	  workingset_restore
+		Number of restored pages which have been detected as an active
+		workingset before they got reclaimed.
+
 	  workingset_nodereclaim
 
 		Number of times a shadow node has been reclaimed
@@ -1347,8 +1439,8 @@ PAGE_SIZE multiple when read back.
 	  thp_fault_alloc
 
 		Number of transparent hugepages which were allocated to satisfy
-		a page fault, including COW faults. This counter is not present
-		when CONFIG_TRANSPARENT_HUGEPAGE is not set.
+		a page fault. This counter is not present when CONFIG_TRANSPARENT_HUGEPAGE
+                is not set.
 
 	  thp_collapse_alloc
 
@@ -2050,9 +2142,112 @@ RDMA Interface Files
 	  mlx4_0 hca_handle=1 hca_object=20
 	  ocrdma1 hca_handle=1 hca_object=23
 
+HugeTLB
+-------
+
+The HugeTLB controller allows to limit the HugeTLB usage per control group and
+enforces the controller limit during page fault.
+
+HugeTLB Interface Files
+~~~~~~~~~~~~~~~~~~~~~~~
+
+  hugetlb.<hugepagesize>.current
+	Show current usage for "hugepagesize" hugetlb.  It exists for all
+	the cgroup except root.
+
+  hugetlb.<hugepagesize>.max
+	Set/show the hard limit of "hugepagesize" hugetlb usage.
+	The default value is "max".  It exists for all the cgroup except root.
+
+  hugetlb.<hugepagesize>.events
+	A read-only flat-keyed file which exists on non-root cgroups.
+
+	  max
+		The number of allocation failure due to HugeTLB limit
+
+  hugetlb.<hugepagesize>.events.local
+	Similar to hugetlb.<hugepagesize>.events but the fields in the file
+	are local to the cgroup i.e. not hierarchical. The file modified event
+	generated on this file reflects only the local events.
 
 Misc
 ----
+
+The Miscellaneous cgroup provides the resource limiting and tracking
+mechanism for the scalar resources which cannot be abstracted like the other
+cgroup resources. Controller is enabled by the CONFIG_CGROUP_MISC config
+option.
+
+A resource can be added to the controller via enum misc_res_type{} in the
+include/linux/misc_cgroup.h file and the corresponding name via misc_res_name[]
+in the kernel/cgroup/misc.c file. Provider of the resource must set its
+capacity prior to using the resource by calling misc_cg_set_capacity().
+
+Once a capacity is set then the resource usage can be updated using charge and
+uncharge APIs. All of the APIs to interact with misc controller are in
+include/linux/misc_cgroup.h.
+
+Misc Interface Files
+~~~~~~~~~~~~~~~~~~~~
+
+Miscellaneous controller provides 3 interface files. If two misc resources (res_a and res_b) are registered then:
+
+  misc.capacity
+        A read-only flat-keyed file shown only in the root cgroup.  It shows
+        miscellaneous scalar resources available on the platform along with
+        their quantities::
+
+	  $ cat misc.capacity
+	  res_a 50
+	  res_b 10
+
+  misc.current
+        A read-only flat-keyed file shown in the non-root cgroups.  It shows
+        the current usage of the resources in the cgroup and its children.::
+
+	  $ cat misc.current
+	  res_a 3
+	  res_b 0
+
+  misc.max
+        A read-write flat-keyed file shown in the non root cgroups. Allowed
+        maximum usage of the resources in the cgroup and its children.::
+
+	  $ cat misc.max
+	  res_a max
+	  res_b 4
+
+	Limit can be set by::
+
+	  # echo res_a 1 > misc.max
+
+	Limit can be set to max by::
+
+	  # echo res_a max > misc.max
+
+        Limits can be set higher than the capacity value in the misc.capacity
+        file.
+
+  misc.events
+	A read-only flat-keyed file which exists on non-root cgroups. The
+	following entries are defined. Unless specified otherwise, a value
+	change in this file generates a file modified event. All fields in
+	this file are hierarchical.
+
+	  max
+		The number of times the cgroup's resource usage was
+		about to go over the max boundary.
+
+Migration and Ownership
+~~~~~~~~~~~~~~~~~~~~~~~
+
+A miscellaneous scalar resource is charged to the cgroup in which it is used
+first, and stays charged to that cgroup until that resource is freed. Migrating
+a process to a different cgroup does not move the charge to the destination
+cgroup where the process has moved.
+
+Others
+------
 
 perf_event
 ~~~~~~~~~~

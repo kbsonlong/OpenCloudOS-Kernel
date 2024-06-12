@@ -36,10 +36,17 @@ static int throtl_quantum = 32;
  */
 #define LATENCY_FILTERED_HD (1000L) /* 1ms */
 
+/* Dynamic read/write ratio limitation */
+#define MAX_READ_RATIO (5)
+#define MIN_READ_RATIO (1)
+#define DFL_READ_RATIO (3)
+#define RW_GRANULARITY (5)
+
 static struct blkcg_policy blkcg_policy_throtl;
 
 /* A workqueue to queue throttle related work */
 static struct workqueue_struct *kthrotld_workqueue;
+static bool throtl_hierarchy = true;
 
 /*
  * To implement hierarchical throttling, throtl_grps form a tree and bios
@@ -140,25 +147,33 @@ struct throtl_grp {
 	bool has_rules[2];
 
 	/* internally used bytes per second rate limits */
-	uint64_t bps[2][LIMIT_CNT];
+	uint64_t bps[3][LIMIT_CNT];
 	/* user configured bps limits */
-	uint64_t bps_conf[2][LIMIT_CNT];
+	uint64_t bps_conf[3][LIMIT_CNT];
 
 	/* internally used IOPS limits */
-	unsigned int iops[2][LIMIT_CNT];
+	unsigned int iops[3][LIMIT_CNT];
 	/* user configured IOPS limits */
-	unsigned int iops_conf[2][LIMIT_CNT];
+	unsigned int iops_conf[3][LIMIT_CNT];
 
 	/* Number of bytes disptached in current slice */
 	uint64_t bytes_disp[2];
 	/* Number of bio's dispatched in current slice */
 	unsigned int io_disp[2];
 
+	/* Number of bytes disptached pre sec in previous slice */
+	uint64_t pre_bdisp[2];
+	/* Number of bio's dispatched pre sec in previous slice */
+	unsigned int pre_iodisp[2];
+	/* Number of slice jump in trim slice */
+	unsigned int nr_trim_slice[2];
+
 	unsigned long last_low_overflow_time[2];
 
 	uint64_t last_bytes_disp[2];
 	unsigned int last_io_disp[2];
 
+	unsigned long arrive_time[2];
 	unsigned long last_check_time;
 
 	unsigned long latency_target; /* us */
@@ -239,6 +254,11 @@ static inline struct blkcg_gq *tg_to_blkg(struct throtl_grp *tg)
 	return pd_to_blkg(&tg->pd);
 }
 
+static inline bool throtl_hierarchy_enabled(void)
+{
+	return throtl_hierarchy && sysctl_io_qos_enabled;
+}
+
 /**
  * sq_to_tg - return the throl_grp the specified service queue belongs to
  * @sq: the throtl_service_queue of interest
@@ -279,6 +299,7 @@ static struct throtl_data *sq_to_td(struct throtl_service_queue *sq)
  *           limit hits .max limit
  * Scale down: exponentially scale down if a cgroup doesn't hit its .low limit
  */
+#ifdef CONFIG_BLK_DEV_THROTTLING_LOW
 static uint64_t throtl_adjusted_limit(uint64_t low, struct throtl_data *td)
 {
 	/* arbitrary value to avoid too big scale */
@@ -288,6 +309,15 @@ static uint64_t throtl_adjusted_limit(uint64_t low, struct throtl_data *td)
 
 	return low + (low >> 1) * td->scale;
 }
+#endif
+
+static inline unsigned int get_dynamic_ratio(struct blkcg *blkcg)
+{
+	if (blkcg && blkcg->readwrite_dynamic_ratio)
+		return blkcg->readwrite_dynamic_ratio;
+
+	return DFL_READ_RATIO;
+}
 
 static uint64_t tg_bps_limit(struct throtl_grp *tg, int rw)
 {
@@ -295,7 +325,8 @@ static uint64_t tg_bps_limit(struct throtl_grp *tg, int rw)
 	struct throtl_data *td;
 	uint64_t ret;
 
-	if (cgroup_subsys_on_dfl(io_cgrp_subsys) && !blkg->parent)
+	if ((throtl_hierarchy_enabled() || cgroup_subsys_on_dfl(io_cgrp_subsys)) &&
+			!blkg->parent)
 		return U64_MAX;
 
 	td = tg->td;
@@ -309,6 +340,7 @@ static uint64_t tg_bps_limit(struct throtl_grp *tg, int rw)
 			return MIN_THROTL_BPS;
 	}
 
+#ifdef CONFIG_BLK_DEV_THROTTLING_LOW
 	if (td->limit_index == LIMIT_MAX && tg->bps[rw][LIMIT_LOW] &&
 	    tg->bps[rw][LIMIT_LOW] != tg->bps[rw][LIMIT_MAX]) {
 		uint64_t adjusted;
@@ -316,6 +348,34 @@ static uint64_t tg_bps_limit(struct throtl_grp *tg, int rw)
 		adjusted = throtl_adjusted_limit(tg->bps[rw][LIMIT_LOW], td);
 		ret = min(tg->bps[rw][LIMIT_MAX], adjusted);
 	}
+#endif
+
+	if (td->limit_index == LIMIT_MAX && tg->bps[READWRITE][LIMIT_MAX] &&
+	    tg->bps[READWRITE][LIMIT_MAX] != U64_MAX) {
+		uint64_t bps = tg->bps[READWRITE][LIMIT_MAX];
+
+		if (unlikely(!sysctl_io_qos_enabled))
+			return U64_MAX;
+
+		if ((tg->service_queue.nr_queued[READ] ||
+		     time_is_after_jiffies(tg->arrive_time[READ] +
+				 td->throtl_slice * RW_GRANULARITY)) &&
+		    (tg->service_queue.nr_queued[WRITE] ||
+		     time_is_after_jiffies(tg->arrive_time[WRITE] +
+				 td->throtl_slice * RW_GRANULARITY))) {
+			/*
+			 * If reading and writing are performed at the same
+			 * time, 75% of reading and 25% of writing are used,
+			 * otherwise 100% is used.
+			 */
+			int ratio = get_dynamic_ratio(blkg->blkcg);
+
+			bps = (tg->bps[READWRITE][LIMIT_MAX] *
+				((rw == READ) ? ratio : 1)) / (ratio + 1);
+		}
+		ret = ret ? min(ret, bps) : bps;
+	}
+
 	return ret;
 }
 
@@ -325,7 +385,8 @@ static unsigned int tg_iops_limit(struct throtl_grp *tg, int rw)
 	struct throtl_data *td;
 	unsigned int ret;
 
-	if (cgroup_subsys_on_dfl(io_cgrp_subsys) && !blkg->parent)
+	if ((throtl_hierarchy_enabled() || cgroup_subsys_on_dfl(io_cgrp_subsys)) &&
+			!blkg->parent)
 		return UINT_MAX;
 
 	td = tg->td;
@@ -339,6 +400,7 @@ static unsigned int tg_iops_limit(struct throtl_grp *tg, int rw)
 			return MIN_THROTL_IOPS;
 	}
 
+#ifdef CONFIG_BLK_DEV_THROTTLING_LOW
 	if (td->limit_index == LIMIT_MAX && tg->iops[rw][LIMIT_LOW] &&
 	    tg->iops[rw][LIMIT_LOW] != tg->iops[rw][LIMIT_MAX]) {
 		uint64_t adjusted;
@@ -348,6 +410,34 @@ static unsigned int tg_iops_limit(struct throtl_grp *tg, int rw)
 			adjusted = UINT_MAX;
 		ret = min_t(unsigned int, tg->iops[rw][LIMIT_MAX], adjusted);
 	}
+#endif
+
+	if (td->limit_index == LIMIT_MAX && tg->iops[READWRITE][LIMIT_MAX] &&
+	    tg->iops[READWRITE][LIMIT_MAX] != UINT_MAX) {
+		unsigned int iops = tg->iops[READWRITE][LIMIT_MAX];
+
+		if (unlikely(!sysctl_io_qos_enabled))
+			return UINT_MAX;
+
+		if ((tg->service_queue.nr_queued[READ] ||
+		     time_is_after_jiffies(tg->arrive_time[READ] +
+				 td->throtl_slice * RW_GRANULARITY)) &&
+		    (tg->service_queue.nr_queued[WRITE] ||
+		     time_is_after_jiffies(tg->arrive_time[WRITE] +
+				 td->throtl_slice * RW_GRANULARITY))) {
+			/*
+			 * If reading and writing are performed at the same
+			 * time, 75% of reading and 25% of writing are used,
+			 * otherwise 100% is used.
+			 */
+			int ratio = get_dynamic_ratio(blkg->blkcg);
+
+			iops = (tg->iops[READWRITE][LIMIT_MAX] *
+				((rw == READ) ? ratio : 1)) / (ratio + 1);
+		}
+		ret = ret ? min(ret, iops) : iops;
+	}
+
 	return ret;
 }
 
@@ -499,12 +589,16 @@ static struct blkg_policy_data *throtl_pd_alloc(gfp_t gfp,
 	RB_CLEAR_NODE(&tg->rb_node);
 	tg->bps[READ][LIMIT_MAX] = U64_MAX;
 	tg->bps[WRITE][LIMIT_MAX] = U64_MAX;
+	tg->bps[READWRITE][LIMIT_MAX] = U64_MAX;
 	tg->iops[READ][LIMIT_MAX] = UINT_MAX;
 	tg->iops[WRITE][LIMIT_MAX] = UINT_MAX;
+	tg->iops[READWRITE][LIMIT_MAX] = UINT_MAX;
 	tg->bps_conf[READ][LIMIT_MAX] = U64_MAX;
 	tg->bps_conf[WRITE][LIMIT_MAX] = U64_MAX;
+	tg->bps_conf[READWRITE][LIMIT_MAX] = U64_MAX;
 	tg->iops_conf[READ][LIMIT_MAX] = UINT_MAX;
 	tg->iops_conf[WRITE][LIMIT_MAX] = UINT_MAX;
+	tg->iops_conf[READWRITE][LIMIT_MAX] = UINT_MAX;
 	/* LIMIT_LOW will have default value 0 */
 
 	tg->latency_target = DFL_LATENCY_TARGET;
@@ -536,7 +630,7 @@ static void throtl_pd_init(struct blkg_policy_data *pd)
 	 * regardless of the position of the group in the hierarchy.
 	 */
 	sq->parent_sq = &td->service_queue;
-	if (cgroup_subsys_on_dfl(io_cgrp_subsys) && blkg->parent)
+	if ((throtl_hierarchy_enabled() || cgroup_subsys_on_dfl(io_cgrp_subsys)) && blkg->parent)
 		sq->parent_sq = &blkg_to_tg(blkg->parent)->service_queue;
 	tg->td = td;
 }
@@ -759,6 +853,8 @@ static bool throtl_schedule_next_dispatch(struct throtl_service_queue *sq,
 static inline void throtl_start_new_slice_with_credit(struct throtl_grp *tg,
 		bool rw, unsigned long start)
 {
+	tg->pre_bdisp[rw] += tg->bytes_disp[rw];
+	tg->pre_iodisp[rw] += tg->io_disp[rw];
 	tg->bytes_disp[rw] = 0;
 	tg->io_disp[rw] = 0;
 
@@ -778,10 +874,63 @@ static inline void throtl_start_new_slice_with_credit(struct throtl_grp *tg,
 		   tg->slice_end[rw], jiffies);
 }
 
+static inline void update_dynamic_ratio(struct throtl_grp *tg)
+{
+	struct blkcg_gq *blkg = tg_to_blkg(tg);
+	struct blkcg *blkcg = blkg->blkcg;
+	int tmp = 0;
+
+	/* iops have higher priority than bps */
+	if (blkcg && blkcg->readwrite_dynamic_ratio) {
+		if (tg->iops[READWRITE][LIMIT_MAX] && tg->pre_iodisp[WRITE]) {
+			tmp = max_t(int,
+				    DIV_ROUND_CLOSEST(tg->pre_iodisp[READ],
+						      tg->pre_iodisp[WRITE]),
+				    MIN_READ_RATIO);
+		} else if (tg->bps[READWRITE][LIMIT_MAX] && tg->pre_bdisp[WRITE]) {
+			tmp = max_t(int,
+				    DIV_ROUND_CLOSEST(tg->pre_bdisp[READ],
+						      tg->pre_bdisp[WRITE]),
+				    MIN_READ_RATIO);
+		}
+
+		if (tmp && tmp != blkcg->readwrite_dynamic_ratio) {
+			throtl_log(&tg->service_queue,
+				"Update ratio %d. pre_iodisp=%u/%u, pre_bdisp=%llu/%llu",
+				tmp, tg->pre_iodisp[READ], tg->pre_iodisp[WRITE],
+				tg->pre_bdisp[READ], tg->pre_bdisp[WRITE]);
+			blkcg->readwrite_dynamic_ratio = min(max(MIN_READ_RATIO,
+						tmp), MAX_READ_RATIO);
+		}
+	}
+}
+
 static inline void throtl_start_new_slice(struct throtl_grp *tg, bool rw)
 {
+	unsigned long jiffy_elapsed_rnd;
+
+	/* Update dynamic_ratio based on the dispatch ratio of the last slice */
+	if (tg->td->throtl_slice) {
+		jiffy_elapsed_rnd = roundup(tg->slice_end[rw] - tg->slice_start[rw],
+				tg->td->throtl_slice);
+		jiffy_elapsed_rnd += tg->nr_trim_slice[rw] * tg->td->throtl_slice;
+
+		if (jiffy_elapsed_rnd) {
+			tg->pre_bdisp[rw] = (tg->pre_bdisp[rw] + tg->bytes_disp[rw]) *
+				HZ / jiffy_elapsed_rnd;
+			tg->pre_iodisp[rw] = (tg->pre_iodisp[rw] + tg->io_disp[rw]) *
+				HZ / jiffy_elapsed_rnd;
+		}
+
+		if (tg->pre_iodisp[READ] && tg->pre_iodisp[WRITE])
+			update_dynamic_ratio(tg);
+	}
+
 	tg->bytes_disp[rw] = 0;
 	tg->io_disp[rw] = 0;
+	tg->pre_bdisp[rw] = 0;
+	tg->pre_iodisp[rw] = 0;
+	tg->nr_trim_slice[rw] = 0;
 	tg->slice_start[rw] = jiffies;
 	tg->slice_end[rw] = jiffies + tg->td->throtl_slice;
 	throtl_log(&tg->service_queue,
@@ -857,17 +1006,28 @@ static inline void throtl_trim_slice(struct throtl_grp *tg, bool rw)
 	if (!bytes_trim && !io_trim)
 		return;
 
-	if (tg->bytes_disp[rw] >= bytes_trim)
+	if (tg->bytes_disp[rw] >= bytes_trim) {
+		tg->pre_bdisp[rw] += bytes_trim;
 		tg->bytes_disp[rw] -= bytes_trim;
-	else
+	} else {
+		tg->pre_bdisp[rw] += tg->bytes_disp[rw];
 		tg->bytes_disp[rw] = 0;
+	}
 
-	if (tg->io_disp[rw] >= io_trim)
+	if (tg->io_disp[rw] >= io_trim) {
+		tg->pre_iodisp[rw] += io_trim;
 		tg->io_disp[rw] -= io_trim;
-	else
+	} else {
+		tg->pre_iodisp[rw] += tg->io_disp[rw];
 		tg->io_disp[rw] = 0;
+	}
 
 	tg->slice_start[rw] += nr_slices * tg->td->throtl_slice;
+	tg->nr_trim_slice[rw] += nr_slices;
+
+	/* Check read/write ratio when trim to make more precision */
+	if (tg->pre_iodisp[READ] && tg->pre_iodisp[WRITE])
+	    update_dynamic_ratio(tg);
 
 	throtl_log(&tg->service_queue,
 		   "[%c] trim slice nr=%lu bytes=%llu io=%lu start=%lu end=%lu jiffies=%lu",
@@ -876,12 +1036,18 @@ static inline void throtl_trim_slice(struct throtl_grp *tg, bool rw)
 }
 
 static bool tg_with_in_iops_limit(struct throtl_grp *tg, struct bio *bio,
-				  unsigned long *wait)
+				  u32 iops_limit, unsigned long *wait)
 {
 	bool rw = bio_data_dir(bio);
 	unsigned int io_allowed;
 	unsigned long jiffy_elapsed, jiffy_wait, jiffy_elapsed_rnd;
 	u64 tmp;
+
+	if (iops_limit == UINT_MAX) {
+		if (wait)
+			*wait = 0;
+		return true;
+	}
 
 	jiffy_elapsed = jiffies - tg->slice_start[rw];
 
@@ -895,7 +1061,7 @@ static bool tg_with_in_iops_limit(struct throtl_grp *tg, struct bio *bio,
 	 * have been trimmed.
 	 */
 
-	tmp = (u64)tg_iops_limit(tg, rw) * jiffy_elapsed_rnd;
+	tmp = (u64)iops_limit * jiffy_elapsed_rnd;
 	do_div(tmp, HZ);
 
 	if (tmp > UINT_MAX)
@@ -918,12 +1084,18 @@ static bool tg_with_in_iops_limit(struct throtl_grp *tg, struct bio *bio,
 }
 
 static bool tg_with_in_bps_limit(struct throtl_grp *tg, struct bio *bio,
-				 unsigned long *wait)
+				 u64 bps_limit, unsigned long *wait)
 {
 	bool rw = bio_data_dir(bio);
 	u64 bytes_allowed, extra_bytes, tmp;
 	unsigned long jiffy_elapsed, jiffy_wait, jiffy_elapsed_rnd;
 	unsigned int bio_size = throtl_bio_data_size(bio);
+
+	if (bps_limit == U64_MAX) {
+		if (wait)
+			*wait = 0;
+		return true;
+	}
 
 	jiffy_elapsed = jiffy_elapsed_rnd = jiffies - tg->slice_start[rw];
 
@@ -933,7 +1105,7 @@ static bool tg_with_in_bps_limit(struct throtl_grp *tg, struct bio *bio,
 
 	jiffy_elapsed_rnd = roundup(jiffy_elapsed_rnd, tg->td->throtl_slice);
 
-	tmp = tg_bps_limit(tg, rw) * jiffy_elapsed_rnd;
+	tmp = bps_limit * jiffy_elapsed_rnd;
 	do_div(tmp, HZ);
 	bytes_allowed = tmp;
 
@@ -945,7 +1117,7 @@ static bool tg_with_in_bps_limit(struct throtl_grp *tg, struct bio *bio,
 
 	/* Calc approx time to dispatch */
 	extra_bytes = tg->bytes_disp[rw] + bio_size - bytes_allowed;
-	jiffy_wait = div64_u64(extra_bytes * HZ, tg_bps_limit(tg, rw));
+	jiffy_wait = div64_u64(extra_bytes * HZ, bps_limit);
 
 	if (!jiffy_wait)
 		jiffy_wait = 1;
@@ -969,6 +1141,8 @@ static bool tg_may_dispatch(struct throtl_grp *tg, struct bio *bio,
 {
 	bool rw = bio_data_dir(bio);
 	unsigned long bps_wait = 0, iops_wait = 0, max_wait = 0;
+	u64 bps_limit = tg_bps_limit(tg, rw);
+	u32 iops_limit = tg_iops_limit(tg, rw);
 
 	/*
  	 * Currently whole state machine of group depends on first bio
@@ -980,8 +1154,7 @@ static bool tg_may_dispatch(struct throtl_grp *tg, struct bio *bio,
 	       bio != throtl_peek_queued(&tg->service_queue.queued[rw]));
 
 	/* If tg->bps = -1, then BW is unlimited */
-	if (tg_bps_limit(tg, rw) == U64_MAX &&
-	    tg_iops_limit(tg, rw) == UINT_MAX) {
+	if (bps_limit == U64_MAX && iops_limit == UINT_MAX) {
 		if (wait)
 			*wait = 0;
 		return true;
@@ -1003,8 +1176,8 @@ static bool tg_may_dispatch(struct throtl_grp *tg, struct bio *bio,
 				jiffies + tg->td->throtl_slice);
 	}
 
-	if (tg_with_in_bps_limit(tg, bio, &bps_wait) &&
-	    tg_with_in_iops_limit(tg, bio, &iops_wait)) {
+	if (tg_with_in_bps_limit(tg, bio, bps_limit, &bps_wait) &&
+	    tg_with_in_iops_limit(tg, bio, iops_limit, &iops_wait)) {
 		if (wait)
 			*wait = 0;
 		return true;
@@ -1388,7 +1561,7 @@ static void tg_conf_updated(struct throtl_grp *tg, bool global)
 
 		tg_update_has_rules(this_tg);
 		/* ignore root/second level */
-		if (!cgroup_subsys_on_dfl(io_cgrp_subsys) || !blkg->parent ||
+		if ((!throtl_hierarchy_enabled() && !cgroup_subsys_on_dfl(io_cgrp_subsys)) || !blkg->parent ||
 		    !blkg->parent->parent)
 			continue;
 		parent_tg = blkg_to_tg(blkg->parent);
@@ -1464,6 +1637,94 @@ static ssize_t tg_set_conf_uint(struct kernfs_open_file *of,
 	return tg_set_conf(of, buf, nbytes, off, false);
 }
 
+static int tg_set_buffered_write_bps(struct cgroup_subsys_state *css,
+				     struct cftype *cft,
+				     u64 val)
+{
+	struct blkcg *blkcg = css_to_blkcg(css);
+
+	if (!sysctl_io_qos_enabled)
+		return -EPERM;
+	if (blkcg)
+		blkcg->buffered_write_bps = val;
+	return 0;
+}
+static u64 tg_read_buffered_write_bps(struct cgroup_subsys_state *css,
+				      struct cftype *cft)
+{
+
+	struct blkcg *blkcg = css_to_blkcg(css);
+	if (blkcg)
+		return (u64)blkcg->buffered_write_bps;
+	return 0;
+}
+
+static u64 tg_prfill_throttle_stat(struct seq_file *sf, struct blkg_policy_data *pd,
+			       int off)
+{
+	struct throtl_grp *tg = pd_to_tg(pd);
+	struct throtl_data *td = tg->td;
+	unsigned long read_slice = tg->slice_end[READ] - tg->slice_start[READ];
+	unsigned long write_slice = tg->slice_end[WRITE] - tg->slice_start[WRITE];
+
+	const char *dname = blkg_dev_name(pd->blkg);
+
+	if (!dname)
+		return 0;
+
+	seq_printf(sf, "%s limit_valid:[%d %d] limit_index=%d iops=%u/%u iops_low=%u/%u iops_max=%u/%u bio_queued=%u/%u slice=%lu/%lu io_disp=[%u/%u]\n",
+			dname,
+			td->limit_valid[0], td->limit_valid[1], td->limit_index,
+			tg_iops_limit(tg,READ), tg_iops_limit(tg, WRITE),
+			tg->iops[READ][LIMIT_LOW], tg->iops[WRITE][LIMIT_LOW],
+			tg->iops[READ][LIMIT_MAX], tg->iops[WRITE][LIMIT_MAX],
+			tg->service_queue.nr_queued[READ], tg->service_queue.nr_queued[WRITE],
+			read_slice, write_slice,
+			tg->io_disp[READ], tg->io_disp[WRITE]
+			);
+	return 0;
+}
+
+static int blkg_print_throttle_stat(struct seq_file *sf, void *v)
+{
+	blkcg_print_blkgs(sf, css_to_blkcg(seq_css(sf)), tg_prfill_throttle_stat,
+			  &blkcg_policy_throtl, seq_cft(sf)->private, false);
+	return 0;
+}
+
+static int blkcg_print_readwrite_ratio(struct seq_file *sf, void *v)
+{
+
+	struct blkcg *blkcg = css_to_blkcg(seq_css(sf));
+
+	if (blkcg)
+		seq_printf(sf, "%u\n", blkcg->readwrite_dynamic_ratio);
+
+	return 0;
+}
+
+static ssize_t blkcg_set_readwrite_ratio(struct kernfs_open_file *of,
+					  char *buf, size_t nbytes, loff_t off)
+{
+	struct blkcg *blkcg = css_to_blkcg(of_css(of));
+	unsigned int v;
+
+	if (!sysctl_io_qos_enabled)
+		return -EPERM;
+
+	if (kstrtou32(buf, 0, &v))
+		return -EINVAL;
+
+	if (v > MAX_READ_RATIO)
+		return -ERANGE;
+
+	if (blkcg)
+		blkcg->readwrite_dynamic_ratio = v;
+
+	return nbytes;
+}
+
+
 static struct cftype throtl_legacy_files[] = {
 	{
 		.name = "throttle.read_bps_device",
@@ -1478,6 +1739,12 @@ static struct cftype throtl_legacy_files[] = {
 		.write = tg_set_conf_u64,
 	},
 	{
+		.name = "throttle.readwrite_bps_device",
+		.private = offsetof(struct throtl_grp, bps[READWRITE][LIMIT_MAX]),
+		.seq_show = tg_print_conf_u64,
+		.write = tg_set_conf_u64,
+	},
+	{
 		.name = "throttle.read_iops_device",
 		.private = offsetof(struct throtl_grp, iops[READ][LIMIT_MAX]),
 		.seq_show = tg_print_conf_uint,
@@ -1488,6 +1755,17 @@ static struct cftype throtl_legacy_files[] = {
 		.private = offsetof(struct throtl_grp, iops[WRITE][LIMIT_MAX]),
 		.seq_show = tg_print_conf_uint,
 		.write = tg_set_conf_uint,
+	},
+ 	{
+		.name = "throttle.readwrite_iops_device",
+		.private = offsetof(struct throtl_grp, iops[READWRITE][LIMIT_MAX]),
+		.seq_show = tg_print_conf_uint,
+		.write = tg_set_conf_uint,
+	},
+	{
+		.name = "throttle.readwrite_dynamic_ratio",
+		.seq_show = blkcg_print_readwrite_ratio,
+		.write = blkcg_set_readwrite_ratio,
 	},
 	{
 		.name = "throttle.io_service_bytes",
@@ -1509,6 +1787,26 @@ static struct cftype throtl_legacy_files[] = {
 		.private = (unsigned long)&blkcg_policy_throtl,
 		.seq_show = blkg_print_stat_ios_recursive,
 	},
+	{
+        	.name = "throttle.buffered_write_bps",
+        	.read_u64 = tg_read_buffered_write_bps,
+		.write_u64 = tg_set_buffered_write_bps,
+		.max_write_len = 256,
+	},
+	{
+		.name = "throttle.stat",
+		.seq_show = blkg_print_throttle_stat,
+	},
+#ifdef CONFIG_PSI
+	{
+		.name = "io.pressure",
+		.flags = CFTYPE_NO_PREFIX,
+		.seq_show = cgroup_io_pressure_show,
+		.write = cgroup_io_pressure_write,
+		.poll = cgroup_pressure_poll,
+		.release = cgroup_pressure_release,
+	},
+#endif /* CONFIG_PSI */
 	{ }	/* terminate */
 };
 
@@ -1517,7 +1815,7 @@ static u64 tg_prfill_limit(struct seq_file *sf, struct blkg_policy_data *pd,
 {
 	struct throtl_grp *tg = pd_to_tg(pd);
 	const char *dname = blkg_dev_name(pd->blkg);
-	char bufs[4][21] = { "max", "max", "max", "max" };
+	char bufs[6][21] = { "max", "max", "max", "max", "max", "max"};
 	u64 bps_dft;
 	unsigned int iops_dft;
 	char idle_time[26] = "";
@@ -1536,8 +1834,10 @@ static u64 tg_prfill_limit(struct seq_file *sf, struct blkg_policy_data *pd,
 
 	if (tg->bps_conf[READ][off] == bps_dft &&
 	    tg->bps_conf[WRITE][off] == bps_dft &&
+	    tg->bps_conf[READWRITE][off] == bps_dft &&
 	    tg->iops_conf[READ][off] == iops_dft &&
 	    tg->iops_conf[WRITE][off] == iops_dft &&
+	    tg->iops_conf[READWRITE][off] == iops_dft &&
 	    (off != LIMIT_LOW ||
 	     (tg->idletime_threshold_conf == DFL_IDLE_THRESHOLD &&
 	      tg->latency_target_conf == DFL_LATENCY_TARGET)))
@@ -1549,12 +1849,18 @@ static u64 tg_prfill_limit(struct seq_file *sf, struct blkg_policy_data *pd,
 	if (tg->bps_conf[WRITE][off] != U64_MAX)
 		snprintf(bufs[1], sizeof(bufs[1]), "%llu",
 			tg->bps_conf[WRITE][off]);
+	if (tg->bps_conf[READWRITE][off] != U64_MAX)
+		snprintf(bufs[2], sizeof(bufs[2]), "%llu",
+			tg->bps_conf[READWRITE][off]);
 	if (tg->iops_conf[READ][off] != UINT_MAX)
-		snprintf(bufs[2], sizeof(bufs[2]), "%u",
+		snprintf(bufs[3], sizeof(bufs[3]), "%u",
 			tg->iops_conf[READ][off]);
 	if (tg->iops_conf[WRITE][off] != UINT_MAX)
-		snprintf(bufs[3], sizeof(bufs[3]), "%u",
+		snprintf(bufs[4], sizeof(bufs[4]), "%u",
 			tg->iops_conf[WRITE][off]);
+	if (tg->iops_conf[READWRITE][off] != UINT_MAX)
+		snprintf(bufs[5], sizeof(bufs[5]), "%u",
+			tg->iops_conf[READWRITE][off]);
 	if (off == LIMIT_LOW) {
 		if (tg->idletime_threshold_conf == ULONG_MAX)
 			strcpy(idle_time, " idle=max");
@@ -1569,9 +1875,9 @@ static u64 tg_prfill_limit(struct seq_file *sf, struct blkg_policy_data *pd,
 				" latency=%lu", tg->latency_target_conf);
 	}
 
-	seq_printf(sf, "%s rbps=%s wbps=%s riops=%s wiops=%s%s%s\n",
-		   dname, bufs[0], bufs[1], bufs[2], bufs[3], idle_time,
-		   latency_time);
+	seq_printf(sf, "%s rbps=%s wbps=%s rwbps=%s riops=%s wiops=%s rwiops=%s%s%s\n",
+		   dname, bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5],
+		   idle_time, latency_time);
 	return 0;
 }
 
@@ -1588,7 +1894,7 @@ static ssize_t tg_set_limit(struct kernfs_open_file *of,
 	struct blkcg *blkcg = css_to_blkcg(of_css(of));
 	struct blkg_conf_ctx ctx;
 	struct throtl_grp *tg;
-	u64 v[4];
+	u64 v[6];
 	unsigned long idle_time;
 	unsigned long latency_time;
 	int ret;
@@ -1602,8 +1908,10 @@ static ssize_t tg_set_limit(struct kernfs_open_file *of,
 
 	v[0] = tg->bps_conf[READ][index];
 	v[1] = tg->bps_conf[WRITE][index];
-	v[2] = tg->iops_conf[READ][index];
-	v[3] = tg->iops_conf[WRITE][index];
+	v[2] = tg->bps_conf[READWRITE][index];
+	v[3] = tg->iops_conf[READ][index];
+	v[4] = tg->iops_conf[WRITE][index];
+	v[5] = tg->iops_conf[READWRITE][index];
 
 	idle_time = tg->idletime_threshold_conf;
 	latency_time = tg->latency_target_conf;
@@ -1634,10 +1942,14 @@ static ssize_t tg_set_limit(struct kernfs_open_file *of,
 			v[0] = val;
 		else if (!strcmp(tok, "wbps"))
 			v[1] = val;
+		else if (!strcmp(tok, "rwbps") && val > 1)
+			v[2] = val;
 		else if (!strcmp(tok, "riops"))
-			v[2] = min_t(u64, val, UINT_MAX);
-		else if (!strcmp(tok, "wiops"))
 			v[3] = min_t(u64, val, UINT_MAX);
+		else if (!strcmp(tok, "wiops"))
+			v[4] = min_t(u64, val, UINT_MAX);
+		else if (!strcmp(tok, "rwiops") && val > 1)
+			v[5] = min_t(u64, val, UINT_MAX);
 		else if (off == LIMIT_LOW && !strcmp(tok, "idle"))
 			idle_time = val;
 		else if (off == LIMIT_LOW && !strcmp(tok, "latency"))
@@ -1648,14 +1960,18 @@ static ssize_t tg_set_limit(struct kernfs_open_file *of,
 
 	tg->bps_conf[READ][index] = v[0];
 	tg->bps_conf[WRITE][index] = v[1];
-	tg->iops_conf[READ][index] = v[2];
-	tg->iops_conf[WRITE][index] = v[3];
+	tg->bps_conf[READWRITE][index] = v[2];
+	tg->iops_conf[READ][index] = v[3];
+	tg->iops_conf[WRITE][index] = v[4];
+	tg->iops_conf[READWRITE][index] = v[5];
 
 	if (index == LIMIT_MAX) {
 		tg->bps[READ][index] = v[0];
 		tg->bps[WRITE][index] = v[1];
-		tg->iops[READ][index] = v[2];
-		tg->iops[WRITE][index] = v[3];
+		tg->bps[READWRITE][index] = v[2];
+		tg->iops[READ][index] = v[3];
+		tg->iops[WRITE][index] = v[4];
+		tg->iops[READWRITE][index] = v[5];
 	}
 	tg->bps[READ][LIMIT_LOW] = min(tg->bps_conf[READ][LIMIT_LOW],
 		tg->bps_conf[READ][LIMIT_MAX]);
@@ -2140,6 +2456,9 @@ bool blk_throtl_bio(struct request_queue *q, struct blkcg_gq *blkg,
 
 again:
 	while (true) {
+		if (time_before(tg->arrive_time[rw], jiffies))
+			tg->arrive_time[rw] = jiffies;
+
 		if (tg->last_low_overflow_time[rw] == 0)
 			tg->last_low_overflow_time[rw] = jiffies;
 		throtl_downgrade_check(tg);
@@ -2400,6 +2719,8 @@ int blk_throtl_init(struct request_queue *q)
 	td->limit_index = LIMIT_MAX;
 	td->low_upgrade_time = jiffies;
 	td->low_downgrade_time = jiffies;
+	td->throtl_slice = DFL_THROTL_SLICE_HD;
+	td->filtered_latency = LATENCY_FILTERED_HD;
 
 	/* activate policy */
 	ret = blkcg_activate_policy(q, &blkcg_policy_throtl);
@@ -2414,6 +2735,7 @@ int blk_throtl_init(struct request_queue *q)
 void blk_throtl_exit(struct request_queue *q)
 {
 	BUG_ON(!q->td);
+	del_timer_sync(&q->td->service_queue.pending_timer);
 	throtl_shutdown_wq(q);
 	blkcg_deactivate_policy(q, &blkcg_policy_throtl);
 	free_percpu(q->td->latency_buckets[READ]);
@@ -2484,5 +2806,24 @@ static int __init throtl_init(void)
 
 	return blkcg_policy_register(&blkcg_policy_throtl);
 }
+
+static int __init throtl_hierarchy_setup(char *str)
+{
+	int val;
+
+	if (!str)
+		return -EINVAL;
+
+	if (!strcmp(str, "0"))
+		val = 0;
+	else if (!strcmp(str, "1"))
+		val = 1;
+
+	throtl_hierarchy = val;
+	printk("blk_throtl_hierarchy %s\n", val==0 ? "disabled" : "enabled");
+
+	return 0;
+}
+early_param("blk_throtl_hierarchy", throtl_hierarchy_setup);
 
 module_init(throtl_init);

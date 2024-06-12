@@ -28,7 +28,7 @@ echo_red() {
 
 info() {
 	echo_green -n "info: " >&2
-	echo "$@"
+	echo "$@" >&2
 }
 
 warn() {
@@ -90,13 +90,11 @@ cat_repo_file() {
 # $1: keyword
 # $2: optional git ref, if not set current Makefile is used
 # $3: optional git repo
-get_dist_makefile_var() {
-	local _sedexp="/^$1\s*[:?]?=\s*(.*)/{s/^\s*^$1\s*[:?]?=\s*//;h};\${x;p}"
-	local _gitref=$2
-	local _repo=${3:-$TOPDIR}
+get_makefile_var() {
 	local _val
+	local _sedexp="/^${1}[[:space:]]*[:?]?=[[:space:]]*(.*)/{s/^${1}[[:space:]]*[:?]?=[[:space:]]*//;h;};\${x;p;}"
 
-	_val=$(cat_repo_file "dist/Makefile" "$_gitref" "$_repo" | sed -nE -e "$_sedexp")
+	_val=$(sed -nE -e "$_sedexp")
 	case $_val in
 		*\$* )
 			die "Can't parse Makefile variable '$1', it references to other variables."
@@ -106,15 +104,33 @@ get_dist_makefile_var() {
 	echo "$_val"
 }
 
+# $1: keyword
+# $2: optional git ref, if not set current Makefile is used
+# $3: optional git repo
+get_dist_makefile_var() {
+	local _var=$1
+	local _gitref=$2
+
+	cat_repo_file "dist/Makefile" "$_gitref" | get_makefile_var "$1"
+}
+
 [ "$TOPDIR" ] || TOPDIR=$(git rev-parse --show-toplevel 2>/dev/null)
 [ "$TOPDIR" ] || TOPDIR="$(realpath "$(dirname "$(realpath "$0")")/../..")"
-[ "$VENDOR" ] || VENDOR=$(get_dist_makefile_var VENDOR)
 [ "$DISTPATH" ] || DISTPATH=$(get_dist_makefile_var DISTPATH)
+
+[ -s "$DISTPATH/.distenv" ] && source "$DISTPATH/.distenv"
 [ "$DISTDIR" ] || DISTDIR=$TOPDIR/$DISTPATH
 [ "$SOURCEDIR" ] || SOURCEDIR=$DISTDIR/rpm/SOURCES
 [ "$SPEC_ARCH" ] || SPEC_ARCH=$(get_dist_makefile_var SPEC_ARCH)
-# If KDIST is not set (or it's set to "-" wnich is illegal value for KDIST), read from dist Makefile.
+
+# Meta values, if not set read from dist Makefile. (If set to empty, respect the empty value)
 [ "${KDIST--}" == - ] && KDIST=$(get_dist_makefile_var KDIST)
+[ "${VENDOR--}" == -  ] && VENDOR=$(get_dist_makefile_var VENDOR)
+[ "${URL--}" == -  ] && URL=$(get_dist_makefile_var URL)
+if [ "$(echo "$VENDOR_CAPITALIZED" | tr '[:upper:]' '[:lower:]')" != "$(echo "$VENDOR" | tr '[:upper:]' '[:lower:]')" ]; then
+	VENDOR_CAPITALIZED=$(echo "$VENDOR" | sed 's/./\U&/')
+	info "Overriding VENDOR_CAPITALIZED to '$VENDOR_CAPITALIZED'"
+fi
 
 if ! [ -s "$TOPDIR/Makefile" ]; then
 	echo "Dist tools can only be run within a valid Linux Kernel git workspace." >&2
@@ -143,7 +159,7 @@ get_kernel_arch () {
 			echo "riscv"
 			;;
 		loongarch64 )
-			echo "loongarch64"
+			echo "loongarch"
 			;;
 		arm64 | aarch64 )
 			echo "arm64"

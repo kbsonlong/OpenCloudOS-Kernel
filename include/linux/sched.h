@@ -29,6 +29,7 @@
 #include <linux/signal_types.h>
 #include <linux/mm_types_task.h>
 #include <linux/task_io_accounting.h>
+#include <linux/kref.h>
 #include <linux/posix-timers.h>
 #include <linux/rseq.h>
 #include <linux/kabi.h>
@@ -282,6 +283,21 @@ extern struct root_domain def_root_domain;
 extern struct mutex sched_domains_mutex;
 #endif
 
+extern int __sched_setscheduler(struct task_struct *p,
+				const struct sched_attr *attr,
+				bool user, bool pi);
+#ifdef CONFIG_BT_SCHED
+#define TASK_SUM_EXEC_RUNTIME(tsk)  \
+	(unsigned long long)((tsk)->se.sum_exec_runtime + (tsk)->bt.sum_exec_runtime)
+struct cgroup;
+#else
+#define TASK_SUM_EXEC_RUNTIME(tsk)   \
+	(unsigned long long)((tsk)->se.sum_exec_runtime)
+#endif
+
+#define SCHED_LOAD_SHIFT        10
+#define SCHED_LOAD_SCALE        (1L << SCHED_LOAD_SHIFT)
+
 struct sched_info {
 #ifdef CONFIG_SCHED_INFO
 	/* Cumulative counters: */
@@ -310,6 +326,19 @@ struct sched_info {
 	unsigned long			utime;
 
 #endif /* CONFIG_SCHED_INFO */
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
+};
+#endif
+
+struct sched_rqm {
+	/* Record the timestamp that task is stalled */
+	unsigned long long last_queued;
+	/* Last exec runtime that cgroup ran on specific cpu */
+	unsigned long long last_cgroup_exec_runtime;
+	/* Last exec runtime that the same prioiry of cgroup ran on specific cpu */
+	unsigned long long last_cgroup_prio_exec_runtime;
 };
 
 /*
@@ -329,7 +358,11 @@ struct sched_info {
 struct load_weight {
 	unsigned long			weight;
 	u32				inv_weight;
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 /**
  * struct util_est - Estimation utilization of FAIR tasks
@@ -414,23 +447,41 @@ struct sched_avg {
 	struct util_est			util_est;
 } ____cacheline_aligned;
 
+struct sched_avg_bt {
+       u64                     last_update_time;
+       u64                     load_sum;
+       u32                     util_sum;
+       u32                     period_contrib;
+       unsigned long           load_avg;
+       unsigned long           util_avg;
+};
+
 struct sched_statistics {
 #ifdef CONFIG_SCHEDSTATS
 	u64				wait_start;
 	u64				wait_max;
 	u64				wait_count;
 	u64				wait_sum;
+	u64				wait_avg;
+
 	u64				iowait_count;
 	u64				iowait_sum;
 
 	u64				sleep_start;
 	u64				sleep_max;
 	s64				sum_sleep_runtime;
+	u64				sleep_avg;
 
 	u64				block_start;
 	u64				block_max;
+	u64				block_avg;
+
 	u64				exec_max;
 	u64				slice_max;
+	u64				slice_avg;
+
+	u64				wakeup_start;
+	u64				running_avg;
 
 	u64				nr_migrations_cold;
 	u64				nr_failed_migrations_affine;
@@ -467,6 +518,11 @@ struct sched_entity {
 
 	struct sched_statistics		statistics;
 
+#ifdef CONFIG_MEM_QOS
+	int				in_exp_reclaim;
+	struct list_head		exp_reclaim_node;
+#endif
+
 #ifdef CONFIG_FAIR_GROUP_SCHED
 	int				depth;
 	struct sched_entity		*parent;
@@ -476,6 +532,7 @@ struct sched_entity {
 	struct cfs_rq			*my_q;
 #endif
 
+	int				latency_weight;
 #ifdef CONFIG_SMP
 	/*
 	 * Per entity load average tracking.
@@ -491,6 +548,31 @@ struct sched_entity {
 	KABI_RESERVE(3);
 	KABI_RESERVE(4);
 };
+
+#ifdef CONFIG_BT_SCHED
+struct sched_bt_entity {
+	struct load_weight	load;
+	struct rb_node          run_node;
+	struct list_head	group_node;
+	unsigned int            on_rq;
+
+	u64                     exec_start;
+	u64                     sum_exec_runtime;
+	u64                     vruntime;
+	u64                     prev_sum_exec_runtime;
+
+#ifdef CONFIG_BT_GROUP_SCHED
+	int			depth;
+	struct sched_bt_entity	*parent;
+	struct bt_rq		*bt_rq;
+	struct bt_rq		*bt_my_q;
+#endif
+
+#ifdef CONFIG_SMP
+	struct sched_avg_bt	bt_avg;
+#endif
+};
+#endif
 
 struct sched_rt_entity {
 	struct list_head		run_list;
@@ -508,7 +590,11 @@ struct sched_rt_entity {
 	/* rq "owned" by this entity/group: */
 	struct rt_rq			*my_q;
 #endif
-} __randomize_layout;
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned __randomize_layout;
+#else
+};
+#endif
 
 struct sched_dl_entity {
 	struct rb_node			rb_node;
@@ -540,10 +626,6 @@ struct sched_dl_entity {
 	 * task has to wait for a replenishment to be performed at the
 	 * next firing of dl_timer.
 	 *
-	 * @dl_boosted tells if we are boosted due to DI. If so we are
-	 * outside bandwidth enforcement mechanism (but only until we
-	 * exit the critical section);
-	 *
 	 * @dl_yielded tells if task gave up the CPU before consuming
 	 * all its available runtime during the last job.
 	 *
@@ -558,7 +640,6 @@ struct sched_dl_entity {
 	 * overruns.
 	 */
 	unsigned int			dl_throttled      : 1;
-	unsigned int			dl_boosted        : 1;
 	unsigned int			dl_yielded        : 1;
 	unsigned int			dl_non_contending : 1;
 	unsigned int			dl_overrun	  : 1;
@@ -578,7 +659,19 @@ struct sched_dl_entity {
 	 */
 	struct hrtimer inactive_timer;
 
+#ifdef CONFIG_RT_MUTEXES
+	/*
+	 * Priority Inheritance. When a DEADLINE scheduling entity is boosted
+	 * pi_se points to the donor, otherwise points to the dl_se it belongs
+	 * to (the original one/itself).
+	 */
+	struct sched_dl_entity *pi_se;
+#endif
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 #ifdef CONFIG_UCLAMP_TASK
 /* Number of utilization clamp buckets (shorter alias) */
@@ -636,6 +729,14 @@ struct wake_q_node {
 	struct wake_q_node *next;
 };
 
+#ifdef CONFIG_SECURITY_MONITOR
+struct security_moni_info {
+	struct kref refcount;
+	long size;
+	char buffer[0];
+};
+#endif
+
 struct task_struct {
 #ifdef CONFIG_THREAD_INFO_IN_TASK
 	/*
@@ -657,6 +758,9 @@ struct task_struct {
 	refcount_t			usage;
 	/* Per task flags (PF_*), defined further below: */
 	unsigned int			flags;
+#ifdef CONFIG_BT_SCHED
+	unsigned int			nflags;
+#endif
 	unsigned int			ptrace;
 
 #ifdef CONFIG_SMP
@@ -679,6 +783,13 @@ struct task_struct {
 	 */
 	int				recent_used_cpu;
 	int				wake_cpu;
+#ifdef CONFIG_HT_ISOLATE
+	int				ht_sensi_type;
+#endif
+#endif
+#ifdef CONFIG_SECURITY_MONITOR
+	struct security_moni_info	*par_moni_info;
+	struct security_moni_info	*my_moni_info;
 #endif
 	int				on_rq;
 
@@ -686,14 +797,24 @@ struct task_struct {
 	int				static_prio;
 	int				normal_prio;
 	unsigned int			rt_priority;
+	int				latency_prio;
 
 	const struct sched_class	*sched_class;
 	struct sched_entity		se;
+#ifdef CONFIG_BT_SCHED
+	struct sched_bt_entity		bt;
+#endif
 	struct sched_rt_entity		rt;
+	struct sched_dl_entity		dl;
+
+#ifdef CONFIG_SCHED_CORE
+	struct rb_node			core_node;
+	unsigned long			core_cookie;
+	unsigned int			core_occupation;
+#endif
 #ifdef CONFIG_CGROUP_SCHED
 	struct task_group		*sched_task_group;
 #endif
-	struct sched_dl_entity		dl;
 
 #ifdef CONFIG_UCLAMP_TASK
 	/* Clamp values requested for a scheduling entity */
@@ -732,6 +853,7 @@ struct task_struct {
 #endif /* #ifdef CONFIG_TASKS_RCU */
 
 	struct sched_info		sched_info;
+	struct sched_rqm		sched_rqm;
 
 	struct list_head		tasks;
 #ifdef CONFIG_SMP
@@ -782,6 +904,10 @@ struct task_struct {
 #ifdef CONFIG_MEMCG
 	unsigned			in_user_fault:1;
 #endif
+#ifdef CONFIG_LRU_GEN
+	/* whether the LRU algorithm may apply to this access */
+	unsigned			in_lru_fault:1;
+#endif
 #ifdef CONFIG_COMPAT_BRK
 	unsigned			brk_randomized:1;
 #endif
@@ -792,8 +918,11 @@ struct task_struct {
 	unsigned			frozen:1;
 #endif
 #ifdef CONFIG_BLK_CGROUP
-	/* to be used once the psi infrastructure lands upstream. */
 	unsigned			use_memdelay:1;
+#endif
+#ifdef CONFIG_PSI
+	/* Stalled due to lack of memory */
+	unsigned			in_memstall:1;
 #endif
 
 	unsigned long			atomic_flags; /* Flags requiring atomic access. */
@@ -1262,6 +1391,7 @@ struct task_struct {
 	int				pagefault_disabled;
 #ifdef CONFIG_MMU
 	struct task_struct		*oom_reaper_list;
+	struct timer_list		oom_reaper_timer;
 #endif
 #ifdef CONFIG_VMAP_STACK
 	struct vm_struct		*stack_vm_area;
@@ -1292,6 +1422,13 @@ struct task_struct {
 					__mce_reserved : 62;
 
 	struct callback_head		mce_kill_me;
+	int				mce_count;
+#endif
+#ifdef CONFIG_MEM_QOS
+	unsigned int			mem_reclaimed;
+	/* record the exit timestamp when task is killed by priority_oom_kill_process */
+	u64				exit_timestamp;
+	unsigned int			mem_throttle_ms;
 #endif
 
 	/*
@@ -1485,7 +1622,6 @@ extern struct pid *cad_pid;
 #define PF_MEMALLOC		0x00000800	/* Allocating memory */
 #define PF_NPROC_EXCEEDED	0x00001000	/* set_user() noticed that RLIMIT_NPROC was exceeded */
 #define PF_USED_MATH		0x00002000	/* If unset the fpu must be initialized before use */
-#define PF_USED_ASYNC		0x00004000	/* Used async_schedule*(), used by module init */
 #define PF_NOFREEZE		0x00008000	/* This thread should not be frozen */
 #define PF_FROZEN		0x00010000	/* Frozen for system suspend */
 #define PF_KSWAPD		0x00020000	/* I am kswapd */
@@ -1495,13 +1631,14 @@ extern struct pid *cad_pid;
 #define PF_KTHREAD		0x00200000	/* I am a kernel thread */
 #define PF_RANDOMIZE		0x00400000	/* Randomize virtual address space */
 #define PF_SWAPWRITE		0x00800000	/* Allowed to write to swap */
-#define PF_MEMSTALL		0x01000000	/* Stalled due to lack of memory */
 #define PF_UMH			0x02000000	/* I'm an Usermodehelper process */
 #define PF_NO_SETAFFINITY	0x04000000	/* Userland is not allowed to meddle with cpus_mask */
 #define PF_MCE_EARLY		0x08000000      /* Early kill for mce process policy */
 #define PF_MEMALLOC_NOCMA	0x10000000	/* All allocation request will have _GFP_MOVABLE cleared */
 #define PF_FREEZER_SKIP		0x40000000	/* Freezer should not count it as freezable */
 #define PF_SUSPEND_TASK		0x80000000      /* This thread called freeze_processes() and should not be frozen */
+
+#define TNF_SCHED_BT		0x00000001	/* BT TASK*/
 
 /*
  * Only the _current_ task can read/write to tsk->flags, but other
@@ -1531,7 +1668,7 @@ extern struct pid *cad_pid;
 #define tsk_used_math(p)			((p)->flags & PF_USED_MATH)
 #define used_math()				tsk_used_math(current)
 
-static inline bool is_percpu_thread(void)
+static __always_inline bool is_percpu_thread(void)
 {
 #ifdef CONFIG_SMP
 	return (current->flags & PF_NO_SETAFFINITY) &&
@@ -1599,6 +1736,9 @@ current_restore_flags(unsigned long orig_flags, unsigned long flags)
 	current->flags |= orig_flags & flags;
 }
 
+#ifdef CONFIG_MEM_QOS
+extern int exp_thread_group_exit(struct task_struct *p);
+#endif
 extern int cpuset_cpumask_can_shrink(const struct cpumask *cur, const struct cpumask *trial);
 extern int task_can_attach(struct task_struct *p, const struct cpumask *cs_cpus_allowed);
 #ifdef CONFIG_SMP
@@ -1620,20 +1760,11 @@ extern int yield_to(struct task_struct *p, bool preempt);
 extern void set_user_nice(struct task_struct *p, long nice);
 extern int task_prio(const struct task_struct *p);
 
-/**
- * task_nice - return the nice value of a given task.
- * @p: the task in question.
- *
- * Return: The nice value [ -20 ... 0 ... 19 ].
- */
-static inline int task_nice(const struct task_struct *p)
-{
-	return PRIO_TO_NICE((p)->static_prio);
-}
-
+extern int task_nice(const struct task_struct *p);
 extern int can_nice(const struct task_struct *p, const int nice);
 extern int task_curr(const struct task_struct *p);
 extern int idle_cpu(int cpu);
+extern int idle_bt_cpu(int cpu);
 extern int available_idle_cpu(int cpu);
 extern int sched_setscheduler(struct task_struct *, int, const struct sched_param *);
 extern int sched_setscheduler_nocheck(struct task_struct *, int, const struct sched_param *);
@@ -2027,5 +2158,15 @@ const struct sched_avg *sched_trace_rq_avg_irq(struct rq *rq);
 int sched_trace_rq_cpu(struct rq *rq);
 
 const struct cpumask *sched_trace_rd_span(struct root_domain *rd);
+
+#ifdef CONFIG_SCHED_CORE
+extern void sched_core_free(struct task_struct *tsk);
+extern void sched_core_fork(struct task_struct *p);
+extern int sched_core_share_pid(unsigned int cmd, pid_t pid, enum pid_type type,
+				unsigned long uaddr);
+#else
+static inline void sched_core_free(struct task_struct *tsk) { }
+static inline void sched_core_fork(struct task_struct *p) { }
+#endif
 
 #endif

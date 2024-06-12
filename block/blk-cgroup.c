@@ -31,6 +31,7 @@
 #include <linux/tracehook.h>
 #include <linux/psi.h>
 #include <linux/percpu.h>
+#include <linux/percpu_counter.h>
 #include "blk.h"
 
 #define MAX_KEY_LEN 100
@@ -272,9 +273,10 @@ static struct blkcg_dkstats *blkcg_dkstats_alloc(struct hd_struct *hd)
 
 	ds->part = hd;
 	INIT_LIST_HEAD(&ds->list_node);
-	INIT_LIST_HEAD(&ds->alloc_node);
 
 #ifdef	CONFIG_SMP
+	INIT_LIST_HEAD(&ds->alloc_node);
+
 	/* percpu can't alloc inside IO path */
 	spin_lock_irqsave(&alloc_lock, flags);
 	list_add(&ds->alloc_node, &alloc_list);
@@ -302,9 +304,9 @@ static void blkcg_dkstats_free(struct blkcg_dkstats *ds)
 {
 #ifdef CONFIG_SMP
 	if (!list_empty(&ds->alloc_node)) {
-		spin_lock_irq(&alloc_lock);
+		spin_lock(&alloc_lock);
 		list_del_init(&ds->alloc_node);
-		spin_unlock_irq(&alloc_lock);
+		spin_unlock(&alloc_lock);
 	}
 #endif
 	list_del_init(&ds->list_node);
@@ -320,7 +322,7 @@ static void blkcg_dkstats_free_all(struct request_queue *q)
 		struct blkcg *blkcg = blkg->blkcg;
 		struct blkcg_dkstats *ds, *ns;
 
-		spin_lock_irq(&blkcg->lock);
+		spin_lock(&blkcg->lock);
 		list_for_each_entry_safe(ds, ns, &blkcg->dkstats_list, list_node) {
 			if (part_to_disk(ds->part)->queue != q)
 				continue;
@@ -330,7 +332,7 @@ static void blkcg_dkstats_free_all(struct request_queue *q)
 
 			blkcg_dkstats_free(ds);
 		}
-		spin_unlock_irq(&blkcg->lock);
+		spin_unlock(&blkcg->lock);
 	}
 	spin_unlock_irq(&q->queue_lock);
 }
@@ -707,12 +709,11 @@ static void blkcg_dkstats_seqf_dummy(struct blkcg *blkcg, struct hd_struct *hd,
 {
 	char buf[BDEVNAME_SIZE];
 	seq_printf(seqf, "%4d %7d %s %lu %lu %lu "
-		   "%u %lu %lu %lu %u %u %u %u %u %u\n",
+		   "%u %lu %lu %lu %u %u %u %u %u %u %u %u\n",
 		   MAJOR(part_devt(hd)), MINOR(part_devt(hd)),
 		   disk_name(part_to_disk(hd), hd->partno, buf),
 		   0UL, 0UL, 0UL, 0U, 0UL, 0UL, 0UL, 0U, 0U, 0U,
-		   0U, jiffies_to_msecs(part_stat_read(hd, io_ticks)),
-		   jiffies_to_msecs(part_stat_read(hd, time_in_queue)));
+		   0U, 0U, 0U, 0U, 0U);
 }
 
 static void blkcg_dkstats_seqf_print(struct blkcg *blkcg, struct hd_struct *hd,
@@ -721,24 +722,91 @@ static void blkcg_dkstats_seqf_print(struct blkcg *blkcg, struct hd_struct *hd,
 	char buf[BDEVNAME_SIZE];
 	unsigned long rd_nsecs = blkcg_part_stat_read(blkcg, hd, nsecs[READ]);
 	unsigned long wr_nsecs = blkcg_part_stat_read(blkcg, hd, nsecs[WRITE]);
-	struct request_queue *q = part_to_disk(hd)->queue;
+	struct request_queue *q;
 
+	/* hidded inactive disks for this cgroup */
+	if (!blkcg_part_stat_read(blkcg, hd, ios[READ]) &&
+	    !blkcg_part_stat_read(blkcg, hd, ios[WRITE])) {
+		blkcg_dkstats_seqf_dummy(blkcg, hd, seqf);
+		return;
+	}
+
+	q = part_to_disk(hd)->queue;
 	sync_io_ticks(hd, blk_queue_quiesced(q) || part_in_flight(q, hd) > 0);
 	seq_printf(seqf, "%4d %7d %s %lu %lu %lu "
-		   "%u %lu %lu %lu %u %u %u %u %u %u\n",
+		   "%u %lu %lu %lu %u %u %u %u %u %u %u %u\n",
 		   MAJOR(part_devt(hd)), MINOR(part_devt(hd)),
 		   disk_name(part_to_disk(hd), hd->partno, buf),
 		   blkcg_part_stat_read(blkcg, hd, ios[READ]),
 		   blkcg_part_stat_read(blkcg, hd, merges[READ]),
 		   blkcg_part_stat_read(blkcg, hd, sectors[READ]),
-		   (unsigned int)rd_nsecs / 1000000,
+		   (unsigned int)(rd_nsecs / 1000000),
 		   blkcg_part_stat_read(blkcg, hd, ios[WRITE]),
 		   blkcg_part_stat_read(blkcg, hd, merges[WRITE]),
 		   blkcg_part_stat_read(blkcg, hd, sectors[WRITE]),
-		   (unsigned int)wr_nsecs / 1000000, 0,
-		   (unsigned int)(rd_nsecs + wr_nsecs) / 100000, 0,
+		   (unsigned int)(wr_nsecs / 1000000), 0U,
 		   jiffies_to_msecs(part_stat_read(hd, io_ticks)),
-		   jiffies_to_msecs(part_stat_read(hd, time_in_queue)));
+		   0U, 0U, 0U, 0U, 0U);
+}
+
+static void blkcg_dkstats_block_free_all(struct blkcg *blkcg)
+{
+	struct blkcg_dkstats_block *db, *nb;
+
+	/* The caller need to hold the blkcg->lock */
+	list_for_each_entry_safe(db, nb, &blkcg->dkstats_block_list, list_node) {
+		list_del(&db->list_node);
+		kfree(db);
+	}
+}
+
+static void blkcg_dkstats_unblock(struct blkcg *blkcg, const char *name)
+{
+	struct blkcg_dkstats_block *block;
+
+	/* The caller need to hold the blkcg->lock */
+	list_for_each_entry(block, &blkcg->dkstats_block_list, list_node) {
+		if (!strncmp(block->disk_name, name, DISK_NAME_LEN)) {
+			list_del(&block->list_node);
+			kfree(block);
+			break;
+		}
+	}
+}
+
+static int blkcg_dkstats_should_block(struct blkcg *blkcg, const char *name)
+{
+	struct blkcg_dkstats_block *block;
+	int ret = 0;
+
+	spin_lock_irq(&blkcg->lock);
+	list_for_each_entry(block, &blkcg->dkstats_block_list, list_node) {
+		if (!strncmp(block->disk_name, name, DISK_NAME_LEN)) {
+			ret = 1;
+			break;
+		}
+	}
+	spin_unlock_irq(&blkcg->lock);
+	return ret;
+}
+
+static int blkcg_dkstats_verify_disk(const char *name)
+{
+	struct class_dev_iter iter;
+	struct device *dev;
+	int ret = 0;
+
+	class_dev_iter_init(&iter, &block_class, NULL, &disk_type);
+	while ((dev = class_dev_iter_next(&iter))) {
+		struct gendisk *disk = dev_to_disk(dev);
+
+		if (!strncmp(name, disk->disk_name, DISK_NAME_LEN)) {
+			ret = 1;
+			break;
+		}
+	}
+	class_dev_iter_exit(&iter);
+	return ret;
 }
 
 static int blkcg_dkstats_show_partion(struct blkcg *blkcg, struct gendisk *gd,
@@ -747,18 +815,23 @@ static int blkcg_dkstats_show_partion(struct blkcg *blkcg, struct gendisk *gd,
 	struct disk_part_iter piter;
 	struct hd_struct *part;
 
+	if (blkcg_dkstats_should_block(blkcg, gd->disk_name))
+		return 0;
+
 	disk_part_iter_init(&piter, gd, DISK_PITER_INCL_EMPTY_PART0);
 	while ((part = disk_part_iter_next(&piter))) {
 		struct blkcg_dkstats *ds;
+		int found = 0;
 
 		spin_lock_irq(&blkcg->lock);
 		list_for_each_entry(ds, &blkcg->dkstats_list, list_node) {
 			if (ds->part == part) {
 				blkcg_dkstats_seqf_print(blkcg, part, seqf);
+				found = 1;
 				break;
 			}
 		}
-		if (ds->part != part)
+		if (!found)
 			blkcg_dkstats_seqf_dummy(blkcg, part, seqf);
 
 		spin_unlock_irq(&blkcg->lock);
@@ -768,18 +841,77 @@ static int blkcg_dkstats_show_partion(struct blkcg *blkcg, struct gendisk *gd,
 	return 0;
 }
 
-static int blkcg_dkstats_enable(struct cgroup_subsys_state *css,
-				struct cftype *cftype, u64 val)
+static ssize_t blkcg_dkstats_write(struct kernfs_open_file *of,
+				   char *buf, size_t nbytes, loff_t off)
 {
-	struct blkcg *blkcg = css_to_blkcg(css);
+	struct blkcg *blkcg = css_to_blkcg(of_css(of));
+	struct blkcg_dkstats_block *block = NULL;
 	struct blkcg_dkstats *ds;
+	unsigned long val;
+	const char *name;
+	int ret = 0;
+
+	buf = strstrip(buf);
+	name = buf + 1;
+
+	/* block or unblock disks from diskstats*/
+	if (buf[0] == '-' || buf[0] == '+') {
+		if (!blkcg->dkstats_on)
+			return nbytes;
+
+		if (strnlen(name, DISK_NAME_LEN) > DISK_NAME_LEN - 1) {
+			ret = -EINVAL;
+			goto out;
+		}
+
+		if (!blkcg_dkstats_verify_disk(name)) {
+			ret = -ENODEV;
+			goto out;
+		}
+
+		/* this disk whether has not been blocked */
+		if (buf[0] == '+' && !blkcg_dkstats_should_block(blkcg, name))
+			goto out;
+
+		/* this disk whether has been blocked */
+		if (buf[0] == '-' && blkcg_dkstats_should_block(blkcg, name))
+			goto out;
+
+		if (buf[0] == '-') {
+			block = kzalloc(sizeof(*block), GFP_KERNEL);
+			if (!block) {
+				ret = -ENOMEM;
+				goto out;
+			}
+
+			strncpy(block->disk_name, name, DISK_NAME_LEN - 1);
+			INIT_LIST_HEAD(&block->list_node);
+		}
+	} else if (!isdigit(buf[0])) {
+		ret = -EINVAL;
+		goto out;
+	} else
+		val = simple_strtoul(buf, NULL, 0);
 
 	mutex_lock(&blkcg_pol_mutex);
 	spin_lock_irq(&blkcg->lock);
 
+	if (buf[0] == '-') {
+		list_add(&block->list_node, &blkcg->dkstats_block_list);
+		goto unlock;
+	}
+
+	if (buf[0] == '+') {
+		blkcg_dkstats_unblock(blkcg, name);
+		goto unlock;
+	}
+
 	if (blkcg->dkstats_on) {
 		blkcg->dkstats_on = val;
-		goto out;
+
+		if (!val)
+			blkcg_dkstats_block_free_all(blkcg);
+		goto unlock;
 	}
 
 	list_for_each_entry(ds, &blkcg->dkstats_list, list_node) {
@@ -797,10 +929,11 @@ static int blkcg_dkstats_enable(struct cgroup_subsys_state *css,
 	}
 	blkcg->dkstats_on = val;
 
- out:
+ unlock:
 	spin_unlock_irq(&blkcg->lock);
 	mutex_unlock(&blkcg_pol_mutex);
-	return 0;
+ out:
+	return ret ?: nbytes;
 }
 
 static int blkcg_dkstats_show_comm(struct seq_file *sf, void *v, struct blkcg *blkcg)
@@ -825,10 +958,132 @@ static int blkcg_dkstats_show_comm(struct seq_file *sf, void *v, struct blkcg *b
 	return 0;
 }
 
+static void blkcg_dkstats_sum(struct blkcg *blkcg, struct hd_struct *hd, struct disk_stats_sum *sum)
+{
+	struct disk_stats *s = &sum->dkstats;
+
+	s->ios[READ] += blkcg_part_stat_read(blkcg, hd, ios[READ]);
+	s->ios[WRITE] += blkcg_part_stat_read(blkcg, hd, ios[WRITE]);
+	s->merges[READ] += blkcg_part_stat_read(blkcg, hd, merges[READ]);
+	s->merges[WRITE] += blkcg_part_stat_read(blkcg, hd, merges[WRITE]);
+	s->sectors[READ] += blkcg_part_stat_read(blkcg, hd, sectors[READ]);
+	s->sectors[WRITE] += blkcg_part_stat_read(blkcg, hd, sectors[WRITE]);
+	s->nsecs[READ] += blkcg_part_stat_read(blkcg, hd, nsecs[READ]);
+	s->nsecs[WRITE] += blkcg_part_stat_read(blkcg, hd, nsecs[WRITE]);
+}
+
+static void blkcg_dkstats_recursive_print(struct disk_stats_sum *sum, struct seq_file *seq)
+{
+	struct hd_struct *hd = sum->part;
+	struct disk_stats *s = &sum->dkstats;
+	char buf[BDEVNAME_SIZE];
+	unsigned long rd_nsecs = s->nsecs[READ];
+	unsigned long wr_nsecs = s->nsecs[WRITE];
+
+	/* hidded inactive disks for this cgroup */
+	if (!s->ios[READ] && !s->ios[WRITE]) {
+		seq_printf(seq, "%4d %7d %s %lu %lu %lu "
+			   "%u %lu %lu %lu %u %u %u %u %u %u %u %u\n",
+			   MAJOR(part_devt(hd)), MINOR(part_devt(hd)),
+			   disk_name(part_to_disk(hd), hd->partno, buf),
+			   0UL, 0UL, 0UL, 0U, 0UL, 0UL, 0UL, 0U, 0U, 0U,
+		   0U, 0U, 0U, 0U, 0U);
+		return;
+	}
+
+	seq_printf(seq, "%4d %7d %s %lu %lu %lu "
+		   "%u %lu %lu %lu %u %u %u %u %u %u %u %u\n",
+		   MAJOR(part_devt(hd)), MINOR(part_devt(hd)),
+		   disk_name(part_to_disk(hd), hd->partno, buf),
+		   s->ios[READ],
+		   s->merges[READ],
+		   s->sectors[READ],
+		   (unsigned int)(rd_nsecs / 1000000),
+		   s->ios[WRITE],
+		   s->merges[WRITE],
+		   s->sectors[WRITE],
+		   (unsigned int)(wr_nsecs / 1000000), 0U,
+		   jiffies_to_msecs(part_stat_read(hd, io_ticks)),
+		   0U, 0U, 0U, 0U, 0U);
+
+}
+
+static void blkcg_part_stats_recursive_sum(
+		struct blkcg *blkcg, struct hd_struct *part, struct disk_stats_sum *sum)
+{
+	struct cgroup_subsys_state *pos;
+	struct blkcg *pos_blkcg;
+
+	rcu_read_lock();
+	css_for_each_descendant_pre(pos, &blkcg->css) {
+		pos_blkcg = css_to_blkcg(pos);
+		/*!!!dkstats_sum_recursive should be inited!!!*/
+		blkcg_dkstats_sum(pos_blkcg, part, sum);
+	}
+	rcu_read_unlock();
+}
+
+static void disk_stats_sum_init(struct disk_stats_sum *sum, struct hd_struct *part)
+{
+	INIT_LIST_HEAD(&sum->list_node);
+	sum->part = part;
+}
+
+static int blkcg_dkstats_recursive_show(struct seq_file *sf, void *v)
+{
+	struct blkcg *blkcg = css_to_blkcg(seq_css(sf));
+	struct disk_stats_sum *sum, *n;
+	struct disk_part_iter piter;
+	struct hd_struct *part;
+	int ret = 0;
+	struct class_dev_iter iter;
+	struct device *dev;
+	LIST_HEAD(head);
+
+	class_dev_iter_init(&iter, &block_class, NULL, &disk_type);
+	/*for each gendisk*/
+	while ((dev = class_dev_iter_next(&iter))) {
+		struct gendisk *gd = dev_to_disk(dev);
+
+		/*for each part*/
+		disk_part_iter_init(&piter, gd, DISK_PITER_INCL_EMPTY_PART0);
+		while ((part = disk_part_iter_next(&piter))) {
+			sum = kzalloc(sizeof(struct disk_stats_sum), GFP_KERNEL);
+			if(!sum) {
+				ret = -ENOMEM;
+				goto out;
+			}
+			disk_stats_sum_init(sum, part);
+			list_add(&sum->list_node, &head);
+			blkcg_part_stats_recursive_sum(blkcg, part, sum);
+		}
+		blkcg_dkstats_recursive_print(sum, sf);
+		disk_part_iter_exit(&piter);
+	}
+	class_dev_iter_exit(&iter);
+
+out:
+	list_for_each_entry_safe(sum, n, &head, list_node) {
+		list_del(&sum->list_node);
+		kfree(sum);
+	}
+
+	return ret;
+}
+
 int blkcg_cgroupfs_dkstats_show(struct seq_file *m, void *v)
 {
-	struct blkcg *blkcg = css_to_blkcg(task_css(current, io_cgrp_id));
-	return blkcg_dkstats_show_comm(m, v, blkcg);
+	int ret;
+	struct cgroup_subsys_state *css;
+	struct blkcg *blkcg;
+
+	css = cgroupfs_get_parent_role_cgroup(current,
+			CGROUPFS_CGROUP_ROLE_POD_GROUPS, io_cgrp_id);
+	blkcg = css_to_blkcg(css);
+	ret = blkcg_dkstats_show_comm(m, v, blkcg);
+	css_put(css);
+
+	return ret;
 }
 
 static int blkcg_dkstats_show(struct seq_file *sf, void *v)
@@ -1381,8 +1636,12 @@ static struct cftype blkcg_legacy_files[] = {
 	},
 	{
 		.name = "diskstats",
-		.write_u64 = blkcg_dkstats_enable,
+		.write = blkcg_dkstats_write,
 		.seq_show = blkcg_dkstats_show,
+	},
+	{
+		.name = "diskstats_recursive",
+		.seq_show = blkcg_dkstats_recursive_show,
 	},
 	{ }	/* terminate */
 };
@@ -1425,6 +1684,9 @@ static void blkcg_css_offline(struct cgroup_subsys_state *css)
 	blkcg->dkstats_hint = NULL;
 	list_for_each_entry_safe(ds, ns, &blkcg->dkstats_list, list_node)
 		blkcg_dkstats_free(ds);
+
+	blkcg_dkstats_block_free_all(blkcg);
+
 	spin_unlock_irq(&blkcg->lock);
 
 	/* this prevents anyone from attaching or migrating to this blkcg */
@@ -1482,6 +1744,10 @@ static void blkcg_css_free(struct cgroup_subsys_state *css)
 
 	mutex_lock(&blkcg_pol_mutex);
 
+#ifdef CONFIG_BLK_DEV_THROTTLING
+	percpu_counter_destroy(&blkcg->nr_dirtied);
+#endif
+
 	list_del(&blkcg->all_blkcgs_node);
 
 	for (i = 0; i < BLKCG_MAX_POLS; i++)
@@ -1537,13 +1803,19 @@ blkcg_css_alloc(struct cgroup_subsys_state *parent_css)
 			pol->cpd_init_fn(cpd);
 	}
 
+	blkcg->readwrite_dynamic_ratio = 3;
+
 	spin_lock_init(&blkcg->lock);
 	INIT_RADIX_TREE(&blkcg->blkg_tree, GFP_NOWAIT | __GFP_NOWARN);
 	INIT_HLIST_HEAD(&blkcg->blkg_list);
 	INIT_LIST_HEAD(&blkcg->dkstats_list);
+	INIT_LIST_HEAD(&blkcg->dkstats_block_list);
 #ifdef CONFIG_CGROUP_WRITEBACK
 	INIT_LIST_HEAD(&blkcg->cgwb_list);
 	refcount_set(&blkcg->cgwb_refcnt, 1);
+#endif
+#ifdef CONFIG_BLK_DEV_THROTTLING
+	percpu_counter_init(&blkcg->nr_dirtied, 0, GFP_KERNEL);
 #endif
 	list_add_tail(&blkcg->all_blkcgs_node, &all_blkcgs);
 
@@ -1606,6 +1878,11 @@ int blkcg_init_queue(struct request_queue *q)
 		blk_throtl_exit(q);
 		goto err_destroy_all;
 	}
+
+	ret = blk_wbt_init(q);
+	if (ret)
+		goto err_destroy_all;
+
 	return 0;
 
 err_destroy_all:
@@ -1805,6 +2082,10 @@ retry:
 		list_for_each_entry_reverse(blkg, &q->blkg_list, q_node)
 			pol->pd_init_fn(blkg->pd[pol->plid]);
 
+	if (pol->pd_online_fn)
+		list_for_each_entry_reverse(blkg, &q->blkg_list, q_node)
+			pol->pd_online_fn(blkg->pd[pol->plid]);
+
 	__set_bit(pol->plid, q->blkcg_pols);
 	ret = 0;
 
@@ -1822,10 +2103,14 @@ enomem:
 	/* alloc failed, nothing's initialized yet, free everything */
 	spin_lock_irq(&q->queue_lock);
 	list_for_each_entry(blkg, &q->blkg_list, q_node) {
+		struct blkcg *blkcg = blkg->blkcg;
+
+		spin_lock(&blkcg->lock);
 		if (blkg->pd[pol->plid]) {
 			pol->pd_free_fn(blkg->pd[pol->plid]);
 			blkg->pd[pol->plid] = NULL;
 		}
+		spin_unlock(&blkcg->lock);
 	}
 	spin_unlock_irq(&q->queue_lock);
 	ret = -ENOMEM;
@@ -1857,12 +2142,16 @@ void blkcg_deactivate_policy(struct request_queue *q,
 	__clear_bit(pol->plid, q->blkcg_pols);
 
 	list_for_each_entry(blkg, &q->blkg_list, q_node) {
+		struct blkcg *blkcg = blkg->blkcg;
+
+		spin_lock(&blkcg->lock);
 		if (blkg->pd[pol->plid]) {
 			if (pol->pd_offline_fn)
 				pol->pd_offline_fn(blkg->pd[pol->plid]);
 			pol->pd_free_fn(blkg->pd[pol->plid]);
 			blkg->pd[pol->plid] = NULL;
 		}
+		spin_unlock(&blkcg->lock);
 	}
 
 	spin_unlock_irq(&q->queue_lock);

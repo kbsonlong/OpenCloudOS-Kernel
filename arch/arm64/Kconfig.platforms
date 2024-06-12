@@ -181,10 +181,10 @@ config ARCH_MXC
 	  NXP i.MX family.
 
 config ARCH_PHYTIUM
-    bool "Phytium SoC Family"
-    help
-      This enables support for Phytium ARMv8 SoC family.
-    select ARM_GIC_PHYTIUM_2500
+	bool "Phytium SoC Family"
+	select ARM_GIC_PHYTIUM_2500
+	help
+	  This enables support for Phytium ARMv8 SoC family.
 
 config ARCH_QCOM
 	bool "Qualcomm Platforms"
@@ -231,6 +231,7 @@ config ARCH_STRATIX10
 
 config ARCH_SYNQUACER
 	bool "Socionext SynQuacer SoC Family"
+	select IRQ_FASTEOI_HIERARCHY_HANDLERS
 
 config ARCH_TEGRA
 	bool "NVIDIA Tegra SoC Family"
@@ -305,14 +306,9 @@ config ARCH_ZYNQMP
 	help
 	  This enables support for Xilinx ZynqMP Family
 
-config ARCH_PHYTIUM
-	bool "Phytium SOC Family"
-	select ARCH_MIGHT_HAVE_PC_SERIO
-	help
-	  This enables support for Xilinx ZynqMP Family
-
 config FIX_OPTION_ROM
 	bool "FIX_OPTION_ROM"
+	depends on ARCH_PHYTIUM
 	help
 	 This enables support for class storage
 endmenu

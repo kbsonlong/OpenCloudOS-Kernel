@@ -452,6 +452,9 @@ static ssize_t queue_wb_lat_store(struct request_queue *q, const char *page,
 	ssize_t ret;
 	s64 val;
 
+	if (!sysctl_io_qos_enabled)
+		return -EPERM;
+
 	ret = queue_var_store64(&val, page);
 	if (ret < 0)
 		return ret;
@@ -737,6 +740,19 @@ static struct queue_sysfs_entry queue_wb_lat_entry = {
 	.store = queue_wb_lat_store,
 };
 
+static struct queue_sysfs_entry queue_wb_class_lat_entry = {
+	.attr = {.name = "wbt_class_lat_usec", .mode = 0644 },
+	.show = queue_wbt_class_lat_show,
+	.store = queue_wbt_class_lat_store,
+};
+
+static struct queue_sysfs_entry queue_wb_class_conf_entry = {
+	.attr = {.name = "wbt_class_conf", .mode = 0644 },
+	.show = queue_wbt_class_conf_show,
+	.store = queue_wbt_class_conf_store,
+};
+
+
 static struct queue_sysfs_entry queue_nbd_ignore_blksize_set_entry = {
 	.attr = {.name = "nbd_ignore_blksize_set", .mode = S_IRUGO | S_IWUSR },
 	.show = queue_nbd_ignore_blksize_set_show,
@@ -785,6 +801,8 @@ static struct attribute *queue_attrs[] = {
 	&queue_fua_entry.attr,
 	&queue_dax_entry.attr,
 	&queue_wb_lat_entry.attr,
+	&queue_wb_class_lat_entry.attr,
+	&queue_wb_class_conf_entry.attr,
 	&queue_poll_delay_entry.attr,
 	&queue_io_timeout_entry.attr,
 	&queue_nbd_ignore_blksize_set_entry.attr,
@@ -1085,15 +1103,17 @@ void blk_unregister_queue(struct gendisk *disk)
 	 */
 	if (queue_is_mq(q))
 		blk_mq_unregister_dev(disk_to_dev(disk), q);
-
-	kobject_uevent(&q->kobj, KOBJ_REMOVE);
-	kobject_del(&q->kobj);
 	blk_trace_remove_sysfs(disk_to_dev(disk));
 
 	mutex_lock(&q->sysfs_lock);
 	if (q->elevator)
 		elv_unregister_queue(q);
 	mutex_unlock(&q->sysfs_lock);
+
+	/* Now that we've deleted all child objects, we can delete the queue. */
+	kobject_uevent(&q->kobj, KOBJ_REMOVE);
+	kobject_del(&q->kobj);
+
 	mutex_unlock(&q->sysfs_dir_lock);
 
 	kobject_put(&disk_to_dev(disk)->kobj);

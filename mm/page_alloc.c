@@ -69,6 +69,7 @@
 #include <linux/nmi.h>
 #include <linux/psi.h>
 #include <linux/khugepaged.h>
+#include <linux/tracehook.h>
 #include <linux/sli.h>
 
 #include <asm/sections.h>
@@ -76,7 +77,11 @@
 #include <asm/div64.h>
 #include "internal.h"
 #include "shuffle.h"
+#ifdef CONFIG_MEM_QOS
+#include <linux/log2.h>
+#endif
 
+#include "page_reporting.h"
 /* prevent >1 _updater_ of zone percpu pageset ->high and ->batch fields */
 static DEFINE_MUTEX(pcp_batch_high_lock);
 #define MIN_PERCPU_PAGELIST_FRACTION	(8)
@@ -100,6 +105,7 @@ EXPORT_PER_CPU_SYMBOL(_numa_mem_);
 int _node_numa_mem_[MAX_NUMNODES];
 #endif
 
+
 /* work_structs for global per-cpu drains */
 struct pcpu_drain {
 	struct zone *zone;
@@ -111,6 +117,12 @@ DEFINE_PER_CPU(struct pcpu_drain, pcpu_drain);
 #ifdef CONFIG_GCC_PLUGIN_LATENT_ENTROPY
 volatile unsigned long latent_entropy __latent_entropy;
 EXPORT_SYMBOL(latent_entropy);
+#endif
+
+#ifdef CONFIG_MEM_QOS
+extern int sysctl_vm_memory_qos;
+extern unsigned int sysctl_rqm;
+static DEFINE_SPINLOCK(priority_reclaim_lock);
 #endif
 
 /*
@@ -317,7 +329,6 @@ compound_page_dtor * const compound_page_dtors[] = {
 
 int min_free_kbytes = 1024;
 int user_min_free_kbytes = -1;
-#ifdef CONFIG_DISCONTIGMEM
 /*
  * DiscontigMem defines memory ranges as separate pg_data_t even if the ranges
  * are not on separate NUMA nodes. Functionally this works but with
@@ -328,9 +339,6 @@ int user_min_free_kbytes = -1;
  * fragmentation avoidance.
  */
 int watermark_boost_factor __read_mostly;
-#else
-int watermark_boost_factor __read_mostly = 15000;
-#endif
 int watermark_scale_factor = 10;
 
 static unsigned long nr_kernel_pages __initdata;
@@ -681,8 +689,6 @@ void prep_compound_page(struct page *page, unsigned int order)
 	int i;
 	int nr_pages = 1 << order;
 
-	set_compound_page_dtor(page, COMPOUND_PAGE_DTOR);
-	set_compound_order(page, order);
 	__SetPageHead(page);
 	for (i = 1; i < nr_pages; i++) {
 		struct page *p = page + i;
@@ -690,6 +696,9 @@ void prep_compound_page(struct page *page, unsigned int order)
 		p->mapping = TAIL_MAPPING;
 		set_compound_head(p, page);
 	}
+
+	set_compound_page_dtor(page, COMPOUND_PAGE_DTOR);
+	set_compound_order(page, order);
 	atomic_set(compound_mapcount_ptr(page), -1);
 }
 
@@ -899,7 +908,7 @@ compaction_capture(struct capture_control *capc, struct page *page,
 static inline void __free_one_page(struct page *page,
 		unsigned long pfn,
 		struct zone *zone, unsigned int order,
-		int migratetype)
+		int migratetype, bool report)
 {
 	unsigned long combined_pfn;
 	unsigned long uninitialized_var(buddy_pfn);
@@ -907,7 +916,7 @@ static inline void __free_one_page(struct page *page,
 	unsigned int max_order;
 	struct capture_control *capc = task_capc(zone);
 
-	max_order = min_t(unsigned int, MAX_ORDER, pageblock_order + 1);
+	max_order = min_t(unsigned int, MAX_ORDER - 1, pageblock_order);
 
 	VM_BUG_ON(!zone_is_initialized(zone));
 	VM_BUG_ON_PAGE(page->flags & PAGE_FLAGS_CHECK_AT_PREP, page);
@@ -920,7 +929,7 @@ static inline void __free_one_page(struct page *page,
 	VM_BUG_ON_PAGE(bad_range(zone, page), page);
 
 continue_merging:
-	while (order < max_order - 1) {
+	while (order < max_order) {
 		if (compaction_capture(capc, page, order, migratetype)) {
 			__mod_zone_freepage_state(zone, -(1 << order),
 								migratetype);
@@ -946,7 +955,7 @@ continue_merging:
 		pfn = combined_pfn;
 		order++;
 	}
-	if (max_order < MAX_ORDER) {
+	if (order < MAX_ORDER - 1) {
 		/* If we are here, it means order is >= pageblock_order.
 		 * We want to prevent merge between freepages on isolate
 		 * pageblock and normal pageblock. Without this, pageblock
@@ -967,7 +976,7 @@ continue_merging:
 						is_migrate_isolate(buddy_mt)))
 				goto done_merging;
 		}
-		max_order++;
+		max_order = order + 1;
 		goto continue_merging;
 	}
 
@@ -1003,6 +1012,9 @@ done_merging:
 	else
 		add_to_free_area(page, &zone->free_area[order], migratetype);
 
+	/* Notify page reporting subsystem of freed page */
+	if (report)
+		page_reporting_notify_free(order);
 }
 
 /*
@@ -1154,7 +1166,7 @@ static __always_inline bool free_pages_prepare(struct page *page,
 	if (PageMappingFlags(page))
 		page->mapping = NULL;
 	if (memcg_kmem_enabled() && PageKmemcg(page))
-		__memcg_kmem_uncharge(page, order);
+		__memcg_kmem_uncharge_page(page, order);
 	if (check_free)
 		bad += free_pages_check(page);
 	if (bad)
@@ -1324,7 +1336,7 @@ static void free_pcppages_bulk(struct zone *zone, int count,
 		if (unlikely(isolated_pageblocks))
 			mt = get_pageblock_migratetype(page);
 
-		__free_one_page(page, page_to_pfn(page), zone, 0, mt);
+		__free_one_page(page, page_to_pfn(page), zone, 0, mt, true);
 		trace_mm_page_pcpu_drain(page, 0, mt);
 	}
 	spin_unlock(&zone->lock);
@@ -1340,7 +1352,7 @@ static void free_one_page(struct zone *zone,
 		is_migrate_isolate(migratetype))) {
 		migratetype = get_pfnblock_migratetype(page, pfn);
 	}
-	__free_one_page(page, pfn, zone, order, migratetype);
+	__free_one_page(page, pfn, zone, order, migratetype, true);
 	spin_unlock(&zone->lock);
 }
 
@@ -3136,6 +3148,26 @@ void split_page(struct page *page, unsigned int order)
 }
 EXPORT_SYMBOL_GPL(split_page);
 
+/**
+ * __putback_isolated_page - Return a now-isolated page back where we got it
+ * @page: Page that was isolated
+ * @order: Order of the isolated page
+ *
+ * This function is meant to return a page pulled from the free lists via
+ * __isolate_free_page back to the free lists they were pulled from.
+ */
+void __putback_isolated_page(struct page *page, unsigned int order, int mt)
+{
+	struct zone *zone = page_zone(page);
+
+	/* zone lock should be held when this function is called */
+	lockdep_assert_held(&zone->lock);
+
+	/* Return isolated page to tail of freelist. */
+	__free_one_page(page, page_to_pfn(page),zone, order, mt, false);
+
+}
+
 int __isolate_free_page(struct page *page, unsigned int order)
 {
 	struct free_area *area = &page_zone(page)->free_area[order];
@@ -3393,6 +3425,79 @@ noinline bool should_fail_alloc_page(gfp_t gfp_mask, unsigned int order)
 }
 ALLOW_ERROR_INJECTION(should_fail_alloc_page, TRUE);
 
+
+#ifdef CONFIG_MEM_QOS
+static inline int memcg_get_wratio_from_current(struct task_struct *curr,
+                                                struct mem_cgroup *curr_memcg)
+{
+	struct mem_cgroup *memcg = curr_memcg;
+
+	if (!memcg && curr)
+		memcg = mem_cgroup_from_task(curr);
+
+	if (!memcg || mem_cgroup_is_root(memcg))
+		return 0;
+
+	return memcg->wmark_ratio;
+}
+
+extern unsigned int total_throttle_time;
+void memcg_check_throttle(struct task_struct *curr,
+                          struct alloc_context *ac, gfp_t gfp_mask)
+{
+	struct zone *zone;
+	struct zoneref *z;
+	int wmark_ratio, mark, interval, free_pages;
+	unsigned int ms;
+	struct mem_cgroup *memcg;
+	struct oom_control oc = {.gfp_mask = gfp_mask};
+
+	memcg = mem_cgroup_from_task(curr);
+	wmark_ratio = memcg_get_wratio_from_current(NULL, memcg);
+	/* Just return for ratio 0 */
+	if(!wmark_ratio)
+		return;
+
+	z = ac->preferred_zoneref;
+	for_next_zone_zonelist_nodemask(zone, z, ac->zonelist, ac->high_zoneidx,
+                                        ac->nodemask) {
+
+		if (cpusets_enabled() &&
+			!__cpuset_zone_allowed(zone, gfp_mask))
+			continue;
+
+		/* For offline process, just set throttle */
+		if (wmark_ratio > 0) {
+			interval = zone->_watermark[WMARK_LOW] - zone->_watermark[WMARK_MIN];
+			mark = zone->_watermark[WMARK_MIN] + wmark_ratio * interval / 100;
+			free_pages = zone_page_state(zone, NR_FREE_PAGES);
+
+			if (free_pages < mark) {
+				ms = total_throttle_time * (mark - free_pages) / interval;
+				curr->mem_throttle_ms = clamp(ms, 0U, total_throttle_time);
+				set_notify_resume(curr);
+				break;
+			}
+		} else {
+			/*
+			 * For online process, trigger priority reclaim when it break
+			 * standard watermark[MIN].
+			 */
+			mark = zone->_watermark[WMARK_MIN];
+			free_pages = zone_page_state(zone, NR_FREE_PAGES);
+
+			if (free_pages < mark && spin_trylock(&priority_reclaim_lock)
+			    && memcg) {
+				oc.memcg = memcg;
+				mem_cgroup_priority_reclaim(&oc);
+				spin_unlock(&priority_reclaim_lock);
+				break;
+			}
+		}
+	}
+}
+#endif
+
 /*
  * Return true if free base pages are above 'mark'. For high-order checks it
  * will return true of the order-0 watermark is reached and there is at least
@@ -3406,6 +3511,16 @@ bool __zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
 	long min = mark;
 	int o;
 	const bool alloc_harder = (alloc_flags & (ALLOC_HARDER|ALLOC_OOM));
+#ifdef CONFIG_MEM_QOS
+	const bool alloc_wmin = ((alloc_flags & ALLOC_WMARK_MASK) == ALLOC_WMARK_MIN);
+
+	if (sysctl_vm_memory_qos && alloc_wmin) {
+		int wratio = memcg_get_wratio_from_current(current, NULL);
+
+		if (wratio < 0)
+			min += min * wratio / 100;
+	}
+#endif
 
 	/* free_pages may go negative - that's OK */
 	free_pages -= (1 << order) - 1;
@@ -3433,11 +3548,16 @@ bool __zone_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
 			min -= min / 4;
 	}
 
-
 #ifdef CONFIG_CMA
 	/* If allocation can't use CMA areas don't use free CMA pages */
 	if (!(alloc_flags & ALLOC_CMA))
 		free_pages -= zone_page_state(z, NR_FREE_CMA_PAGES);
+#endif
+
+#ifdef CONFIG_MEM_QOS
+	/* Only limit watermark_min and min limit can not lower than mark / 4 */
+	if (sysctl_vm_memory_qos && alloc_wmin)
+		min = min < mark / 4 ? mark / 4 : min;
 #endif
 
 	/*
@@ -3664,6 +3784,7 @@ retry:
 		}
 
 		mark = wmark_pages(zone, alloc_flags & ALLOC_WMARK_MASK);
+
 		if (!zone_watermark_fast(zone, order, mark,
 				       ac_classzone_idx(ac), alloc_flags,
 				       gfp_mask)) {
@@ -3768,7 +3889,9 @@ void warn_alloc(gfp_t gfp_mask, nodemask_t *nodemask, const char *fmt, ...)
 	va_list args;
 	static DEFINE_RATELIMIT_STATE(nopage_rs, 10*HZ, 1);
 
-	if ((gfp_mask & __GFP_NOWARN) || !__ratelimit(&nopage_rs))
+	if ((gfp_mask & __GFP_NOWARN) ||
+	     !__ratelimit(&nopage_rs) ||
+	     ((gfp_mask & __GFP_DMA) && !has_managed_dma()))
 		return;
 
 	va_start(args, fmt);
@@ -3909,19 +4032,25 @@ __alloc_pages_direct_compact(gfp_t gfp_mask, unsigned int order,
 	struct page *page = NULL;
 	unsigned long pflags;
 	unsigned int noreclaim_flag;
+#ifdef CONFIG_CGROUP_SLI
 	u64 start;
+#endif
 
 	if (!order)
 		return NULL;
 
 	psi_memstall_enter(&pflags);
+#ifdef CONFIG_CGROUP_SLI
 	sli_memlat_stat_start(&start);
+#endif
 	noreclaim_flag = memalloc_noreclaim_save();
 	*compact_result = try_to_compact_pages(gfp_mask, order, alloc_flags, ac,
 								prio, &page);
 
 	memalloc_noreclaim_restore(noreclaim_flag);
+#ifdef CONFIG_CGROUP_SLI
 	sli_memlat_stat_end(MEM_LAT_DIRECT_COMPACT, start);
+#endif
 	psi_memstall_leave(&pflags);
 
 	/*
@@ -4124,22 +4253,48 @@ void fs_reclaim_release(gfp_t gfp_mask)
 EXPORT_SYMBOL_GPL(fs_reclaim_release);
 #endif
 
+/*
+ * Zonelists may change due to hotplug during allocation. Detect when zonelists
+ * have been rebuilt so allocation retries. Reader side does not lock and
+ * retries the allocation if zonelist changes. Writer side is protected by the
+ * embedded spin_lock.
+ */
+static DEFINE_SEQLOCK(zonelist_update_seq);
+
+static unsigned int zonelist_iter_begin(void)
+{
+	if (IS_ENABLED(CONFIG_MEMORY_HOTREMOVE))
+		return read_seqbegin(&zonelist_update_seq);
+
+	return 0;
+}
+
+static unsigned int check_retry_zonelist(unsigned int seq)
+{
+	if (IS_ENABLED(CONFIG_MEMORY_HOTREMOVE))
+		return read_seqretry(&zonelist_update_seq, seq);
+
+	return seq;
+}
+
 /* Perform direct synchronous page reclaim */
-static int
+static unsigned long
 __perform_reclaim(gfp_t gfp_mask, unsigned int order,
 					const struct alloc_context *ac)
 {
-	int progress;
 	unsigned int noreclaim_flag;
-	unsigned long pflags;
+	unsigned long progress;
+#ifdef CONFIG_CGROUP_SLI
 	u64 start;
+#endif
 
 	cond_resched();
 
 	/* We now go into synchronous reclaim */
 	cpuset_memory_pressure_bump();
-	psi_memstall_enter(&pflags);
+#ifdef CONFIG_CGROUP_SLI
 	sli_memlat_stat_start(&start);
+#endif
 	fs_reclaim_acquire(gfp_mask);
 	noreclaim_flag = memalloc_noreclaim_save();
 
@@ -4148,8 +4303,9 @@ __perform_reclaim(gfp_t gfp_mask, unsigned int order,
 
 	memalloc_noreclaim_restore(noreclaim_flag);
 	fs_reclaim_release(gfp_mask);
+#ifdef CONFIG_CGROUP_SLI
 	sli_memlat_stat_end(MEM_LAT_GLOBAL_DIRECT_RECLAIM, start);
-	psi_memstall_leave(&pflags);
+#endif
 
 	cond_resched();
 
@@ -4163,11 +4319,13 @@ __alloc_pages_direct_reclaim(gfp_t gfp_mask, unsigned int order,
 		unsigned long *did_some_progress)
 {
 	struct page *page = NULL;
+	unsigned long pflags;
 	bool drained = false;
 
+	psi_memstall_enter(&pflags);
 	*did_some_progress = __perform_reclaim(gfp_mask, order, ac);
 	if (unlikely(!(*did_some_progress)))
-		return NULL;
+		goto out;
 
 retry:
 	page = get_page_from_freelist(gfp_mask, order, alloc_flags, ac);
@@ -4183,6 +4341,8 @@ retry:
 		drained = true;
 		goto retry;
 	}
+out:
+	psi_memstall_leave(&pflags);
 
 	return page;
 }
@@ -4434,6 +4594,7 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int order,
 	int compaction_retries;
 	int no_progress_loops;
 	unsigned int cpuset_mems_cookie;
+	unsigned int zonelist_iter_cookie;
 	int reserve_flags;
 
 	/*
@@ -4444,11 +4605,12 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int order,
 				(__GFP_ATOMIC|__GFP_DIRECT_RECLAIM)))
 		gfp_mask &= ~__GFP_ATOMIC;
 
-retry_cpuset:
+restart:
 	compaction_retries = 0;
 	no_progress_loops = 0;
 	compact_priority = DEF_COMPACT_PRIORITY;
 	cpuset_mems_cookie = read_mems_allowed_begin();
+	zonelist_iter_cookie = zonelist_iter_begin();
 
 	/*
 	 * The fast path uses conservative alloc_flags to succeed only until
@@ -4621,9 +4783,13 @@ retry:
 		goto retry;
 
 
-	/* Deal with possible cpuset update races before we start OOM killing */
-	if (check_retry_cpuset(cpuset_mems_cookie, ac))
-		goto retry_cpuset;
+	/*
+	 * Deal with possible cpuset update races or zonelist updates to avoid
+	 * a unnecessary OOM kill.
+	 */
+	if (check_retry_cpuset(cpuset_mems_cookie, ac) ||
+	    check_retry_zonelist(zonelist_iter_cookie))
+		goto restart;
 
 	/* Reclaim has failed us, start killing things */
 	page = __alloc_pages_may_oom(gfp_mask, order, ac, &did_some_progress);
@@ -4643,9 +4809,13 @@ retry:
 	}
 
 nopage:
-	/* Deal with possible cpuset update races before we fail */
-	if (check_retry_cpuset(cpuset_mems_cookie, ac))
-		goto retry_cpuset;
+	/*
+	 * Deal with possible cpuset update races or zonelist updates to avoid
+	 * a unnecessary OOM kill.
+	 */
+	if (check_retry_cpuset(cpuset_mems_cookie, ac) ||
+	    check_retry_zonelist(zonelist_iter_cookie))
+		goto restart;
 
 	/*
 	 * Make sure that __GFP_NOFAIL request doesn't leak out and make sure
@@ -4691,6 +4861,12 @@ fail:
 	warn_alloc(gfp_mask, ac->nodemask,
 			"page allocation failure: order:%u", order);
 got_pg:
+
+#ifdef CONFIG_MEM_QOS
+	if(sysctl_vm_memory_qos && ac->migratetype == MIGRATE_MOVABLE)
+		memcg_check_throttle(current, ac, gfp_mask);
+#endif
+
 	return page;
 }
 
@@ -4741,6 +4917,8 @@ static inline void finalise_ac(gfp_t gfp_mask, struct alloc_context *ac)
 					ac->high_zoneidx, ac->nodemask);
 }
 
+extern unsigned int vm_memcg_latency_histogram;
+
 /*
  * This is the 'heart' of the zoned buddy allocator.
  */
@@ -4748,9 +4926,18 @@ struct page *
 __alloc_pages_nodemask(gfp_t gfp_mask, unsigned int order, int preferred_nid,
 							nodemask_t *nodemask)
 {
+#if defined(CONFIG_MEM_QOS) || defined(CONFIG_CGROUP_SLI)
+	unsigned long long alloc_entry_time;
+#endif
+#ifdef CONFIG_MEM_QOS
+	u64 start_ns;
+	u64 delta;
+	int delta_log;
+	struct mem_cgroup *memcg;
+	struct oom_control oc = {.gfp_mask = gfp_mask};
+#endif
 	struct page *page;
 	unsigned int alloc_flags = ALLOC_WMARK_LOW;
-	unsigned long long alloc_entry_time;
 	gfp_t alloc_mask; /* The gfp_t that was actually used for allocation */
 	struct alloc_context ac = { };
 
@@ -4768,7 +4955,19 @@ __alloc_pages_nodemask(gfp_t gfp_mask, unsigned int order, int preferred_nid,
 	if (!prepare_alloc_pages(gfp_mask, order, preferred_nid, nodemask, &ac, &alloc_mask, &alloc_flags))
 		return NULL;
 
-	sli_memlat_stat_start(&alloc_entry_time);
+#ifdef CONFIG_MEM_QOS
+	rcu_read_lock();
+	memcg = mem_cgroup_from_task(current);
+	if (sysctl_vm_memory_qos && memcg && !alloc_entry_time &&
+	    (memcg->latency > 0 || sysctl_rqm))
+		alloc_entry_time = local_clock();
+	if (sysctl_vm_memory_qos && vm_memcg_latency_histogram && memcg)
+		start_ns = local_clock();
+	if (memcg)
+		css_get(&memcg->css);
+	rcu_read_unlock();
+#endif
+
 	finalise_ac(gfp_mask, &ac);
 
 	/*
@@ -4802,14 +5001,34 @@ __alloc_pages_nodemask(gfp_t gfp_mask, unsigned int order, int preferred_nid,
 
 out:
 	if (memcg_kmem_enabled() && (gfp_mask & __GFP_ACCOUNT) && page &&
-	    unlikely(__memcg_kmem_charge(page, gfp_mask, order) != 0)) {
+	    unlikely(__memcg_kmem_charge_page(page, gfp_mask, order) != 0)) {
 		__free_pages(page, order);
 		page = NULL;
 	}
 
+#ifdef CONFIG_MEM_QOS
+	if (sysctl_vm_memory_qos && vm_memcg_latency_histogram && memcg) {
+		delta = local_clock() - start_ns;
+		delta_log = __ilog2_u64(delta);
+		if (delta_log < 0)
+			delta_log = 0;
+		this_cpu_add(*memcg->latency_histogram[delta_log], 1);
+	}
+	if (sysctl_vm_memory_qos && memcg && (memcg->latency > 0 || sysctl_rqm)) {
+		oc.memcg = memcg;
+		delta = local_clock() - alloc_entry_time;
+		if (memcg->latency > 0 && delta > (memcg->latency * 1000))
+			mem_cgroup_priority_reclaim(&oc);
+
+		/* Account memory alloc quality to rqm */
+		if (sysctl_rqm)
+			account_rqm_cgroup_mem_stat(memcg, order, delta);
+	}
+	mem_cgroup_put(memcg);
+#endif
+
 	trace_mm_page_alloc(page, order, alloc_mask, ac.migratetype);
 
-	sli_memlat_stat_end(MEM_LAT_PAGE_ALLOC, alloc_entry_time);
 	return page;
 }
 EXPORT_SYMBOL(__alloc_pages_nodemask);
@@ -4952,6 +5171,18 @@ refill:
 		/* reset page count bias and offset to start of new frag */
 		nc->pagecnt_bias = PAGE_FRAG_CACHE_MAX_SIZE + 1;
 		offset = size - fragsz;
+		if (unlikely(offset < 0)) {
+			/*
+			 * The caller is trying to allocate a fragment
+			 * with fragsz > PAGE_SIZE but the cache isn't big
+			 * enough to satisfy the request, this may
+			 * happen in low memory conditions.
+			 * We don't release the cache page because
+			 * it could make memory pressure worse
+			 * so we simply return NULL here.
+			 */
+			return NULL;
+		}
 	}
 
 	nc->pagecnt_bias--;
@@ -5164,8 +5395,8 @@ long si_mem_available(void)
 	 * items that are in use, and cannot be freed. Cap this estimate at the
 	 * low watermark.
 	 */
-	reclaimable = global_node_page_state(NR_SLAB_RECLAIMABLE) +
-			global_node_page_state(NR_KERNEL_MISC_RECLAIMABLE);
+	reclaimable = global_node_page_state_pages(NR_SLAB_RECLAIMABLE_B) +
+		global_node_page_state(NR_KERNEL_MISC_RECLAIMABLE);
 	available += reclaimable - min(reclaimable / 2, wmark_low);
 
 	if (available < 0)
@@ -5309,8 +5540,8 @@ void show_free_areas(unsigned int filter, nodemask_t *nodemask)
 		global_node_page_state(NR_FILE_DIRTY),
 		global_node_page_state(NR_WRITEBACK),
 		global_node_page_state(NR_UNSTABLE_NFS),
-		global_node_page_state(NR_SLAB_RECLAIMABLE),
-		global_node_page_state(NR_SLAB_UNRECLAIMABLE),
+		global_node_page_state_pages(NR_SLAB_RECLAIMABLE_B),
+		global_node_page_state_pages(NR_SLAB_UNRECLAIMABLE_B),
 		global_node_page_state(NR_FILE_MAPPED),
 		global_node_page_state(NR_SHMEM),
 		global_zone_page_state(NR_PAGETABLE),
@@ -5488,7 +5719,7 @@ static int build_zonerefs_node(pg_data_t *pgdat, struct zoneref *zonerefs)
 	do {
 		zone_type--;
 		zone = pgdat->node_zones + zone_type;
-		if (managed_zone(zone)) {
+		if (populated_zone(zone)) {
 			zoneref_set_zone(zone, &zonerefs[nr_zones++]);
 			check_highest_zone(zone_type);
 		}
@@ -5777,9 +6008,8 @@ static void __build_all_zonelists(void *data)
 	int nid;
 	int __maybe_unused cpu;
 	pg_data_t *self = data;
-	static DEFINE_SPINLOCK(lock);
 
-	spin_lock(&lock);
+	write_seqlock(&zonelist_update_seq);
 
 #ifdef CONFIG_NUMA
 	memset(node_load, 0, sizeof(node_load));
@@ -5812,7 +6042,7 @@ static void __build_all_zonelists(void *data)
 #endif
 	}
 
-	spin_unlock(&lock);
+	write_sequnlock(&zonelist_update_seq);
 }
 
 static noinline void __init
@@ -6741,8 +6971,7 @@ static void __meminit pgdat_init_internals(struct pglist_data *pgdat)
 	init_waitqueue_head(&pgdat->pfmemalloc_wait);
 
 	pgdat_page_ext_init(pgdat);
-	spin_lock_init(&pgdat->lru_lock);
-	lruvec_init(node_lruvec(pgdat));
+	lruvec_init(&pgdat->__lruvec);
 }
 
 static void __meminit zone_init_internals(struct zone *zone, enum zone_type idx, int nid,
@@ -7333,9 +7562,16 @@ restart:
 
 out2:
 	/* Align start of ZONE_MOVABLE on all nids to MAX_ORDER_NR_PAGES */
-	for (nid = 0; nid < MAX_NUMNODES; nid++)
+	for (nid = 0; nid < MAX_NUMNODES; nid++) {
+		unsigned long start_pfn, end_pfn;
+
 		zone_movable_pfn[nid] =
 			roundup(zone_movable_pfn[nid], MAX_ORDER_NR_PAGES);
+
+		get_pfn_range_for_nid(nid, &start_pfn, &end_pfn);
+		if (zone_movable_pfn[nid] >= end_pfn)
+			zone_movable_pfn[nid] = 0;
+	}
 
 out:
 	/* restore the node_state */
@@ -7588,7 +7824,7 @@ void __init mem_init_print_info(const char *str)
 	 */
 #define adj_init_size(start, end, size, pos, adj) \
 	do { \
-		if (start <= pos && pos < end && size > adj) \
+		if (&start[0] <= &pos[0] && &pos[0] < &end[0] && size > adj) \
 			size -= adj; \
 	} while (0)
 
@@ -8593,20 +8829,17 @@ void zone_pcp_reset(struct zone *zone)
 	local_irq_restore(flags);
 }
 
-/* Returns a number that's positive if the pagecache is above
- * the set limit*/
-unsigned long pagecache_over_limit()
+extern unsigned long vm_pagecacache_system_usage;
+
+unsigned long __pagecache_over_limit(void)
 {
-	unsigned long should_reclaim_pages = 0;
-	unsigned long overlimit_pages = 0;
-	unsigned long delta_pages = 0;
 	unsigned long pgcache_lru_pages = 0;
 	/* We only want to limit unmapped and non-shmem page cache pages;
 	 * normally all shmem pages are mapped as well*/
 	unsigned long pgcache_pages = global_node_page_state(NR_FILE_PAGES)
-				    - max_t(unsigned long,
-					    global_node_page_state(NR_FILE_MAPPED),
-					    global_node_page_state(NR_SHMEM));
+					- max_t(unsigned long,
+					global_node_page_state(NR_FILE_MAPPED),
+					global_node_page_state(NR_SHMEM));
 	/* We certainly can't free more than what's on the LRU lists
 	 * minus the dirty ones*/
 	if (vm_pagecache_ignore_slab)
@@ -8615,12 +8848,12 @@ unsigned long pagecache_over_limit()
 	else
 		pgcache_lru_pages = global_node_page_state(NR_ACTIVE_FILE)
 					+ global_node_page_state(NR_INACTIVE_FILE)
-					+ global_node_page_state(NR_SLAB_RECLAIMABLE)
-					+ global_node_page_state(NR_SLAB_UNRECLAIMABLE);
+					+ global_node_page_state_pages(NR_SLAB_RECLAIMABLE_B)
+					+ global_node_page_state_pages(NR_SLAB_UNRECLAIMABLE_B);
 
 	if (vm_pagecache_ignore_dirty != 0)
 		pgcache_lru_pages -= global_node_page_state(NR_FILE_DIRTY)
-				     /vm_pagecache_ignore_dirty;
+					/vm_pagecache_ignore_dirty;
 	/* Paranoia */
 	if (unlikely(pgcache_lru_pages > LONG_MAX))
 		return 0;
@@ -8632,6 +8865,27 @@ unsigned long pagecache_over_limit()
 	else
 		pgcache_pages = pgcache_lru_pages;
 
+	return pgcache_pages;
+}
+
+int proc_pagecacache_system_usage(struct ctl_table *table, int write,
+				void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	vm_pagecacache_system_usage = __pagecache_over_limit();
+
+	return proc_doulongvec_minmax(table, write, buffer, lenp, ppos);
+}
+
+/* Returns a number that's positive if the pagecache is above
+ * the set limit*/
+unsigned long pagecache_over_limit()
+{
+	unsigned long should_reclaim_pages = 0;
+	unsigned long overlimit_pages = 0;
+	unsigned long delta_pages = 0;
+	unsigned long pgcache_pages = 0;
+
+	pgcache_pages = __pagecache_over_limit();
 	/*
 	*delta_pages: we should reclaim at least 2% more pages than overlimit_page, values get from
 	*		/proc/vm/pagecache_limit_reclaim_pages
@@ -8756,3 +9010,18 @@ bool set_hwpoison_free_buddy_page(struct page *page)
 	return hwpoisoned;
 }
 #endif
+
+#ifdef CONFIG_ZONE_DMA
+bool has_managed_dma(void)
+{
+	struct pglist_data *pgdat;
+
+	for_each_online_pgdat(pgdat) {
+		struct zone *zone = &pgdat->node_zones[ZONE_DMA];
+
+		if (managed_zone(zone))
+			return true;
+	}
+	return false;
+}
+#endif /* CONFIG_ZONE_DMA */

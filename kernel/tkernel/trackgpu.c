@@ -117,7 +117,7 @@ static void nl_recv_msg(struct sk_buff *skb)
 
 	memset(msg_ok, 0, sizeof(msg_ok));
 	memset(comp_msg, 0, sizeof(comp_msg));
-	len = min(sizeof(comp_msg), msg_size);
+	len = min((int)sizeof(comp_msg), msg_size);
 	/* During the test we found there are a lot irrelevant characters
 	 * following the received messsage so we only use the first 32
 	 * characters in the received message.
@@ -201,7 +201,6 @@ int notify_gpu(struct gpu_wait *wait, enum GPU_EVENT_TYPE event, int pid)
 
 static int __init trackgpu_init(void)
 {
-	int err;
 	struct netlink_kernel_cfg cfg = {
 		.groups = 0,
 		.flags = 0,

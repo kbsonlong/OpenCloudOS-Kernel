@@ -60,6 +60,9 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(block_unplug);
 
 DEFINE_IDA(blk_queue_ida);
 
+unsigned int sysctl_io_qos_enabled = 0;
+EXPORT_SYMBOL(sysctl_io_qos_enabled);
+
 /*
  * For queue allocation
  */
@@ -70,6 +73,7 @@ struct kmem_cache *blk_requestq_cachep;
  */
 static struct workqueue_struct *kblockd_workqueue;
 
+#ifdef CONFIG_BLK_CGROUP
 static void blkcg_stat_acct(struct blkcg *blkcg, struct request *req, int new_io)
 {
 	struct hd_struct *part = req->part;
@@ -82,7 +86,7 @@ static void blkcg_stat_acct(struct blkcg *blkcg, struct request *req, int new_io
 	}
 }
 
-static void blkcg_account_io_completion(struct request *req, struct bio *bio,
+void blkcg_account_io_completion(struct request *req, struct bio *bio,
 					unsigned int bytes)
 {
 	if (blk_do_io_stat(req)) {
@@ -97,8 +101,9 @@ static void blkcg_account_io_completion(struct request *req, struct bio *bio,
 		part_stat_unlock();
 	}
 }
+EXPORT_SYMBOL(blkcg_account_io_completion);
 
-static void blkcg_account_io_done(struct request *req, struct bio *bio)
+void blkcg_account_io_done(struct request *req, struct bio *bio)
 {
 	/*
 	 * Account IO completion.  flush_rq isn't accounted as a
@@ -118,6 +123,22 @@ static void blkcg_account_io_done(struct request *req, struct bio *bio)
 		part_stat_unlock();
 	}
 }
+EXPORT_SYMBOL(blkcg_account_io_done);
+#else
+static inline void blkcg_stat_acct(struct blkcg *blkcg,
+		struct request *req, int new_io)
+{
+}
+
+inline void blkcg_account_io_completion(struct request *req, struct bio *bio,
+					unsigned int bytes)
+{
+}
+
+inline void blkcg_account_io_done(struct request *req, struct bio *bio)
+{
+}
+#endif /* CONFIG_BLK_CGROUP */
 
 /**
  * blk_queue_flag_set - atomically set a queue flag
@@ -665,6 +686,7 @@ bool bio_attempt_back_merge(struct request *req, struct bio *bio,
 	req->__data_len += bio->bi_iter.bi_size;
 
 	blk_account_io_start(req, false);
+	blkcg_stat_acct(bio_blkcg(bio), req, 0);
 	return true;
 }
 
@@ -844,10 +866,7 @@ static inline bool bio_check_ro(struct bio *bio, struct hd_struct *part)
 
 		if (op_is_flush(bio->bi_opf) && !bio_sectors(bio))
 			return false;
-
-		WARN_ONCE(1,
-		       "generic_make_request: Trying to write "
-			"to read-only block-device %s (partno %d)\n",
+		pr_warn("Trying to write to read-only block-device %s (partno %d)\n",
 			bio_devname(bio, b), part->partno);
 		/* Older lvm-tools actually trigger this */
 		return false;
@@ -1072,9 +1091,6 @@ blk_qc_t generic_make_request(struct bio *bio)
 	struct bio_list bio_list_on_stack[2];
 	blk_qc_t ret = BLK_QC_T_NONE;
 
-	if (!generic_make_request_checks(bio))
-		goto out;
-
 	/*
 	 * We only want one ->make_request_fn to be active at a time, else
 	 * stack usage with stacked devices could be a problem.  So use
@@ -1111,6 +1127,13 @@ blk_qc_t generic_make_request(struct bio *bio)
 		struct request_queue *q = bio->bi_disk->queue;
 		blk_mq_req_flags_t flags = bio->bi_opf & REQ_NOWAIT ?
 			BLK_MQ_REQ_NOWAIT : 0;
+
+		blk_queue_split(q, &bio);
+
+		if (!generic_make_request_checks(bio)) {
+			bio = bio_list_pop(&bio_list_on_stack[0]);
+			continue;
+		}
 
 		if (likely(blk_queue_enter(q, flags) == 0)) {
 			struct bio_list lower, same;
@@ -1436,6 +1459,40 @@ void blk_account_io_start(struct request *rq, bool new_io)
 
 	part_stat_unlock();
 }
+
+unsigned long disk_start_io_acct(struct gendisk *disk, unsigned int sectors,
+		unsigned int op)
+{
+	struct hd_struct *part = &disk->part0;
+	const int sgrp = op_stat_group(op);
+	unsigned long now = READ_ONCE(jiffies);
+
+	part_stat_lock();
+	update_io_ticks(part, now, false);
+	part_stat_inc(part, ios[sgrp]);
+	part_stat_add(part, sectors[sgrp], sectors);
+	part_stat_local_inc(part, in_flight[op_is_write(op)]);
+	part_stat_unlock();
+
+	return now;
+}
+EXPORT_SYMBOL(disk_start_io_acct);
+
+void disk_end_io_acct(struct gendisk *disk, unsigned int op,
+		unsigned long start_time)
+{
+	struct hd_struct *part = &disk->part0;
+	const int sgrp = op_stat_group(op);
+	unsigned long now = READ_ONCE(jiffies);
+	unsigned long duration = now - start_time;
+
+	part_stat_lock();
+	update_io_ticks(part, now, true);
+	part_stat_add(part, nsecs[sgrp], jiffies_to_nsecs(duration));
+	part_stat_local_dec(part, in_flight[op_is_write(op)]);
+	part_stat_unlock();
+}
+EXPORT_SYMBOL(disk_end_io_acct);
 
 /*
  * Steal bios from a request and add them to a bio list.

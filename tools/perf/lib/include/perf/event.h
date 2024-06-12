@@ -8,7 +8,6 @@
 #include <linux/bpf.h>
 #include <sys/types.h> /* pid_t */
 
-
 struct perf_record_mmap {
 	struct perf_event_header header;
 	__u32			 pid, tid;

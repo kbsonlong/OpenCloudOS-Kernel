@@ -2284,6 +2284,9 @@ sub process {
 
 	our $clean = 1;
 	my $signoff = 0;
+	my $reviewed = 0;
+	my $tencentsign = 0;
+	my $tencentbackport = 0;
 	my $author = '';
 	my $authorsignoff = 0;
 	my $is_patch = 0;
@@ -2614,6 +2617,18 @@ sub process {
 				}
 			}
 		}
+		if ($line =~ /^\s*Reviewed-by:/i || $line =~ /^\s*Acked-by:/i) {
+			$reviewed++;
+		}
+		if ($line =~ /^\s*signed-off-by: .*tencent.com/i) {
+			$tencentsign++;
+		}
+		if ($line =~ /^(\s*)commit [0-9a-z].* [a-z].*/i ||
+			$line =~ /^(\s*)[a-z\[].* commit [0-9a-z].*/i ||
+			$line =~ /^(\s*)Upstream commit:/i) {
+			#WARN("NO", "get a reference, $line\n");
+			$tencentbackport++;
+		}
 
 # Check if MAINTAINERS is being updated.  If so, there's probably no need to
 # emit the "does MAINTAINERS need updating?" message on file add/move/delete
@@ -2774,6 +2789,7 @@ sub process {
 			my $id = '0123456789ab';
 			my $orig_desc = "commit description";
 			my $description = "";
+			my $backport = 0;
 
 			if ($line =~ /\b(c)ommit\s+([0-9a-f]{5,})\b/i) {
 				$init_char = $1;
@@ -2786,6 +2802,8 @@ sub process {
 			$long = 1 if ($line =~ /\bcommit\s+[0-9a-f]{41,}/i);
 			$space = 0 if ($line =~ /\bcommit [0-9a-f]/i);
 			$case = 0 if ($line =~ /\b[Cc]ommit\s+[0-9a-f]{5,40}[^A-F]/);
+			$backport = 1 if(($line =~ /\bcommit\s+[0-9a-f]{12,40}\supstream/i) ||
+							 ($line =~ /\B\[\s[Uu]pstream\scommit\s+[0-9a-f]{5,}\s\]/));
 			if ($line =~ /\bcommit\s+[0-9a-f]{5,}\s+\("([^"]+)"\)/i) {
 				$orig_desc = $1;
 				$hasparens = 1;
@@ -2808,9 +2826,10 @@ sub process {
 							      $id, $orig_desc);
 
 			if (defined($id) &&
-			   ($short || $long || $space || $case || ($orig_desc ne $description) || !$hasparens)) {
+			   ($short || $long || $space || $case || ($orig_desc ne $description) || !$hasparens)
+			   && !$backport) {
 				ERROR("GIT_COMMIT_ID",
-				      "Please use git commit description style 'commit <12+ chars of sha1> (\"<title line>\")' - ie: '${init_char}ommit $id (\"$description\")'\n" . $herecurr);
+				      "Please use git commit description style 'commit <12+ chars of sha1> (\"<title line>\")' - ie: '${init_char}ommit $id (\"$description\")'\nor check the backport commit description format\n" . $herecurr);
 			}
 		}
 
@@ -6710,6 +6729,16 @@ sub process {
 			WARN("NO_AUTHOR_SIGN_OFF",
 			     "Missing Signed-off-by: line by nominal patch author '$author'\n");
 		}
+		if ($reviewed == 0 && $signoff == 1) {
+			WARN("NO_REVIEWED_SIGN_OFF",
+				"Missing Reviewed-by or AcKed-by or Maintainer Signed-off: line(s)\n");
+		}
+		if ($author !~ /tencent/ && $tencentsign != 0 && $tencentbackport == 0) {
+			# It's a backport commit, needs a cid reference
+			WARN("NO_BACKPORT_REF",
+				"Missing backport reference 'commit xxx upstream' ?\n");
+		}
+
 	}
 
 	print report_dump();

@@ -153,8 +153,11 @@ static int vmap_pte_range(pmd_t *pmd, unsigned long addr,
 	do {
 		struct page *page = pages[*nr];
 
-		if (WARN_ON(!pte_none(*pte)))
+		if (WARN_ON(!pte_none(*pte))) {
+			printk("[%s] addr: %lx  end: %lx\n", __func__, addr, end);
+			printk("[%s] pmd: %lx   pte: %lx\n", __func__, (unsigned long) pmd_val(*pmd), (unsigned long) pte_val(*pte));
 			return -EBUSY;
+		}
 		if (WARN_ON(!page))
 			return -ENOMEM;
 		set_pte_at(&init_mm, addr, pte, mk_pte(page, prot));

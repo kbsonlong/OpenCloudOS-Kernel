@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Copyright(c) 2013 - 2020 Intel Corporation. */
+/* Copyright(c) 2013 - 2018 Intel Corporation. */
 
-#ifdef CONFIG_DCB
+#ifdef CONFIG_I40E_DCB
 #include "i40e.h"
 #include <net/dcbnl.h>
 
-#ifdef HAVE_DCBNL_IEEE
 /**
  * i40e_get_pfc_delay - retrieve PFC Link Delay
  * @hw: pointer to hardware struct
@@ -177,10 +176,8 @@ void i40e_dcbnl_set_all(struct i40e_vsi *vsi)
 		}
 	}
 
-#ifdef HAVE_DCBNL_IEEE_DELAPP
 	/* Notify user-space of the changes */
 	dcbnl_ieee_notify(dev, RTM_SETDCB, DCB_CMD_IEEE_SET, 0, 0);
-#endif
 }
 
 /**
@@ -298,5 +295,4 @@ void i40e_dcbnl_setup(struct i40e_vsi *vsi)
 	/* Set initial IEEE DCB settings */
 	i40e_dcbnl_set_all(vsi);
 }
-#endif /* HAVE_DCBNL_IEEE */
-#endif /* CONFIG_DCB */
+#endif /* CONFIG_I40E_DCB */

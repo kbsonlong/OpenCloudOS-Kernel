@@ -23,6 +23,12 @@
 #include <net/sock_reuseport.h>
 #include <net/addrconf.h>
 
+#define PORT_SCALE	100
+
+#if defined(CONFIG_NET_CLS_CGROUP) && defined(CONFIG_CGROUP_NET_CLASSID)
+extern int sysctl_net_qos_enable;
+#endif
+
 int sysctl_tcp_pingpong_thresh __read_mostly = 3;
 EXPORT_SYMBOL(sysctl_tcp_pingpong_thresh);
 
@@ -173,6 +179,96 @@ static int inet_csk_bind_conflict(const struct sock *sk,
 	return sk2 != NULL;
 }
 
+#if defined(CONFIG_NET_CLS_CGROUP) && defined(CONFIG_CGROUP_NET_CLASSID)
+static struct inet_bind_hashbucket *
+netqos_inet_csk_find_open_port(struct sock *sk, struct inet_bind_bucket **tb_ret, int *port_ret)
+{
+	struct inet_hashinfo *hinfo = sk->sk_prot->h.hashinfo;
+	int port = 0;
+	struct inet_bind_hashbucket *head;
+	struct net *net = sock_net(sk);
+	int i, low, high, orig_high, scale, attempt_half;
+	struct inet_bind_bucket *tb;
+	u32 remaining, offset;
+	int l3mdev;
+
+	if (!sysctl_net_qos_enable)
+		return NULL;
+
+	l3mdev = inet_sk_bound_l3mdev(sk);
+	attempt_half = (sk->sk_reuse == SK_CAN_REUSE) ? 1 : 0;
+other_half_scan:
+	inet_get_local_port_range(net, &low, &high);
+	high++; /* [32768, 60999] -> [32768, 61000[ */
+	remaining = high - low;
+	orig_high = high;
+
+	/* __inet_hash_connect() favors the upper part of the ports
+	 * We do the opposite to not pollute connect() users.
+	 */
+	scale = net->ipv4.sysctl_ip_local_port_ratio;
+	remaining = remaining * (PORT_SCALE - scale) / PORT_SCALE;
+	high = low + remaining;
+
+	if (high - low < 4)
+		attempt_half = 0;
+	if (attempt_half) {
+		int half = low + (((high - low) >> 2) << 1);
+
+		if (attempt_half == 1)
+			high = half;
+		else
+			low = half;
+		remaining = high - low;
+	}
+
+other_part_scan:
+	if (likely(remaining > 0)) {
+		offset = prandom_u32() % remaining;
+		port = low + offset;
+	}
+	for (i = 0; i < remaining; i += 1, port += 1) {
+		if (unlikely(port >= high))
+			port -= remaining;
+		if (inet_is_local_reserved_port(net, port))
+			continue;
+		head = &hinfo->bhash[inet_bhashfn(net, port,
+						  hinfo->bhash_size)];
+		spin_lock_bh(&head->lock);
+		inet_bind_bucket_for_each(tb, &head->chain)
+			if (net_eq(ib_net(tb), net) && tb->l3mdev == l3mdev &&
+			    tb->port == port) {
+				if (!inet_csk_bind_conflict(sk, tb, false, false))
+					goto success;
+				goto next_port;
+			}
+		tb = NULL;
+		goto success;
+next_port:
+		spin_unlock_bh(&head->lock);
+		cond_resched();
+	}
+
+	if (attempt_half == 1) {
+		/* OK we now try the upper half of the range */
+		attempt_half = 2;
+		goto other_half_scan;
+	}
+
+	low = high;
+	high = orig_high;
+	remaining = high - low;
+	if (remaining > 0)
+		goto other_part_scan;
+
+	return NULL;
+success:
+	*port_ret = port;
+	*tb_ret = tb;
+	return head;
+}
+#endif /* CONFIG_NET_CLS_CGROUP && CONFIG_CGROUP_NET_CLASSID */
+
 /*
  * Find an open port number for the socket.  Returns with the
  * inet_bind_hashbucket lock held.
@@ -188,6 +284,11 @@ inet_csk_find_open_port(struct sock *sk, struct inet_bind_bucket **tb_ret, int *
 	struct inet_bind_bucket *tb;
 	u32 remaining, offset;
 	int l3mdev;
+
+#if defined(CONFIG_NET_CLS_CGROUP) && defined(CONFIG_CGROUP_NET_CLASSID)
+	if (sysctl_net_qos_enable)
+		return netqos_inet_csk_find_open_port(sk, tb_ret, port_ret);
+#endif
 
 	l3mdev = inet_sk_bound_l3mdev(sk);
 	attempt_half = (sk->sk_reuse == SK_CAN_REUSE) ? 1 : 0;
@@ -794,7 +895,7 @@ static void reqsk_queue_hash_req(struct request_sock *req,
 	timer_setup(&req->rsk_timer, reqsk_timer_handler, TIMER_PINNED);
 	mod_timer(&req->rsk_timer, jiffies + timeout);
 
-	inet_ehash_insert(req_to_sk(req), NULL);
+	inet_ehash_insert(req_to_sk(req), NULL, NULL);
 	/* before letting lookups find us, make sure all req fields
 	 * are committed to memory and refcnt initialized.
 	 */
@@ -809,6 +910,18 @@ void inet_csk_reqsk_queue_hash_add(struct sock *sk, struct request_sock *req,
 	inet_csk_reqsk_queue_added(sk);
 }
 EXPORT_SYMBOL_GPL(inet_csk_reqsk_queue_hash_add);
+
+static void inet_clone_ulp(const struct request_sock *req, struct sock *newsk,
+			   const gfp_t priority)
+{
+	struct inet_connection_sock *icsk = inet_csk(newsk);
+
+	if (!icsk->icsk_ulp_ops)
+		return;
+
+	if (icsk->icsk_ulp_ops->clone)
+		icsk->icsk_ulp_ops->clone(req, newsk, priority);
+}
 
 /**
  *	inet_csk_clone_lock - clone an inet socket, and lock its clone
@@ -852,6 +965,8 @@ struct sock *inet_csk_clone_lock(const struct sock *sk,
 		/* Deinitialize accept_queue to trap illegal accesses. */
 		memset(&newicsk->icsk_accept_queue, 0, sizeof(newicsk->icsk_accept_queue));
 
+		inet_clone_ulp(req, newsk, priority);
+
 		security_inet_csk_clone(newsk, req);
 	}
 	return newsk;
@@ -877,7 +992,7 @@ void inet_csk_destroy_sock(struct sock *sk)
 
 	sk->sk_prot->destroy(sk);
 
-	sk_stream_kill_queues(sk);
+	sk_stream_kill_queues_reason(sk, SKB_DROP_REASON_SOCKET_DESTROYED);
 
 	xfrm_sk_free_policy(sk);
 
@@ -906,11 +1021,25 @@ void inet_csk_prepare_forced_close(struct sock *sk)
 }
 EXPORT_SYMBOL(inet_csk_prepare_forced_close);
 
+static int inet_ulp_can_listen(const struct sock *sk)
+{
+	const struct inet_connection_sock *icsk = inet_csk(sk);
+
+	if (icsk->icsk_ulp_ops)
+		return -EINVAL;
+
+	return 0;
+}
+
 int inet_csk_listen_start(struct sock *sk, int backlog)
 {
 	struct inet_connection_sock *icsk = inet_csk(sk);
 	struct inet_sock *inet = inet_sk(sk);
-	int err = -EADDRINUSE;
+	int err;
+
+	err = inet_ulp_can_listen(sk);
+	if (unlikely(err))
+		return err;
 
 	reqsk_queue_alloc(&icsk->icsk_accept_queue);
 
@@ -922,6 +1051,7 @@ int inet_csk_listen_start(struct sock *sk, int backlog)
 	 * It is OK, because this socket enters to hash table only
 	 * after validation is complete.
 	 */
+	err = -EADDRINUSE;
 	inet_sk_state_store(sk, TCP_LISTEN);
 	if (!sk->sk_prot->get_port(sk, inet->inet_num)) {
 		inet->inet_sport = htons(inet->inet_num);

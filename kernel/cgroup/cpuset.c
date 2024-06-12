@@ -33,6 +33,7 @@
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/kmod.h>
+#include <linux/kthread.h>
 #include <linux/list.h>
 #include <linux/mempolicy.h>
 #include <linux/mm.h>
@@ -179,6 +180,11 @@ struct cpuset {
 	/* for cpu D load calc */
 	unsigned long calc_load_tasks_d;
 	unsigned long avenrun_d[3];
+
+	KABI_RESERVE(1);
+	KABI_RESERVE(2);
+	KABI_RESERVE(3);
+	KABI_RESERVE(4);
 };
 
 /*
@@ -603,7 +609,7 @@ static int validate_change(struct cpuset *cur, struct cpuset *trial)
 
 	par = parent_cs(cur);
 
-	/* On legacy hiearchy, we must be a subset of our parent cpuset. */
+	/* On legacy hierarchy, we must be a subset of our parent cpuset. */
 	ret = -EACCES;
 	if (!is_in_v2_mode() && !is_cpuset_subset(trial, par))
 		goto out;
@@ -1079,10 +1085,18 @@ static void update_tasks_cpumask(struct cpuset *cs)
 {
 	struct css_task_iter it;
 	struct task_struct *task;
+	bool top_cs = cs == &top_cpuset;
 
 	css_task_iter_start(&cs->css, 0, &it);
-	while ((task = css_task_iter_next(&it)))
+	while ((task = css_task_iter_next(&it))) {
+		/*
+		 * Percpu kthreads in top_cpuset are ignored
+		 */
+		if (top_cs && (task->flags & PF_KTHREAD) &&
+		    kthread_is_per_cpu(task))
+			continue;
 		set_cpus_allowed_ptr(task, cs->effective_cpus);
+	}
 	css_task_iter_end(&it);
 }
 
@@ -1495,10 +1509,15 @@ static void update_sibling_cpumasks(struct cpuset *parent, struct cpuset *cs,
 	struct cpuset *sibling;
 	struct cgroup_subsys_state *pos_css;
 
+	percpu_rwsem_assert_held(&cpuset_rwsem);
+
 	/*
 	 * Check all its siblings and call update_cpumasks_hier()
 	 * if their use_parent_ecpus flag is set in order for them
 	 * to use the right effective_cpus value.
+	 *
+	 * The update_cpumasks_hier() function may sleep. So we have to
+	 * release the RCU read lock before calling it.
 	 */
 	rcu_read_lock();
 	cpuset_for_each_child(sibling, pos_css, parent) {
@@ -1506,8 +1525,13 @@ static void update_sibling_cpumasks(struct cpuset *parent, struct cpuset *cs,
 			continue;
 		if (!sibling->use_parent_ecpus)
 			continue;
+		if (!css_tryget_online(&sibling->css))
+			continue;
 
+		rcu_read_unlock();
 		update_cpumasks_hier(sibling, tmp);
+		rcu_read_lock();
+		css_put(&sibling->css);
 	}
 	rcu_read_unlock();
 }
@@ -1580,8 +1604,7 @@ static int update_cpumask(struct cpuset *cs, struct cpuset *trialcs,
 	 * Make sure that subparts_cpus is a subset of cpus_allowed.
 	 */
 	if (cs->nr_subparts_cpus) {
-		cpumask_andnot(cs->subparts_cpus, cs->subparts_cpus,
-			       cs->cpus_allowed);
+		cpumask_and(cs->subparts_cpus, cs->subparts_cpus, cs->cpus_allowed);
 		cs->nr_subparts_cpus = cpumask_weight(cs->subparts_cpus);
 	}
 	spin_unlock_irq(&callback_lock);
@@ -1746,7 +1769,7 @@ static void update_tasks_nodemask(struct cpuset *cs)
  * When configured nodemask is changed, the effective nodemasks of this cpuset
  * and all its descendants need to be updated.
  *
- * On legacy hiearchy, effective_mems will be the same with mems_allowed.
+ * On legacy hierarchy, effective_mems will be the same with mems_allowed.
  *
  * Called with cpuset_mutex held
  */
@@ -2027,12 +2050,7 @@ static int update_prstate(struct cpuset *cs, int val)
 		update_flag(CS_CPU_EXCLUSIVE, cs, 0);
 	}
 
-	/*
-	 * Update cpumask of parent's tasks except when it is the top
-	 * cpuset as some system daemons cannot be mapped to other CPUs.
-	 */
-	if (parent != &top_cpuset)
-		update_tasks_cpumask(parent);
+	update_tasks_cpumask(parent);
 
 	if (parent->child_ecpus_count)
 		update_sibling_cpumasks(parent, cs, &tmp);
@@ -2189,11 +2207,15 @@ out_unlock:
 static void cpuset_cancel_attach(struct cgroup_taskset *tset)
 {
 	struct cgroup_subsys_state *css;
+	struct cpuset *cs;
 
 	cgroup_taskset_first(tset, &css);
+	cs = css_cs(css);
 
 	percpu_down_write(&cpuset_rwsem);
-	css_cs(css)->attach_in_progress--;
+	cs->attach_in_progress--;
+	if (!cs->attach_in_progress)
+		wake_up(&cpuset_attach_wq);
 	percpu_up_write(&cpuset_rwsem);
 }
 
@@ -2217,6 +2239,7 @@ static void cpuset_attach(struct cgroup_taskset *tset)
 	cgroup_taskset_first(tset, &css);
 	cs = css_cs(css);
 
+	lockdep_assert_cpus_held();	/* see cgroup_attach_lock() */
 	percpu_down_write(&cpuset_rwsem);
 
 	/* prepare for attach */
@@ -2520,7 +2543,7 @@ static s64 cpuset_read_s64(struct cgroup_subsys_state *css, struct cftype *cft)
 		BUG();
 	}
 
-	/* Unrechable but makes gcc happy */
+	/* Unreachable but makes gcc happy */
 	return 0;
 }
 
@@ -2551,7 +2574,7 @@ static u64 get_iowait_time(int cpu)
 		/* !NO_HZ or cpu offline so we can rely on cpustat.iowait */
 		iowait = kcpustat_cpu(cpu).cpustat[CPUTIME_IOWAIT];
 	else
-		iowait = div_u64(iowait_time, NSEC_PER_USEC);
+		iowait = iowait_time * NSEC_PER_USEC;
 
 	return iowait;
 }
@@ -2569,12 +2592,13 @@ static int cpuset_cgroup_stat_show_comm(struct seq_file *sf, void *v, struct cpu
 	struct timespec boottime;
 	bool is_top_cgrp;
 	int show_realinfo = cpuset_cpuinfo_show_realinfo;
-	is_top_cgrp = !cs->css.parent ? true : false;
 
 	user = nice = system = idle = iowait =
 		irq = softirq = steal = 0;
 	guest = guest_nice = 0;
 	getboottime(&boottime);
+
+	is_top_cgrp = !cs->css.parent ? true : false;
 
 	for_each_cpu(i, cs->cpus_allowed) {
 		if (++k > max_cpu)
@@ -2694,12 +2718,148 @@ static int cpuset_cgroup_stat_show_comm(struct seq_file *sf, void *v, struct cpu
 	return 0;
 }
 
+int cgroupfs_stat_show_cpuacct_info;
+extern int cpuacct_cgroupfs_cpu_usage(struct cgroup_subsys_state *css, int cpu, u64 *sys, u64 *user);
+int cpuset_cgroupfs_stat_cpuacct(struct cpuset *cs, struct seq_file *m, void *v, int max_cpu)
+{
+	typedef struct usage_info {
+		u64 sys, usr, idle;
+	} u_info;
+
+	u_info *res;
+	struct timespec boottime;
+	struct cgroup_subsys_state *css;
+	u64 sys, usr, cpu_total, cpu_idle, acct_total, total_sys, total_usr, total_idle;
+	u64 n_ctx_switch, n_process, n_running, n_blocked;
+	int i, k = 0, num_cpu = nr_cpu_ids + 1;;
+	total_sys = 0, total_usr = 0, total_idle = 0;
+
+	res = kmalloc(sizeof(u_info) * num_cpu, GFP_KERNEL);
+	if (!res)
+		return -ENOMEM;
+	getboottime(&boottime);
+	/*
+	 * Tasks can run on any cpu of cpuset, consider with quota,
+	 * cpu number listed in stat may be less than cpuset, leading sum of usages
+	 * of each cpus less than total. To make sum of usage of each cpu equal to total,
+	 * set quota_aware=0 or configure quota equal to cpuset num.
+	 */
+	css = cgroupfs_get_parent_role_cgroup(current,
+			CGROUPFS_CGROUP_ROLE_POD_GROUPS, cpuacct_cgrp_id);
+	for_each_cpu(i, cs->cpus_allowed) {
+		++k;
+		cpu_total = 0;
+		cpu_idle = get_idle_time(i);
+		cpu_total += kcpustat_cpu(i).cpustat[CPUTIME_USER];
+		cpu_total += kcpustat_cpu(i).cpustat[CPUTIME_NICE];
+		cpu_total += kcpustat_cpu(i).cpustat[CPUTIME_SYSTEM];
+		cpu_total += get_iowait_time(i);
+		cpu_total += kcpustat_cpu(i).cpustat[CPUTIME_IRQ];
+		cpu_total += kcpustat_cpu(i).cpustat[CPUTIME_SOFTIRQ];
+		cpu_total += kcpustat_cpu(i).cpustat[CPUTIME_STEAL];
+		cpu_total += kcpustat_cpu(i).cpustat[CPUTIME_GUEST];
+		cpu_total += kcpustat_cpu(i).cpustat[CPUTIME_GUEST_NICE];
+		cpuacct_cgroupfs_cpu_usage(css, i, &sys, &usr);
+		acct_total = sys + usr;
+		if (cpu_total > acct_total)
+			cpu_idle = cpu_idle + (cpu_total - acct_total);
+		total_sys += sys;
+		total_usr += usr;
+		total_idle += cpu_idle;
+		if (k < num_cpu) {
+			res[k].sys = sys;
+			res[k].usr = usr;
+			res[k].idle = cpu_idle;
+		}
+	}
+
+	if (cgroupfs_stat_show_cpuacct_info == 2 && max_cpu < k) {
+		cpu_idle = max_cpu * (total_sys + total_usr + total_idle) / k
+				- total_sys - total_usr;
+		total_idle = cpu_idle;
+		for (i = 1; i <= max_cpu && i < num_cpu; i++) {
+			res[i].sys = total_sys / max_cpu;
+			res[i].usr = total_usr / max_cpu;
+			res[i].idle = total_idle / max_cpu;
+		}
+	}
+	css_put(css);
+	res[0].sys = total_sys;
+	res[0].usr = total_usr;
+	res[0].idle = total_idle;
+	for (i = 0; i <= k && i <= max_cpu; i++) {
+		if (!i)
+			seq_printf(m, "cpu ");
+		else
+			seq_printf(m, "cpu%d", i - 1);
+		seq_put_decimal_ull(m, " ", nsec_to_clock_t(res[i].usr));
+		seq_put_decimal_ull(m, " ", 0);
+		seq_put_decimal_ull(m, " ", nsec_to_clock_t(res[i].sys));
+		seq_put_decimal_ull(m, " ", nsec_to_clock_t(res[i].idle));
+		seq_put_decimal_ull(m, " ", 0);
+		seq_put_decimal_ull(m, " ", 0);
+		seq_put_decimal_ull(m, " ", 0);
+		seq_put_decimal_ull(m, " ", 0);
+		seq_put_decimal_ull(m, " ", 0);
+		seq_put_decimal_ull(m, " ", 0);
+		seq_putc(m, '\n');
+	}
+	kfree(res);
+	seq_put_decimal_ull(m, "intr ", 0);
+	for_each_irq_nr(i)
+		seq_put_decimal_ull(m, " ", 0);
+
+	n_ctx_switch = 0;
+	n_process = 0;
+	n_running = 0;
+	n_blocked = 0;
+	k = 0;
+	for_each_cpu(i, cs->cpus_allowed) {
+		if (++k > max_cpu)
+			break;
+		n_ctx_switch += nr_context_switches_cpu(i);
+		n_process += per_cpu(total_forks, i);
+		n_running += nr_running_cpu(i);
+		n_blocked += nr_iowait_cpu(i);
+	}
+	seq_printf(m,
+		"\nctxt %llu\n"
+		"btime %llu\n"
+		"processes %llu\n"
+		"procs_running %llu\n"
+		"procs_blocked %llu\n",
+		n_ctx_switch,
+		(unsigned long long)boottime.tv_sec,
+		n_process,
+		n_running,
+		n_blocked);
+
+	seq_put_decimal_ull(m, "softirq ", 0);
+
+	for (i = 0; i < NR_SOFTIRQS; i++)
+		seq_put_decimal_ull(m, " ", 0);
+	seq_putc(m, '\n');
+
+	return 0;
+}
+
 int cpuset_cgroupfs_stat_show(struct seq_file *m, void *v)
 {
-	struct cgroup_subsys_state *css = task_css(current, cpuset_cgrp_id);
-	struct cpuset *cs = css_cs(css);
-	int max_cpu = cpu_get_max_cpus(current);
-	return cpuset_cgroup_stat_show_comm(m, v, cs, max_cpu);
+	int ret, max_cpu;
+	struct cgroup_subsys_state *css;
+	struct cpuset *cs;
+
+	css = cgroupfs_get_parent_role_cgroup(current,
+			CGROUPFS_CGROUP_ROLE_POD_GROUPS, cpuset_cgrp_id);
+	cs = css_cs(css);
+	max_cpu = cpu_get_max_cpus(current);
+	if (cgroupfs_stat_show_cpuacct_info)
+		ret = cpuset_cgroupfs_stat_cpuacct(cs, m, v, max_cpu);
+	else
+		ret = cpuset_cgroup_stat_show_comm(m, v, cs, max_cpu);
+	css_put(css);
+
+	return ret;
 }
 
 static int cpuset_cgroup_stat_show(struct seq_file *sf, void *v)
@@ -2859,29 +3019,68 @@ static int cpuset_cgroup_cpuinfo_show_comm(struct seq_file *sf, void *v, struct 
 /* return 1 if allowed, otherwise 0 is returned */
 int cpuset_cgroups_cpu_allowed(struct task_struct *task, int cpu, int once)
 {
-	struct cgroup_subsys_state *css = task_css(task, cpuset_cgrp_id);
-	struct cpuset *cs = css_cs(css);
-	int max_cpu, i, k = 0;
-	if (!once)
-		return cpumask_test_cpu(cpu, cs->cpus_allowed);
+	int max_cpu, i, ret, k = 0;
+	struct cgroup_subsys_state *css;
+	struct cpuset *cs;
+
+
+	css = cgroupfs_get_parent_role_cgroup(current,
+			CGROUPFS_CGROUP_ROLE_POD_GROUPS, cpuset_cgrp_id);
+	cs = css_cs(css);
+
+	if (!once) {
+		ret = cpumask_test_cpu(cpu, cs->cpus_allowed);
+		goto out;
+	}
 	max_cpu = cpu_get_max_cpus(task);
 	for_each_cpu(i, cs->cpus_allowed) {
-		if (++k > max_cpu)
-			return 0;
-		if (i == cpu)
-			return 1;
-		if (i > cpu)
-			return 0;
+		if (++k > max_cpu) {
+			ret = 0;
+			break;
+		}
+		if (i == cpu) {
+			ret = 1;
+			break;
+		}
+		if (i > cpu) {
+			ret = 0;
+			break;
+		}
 	}
-	return 0;
+out:
+	css_put(css);
+	return ret;
 }
 
 int cpuset_cgroupfs_cpuinfo_show(struct seq_file *m, void *v)
 {
-	struct cgroup_subsys_state *css = task_css(current, cpuset_cgrp_id);
-	struct cpuset *cs = css_cs(css);
-	int max_cpu = cpu_get_max_cpus(current);
-	return cpuset_cgroup_cpuinfo_show_comm(m, v, cs, max_cpu);
+	int ret, max_cpu;
+	struct cgroup_subsys_state *css;
+	struct cpuset *cs;
+
+	css = cgroupfs_get_parent_role_cgroup(current,
+			CGROUPFS_CGROUP_ROLE_POD_GROUPS, cpuset_cgrp_id);
+	cs = css_cs(css);
+	max_cpu = cpu_get_max_cpus(current);
+	ret = cpuset_cgroup_cpuinfo_show_comm(m, v, cs, max_cpu);
+	css_put(css);
+
+	return ret;
+}
+
+int cpuset_cgroupfs_get_cpu_count(void)
+{
+	int ret;
+	struct cgroup_subsys_state *css;
+	struct cpuset *cs;
+
+	css = cgroupfs_get_parent_role_cgroup(current,
+			CGROUPFS_CGROUP_ROLE_POD_GROUPS, cpuset_cgrp_id);
+	cs = css_cs(css);
+	ret = cpumask_weight(cs->cpus_allowed);
+	css_put(css);
+
+	return ret;
 }
 
 static int cpuset_cgroup_cpuinfo_show(struct seq_file *sf, void *v)
@@ -3578,6 +3777,13 @@ static void cpuset_hotplug_workfn(struct work_struct *work)
 	cpus_updated = !cpumask_equal(top_cpuset.effective_cpus, &new_cpus);
 	mems_updated = !nodes_equal(top_cpuset.effective_mems, new_mems);
 
+	/*
+	 * In the rare case that hotplug removes all the cpus in subparts_cpus,
+	 * we assumed that cpus are updated.
+	 */
+	if (!cpus_updated && top_cpuset.nr_subparts_cpus)
+		cpus_updated = true;
+
 	/* synchronize cpus_allowed to cpu_active_mask */
 	if (cpus_updated) {
 		spin_lock_irq(&callback_lock);
@@ -3683,8 +3889,11 @@ static struct notifier_block cpuset_track_online_nodes_nb = {
  */
 void __init cpuset_init_smp(void)
 {
-	cpumask_copy(top_cpuset.cpus_allowed, cpu_active_mask);
-	top_cpuset.mems_allowed = node_states[N_MEMORY];
+	/*
+	 * cpus_allowd/mems_allowed set to v2 values in the initial
+	 * cpuset_bind() call will be reset to v1 values in another
+	 * cpuset_bind() call when v1 cpuset is mounted.
+	 */
 	top_cpuset.old_mems_allowed = top_cpuset.mems_allowed;
 
 	cpumask_copy(top_cpuset.effective_cpus, cpu_active_mask);
@@ -4183,9 +4392,17 @@ static int cpuset_cgroup_loadavg_show_comm(struct seq_file *sf, void *v, struct 
 
 int cpuset_cgroupfs_loadavg_show(struct seq_file *m, void *v)
 {
-	struct cgroup_subsys_state *css = task_css(current, cpuset_cgrp_id);
-	struct cpuset *cs = css_cs(css);
-	return cpuset_cgroup_loadavg_show_comm(m, v, cs);
+	int ret;
+	struct cgroup_subsys_state *css;
+	struct cpuset *cs;
+
+	css = cgroupfs_get_parent_role_cgroup(current,
+			CGROUPFS_CGROUP_ROLE_POD_GROUPS, cpuset_cgrp_id);
+	cs = css_cs(css);
+	ret = cpuset_cgroup_loadavg_show_comm(m, v, cs);
+	css_put(css);
+
+	return ret;
 }
 
 static int cpuset_cgroup_loadavg_show(struct seq_file *sf, void *v)

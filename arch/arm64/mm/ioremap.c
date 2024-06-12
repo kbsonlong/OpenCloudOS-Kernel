@@ -13,6 +13,8 @@
 #include <linux/mm.h>
 #include <linux/vmalloc.h>
 #include <linux/io.h>
+#include <linux/memblock.h>
+#include <linux/pci.h>
 
 #include <asm/fixmap.h>
 #include <asm/tlbflush.h>
@@ -68,7 +70,8 @@ static void __iomem *__ioremap_caller(phys_addr_t phys_addr, size_t size,
 	area->phys_addr = phys_addr;
 
 #ifdef CONFIG_ALTRA_ERRATUM_82288
-	if (unlikely(have_altra_erratum_82288 && is_altra_pci(phys_addr, size)))
+	if ((pgprot_val(prot) != pgprot_val(pgprot_device(prot))) &&
+			range_is_pci(phys_addr, size))
 		prot = pgprot_device(prot);
 #endif
 
@@ -118,4 +121,12 @@ EXPORT_SYMBOL(ioremap_cache);
 void __init early_ioremap_init(void)
 {
 	early_ioremap_setup();
+}
+
+bool arch_memremap_can_ram_remap(resource_size_t offset, size_t size,
+				 unsigned long flags)
+{
+	unsigned long pfn = PHYS_PFN(offset);
+
+	return memblock_is_map_memory(pfn);
 }

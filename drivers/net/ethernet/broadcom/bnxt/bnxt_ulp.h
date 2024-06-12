@@ -1,6 +1,6 @@
 /* Broadcom NetXtreme-C/E network driver.
  *
- * Copyright (c) 2016-2017 Broadcom Limited
+ * Copyright (c) 2016-2018 Broadcom Limited
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -9,8 +9,6 @@
 
 #ifndef BNXT_ULP_H
 #define BNXT_ULP_H
-
-#include <linux/version.h>
 
 #define BNXT_ROCE_ULP	0
 #define BNXT_OTHER_ULP	1
@@ -28,9 +26,6 @@ struct bnxt_msix_entry {
 	u32	db_offset;
 };
 
-/* Change BNXT_ULP_VERSION in bnxt.h if any structure or API exposed to
- * bnxt_re is modified.
- */
 struct bnxt_ulp_ops {
 	/* async_notifier() cannot sleep (in BH context) */
 	void (*ulp_async_notifier)(void *, struct hwrm_async_event_cmpl *);
@@ -72,14 +67,6 @@ struct bnxt_en_dev {
 	#define BNXT_EN_FLAG_ULP_STOPPED	0x8
 	const struct bnxt_en_ops	*en_ops;
 	struct bnxt_ulp			ulp_tbl[BNXT_MAX_ULP];
-	int				l2_db_size;	/* Doorbell BAR size in
-							 * bytes mapped by L2
-							 * driver.
-							 */
-	int				l2_db_size_nc;	/* Doorbell BAR size in
-							 * bytes mapped as non-
-							 * cacheable.
-							 */
 };
 
 struct bnxt_en_ops {
@@ -93,6 +80,7 @@ struct bnxt_en_ops {
 				struct bnxt_fw_msg *);
 	int (*bnxt_register_fw_async_events)(struct bnxt_en_dev *, int,
 					     unsigned long *, u16);
+	int (*bnxt_dbr_complete)(struct bnxt_en_dev *, int, u32);
 };
 
 static inline bool bnxt_ulp_registered(struct bnxt_en_dev *edev, int ulp_id)
@@ -113,4 +101,5 @@ void bnxt_ulp_irq_stop(struct bnxt *bp);
 void bnxt_ulp_irq_restart(struct bnxt *bp, int err);
 void bnxt_ulp_async_events(struct bnxt *bp, struct hwrm_async_event_cmpl *cmpl);
 struct bnxt_en_dev *bnxt_ulp_probe(struct net_device *dev);
+
 #endif

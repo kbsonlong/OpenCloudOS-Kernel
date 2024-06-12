@@ -14,7 +14,9 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/bpf-cgroup.h>
+#include <linux/kmemleak.h>
 #include "internal.h"
+#include <linux/nsproxy.h>
 
 static const struct dentry_operations proc_sys_dentry_operations;
 static const struct file_operations proc_sys_file_operations;
@@ -572,6 +574,53 @@ out:
 	return err;
 }
 
+#ifdef CONFIG_NET
+static ssize_t sysctl_in_forbid_list(struct file *filp, int write)
+{
+	ssize_t error;
+	struct sysctl_restrict_record *sysctl_restrict_entry;
+	char *pathbuf, *full_path;
+
+	/* for host and the containers that shares the network namespace with the host */
+	if (write && (current->nsproxy->net_ns == &init_net)) {
+		pathbuf = kmalloc(PATH_MAX, GFP_KERNEL);
+		if (!pathbuf) {
+			error = -ENOMEM;
+			return error;
+		}
+
+		full_path = file_path(filp, pathbuf, PATH_MAX);
+		if (IS_ERR(full_path)) {
+			error = PTR_ERR(full_path);
+			goto out;
+		}
+
+		rcu_read_lock();
+		list_for_each_entry_rcu(sysctl_restrict_entry, &sysctl_restrict_list, list) {
+			if (strncmp(full_path, sysctl_restrict_entry->procname, PATH_MAX) == 0) {
+				pr_err("sysctl write forbidden: %s\n", sysctl_restrict_entry->procname);
+				rcu_read_unlock();
+				error = -EPERM;
+				goto out;
+			}
+		}
+		rcu_read_unlock();
+
+		kfree(pathbuf);
+	}
+	return 0;
+
+out:
+	kfree(pathbuf);
+	return error;
+}
+#else
+static ssize_t sysctl_in_forbid_list(struct file *filp, int write)
+{
+	return 0;
+}
+#endif
+
 static ssize_t proc_sys_call_handler(struct file *filp, void __user *buf,
 		size_t count, loff_t *ppos, int write)
 {
@@ -583,6 +632,11 @@ static ssize_t proc_sys_call_handler(struct file *filp, void __user *buf,
 
 	if (IS_ERR(head))
 		return PTR_ERR(head);
+
+	/* whether in the sysctl forbid list set by the user */
+	error = sysctl_in_forbid_list(filp, write);
+	if (error != 0)
+		goto out;
 
 	/*
 	 * At this point we know that the sysctl was not unregistered
@@ -1396,6 +1450,38 @@ struct ctl_table_header *register_sysctl(const char *path, struct ctl_table *tab
 					path, table);
 }
 EXPORT_SYMBOL(register_sysctl);
+
+/**
+ * __register_sysctl_init() - register sysctl table to path
+ * @path: path name for sysctl base
+ * @table: This is the sysctl table that needs to be registered to the path
+ * @table_name: The name of sysctl table, only used for log printing when
+ *              registration fails
+ *
+ * The sysctl interface is used by userspace to query or modify at runtime
+ * a predefined value set on a variable. These variables however have default
+ * values pre-set. Code which depends on these variables will always work even
+ * if register_sysctl() fails. If register_sysctl() fails you'd just loose the
+ * ability to query or modify the sysctls dynamically at run time. Chances of
+ * register_sysctl() failing on init are extremely low, and so for both reasons
+ * this function does not return any error as it is used by initialization code.
+ *
+ * Context: Can only be called after your respective sysctl base path has been
+ * registered. So for instance, most base directories are registered early on
+ * init before init levels are processed through proc_sys_init() and
+ * sysctl_init().
+ */
+void __init __register_sysctl_init(const char *path, struct ctl_table *table,
+				 const char *table_name)
+{
+	struct ctl_table_header *hdr = register_sysctl(path, table);
+
+	if (unlikely(!hdr)) {
+		pr_err("failed when register_sysctl %s to %s\n", table_name, path);
+		return;
+	}
+	kmemleak_not_leak(hdr);
+}
 
 static char *append_path(const char *path, char *pos, const char *name)
 {

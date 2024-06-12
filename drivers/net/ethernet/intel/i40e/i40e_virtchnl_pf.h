@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
-/* Copyright(c) 2013 - 2020 Intel Corporation. */
+/* Copyright(c) 2013 - 2018 Intel Corporation. */
 
 #ifndef _I40E_VIRTCHNL_PF_H_
 #define _I40E_VIRTCHNL_PF_H_
@@ -19,6 +19,8 @@
 
 #define I40E_MAX_VF_PROMISC_FLAGS	3
 
+#define I40E_VF_STATE_WAIT_COUNT	20
+
 /* Various queue ctrls */
 enum i40e_queue_ctrl {
 	I40E_QUEUE_CTRL_UNKNOWN = 0,
@@ -34,17 +36,19 @@ enum i40e_queue_ctrl {
 enum i40e_vf_states {
 	I40E_VF_STATE_INIT = 0,
 	I40E_VF_STATE_ACTIVE,
+	I40E_VF_STATE_IWARPENA,
 	I40E_VF_STATE_DISABLED,
 	I40E_VF_STATE_MC_PROMISC,
 	I40E_VF_STATE_UC_PROMISC,
 	I40E_VF_STATE_PRE_ENABLE,
-	I40E_VF_STATE_LOADED_VF_DRIVER,
+	I40E_VF_STATE_RESETTING
 };
 
 /* VF capabilities */
 enum i40e_vf_capabilities {
 	I40E_VIRTCHNL_VF_CAP_PRIVILEGE = 0,
 	I40E_VIRTCHNL_VF_CAP_L2,
+	I40E_VIRTCHNL_VF_CAP_IWARP,
 };
 
 /* In ADq, max 4 VSI's can be allocated per VF including primary VF VSI.
@@ -96,30 +100,11 @@ struct i40e_vf {
 	unsigned long vf_caps;	/* vf's adv. capabilities */
 	unsigned long vf_states;	/* vf's runtime states */
 	unsigned int tx_rate;	/* Tx bandwidth limit in Mbps */
-#ifdef HAVE_NDO_SET_VF_LINK_STATE
 	bool link_forced;
 	bool link_up;		/* only valid if VF link is forced */
-#endif
-	bool queues_enabled;	/* true if the VF queues are enabled */
 	bool spoofchk;
+	u16 num_mac;
 	u16 num_vlan;
-	DECLARE_BITMAP(mirror_vlans, VLAN_N_VID);
-	u16 vlan_rule_id;
-#define I40E_NO_VF_MIRROR	-1
-/* assuming vf ids' range is <0..max_supported> */
-#define I40E_IS_MIRROR_VLAN_ID_VALID(id) ((id) >= 0)
-	u16 ingress_rule_id;
-	int ingress_vlan;
-	u16 egress_rule_id;
-	int egress_vlan;
-	DECLARE_BITMAP(trunk_vlans, VLAN_N_VID);
-	bool allow_untagged;
-	bool loopback;
-	bool vlan_stripping;
-	u8 promisc_mode;
-	u8 bw_share;
-	bool bw_share_applied; /* true if config is applied to the device */
-	bool pf_ctrl_disable; /* tracking bool for PF ctrl of VF enable/disable */
 
 	/* ADq related variables */
 	bool adq_enabled; /* flag to enable adq */
@@ -127,12 +112,13 @@ struct i40e_vf {
 	struct i40evf_channel ch[I40E_MAX_VF_VSI];
 	struct hlist_head cloud_filter_list;
 	u16 num_cloud_filters;
+
+	/* RDMA Client */
+	struct virtchnl_iwarp_qvlist_info *qvlist_info;
 };
 
 void i40e_free_vfs(struct i40e_pf *pf);
-#if defined(HAVE_SRIOV_CONFIGURE) || defined(HAVE_RHEL6_SRIOV_CONFIGURE)
 int i40e_pci_sriov_configure(struct pci_dev *dev, int num_vfs);
-#endif
 int i40e_alloc_vfs(struct i40e_pf *pf, u16 num_alloc_vfs);
 int i40e_vc_process_vf_msg(struct i40e_pf *pf, s16 vf_id, u32 v_opcode,
 			   u32 v_retval, u8 *msg, u16 msglen);
@@ -143,40 +129,17 @@ void i40e_vc_notify_vf_reset(struct i40e_vf *vf);
 
 /* VF configuration related iplink handlers */
 int i40e_ndo_set_vf_mac(struct net_device *netdev, int vf_id, u8 *mac);
-#ifdef IFLA_VF_VLAN_INFO_MAX
 int i40e_ndo_set_vf_port_vlan(struct net_device *netdev, int vf_id,
 			      u16 vlan_id, u8 qos, __be16 vlan_proto);
-#else
-int i40e_ndo_set_vf_port_vlan(struct net_device *netdev,
-			      int vf_id, u16 vlan_id, u8 qos);
-#endif
-#ifdef HAVE_NDO_SET_VF_MIN_MAX_TX_RATE
 int i40e_ndo_set_vf_bw(struct net_device *netdev, int vf_id, int min_tx_rate,
 		       int max_tx_rate);
-#else
-int i40e_ndo_set_vf_bw(struct net_device *netdev, int vf_id, int tx_rate);
-#endif
-#ifdef HAVE_NDO_SET_VF_TRUST
 int i40e_ndo_set_vf_trust(struct net_device *netdev, int vf_id, bool setting);
-#endif
-int i40e_ndo_enable_vf(struct net_device *netdev, int vf_id, bool enable);
-#ifdef IFLA_VF_MAX
 int i40e_ndo_get_vf_config(struct net_device *netdev,
 			   int vf_id, struct ifla_vf_info *ivi);
-#ifdef HAVE_NDO_SET_VF_LINK_STATE
 int i40e_ndo_set_vf_link_state(struct net_device *netdev, int vf_id, int link);
-#endif
-#ifdef HAVE_VF_SPOOFCHK_CONFIGURE
 int i40e_ndo_set_vf_spoofchk(struct net_device *netdev, int vf_id, bool enable);
-#endif
-#endif
 
 void i40e_vc_notify_link_state(struct i40e_pf *pf);
 void i40e_vc_notify_reset(struct i40e_pf *pf);
-#ifdef HAVE_VF_STATS
-int i40e_get_vf_stats(struct net_device *netdev, int vf_id,
-		      struct ifla_vf_stats *vf_stats);
-#endif
-extern const struct vfd_ops i40e_vfd_ops;
 
 #endif /* _I40E_VIRTCHNL_PF_H_ */

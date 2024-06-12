@@ -10,6 +10,7 @@
 #include <linux/sysctl.h>
 #include <linux/gfp.h>
 #include "internal.h"
+#include <linux/sched/signal.h>
 
 /* A global variable is a bit ugly, but it keeps the code simple */
 int sysctl_drop_caches;
@@ -39,10 +40,13 @@ static void drop_pagecache_sb(struct super_block *sb, void *unused)
 		iput(toput_inode);
 		toput_inode = inode;
 
+		if (fatal_signal_pending(current))
+			goto i_put;
 		cond_resched();
 		spin_lock(&sb->s_inode_list_lock);
 	}
 	spin_unlock(&sb->s_inode_list_lock);
+i_put:
 	iput(toput_inode);
 }
 

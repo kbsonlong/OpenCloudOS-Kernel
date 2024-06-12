@@ -1048,6 +1048,9 @@ __getblk_slow(struct block_device *bdev, sector_t block,
 	}
 }
 
+extern unsigned int sysctl_vm_memory_qos;
+extern unsigned int vm_memcg_page_cache_hit;
+
 /*
  * The relationship between dirty buffers and dirty pages:
  *
@@ -1085,6 +1088,17 @@ __getblk_slow(struct block_device *bdev, sector_t block,
  */
 void mark_buffer_dirty(struct buffer_head *bh)
 {
+#ifdef CONFIG_MEM_QOS
+	struct mem_cgroup *memcg = mem_cgroup_from_task(current);
+	u64 *page_acc;
+	if (sysctl_vm_memory_qos && vm_memcg_page_cache_hit) {
+		if (memcg) {
+			page_acc = get_cpu_ptr(memcg->mbd);
+			*page_acc = *page_acc + 1;
+			put_cpu_ptr(memcg->mbd);
+		}
+	}
+#endif
 	WARN_ON_ONCE(!buffer_uptodate(bh));
 
 	trace_block_dirty_buffer(bh);
@@ -2318,7 +2332,7 @@ int generic_cont_expand_simple(struct inode *inode, loff_t size)
 {
 	struct address_space *mapping = inode->i_mapping;
 	struct page *page;
-	void *fsdata;
+	void *fsdata = NULL;
 	int err;
 
 	err = inode_newsize_ok(inode, size);
@@ -2344,7 +2358,7 @@ static int cont_expand_zero(struct file *file, struct address_space *mapping,
 	struct inode *inode = mapping->host;
 	unsigned int blocksize = i_blocksize(inode);
 	struct page *page;
-	void *fsdata;
+	void *fsdata = NULL;
 	pgoff_t index, curidx;
 	loff_t curpos;
 	unsigned zerofrom, offset, len;

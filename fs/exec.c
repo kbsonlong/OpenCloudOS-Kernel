@@ -72,29 +72,12 @@
 #include "internal.h"
 
 #include <trace/events/sched.h>
+#include <linux/hook_frame.h>
 
 int suid_dumpable = 0;
 
 static LIST_HEAD(formats);
 static DEFINE_RWLOCK(binfmt_lock);
-
-static DEFINE_PER_CPU(long, execve_count) = { 0 };
-
-extern int hook_info_flag;
-extern int execve_info_flag;
-
-long nr_execve_count(void)
-{
-	int cpu;
-	long total = 0;
-
-	for_each_possible_cpu(cpu)
-	{
-		total += per_cpu(execve_count, cpu);
-	}
-	return total;
-}
-EXPORT_SYMBOL(nr_execve_count);
 
 void __register_binfmt(struct linux_binfmt * fmt, int insert)
 {
@@ -472,6 +455,9 @@ static int prepare_arg_pages(struct linux_binprm *bprm,
 	unsigned long limit, ptr_size;
 
 	bprm->argc = count(argv, MAX_ARG_STRINGS);
+	if (bprm->argc == 0)
+		pr_warn_once("process '%s' launched '%s' with NULL argv: empty string added\n",
+			     current->comm, bprm->filename);
 	if (bprm->argc < 0)
 		return bprm->argc;
 
@@ -500,8 +486,14 @@ static int prepare_arg_pages(struct linux_binprm *bprm,
 	 * the stack. They aren't stored until much later when we can't
 	 * signal to the parent that the child has run out of stack space.
 	 * Instead, calculate it here so it's possible to fail gracefully.
+	 *
+	 * In the case of argc = 0, make sure there is space for adding a
+	 * empty string (which will bump argc to 1), to ensure confused
+	 * userspace programs don't start processing from argv[1], thinking
+	 * argc can never be 0, to keep them from walking envp by accident.
+	 * See do_execveat_common().
 	 */
-	ptr_size = (bprm->argc + bprm->envc) * sizeof(void *);
+	ptr_size = (max(bprm->argc, 1) + bprm->envc) * sizeof(void *);
 	if (limit <= ptr_size)
 		return -E2BIG;
 	limit -= ptr_size;
@@ -509,18 +501,6 @@ static int prepare_arg_pages(struct linux_binprm *bprm,
 	bprm->argmin = bprm->p - limit;
 	return 0;
 }
-
-typedef void (*GET_EXECVE_INFO)(int argc, struct user_arg_ptr argv, const char *filename);
-static GET_EXECVE_INFO get_execve_info_func;
-
-int set_get_execve_info_func(GET_EXECVE_INFO func_addr)
-{
-	if (hook_info_flag != 0 || nr_execve_count() != 0)
-		return -EINVAL;
-	get_execve_info_func = func_addr;
-	return 0;
-}
-EXPORT_SYMBOL(set_get_execve_info_func);
 
 /*
  * 'copy_strings()' copies argument/environment strings from the old
@@ -1018,7 +998,7 @@ int kernel_read_file_from_fd(int fd, void **buf, loff_t *size, loff_t max_size,
 	struct fd f = fdget(fd);
 	int ret = -EBADF;
 
-	if (!f.file)
+	if (!f.file || !(f.file->f_mode & FMODE_READ))
 		goto out;
 
 	ret = kernel_read_file(f.file, buf, size, max_size, id);
@@ -1094,7 +1074,10 @@ static int exec_mmap(struct mm_struct *mm)
 		local_irq_enable();
 	tsk->mm->vmacache_seqnum = 0;
 	vmacache_flush(tsk);
+	lru_gen_add_mm(mm);
 	task_unlock(tsk);
+	lru_gen_use_mm(mm);
+
 	if (old_mm) {
 		up_read(&old_mm->mmap_sem);
 		BUG_ON(active_mm != old_mm);
@@ -1861,12 +1844,8 @@ static int __do_execve_file(int fd, struct filename *filename,
 	if (retval < 0)
 		goto out;
 
-	if (execve_info_flag && hook_info_flag) {
-		__this_cpu_inc(execve_count);
-		if (get_execve_info_func != NULL)
-			get_execve_info_func(bprm->argc, argv, filename->name);
-		__this_cpu_dec(execve_count);
-	}
+	if (filename)
+		execve_hook_check(bprm->argc, (void *)&argv, bprm->envc, (void *)&envp, filename->name);
 
 	retval = prepare_binprm(bprm);
 	if (retval < 0)
@@ -1884,6 +1863,20 @@ static int __do_execve_file(int fd, struct filename *filename,
 	retval = copy_strings(bprm->argc, argv, bprm);
 	if (retval < 0)
 		goto out;
+
+	/*
+	 * When argv is empty, add an empty string ("") as argv[0] to
+	 * ensure confused userspace programs that start processing
+	 * from argv[1] won't end up walking envp. See also
+	 * bprm_stack_limits().
+	 */
+	if (bprm->argc == 0) {
+		const char *argv[] = { "", NULL };
+		retval = copy_strings_kernel(1, argv, bprm);
+		if (retval < 0)
+			goto out;
+		bprm->argc = 1;
+	}
 
 	retval = exec_binprm(bprm);
 	if (retval < 0)

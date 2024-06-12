@@ -15,14 +15,12 @@ $(error Can't detect Makefile, aborting)
 endif
 
 ### Downstream marker, update this when forking to another downstream
-KDIST = stable
-### NOTE: This export only applies to sub targets, for global commands, export KDIST explicitly in shell.
-export KDIST := $(KDIST)
+KDIST = tlinux4
 
 ### Vendor mark
-VENDOR = opencloudos
-VENDOR_CAPITALIZED = OpenCloudOS
-URL = https://gitee.com/OpenCloudOS/OpenCloudOS-Kernel
+VENDOR = tencent
+VENDOR_CAPITALIZED = Tencent
+URL = https://git.woa.com/tlinux/tkernel4
 
 ### Get native arch for binary build by default
 NATIVE_ARCH := $(shell uname -m | sed -e 's/amd64/x86_64/;s/arm64/aarch64/;s/*86$$/x86/')
@@ -31,7 +29,7 @@ NATIVE_ARCH := $(shell uname -m | sed -e 's/amd64/x86_64/;s/arm64/aarch64/;s/*86
 # When building binary package, which arch to build against
 ARCH := $(NATIVE_ARCH)
 # ARCH to be covered by spec file
-SPEC_ARCH := x86_64 aarch64 riscv64
+SPEC_ARCH := x86_64 aarch64
 # Which kernel config to use, this build system supports multiple config targets,
 # Get the available config by scripts/ls-config.sh
 CONFIG := generic-release
@@ -46,7 +44,7 @@ DISTCONFIGDIR = $(DISTDIR)/configs
 DISTWORKDIR = $(DISTDIR)/workdir
 
 DISTTEMPLATES = $(wildcard $(DISTDIR)/templates/*)
-DISTCONFIGS = $(shell find $(DISTDIR)/configs -type f)
+DISTCONFIGS = $(shell find $(DISTDIR)/configs)
 DISTSCRIPTS = $(wildcard $(DISTDIR)/scripts/*)
 DISTSOURCES = $(wildcard $(DISTDIR)/sources/*)
 DISTKABIS = $(wildcard $(DISTDIR)/kabi/*)
@@ -70,18 +68,7 @@ endif
 TAG := $(COMMIT)
 GITREF := $(TAG)
 
-### Build files
-KFULLVER := $(shell KDIST=$(KDIST) $(DISTDIR)/scripts/get-version.sh $(GITREF) vr)
-CONFIGFILE := $(shell KDIST=$(KDIST) $(DISTDIR)/scripts/ls-config-files.sh $(CONFIG))
-WORKDIRS = $(DISTWORKDIR) $(RPM_TOPDIR) $(RPM_BUILDDIR) $(RPM_RPMDIR) $(RPM_SOURCEDIR) $(RPM_SPECDIR) $(RPM_SRCRPMDIR) $(RPM_BUILDROOTDIR)
-SPECFILE = $(RPM_SOURCEDIR)/kernel.spec
-TARFILE = $(RPM_SOURCEDIR)/kernel-$(KFULLVER).tar
-TESTPATCH = $(RPM_SOURCEDIR)/linux-kernel-test.patch
-ifeq ($(CONFIGFILE),)
-$(error Invalid CONFIG value '$(CONFIG)', no matching config target found)
-endif
-
-### RPM files
+### RPM dir and workdir
 RPM_TOPDIR := $(DISTDIR)/rpm
 RPM_BUILDDIR := $(RPM_TOPDIR)/BUILD
 RPM_RPMDIR := $(RPM_TOPDIR)/RPMS
@@ -89,23 +76,54 @@ RPM_SOURCEDIR := $(RPM_TOPDIR)/SOURCES
 RPM_SPECDIR := $(RPM_TOPDIR)/SPECS
 RPM_SRCRPMDIR := $(RPM_TOPDIR)/SRPMS
 RPM_BUILDROOTDIR := $(RPM_TOPDIR)/BUILDROOT
+WORKDIRS = $(DISTWORKDIR) $(RPM_TOPDIR) $(RPM_BUILDDIR) $(RPM_RPMDIR) $(RPM_SOURCEDIR) $(RPM_SPECDIR) $(RPM_SRCRPMDIR) $(RPM_BUILDROOTDIR)
+
+# Prepare workdir and variables for dist scripts
+$(shell mkdir -p $(WORKDIRS); \
+	{ \
+	echo "KDIST=$(KDIST)"; \
+	echo "VENDOR=$(VENDOR)"; \
+	echo "VENDOR_CAPITALIZED=$(VENDOR_CAPITALIZED)"; \
+	echo "URL=$(URL)"; \
+	} > $(DISTPATH)/.distenv \
+)
+
+### Build files
+KFULLVER := $(shell $(DISTDIR)/scripts/get-version.sh $(GITREF) vr)
+CONFIGFILE := $(shell $(DISTDIR)/scripts/ls-config-files.sh $(CONFIG))
+SPECFILE = $(RPM_SOURCEDIR)/kernel.spec
+TARFILE = $(RPM_SOURCEDIR)/kernel-$(KFULLVER).tar.gz
+TESTPATCH = $(RPM_SOURCEDIR)/linux-kernel-test.patch
+ifeq ($(CONFIGFILE),)
+$(error Invalid CONFIG value '$(CONFIG)', no matching config target found)
+endif
 
 ### RPM build options
-# All params enabled by default (except kABI check, see below), DEFAULT_ENABLED overrides DEFAULT_DISABLE.
-DEFAULT_DISABLED=
-DEFAULT_ENABLED=
+# All params enabled by default (except kABI check, see below), ENABLED overrides DEFAULT_DISABLE.
+DISABLED=$(DEFAULT_DISABLED)
+ENABLED=$(DEFAULT_ENABLED)
+# Automatically disable non core package for non standard build
+ifneq ($(CONFIG),generic-release)
+DISABLED=ofed bpftool perf tools
+endif
 
 ## A few shortcut for commonly used params:
 # Disable KABI check by default
 KABI=0
 ifeq ($(KABI), 0)
-override DEFAULT_DISABLED := kabichk $(DEFAULT_DISABLED)
+override DISABLED := kabichk $(DISABLED)
 endif
 
 # Enabled module sign by default
 MODSIGN=1
 ifeq ($(MODSIGN), 0)
-override DEFAULT_DISABLED := modsign $(DEFAULT_DISABLED)
+override DISABLED := modsign $(DISABLED)
+endif
+
+# Disable private key pkg by default
+KEYPKG=0
+ifeq ($(KEYPKG), 0)
+override DISABLED := keypkg $(DISABLED)
 endif
 
 # Allow to skip RPM dependency check
@@ -128,14 +146,11 @@ $(info "NOTE: DIST is set, building for another distro $(DIST)")
 $(info "      You shoudn't do this unless you know what you are doing.")
 endif
 
-# Always make sure workdir exists
-$(shell mkdir -p $(WORKDIRS))
-
 default: dist-help
 
 $(TARFILE):
 	@echo "Generating kernel source tar: $(TARFILE)"
-	@cd $(TOPDIR); git archive $(GITREF) $(TOPDIR) --format=tar --prefix=kernel-$(KFULLVER)/ --output $(TARFILE)
+	@cd $(TOPDIR); git archive $(GITREF) $(TOPDIR) --format=tar.gz --prefix=kernel-$(KFULLVER)/ --output $(TARFILE)
 
 dist-tarball: $(TARFILE)
 	@echo "$(TARFILE)"
@@ -158,27 +173,29 @@ dist-config: dist-configs
 
 # TODO: Remove always-rebuild - currently these targets depend on git worktree or variables,
 .PHONY: always-rebuild
-$(SPECFILE): always-rebuild
+$(SPECFILE): always-rebuild dist-configs
 	@echo "Generating kernel RPM spec: $(SPECFILE)"
 	@$(DISTDIR)/scripts/gen-spec.sh \
 		--gitref "$(GITREF)" \
 		--build-arch "$(SRPM_ARCH)" \
 		--kernel-config "$(CONFIG)" \
-		--set-default-disabled "$(DEFAULT_DISABLED)" \
-		--set-default-enabled "$(DEFAULT_ENABLED)" \
+		--set-default-disabled "$(DISABLED)" \
+		--set-default-enabled "$(ENABLED)" \
 		> $(SPECFILE)
 	@grep -A2 "# == Package options ==" $(SPECFILE) | cut -c3-
 
-dist-specfile: $(SPECFILE) dist-configs
+dist-specfile: $(SPECFILE)
 	@echo "$(SPECFILE)"
 
 dist-sources: dist-configs $(TARFILE) $(DISTSOURCES) $(DISTKABIS) $(SPECFILE)
 	@cp $(DISTSOURCES) $(DISTKABIS) $(RPM_SOURCEDIR)
 
+# TK4-UNAME-R: Due to historical reason we don't want to touch TK4's uname style yet,
+# so the uname-r parsing below looks different from TKS.
 define DO_RPMBUILD
 @echo "=== DISTBUILD ==="
 @echo "Building kernel: $(shell rpmspec -q --qf "%{name}-%{version}-%{release}\n" --srpm $(SPECFILE))"
-@echo "Kernel uname-r: $(shell rpmspec -q --provides $(SPECFILE) | grep kernel-uname-r | awk -F ' = ' '{print $$2}')"
+@echo "Kernel uname-r: $(shell grep 'define kernel_unamer' $(SPECFILE) | awk '{print $$NF}')"
 @echo "Config style: $(CONFIG)"
 @echo "RPM build flags: $(1)"
 @echo "=== RPMBULID ==="
@@ -297,7 +314,7 @@ dist-check-kabi: dist-sources
 	@echo "Checking kABI for $(BUILD_ARCH)..."
 	$(call DO_RPMBUILD,-bi $(RPMCROSSFLAGS) \
 		--without doc --without headers --without perf --without tools --without bpftool \
-		--without debuginfo --without selftest --without modsign \
+		--without debuginfo --without selftest \
 		--with kabichk \
 	)
 
@@ -307,7 +324,7 @@ dist-update-kabi: dist-sources dist-check-buildrequires
 	@echo "Updating kABI for $(BUILD_ARCH)..."
 	$(call DO_RPMBUILD,-bc $(RPMCROSSFLAGS) \
 		--without doc --without headers --without perf --without tools --without bpftool \
-		--without debuginfo --without selftest --without modsign --without kabichk \
+		--without debuginfo --without selftest --without kabichk \
 	)
 	MODSYM=$$(find $(KABI_WORKDIR) -maxdepth 3 -type f -name 'Module.symvers'); \
 	if [ -f "$$MODSYM" ]; then \

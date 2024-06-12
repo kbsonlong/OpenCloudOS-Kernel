@@ -25,6 +25,12 @@ extern unsigned int sysctl_sched_latency;
 extern unsigned int sysctl_sched_min_granularity;
 extern unsigned int sysctl_sched_wakeup_granularity;
 extern unsigned int sysctl_sched_child_runs_first;
+extern unsigned int sysctl_cpu_qos_latency_gran;
+extern unsigned int sysctl_cpu_qos_latency_diff;
+extern unsigned int sysctl_cpu_qos_tick_gran;
+extern unsigned int sysctl_cpu_qos_tick_granularity;
+extern unsigned int sysctl_cpu_qos_latency_recoup;
+extern unsigned int sysctl_cpu_qos_recoup_granularity;
 
 enum sched_tunable_scaling {
 	SCHED_TUNABLESCALING_NONE,
@@ -57,6 +63,10 @@ int sched_proc_update_handler(struct ctl_table *table, int write,
 extern unsigned int sysctl_sched_rt_period;
 extern int sysctl_sched_rt_runtime;
 
+#ifdef CONFIG_BT_BANDWIDTH
+extern unsigned int sysctl_sched_bt_period;
+#endif
+
 #ifdef CONFIG_UCLAMP_TASK
 extern unsigned int sysctl_sched_uclamp_util_min;
 extern unsigned int sysctl_sched_uclamp_util_max;
@@ -71,6 +81,15 @@ extern unsigned int sysctl_sched_cfs_bw_burst_enabled;
 extern unsigned int sysctl_sched_autogroup_enabled;
 #endif
 
+#ifdef CONFIG_BT_SCHED
+extern unsigned int sysctl_idle_balance_bt_cost;
+extern unsigned int sysctl_sched_bt_load_balance_interval_min_ms;
+extern unsigned int sysctl_sched_bt_load_balance_interval_max_ms;
+extern int sched_bt_disable_handler(struct ctl_table *table, int write,
+		void __user *buffer, size_t *lenp, loff_t *ppos);
+extern unsigned int sysctl_cpu_qos;
+#endif
+
 extern int sysctl_sched_rr_timeslice;
 extern int sched_rr_timeslice;
 
@@ -81,6 +100,12 @@ extern int sched_rr_handler(struct ctl_table *table, int write,
 extern int sched_rt_handler(struct ctl_table *table, int write,
 		void __user *buffer, size_t *lenp,
 		loff_t *ppos);
+
+#ifdef CONFIG_BT_BANDWIDTH
+extern int sched_bt_handler(struct ctl_table *table, int write,
+		void __user *buffer, size_t *lenp,
+		loff_t *ppos);
+#endif
 
 #ifdef CONFIG_UCLAMP_TASK
 extern int sysctl_sched_uclamp_handler(struct ctl_table *table, int write,

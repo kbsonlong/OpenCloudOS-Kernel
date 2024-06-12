@@ -26,6 +26,8 @@
 #include <linux/kernel_stat.h>
 
 #include <linux/cgroup-defs.h>
+#include <linux/sli.h>
+#include <linux/poll.h>
 
 #ifdef CONFIG_CGROUPS
 
@@ -45,6 +47,8 @@
 
 /* internal flags */
 #define CSS_TASK_ITER_SKIPPED		(1U << 16)
+#define CGROUP_PRIORITY_MAX		8
+#define CGROUP_ONLINE_WMARK_FACTOR		2
 
 /* a css_task_iter should be treated as an opaque object */
 struct css_task_iter {
@@ -69,6 +73,7 @@ struct css_task_iter {
 	struct list_head		iters_node;	/* css_set->task_iters */
 };
 
+extern struct file_system_type cgroup_fs_type;
 extern struct cgroup_root cgrp_dfl_root;
 extern struct css_set init_css_set;
 
@@ -306,6 +311,11 @@ void css_task_iter_end(struct css_task_iter *it);
  * Inline functions.
  */
 
+static inline u64 cgroup_id(const struct cgroup *cgrp)
+{
+	return cgrp->kn->id.id;
+}
+
 /**
  * css_get - obtain a reference on the specified css
  * @css: target css
@@ -426,6 +436,18 @@ static inline void cgroup_put(struct cgroup *cgrp)
 	css_put(&cgrp->self);
 }
 
+extern struct mutex cgroup_mutex;
+
+static inline void cgroup_lock(void)
+{
+	mutex_lock(&cgroup_mutex);
+}
+
+static inline void cgroup_unlock(void)
+{
+	mutex_unlock(&cgroup_mutex);
+}
+
 /**
  * task_css_set_check - obtain a task's css_set with extra access conditions
  * @task: the task to obtain css_set for
@@ -440,7 +462,6 @@ static inline void cgroup_put(struct cgroup *cgrp)
  * as locks used during the cgroup_subsys::attach() methods.
  */
 #ifdef CONFIG_PROVE_RCU
-extern struct mutex cgroup_mutex;
 extern spinlock_t css_set_lock;
 #define task_css_set_check(task, __c)					\
 	rcu_dereference_check((task)->cgroups,				\
@@ -696,6 +717,29 @@ static inline union kernfs_node_id *cgroup_get_kernfs_id(struct cgroup *cgrp)
 
 void cgroup_path_from_kernfs_id(const union kernfs_node_id *id,
 					char *buf, size_t buflen);
+
+bool cgroup_need_sli(struct cgroup *cgrp);
+
+#ifdef CONFIG_PSI
+int cgroup_io_pressure_show(struct seq_file *seq, void *v);
+int cgroup_memory_pressure_show(struct seq_file *seq, void *v);
+int cgroup_cpu_pressure_show(struct seq_file *seq, void *v);
+
+ssize_t cgroup_io_pressure_write(struct kernfs_open_file *of,
+	char *buf, size_t nbytes,
+loff_t off);
+ssize_t cgroup_memory_pressure_write(struct kernfs_open_file *of,
+	char *buf, size_t nbytes,
+	loff_t off);
+ssize_t cgroup_cpu_pressure_write(struct kernfs_open_file *of,
+	char *buf, size_t nbytes,
+	loff_t off);
+
+__poll_t cgroup_pressure_poll(struct kernfs_open_file *of,
+	struct poll_table_struct *pt);
+void cgroup_pressure_release(struct kernfs_open_file *of);
+#endif /* CONFIG_PSI */
+
 #else /* !CONFIG_CGROUPS */
 
 struct cgroup_subsys_state;
@@ -703,6 +747,8 @@ struct cgroup;
 
 static inline void css_get(struct cgroup_subsys_state *css) {}
 static inline void css_put(struct cgroup_subsys_state *css) {}
+static inline void cgroup_lock(void) {}
+static inline void cgroup_unlock(void) {}
 static inline int cgroup_attach_task_all(struct task_struct *from,
 					 struct task_struct *t) { return 0; }
 static inline int cgroupstats_build(struct cgroupstats *stats,
@@ -780,8 +826,10 @@ static inline void cgroup_account_cputime(struct task_struct *task,
 
 	rcu_read_lock();
 	cgrp = task_dfl_cgroup(task);
-	if (cgroup_parent(cgrp))
+	if (cgroup_parent(cgrp)) {
 		__cgroup_account_cputime(cgrp, delta_exec);
+		account_rqm_cgroup_cpu_stat(cgrp, delta_exec);
+	}
 	rcu_read_unlock();
 }
 
@@ -958,13 +1006,25 @@ static inline void cgroup_bpf_get(struct cgroup *cgrp) {}
 static inline void cgroup_bpf_put(struct cgroup *cgrp) {}
 
 #endif /* CONFIG_CGROUP_BPF */
+ssize_t cgroup_priority(struct cgroup_subsys_state *css);
 
-ssize_t mbuf_print(struct cgroup *cgrp, const char *fmt, ...);
 struct cgroup *get_cgroup_from_task(struct task_struct *task);
+ssize_t mbuf_print(struct cgroup *cgrp, const char *fmt, ...);
 ssize_t mbuf_print_task(struct task_struct *task, const char *fmt, ...);
 void *cgroup_mbuf_start(struct seq_file *s, loff_t *pos);
 void *cgroup_mbuf_next(struct seq_file *s, void *v, loff_t *pos);
 void cgroup_mbuf_stop(struct seq_file *s, void *v);
 int cgroup_mbuf_show(struct seq_file *s, void *v);
+
+int cgroup_sli_monitor_open(struct kernfs_open_file *of);
+void *cgroup_sli_monitor_start(struct seq_file *s, loff_t *pos);
+int cgroup_sli_monitor_show(struct seq_file *seq, void *v);
+void *cgroup_sli_monitor_next(struct seq_file *s, void *v, loff_t *pos);
+void cgroup_sli_monitor_stop(struct seq_file *seq, void *v);
+__poll_t cgroup_sli_monitor_poll(struct kernfs_open_file *of, poll_table *pt);
+
+#define CGROUPFS_CGROUP_ROLE_POD_GROUPS 1
+struct cgroup_subsys_state *cgroupfs_get_parent_role_cgroup(
+		struct task_struct *task, int type, int cgrp_id);
 
 #endif /* _LINUX_CGROUP_H */

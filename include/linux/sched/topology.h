@@ -66,7 +66,11 @@ struct sched_domain_shared {
 	atomic_t	ref;
 	atomic_t	nr_busy_cpus;
 	int		has_idle_cores;
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 struct sched_domain {
 	/* These fields must be setup */
@@ -87,6 +91,9 @@ struct sched_domain {
 	unsigned long last_balance;	/* init to jiffies. units in jiffies */
 	unsigned int balance_interval;	/* initialise to 1. units in ms. */
 	unsigned int nr_balance_failed; /* initialise to 0 */
+#ifdef CONFIG_BT_SCHED
+	unsigned long last_balance_bt;
+#endif
 
 	/* idle_balance() stats */
 	u64 max_newidle_lb_cost;
@@ -143,7 +150,11 @@ struct sched_domain {
 	 * depending on how many CPUs the kernel has booted up with)
 	 */
 	unsigned long span[0];
+#ifdef CONFIG_ARM64
+} ____cacheline_aligned;
+#else
 };
+#endif
 
 static inline struct cpumask *sched_domain_span(struct sched_domain *sd)
 {
