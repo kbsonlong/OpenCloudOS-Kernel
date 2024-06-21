@@ -49,6 +49,7 @@
 #include <uapi/linux/pkt_cls.h>
 #include <linux/hashtable.h>
 #include <linux/kabi.h>
+#include <net/net_debug.h>
 
 struct netpoll_info;
 struct device;
