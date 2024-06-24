@@ -1856,9 +1856,10 @@ xfs_qm_vop_chown_reserve(
 		gdq_delblks = gdqp;
 
 	if (XFS_IS_PQUOTA_ON(ip->i_mount) && pdqp &&
-	    ip->i_d.di_projid != be32_to_cpu(pdqp->q_core.d_id))
+	    ip->i_d.di_projid != be32_to_cpu(pdqp->q_core.d_id)) {
 		prjflags = XFS_QMOPT_ENOSPC;
 		pdq_delblks = pdqp;
+    }
 
 	/*
 	 * delayed allocation.  We'll actually transfer the delalloc
