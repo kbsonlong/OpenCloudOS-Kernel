@@ -99,6 +99,8 @@ struct ast_private {
 
 	struct drm_gem_object *cursor_cache;
 	int next_cursor;
+
+	bool is_ft5c01_host;
 	bool support_wide_screen;
 	enum {
 		ast_use_p2a,
