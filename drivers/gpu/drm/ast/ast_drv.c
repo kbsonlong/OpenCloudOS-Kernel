@@ -44,6 +44,24 @@ int ast_modeset = -1;
 MODULE_PARM_DESC(modeset, "Disable/Enable modesetting");
 module_param_named(modeset, ast_modeset, int, 0400);
 
+#define DRM_AST_VRAM_TYPE_DEVICE 0x0
+#define DRM_IOCTL_AST_VRAM_TYPE_DEVICE	DRM_IO(DRM_COMMAND_BASE\
+	+ DRM_AST_VRAM_TYPE_DEVICE)
+
+static int ast_ioctl_check_ft5c01_host(struct drm_device *dev, void *data,
+				struct drm_file *file_priv)
+{
+	struct ast_private *priv = dev->dev_private;
+
+	return priv->is_ft5c01_host ? 1 : 0;
+}
+
+static const struct drm_ioctl_desc ast_ioctls[] = {
+	/* for test, none so far */
+	DRM_IOCTL_DEF_DRV(AST_VRAM_TYPE_DEVICE, ast_ioctl_check_ft5c01_host,
+						DRM_AUTH|DRM_UNLOCKED),
+};
+
 #define PCI_VENDOR_ASPEED 0x1a03
 
 static struct drm_driver driver;
@@ -212,6 +230,8 @@ static struct drm_driver driver = {
 	.load = ast_driver_load,
 	.unload = ast_driver_unload,
 
+	.ioctls = ast_ioctls,
+	.num_ioctls = ARRAY_SIZE(ast_ioctls),
 	.fops = &ast_fops,
 	.name = DRIVER_NAME,
 	.desc = DRIVER_DESC,
