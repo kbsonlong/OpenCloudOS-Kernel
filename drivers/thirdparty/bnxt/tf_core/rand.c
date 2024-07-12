@@ -6,6 +6,7 @@
 /* Random Number Functions */
 
 #include <linux/types.h>
+#include "rand.h"
 
 #define TF_RAND_LFSR_INIT_VALUE 0xACE1u
 
@@ -18,7 +19,7 @@ u32 bit;
  * Returns:
  *   u16 number
  */
-u16 rand16(void)
+static u16 rand16(void)
 {
 	bit = ((lfsr >> 0) ^ (lfsr >> 2) ^ (lfsr >> 3) ^ (lfsr >> 5)) & 1;
 	return lfsr = (lfsr >> 1) | (bit << 15);

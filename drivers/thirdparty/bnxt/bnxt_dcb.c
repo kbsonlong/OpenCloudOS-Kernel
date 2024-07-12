@@ -2,7 +2,7 @@
  *
  * Copyright (c) 2014-2016 Broadcom Corporation
  * Copyright (c) 2016-2018 Broadcom Limited
- * Copyright (c) 2018-2021 Broadcom Inc.
+ * Copyright (c) 2018-2023 Broadcom Inc.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -100,26 +100,80 @@ static int bnxt_hwrm_queue_pri2cos_qcfg(struct bnxt *bp, struct ieee_ets *ets)
 	return rc;
 }
 
+/*
+ * Caller of this function must call hwrm_req_drop()
+ * if the function returns success with a valid resp.
+ */
+static struct bnxt_queue_cos2bw_qcfg_output *
+bnxt_hwrm_queue_cos2bw_qcfg(struct bnxt *bp, struct hwrm_queue_cos2bw_qcfg_input **out_req)
+{
+	struct bnxt_queue_cos2bw_qcfg_output *resp;
+	struct hwrm_queue_cos2bw_qcfg_input *req;
+	int rc;
+
+	rc = hwrm_req_init(bp, req, HWRM_QUEUE_COS2BW_QCFG);
+	if (rc)
+		return ERR_PTR(rc);
+
+	resp = hwrm_req_hold(bp, req);
+	rc = hwrm_req_send(bp, req);
+	if (rc) {
+		hwrm_req_drop(bp, req);
+		return ERR_PTR(rc);
+	}
+
+	*out_req = req;
+	return resp;
+}
+
+static __le32 bnxt_get_max_bw_from_queue(struct bnxt *bp,
+					 struct bnxt_queue_cos2bw_qcfg_output *resp, u8 queue_id)
+{
+	int i;
+
+	if (resp->queue_id0 == queue_id)
+		return resp->queue_id0_max_bw;
+
+	for (i = 0; i < (IEEE_8021QAZ_MAX_TCS - 1); i++) {
+		if (resp->cfg[i].queue_id == queue_id)
+			return resp->cfg[i].queue_id_max_bw;
+	}
+
+	return 0;
+}
+
 static int bnxt_hwrm_queue_cos2bw_cfg(struct bnxt *bp, struct ieee_ets *ets,
 				      u8 max_tc)
 {
-	struct hwrm_queue_cos2bw_cfg_input *req;
+	struct bnxt_queue_cos2bw_qcfg_output *cos2bw_qcfg_resp;
+	struct hwrm_queue_cos2bw_qcfg_input *cos2bw_qcfg_req;
+	struct bnxt_queue_cos2bw_cfg_input *req;
 	struct bnxt_cos2bw_cfg cos2bw;
-	void *data;
 	int rc, i;
 
 	rc = hwrm_req_init(bp, req, HWRM_QUEUE_COS2BW_CFG);
 	if (rc)
 		return rc;
 
-	for (i = 0; i < max_tc; i++) {
+	cos2bw_qcfg_resp = bnxt_hwrm_queue_cos2bw_qcfg(bp, &cos2bw_qcfg_req);
+	if (IS_ERR(cos2bw_qcfg_resp)) {
+		hwrm_req_drop(bp, req);
+		return PTR_ERR(cos2bw_qcfg_resp);
+	}
+
+	for (i = 0; i < bp->max_tc; i++) {
 		u8 qidx = bp->tc_to_qidx[i];
+		u8 queue_id;
 
 		req->enables |=
 			cpu_to_le32(QUEUE_COS2BW_CFG_REQ_ENABLES_COS_QUEUE_ID0_VALID << qidx);
 
 		memset(&cos2bw, 0, sizeof(cos2bw));
-		cos2bw.queue_id = bp->tx_q_info[qidx].queue_id;
+		queue_id = bp->tx_q_info[qidx].queue_id;
+		cos2bw.queue_id = queue_id;
+		if (i >= max_tc)
+			goto skip_ets;
+
 		if (ets->tc_tsa[i] == IEEE_8021QAZ_TSA_STRICT) {
 			cos2bw.tsa =
 				QUEUE_COS2BW_QCFG_RESP_QUEUE_ID0_TSA_ASSIGN_SP;
@@ -133,7 +187,7 @@ static int bnxt_hwrm_queue_cos2bw_cfg(struct bnxt *bp, struct ieee_ets *ets,
 			 */
 #ifdef BNXT_FPGA
 			if (BNXT_FW_MAJ(bp) < 218 &&
-			    !(bp->flags & BNXT_FLAG_CHIP_P5_THOR2)) {
+			    !(bp->flags & BNXT_FLAG_CHIP_P7)) {
 #else
 			if (BNXT_FW_MAJ(bp) < 218) {
 #endif
@@ -142,42 +196,47 @@ static int bnxt_hwrm_queue_cos2bw_cfg(struct bnxt *bp, struct ieee_ets *ets,
 						    BW_VALUE_UNIT_PERCENT1_100);
 			}
 		}
-		data = &req->unused_0 + qidx * (sizeof(cos2bw) - 4);
-		memcpy(data, &cos2bw.queue_id, sizeof(cos2bw) - 4);
+skip_ets:
+		cos2bw.max_bw = bnxt_get_max_bw_from_queue(bp, cos2bw_qcfg_resp, queue_id);
 		if (qidx == 0) {
 			req->queue_id0 = cos2bw.queue_id;
-			req->unused_0 = 0;
+			req->queue_id0_min_bw = cos2bw.min_bw;
+			req->queue_id0_max_bw = cos2bw.max_bw;
+			req->queue_id0_tsa_assign = cos2bw.tsa;
+			req->queue_id0_pri_lvl = cos2bw.pri_lvl;
+			req->queue_id0_bw_weight = cos2bw.bw_weight;
+		} else {
+			memcpy(&req->cfg[qidx - 1], &cos2bw.cfg, sizeof(cos2bw.cfg));
 		}
 	}
+	hwrm_req_drop(bp, cos2bw_qcfg_req);
 	return hwrm_req_send(bp, req);
 }
 
-static int bnxt_hwrm_queue_cos2bw_qcfg(struct bnxt *bp, struct ieee_ets *ets)
+static int bnxt_getets(struct bnxt *bp, struct ieee_ets *ets)
 {
-	struct hwrm_queue_cos2bw_qcfg_output *resp;
+	struct bnxt_queue_cos2bw_qcfg_output *resp;
 	struct hwrm_queue_cos2bw_qcfg_input *req;
 	struct bnxt_cos2bw_cfg cos2bw;
-	void *data;
-	int rc, i;
+	int i;
 
-	rc = hwrm_req_init(bp, req, HWRM_QUEUE_COS2BW_QCFG);
-	if (rc)
-		return rc;
+	resp = bnxt_hwrm_queue_cos2bw_qcfg(bp, &req);
+	if (IS_ERR(resp))
+		return PTR_ERR(resp);
 
-	resp = hwrm_req_hold(bp, req);
-	rc = hwrm_req_send(bp, req);
-	if (rc) {
-		hwrm_req_drop(bp, req);
-		return rc;
-	}
-
-	data = &resp->queue_id0 + offsetof(struct bnxt_cos2bw_cfg, queue_id);
-	for (i = 0; i < bp->max_tc; i++, data += sizeof(cos2bw.cfg)) {
+	for (i = 0; i < bp->max_tc; i++) {
 		int tc;
 
-		memcpy(&cos2bw.cfg, data, sizeof(cos2bw.cfg));
-		if (i == 0)
+		if (i == 0) {
 			cos2bw.queue_id = resp->queue_id0;
+			cos2bw.min_bw = resp->queue_id0_min_bw;
+			cos2bw.max_bw = resp->queue_id0_max_bw;
+			cos2bw.tsa = resp->queue_id0_tsa_assign;
+			cos2bw.pri_lvl = resp->queue_id0_pri_lvl;
+			cos2bw.bw_weight = resp->queue_id0_bw_weight;
+		} else {
+			memcpy(&cos2bw.cfg, &resp->cfg[i - 1], sizeof(cos2bw.cfg));
+		}
 
 		tc = bnxt_tx_queue_to_tc(bp, cos2bw.queue_id);
 		if (tc < 0)
@@ -233,7 +292,7 @@ static int bnxt_queue_remap(struct bnxt *bp, unsigned int lltc_mask)
 		}
 	}
 	if (bp->ieee_ets) {
-		int tc = netdev_get_num_tc(bp->dev);
+		int tc = bp->num_tc;
 
 		if (!tc)
 			tc = 1;
@@ -536,7 +595,7 @@ static int bnxt_dcbnl_ieee_getets(struct net_device *dev, struct ieee_ets *ets)
 		my_ets = kzalloc(sizeof(*my_ets), GFP_KERNEL);
 		if (!my_ets)
 			return -ENOMEM;
-		rc = bnxt_hwrm_queue_cos2bw_qcfg(bp, my_ets);
+		rc = bnxt_getets(bp, my_ets);
 		if (rc)
 			goto error;
 		rc = bnxt_hwrm_queue_pri2cos_qcfg(bp, my_ets);

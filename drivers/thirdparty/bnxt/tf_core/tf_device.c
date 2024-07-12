@@ -176,14 +176,16 @@ static int tf_dev_bind_p4(struct tf *tfp,
 		goto fail;
 	}
 
-	/* GLOBAL_CFG */
-	global_cfg.num_elements = TF_GLOBAL_CFG_TYPE_MAX;
-	global_cfg.cfg = tf_global_cfg_p4;
-	rc = tf_global_cfg_bind(tfp, &global_cfg);
-	if (rc) {
-		netdev_dbg(tfp->bp->dev,
-			   "Global Cfg initialization failure\n");
-		goto fail;
+	if (!tf_session_is_shared_session(tfs)) {
+		/* GLOBAL_CFG */
+		global_cfg.num_elements = TF_GLOBAL_CFG_TYPE_MAX;
+		global_cfg.cfg = tf_global_cfg_p4;
+		rc = tf_global_cfg_bind(tfp, &global_cfg);
+		if (rc) {
+			netdev_dbg(tfp->bp->dev,
+				   "Global Cfg initialization failure\n");
+			goto fail;
+		}
 	}
 
 	/* Final function initialization */
@@ -252,18 +254,20 @@ static int tf_dev_unbind_p4(struct tf *tfp)
 		fail = true;
 	}
 
-	rc = tf_if_tbl_unbind(tfp);
-	if (rc) {
-		netdev_dbg(tfp->bp->dev,
-			   "Device unbind failed, IF Table Type\n");
-		fail = true;
-	}
+	if (!tf_session_is_shared_session(tfs)) {
+		rc = tf_if_tbl_unbind(tfp);
+		if (rc) {
+			netdev_dbg(tfp->bp->dev,
+				   "Device unbind failed, IF Table Type\n");
+			fail = true;
+		}
 
-	rc = tf_global_cfg_unbind(tfp);
-	if (rc) {
-		netdev_dbg(tfp->bp->dev,
-			   "Device unbind failed, Global Cfg Type\n");
-		fail = true;
+		rc = tf_global_cfg_unbind(tfp);
+		if (rc) {
+			netdev_dbg(tfp->bp->dev,
+				   "Device unbind failed, Global Cfg Type\n");
+			fail = true;
+		}
 	}
 
 	if (fail)
@@ -402,14 +406,16 @@ static int tf_dev_bind_p58(struct tf *tfp,
 		goto fail;
 	}
 
-	/* GLOBAL_CFG */
-	global_cfg.num_elements = TF_GLOBAL_CFG_TYPE_MAX;
-	global_cfg.cfg = tf_global_cfg_p58;
-	rc = tf_global_cfg_bind(tfp, &global_cfg);
-	if (rc) {
-		netdev_dbg(tfp->bp->dev,
-			   "Global Cfg initialization failure\n");
-		goto fail;
+	if (!tf_session_is_shared_session(tfs)) {
+		/* GLOBAL_CFG */
+		global_cfg.num_elements = TF_GLOBAL_CFG_TYPE_MAX;
+		global_cfg.cfg = tf_global_cfg_p58;
+		rc = tf_global_cfg_bind(tfp, &global_cfg);
+		if (rc) {
+			netdev_dbg(tfp->bp->dev,
+				   "Global Cfg initialization failure\n");
+			goto fail;
+		}
 	}
 
 	/* Final function initialization */
@@ -496,11 +502,13 @@ static int tf_dev_unbind_p58(struct tf *tfp)
 		fail = true;
 	}
 
-	rc = tf_global_cfg_unbind(tfp);
-	if (rc) {
-		netdev_dbg(tfp->bp->dev,
-			   "Device unbind failed, Global Cfg Type\n");
-		fail = true;
+	if (!tf_session_is_shared_session(tfs)) {
+		rc = tf_global_cfg_unbind(tfp);
+		if (rc) {
+			netdev_dbg(tfp->bp->dev,
+				   "Device unbind failed, Global Cfg Type\n");
+			fail = true;
+		}
 	}
 
 	if (fail)
@@ -514,11 +522,11 @@ int tf_dev_bind(struct tf *tfp, enum tf_device_type type,
 		u16 wc_num_slices, struct tf_dev_info *dev_handle)
 {
 	switch (type) {
-	case TF_DEVICE_TYPE_WH:
+	case TF_DEVICE_TYPE_P4:
 		dev_handle->type = type;
 		return tf_dev_bind_p4(tfp, resources,
 				      dev_handle, wc_num_slices);
-	case TF_DEVICE_TYPE_THOR:
+	case TF_DEVICE_TYPE_P5:
 		dev_handle->type = type;
 		return tf_dev_bind_p58(tfp, resources,
 				       dev_handle, wc_num_slices);
@@ -531,10 +539,10 @@ int tf_dev_bind(struct tf *tfp, enum tf_device_type type,
 int tf_dev_bind_ops(enum tf_device_type type, struct tf_dev_info *dev_handle)
 {
 	switch (type) {
-	case TF_DEVICE_TYPE_WH:
+	case TF_DEVICE_TYPE_P4:
 		dev_handle->ops = &tf_dev_ops_p4_init;
 		break;
-	case TF_DEVICE_TYPE_THOR:
+	case TF_DEVICE_TYPE_P5:
 		dev_handle->ops = &tf_dev_ops_p58_init;
 		break;
 	default:
@@ -548,9 +556,9 @@ int tf_dev_bind_ops(enum tf_device_type type, struct tf_dev_info *dev_handle)
 int tf_dev_unbind(struct tf *tfp, struct tf_dev_info *dev_handle)
 {
 	switch (dev_handle->type) {
-	case TF_DEVICE_TYPE_WH:
+	case TF_DEVICE_TYPE_P4:
 		return tf_dev_unbind_p4(tfp);
-	case TF_DEVICE_TYPE_THOR:
+	case TF_DEVICE_TYPE_P5:
 		return tf_dev_unbind_p58(tfp);
 	default:
 		netdev_dbg(tfp->bp->dev, "No such device\n");

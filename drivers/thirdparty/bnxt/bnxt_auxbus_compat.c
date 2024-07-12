@@ -1,6 +1,6 @@
 /* Broadcom NetXtreme-C/E network driver.
  *
- * Copyright (c) 2022 Broadcom Inc.
+ * Copyright (c) 2022-2023 Broadcom Inc.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -96,7 +96,9 @@ int auxiliary_device_add(struct auxiliary_device *auxdev)
 
 void auxiliary_device_uninit(struct auxiliary_device *auxdev)
 {
-	return;
+	struct device *dev = &auxdev->dev;
+
+	dev->release(dev);
 }
 
 void auxiliary_device_delete(struct auxiliary_device *auxdev)

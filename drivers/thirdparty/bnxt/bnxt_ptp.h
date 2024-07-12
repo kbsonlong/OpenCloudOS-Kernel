@@ -1,7 +1,7 @@
 /* Broadcom NetXtreme-C/E network driver.
  *
  * Copyright (c) 2017-2018 Broadcom Limited
- * Copyright (c) 2018-2022 Broadcom Inc.
+ * Copyright (c) 2018-2023 Broadcom Inc.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -23,12 +23,15 @@
 #define BNXT_PTP_GRC_WIN_BASE_VF	0x1000
 
 #define BNXT_MAX_PHC_DRIFT	31000000
+#define BNXT_CYCLES_SHIFT	23
+#define BNXT_DEVCLK_FREQ	1000000
 #define BNXT_LO_TIMER_MASK	0x0000ffffffffUL
 #define BNXT_HI_TIMER_MASK	0xffff00000000UL
 #define BNXT_HI_TIMER_MASK64	0xffff000000000000UL
 
-#define BNXT_PTP_QTS_TIMEOUT(bp)	(((bp)->flags & BNXT_FLAG_CHIP_P5) ? 1000 : 62000)
-
+#define BNXT_PTP_DFLT_TX_TMO	1000 /* ms */
+#define BNXT_PTP_QTS_TIMEOUT(bp)	(((bp)->flags & BNXT_FLAG_CHIP_P5_PLUS) ? 1000 : 62000)
+#define BNXT_PTP_QTS_MAX_TMO_US	65535
 #define BNXT_PTP_QTS_TX_ENABLES	(PORT_TS_QUERY_REQ_ENABLES_PTP_SEQ_ID |	\
 				 PORT_TS_QUERY_REQ_ENABLES_TS_REQ_TIMEOUT | \
 				 PORT_TS_QUERY_REQ_ENABLES_PTP_HDR_OFFSET)
@@ -40,7 +43,7 @@ struct pps_pin {
 	u8 state;
 };
 
-#define TSIO_PIN_VALID(pin) ((pin) < (BNXT_MAX_TSIO_PINS))
+#define TSIO_PIN_VALID(pin) ((pin) >= 0 && (pin) < (BNXT_MAX_TSIO_PINS))
 
 #define EVENT_DATA2_PPS_EVENT_TYPE(data2)				\
 	((data2) & ASYNC_EVENT_CMPL_PPS_TIMESTAMP_EVENT_DATA2_EVENT_TYPE)
@@ -84,6 +87,16 @@ struct bnxt_pps {
 	struct pps_pin pins[BNXT_MAX_TSIO_PINS];
 };
 
+#define BNXT_MAX_TX_TS		4
+#define NEXT_TXTS(idx)		(((idx) + 1) & (BNXT_MAX_TX_TS - 1))
+
+struct bnxt_ptp_tx_req {
+	struct sk_buff		*tx_skb;
+	u16			tx_seqid;
+	u16			tx_hdr_off;
+	unsigned long		abs_txts_tmo;
+};
+
 struct bnxt_ptp_cfg {
 #ifdef HAVE_IEEE1588_SUPPORT
 	struct ptp_clock_info	ptp_info;
@@ -93,7 +106,8 @@ struct bnxt_ptp_cfg {
 	struct bnxt_pps		pps_info;
 	/* serialize timecounter access */
 	spinlock_t		ptp_lock;
-	struct sk_buff		*tx_skb;
+	/* serialize ts tx request queuing */
+	spinlock_t		ptp_tx_lock;
 	struct sk_buff          *rx_skb;
 	struct bnxt_napi        *bnapi;
 	u32                     vlan;
@@ -107,16 +121,15 @@ struct bnxt_ptp_cfg {
 	unsigned long		next_period;
 #endif
 	unsigned long		next_overflow_check;
-	/* 48-bit PHC overflows in 78 hours.  Check overflow every 19 hours. */
-	#define BNXT_PHC_OVERFLOW_PERIOD	(19 * 3600 * HZ)
+	u32			cmult;
+	/* a 23b shift cyclecounter will overflow in ~36 mins.  Check overflow every 18 mins. */
+	#define BNXT_PHC_OVERFLOW_PERIOD	(18 * 60 * HZ)
 
-	u16			tx_seqid;
-	u16			tx_hdr_off;
+	struct bnxt_ptp_tx_req	txts_req[BNXT_MAX_TX_TS];
 	u16                     rx_seqid;
 #endif
 	struct bnxt		*bp;
-	atomic_t		tx_avail;
-#define BNXT_MAX_TX_TS	1
+	u8			tx_avail;
 	u16			rxctl;
 #define BNXT_PTP_MSG_SYNC			(1 << 0)
 #define BNXT_PTP_MSG_DELAY_REQ			(1 << 1)
@@ -136,26 +149,11 @@ struct bnxt_ptp_cfg {
 	int			rx_filter;
 	u32			tstamp_filters;
 
-#define BNXT_PTP_RX_TS_L	0
-#define BNXT_PTP_RX_TS_H	1
-#define BNXT_PTP_RX_SEQ		2
-#define BNXT_PTP_RX_FIFO	3
-#define BNXT_PTP_RX_FIFO_PENDING 0x1
-#define BNXT_PTP_RX_FIFO_ADV	4
-#define BNXT_PTP_RX_REGS	5
-
-#define BNXT_PTP_TX_TS_L	0
-#define BNXT_PTP_TX_TS_H	1
-#define BNXT_PTP_TX_SEQ		2
-#define BNXT_PTP_TX_FIFO	3
-#define BNXT_PTP_TX_FIFO_EMPTY	 0x2
-#define BNXT_PTP_TX_REGS	4
-	u32			rx_regs[BNXT_PTP_RX_REGS];
-	u32			rx_mapped_regs[BNXT_PTP_RX_REGS];
-	u32			tx_regs[BNXT_PTP_TX_REGS];
-	u32			tx_mapped_regs[BNXT_PTP_TX_REGS];
 	u32			refclk_regs[2];
 	u32			refclk_mapped_regs[2];
+	u32			txts_tmo;
+	u16			txts_prod;
+	u16			txts_cons;
 };
 
 #if BITS_PER_LONG == 32
@@ -170,6 +168,13 @@ do {						\
 	((dst) = READ_ONCE(src))
 #endif
 
+#define BNXT_PTP_INC_TX_AVAIL(ptp)	\
+do {					\
+	spin_lock_bh(&(ptp)->ptp_tx_lock);	\
+	(ptp)->tx_avail++;			\
+	spin_unlock_bh(&(ptp)->ptp_tx_lock);	\
+} while (0)
+
 int bnxt_ptp_parse(struct sk_buff *skb, u16 *seq_id, u16 *hdr_off);
 void bnxt_ptp_pps_event(struct bnxt *bp, u32 data1, u32 data2);
 void bnxt_ptp_reapply_pps(struct bnxt *bp);
@@ -181,7 +186,9 @@ int bnxt_hwtstamp_set(struct net_device *dev, struct ifreq *ifr);
 int bnxt_hwtstamp_get(struct net_device *dev, struct ifreq *ifr);
 int bnxt_get_rx_ts_p5(struct bnxt *bp, u64 *ts, u32 pkt_ts);
 int bnxt_get_rx_ts(struct bnxt *bp, struct bnxt_napi *bnapi, u32 vlan, struct sk_buff *skb);
-int bnxt_get_tx_ts(struct bnxt *bp, struct sk_buff *skb);
+int bnxt_get_tx_ts(struct bnxt *bp, struct sk_buff *skb, u16 prod);
+void bnxt_tx_ts_cmp(struct bnxt *bp, struct bnxt_napi *bnapi,
+		    struct tx_ts_cmp *tscmp);
 int bnxt_ptp_init(struct bnxt *bp, bool phc_cfg);
 void bnxt_ptp_clear(struct bnxt *bp);
 void bnxt_ptp_rtc_timecounter_init(struct bnxt_ptp_cfg *ptp, u64 ns);
@@ -190,4 +197,5 @@ void bnxt_ptp_update_current_time(struct bnxt *bp);
 void bnxt_ptp_cfg_tstamp_filters(struct bnxt *bp);
 void bnxt_ptp_get_skb_pre_xmit_ts(struct bnxt *bp);
 void bnxt_save_pre_reset_ts(struct bnxt *bp);
+int bnxt_ptp_get_txts_prod(struct bnxt_ptp_cfg *ptp, u16 *prod);
 #endif

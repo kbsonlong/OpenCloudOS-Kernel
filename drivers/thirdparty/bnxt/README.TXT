@@ -1,6 +1,6 @@
                                README Notes
                         Broadcom bnxt_en Linux Driver
-                              Version 1.10.2
+                              Version 1.10.3
 
                               Broadcom Inc.
                            15101 Alton Parkway,
@@ -8,7 +8,7 @@
 
                  Copyright (c) 2015 - 2016 Broadcom Corporation
                    Copyright (c) 2016 - 2018 Broadcom Limited
-                     Copyright (c) 2018 - 2022 Broadcom Inc.
+                     Copyright (c) 2018 - 2024 Broadcom Inc.
                            All rights reserved
 
 
@@ -41,14 +41,15 @@ Table of Contents
   Error Recovery
   Multi-root NUMA Direct
   Dynamic Interrupt Moderation
+  HWMON support
 
 Introduction
 ============
 
-This file describes the bnxt_en Linux driver for the Broadcom NetXtreme-C/
-NetXtreme-E BCM573xx, BCM574xx, BCM575xx, NetXtreme-S BCM5880x
-(up to 200 Gbps) Ethernet Network Controllers and Broadcom Nitro
-BCM58700 4-port 1/2.5/10 Gbps Ethernet Network Controller.
+This file describes the bnxt_en Linux driver for the BCM573xx, BCM574xx,
+BCM575xx, BCM576xx, NetXtreme-S BCM5880x (up to 400 Gbps) Ethernet Network
+Controllers and Broadcom Nitro BCM58700 4-port 1/2.5/10 Gbps Ethernet Network
+Controller.
 
 
 Limitations
@@ -56,7 +57,7 @@ Limitations
 
 1. The current version of the driver should compile on any contemporary
 Linux distribution and is specifically known to work for the following:
-  - Red Hat: RHEL8.x, RHEL7.x, RHEL6.x;
+  - Red Hat: RHEL9.x, RHEL8.x, RHEL7.9;
   - Oracle Linux: OEL6.x UEK;
   - SUSE: SLES15, SLES12, SLES11SP1 and newer;
   - Kernels: 5.x, most 3.x/4.x, and some 2.6 kernels starting from 2.6.32.
@@ -105,6 +106,10 @@ for more accurate devlink health semantics is planned.
 SIOCSMIIREG, are valid only when used for an external PHY connected to the
 adapter. Users should not rely on the information returned by these when used
 for embedded PHY.
+
+8. Devlink reload action "driver-reinit" is not supported with RoCE driver loaded.
+
+9. Ethtool offline selftest is not supported with RoCE driver loaded.
 
 Port Speeds
 ===========
@@ -371,6 +376,12 @@ use less system resources but may have lower performance than rx/tx channels
 under very high traffic stress.  rx and tx channels can have different numbers
 for rx and tx but must both be non-zero.
 
+Note that if RDMA is enabled on adapter, L2 tries to reserve <= 64 MSIx vectors
+and if bnxt_re is loaded, L2 pre-set maximum would be a smaller value because
+RoCE has used up the resources. If L2 needs more rings, unload bnxt_re and
+increase the number of rings/channels used by L2 and then load the bnxt_re.
+RoCE driver shall be loaded with the available number of MSIx vectors.
+
 10. Show interrupt coalescing settings:
 
     ethtool -c eth0
@@ -516,6 +527,7 @@ the channels to 65 or above in this example:
 Example: Ethernet filter to rx queue 0
 
     ethtool -N eth0 flow-type ether dst 00:11:22:33:44:55 action 0
+    Note: flow-type ether is not supported on BCM575xx series chipsets.
 
 Example: TCP/IPv4 5-tuple filter to rx queue 1
 
@@ -1374,6 +1386,9 @@ the default tx_timestamp_timeout of ptp4l to a suitable value will fix the
 problem. On most systems 25ms works as optimal value.
 For BCM574xx chips, 100ms would be the recommended value.
 
+BCM575xx series chips support timestamping on VFs but not on VFs that have
+transparent VLAN configured.
+
 Set IRQ Balance Manually
 ========================
 
@@ -1396,6 +1411,9 @@ Associate each interrupt with a CPU core.
 
    echo <CPU #> > /proc/irq/<irq #>/smp_affinity_list
 
+Note: User configured SMP affinity may change after unloading/loading RoCE
+      driver, or other driver configuration changes that need to reinitialize
+      IRQs. The user may need to configure it again.
 
 BNXT_EN Module Parameters
 =========================
@@ -1411,11 +1429,12 @@ kernels to enable SR-IOV.  Please see the SR-IOV section above.
 BNXT_EN Driver Defaults
 =======================
 
-Speed :                    1G/2.5G/10G/25G/40G/50G/100G depending on the board.
+Speed :                    1G/2.5G/10G/25G/40G/50G/100G/200G/400G depending on the board.
 
 Flow control :             None
 
-MTU :                      1500 (range 60 - 9500)
+MTU :                      1500 (range 60 - 9500) Maximum MTU controlled by
+			   firmware and set during driver initialization.
 
 Rx Ring Size :             511 (range 0 - 2047)
 
@@ -1428,8 +1447,10 @@ Tx Ring Size :             511 (range (MAX_SKB_FRAGS+2) - 2047)
                            different architectures. On most kernels for
                            x86, MAX_SKB_FRAGS is 17.
 
-Number of RSS/TSS channels:Up to 8 combined channels to match the number of
-                           CPUs
+Number of RSS/TSS channels:Up to 64 combined channels or match the number of
+                           CPUs whichever is higher, subject to chip limits.
+			   In the case of NPAR, this will be upto 16 combined
+			   channels.
 
 TSO :                      Enabled
 
@@ -1815,13 +1836,18 @@ bnxt_en 0000:04:02.0 eth1: Firmware reset aborted
 
 In this case, bring up the PF device first.  If the PF device is brought up
 successfully, then bring up the VF devices.
+Also, in this case, the PF device will rediscover itself and reconfigure
+the SRIOv resources for the VFs, just as it would during an ethtool reset.
 
 4. If the driver is in the middle of loading or initializing on a PCIe
-function while firmware detects an error, the recovery will sometimes not
-succeed on this function.  The driver may abort loading or initializing.  Kernel
-message similar to below will be displayed:
+function or in the middle of a transmit timeout recovery while firmware
+detects an error, the recovery will sometimes not succeed on this function.
+The driver may abort loading or initializing.  Kernel messages similar to below
+will be displayed:
 
 bnxt_en 0000:65:00.0 (unnamed net_device) (uninitialized): Firmware not responding, status: 0x448100
+OR
+bnxt_en 0000:65:00.0 eth0: Abandoning msg {0xb1 0xb7bd} len: 0 due to firmware status: 0x448100
 
 If this happens, try to unload and reload the driver again, or unbind and rebind
 the PCIe function using sysfs.
@@ -1835,6 +1861,8 @@ If at all changes are done, and recovery does not succeed, try the below actions
 a. Bring up the device
 b. Unload and reload both the drivers
 c. Unbind and rebind the PCIe function using sysfs
+
+6. PCIe FLR is not supported in driver.
 
 Multi-root NUMA Direct
 ======================
@@ -1888,6 +1916,17 @@ associated with a given PF are also routed to cores within its attached
 NUMA node. The 'Set IRQ Balance Manually' section details how this can be
 achieved.
 
+Firmware Core Reset on TX timeout
+=================================
+
+Firmware core reset on TX timeout can be enabled via the 'core_reset_tx_timeout'
+ethtool private flag:
+
+    ethtool --set-priv-flags eth0 core_reset_tx_timeout on
+
+Once enabled, a core reset will be issued to the firmware when TX timeout is
+detected by the driver.
+
 DIM (Dynamic Interrupt Moderation)
 ==================================
 
@@ -1920,3 +1959,39 @@ Note that the queue number corresponding to the queue_mask always starts from
 
 Note that this per-queue command and kernel infrastructure support is available
 only in newer kernels.
+
+HWMON support
+=============
+
+On newer kernels (from 4.9 onwards) with CONFIG_HWMON enabled, bnxt_en driver
+creates the standard sysfs infrastructure in the hardware monitoring core to
+display NIC temperature attributes.
+
+Driver will expose the following attributes:
+1) Input temperature(temp1_input): current temperature of the device
+2) Warning temperature(temp1_max): warning threshold temperature
+3) Critical temperature(temp1_crit): critical threshold temperature
+4) Emergency Temperature(temp1_emergency): Emergency threshold temperature
+5) Shutdown Temperature(temp1_shutdown): Shutdown threshold temperature
+
+Some boards may not have all the threshold temperatures defined and if
+it is not defined, the driver will not expose that threshold attribute.
+
+Each threshold temperature has an associated alarm file, containing a
+boolean value. 1 means that an alarm condition exists. i.e, the current
+device temperature is greater than the threshold temperature. 0 means no alarm.
+
+For example, for dualport BCM957508-P2100G will have 2 hwmon directories
+(one for each PCI function) under "/sys/class/hwmon/hwmon[X,Y]".
+
+# grep -H -d skip . /sys/class/hwmon/hwmon2/*
+/sys/class/hwmon/hwmon2/name:bnxt_en
+/sys/class/hwmon/hwmon2/temp1_crit:100000
+/sys/class/hwmon/hwmon2/temp1_crit_alarm:0
+/sys/class/hwmon/hwmon2/temp1_emergency:110000
+/sys/class/hwmon/hwmon2/temp1_emergency_alarm:0
+/sys/class/hwmon/hwmon2/temp1_input:78000
+/sys/class/hwmon/hwmon2/temp1_max:95000
+/sys/class/hwmon/hwmon2/temp1_max_alarm:0
+/sys/class/hwmon/hwmon2/temp1_shutdown:105000
+/sys/class/hwmon/hwmon2/temp1_shutdown_alarm:0

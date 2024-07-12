@@ -903,8 +903,8 @@ static int cfa_tcam_mgr_bitmap_alloc(struct tf *tfp, struct cfa_tcam_mgr_data *t
 	return 0;
 }
 
-void cfa_tcam_mgr_uninit(struct tf *tfp,
-			 enum cfa_tcam_mgr_device_type type)
+static void cfa_tcam_mgr_uninit(struct tf *tfp,
+				enum cfa_tcam_mgr_device_type type)
 {
 	switch (type) {
 	case CFA_TCAM_MGR_DEVICE_TYPE_WH:
@@ -956,6 +956,7 @@ int cfa_tcam_mgr_init(struct tf *tfp, enum cfa_tcam_mgr_device_type type,
 	/* Now calculate the max entries per table and global max entries based
 	 * on the updated table limits.
 	 */
+	tcam_mgr_data->cfa_tcam_mgr_max_entries = 0;
 	for (dir = 0; dir < ARRAY_SIZE(tcam_mgr_data->cfa_tcam_mgr_tables);
 			dir++)
 		for (tbl_type = 0;
@@ -978,7 +979,7 @@ int cfa_tcam_mgr_init(struct tf *tfp, enum cfa_tcam_mgr_device_type type,
 				netdev_dbg(tfp->bp->dev,
 					   "%s: %s End row is OOR(%d >= %d)\n",
 					   tf_dir_2_str(dir),
-					   cfa_tcam_mgr_tbl_2_str(type),
+					   cfa_tcam_mgr_tbl_2_str((enum cfa_tcam_mgr_tbl_type)type),
 					   table_data->end_row,
 					   table_data->num_rows);
 				return -EFAULT;
@@ -1158,10 +1159,10 @@ int cfa_tcam_mgr_bind(struct tf *tfp, struct cfa_tcam_mgr_cfg_parms *parms)
 		return rc;
 
 	switch (dev->type) {
-	case TF_DEVICE_TYPE_WH:
+	case TF_DEVICE_TYPE_P4:
 		device_type = CFA_TCAM_MGR_DEVICE_TYPE_WH;
 		break;
-	case TF_DEVICE_TYPE_THOR:
+	case TF_DEVICE_TYPE_P5:
 		device_type = CFA_TCAM_MGR_DEVICE_TYPE_THOR;
 		break;
 	default:
@@ -1283,10 +1284,10 @@ int cfa_tcam_mgr_unbind(struct tf *tfp)
 		return rc;
 
 	switch (dev->type) {
-	case TF_DEVICE_TYPE_WH:
+	case TF_DEVICE_TYPE_P4:
 		device_type = CFA_TCAM_MGR_DEVICE_TYPE_WH;
 		break;
-	case TF_DEVICE_TYPE_THOR:
+	case TF_DEVICE_TYPE_P5:
 		device_type = CFA_TCAM_MGR_DEVICE_TYPE_THOR;
 		break;
 	default:

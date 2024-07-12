@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-/* Copyright(c) 2019-2021 Broadcom
+/* Copyright(c) 2019-2023 Broadcom
  * All rights reserved.
  */
 
@@ -12,6 +12,7 @@
 #include "bnxt_ulp_flow.h"
 #include "bnxt_tf_common.h"
 #include "tf_core.h"
+#include "tfc.h"
 #include "tf_ext_flow_handle.h"
 
 #include "ulp_template_db_enum.h"
@@ -20,22 +21,20 @@
 #include "ulp_fc_mgr.h"
 #include "ulp_flow_db.h"
 #include "ulp_mapper.h"
+#include "ulp_matcher.h"
 #include "ulp_port_db.h"
+#include "bnxt_tfc.h"
 
-#ifdef CONFIG_BNXT_FLOWER_OFFLOAD
+#if defined(CONFIG_BNXT_FLOWER_OFFLOAD) || defined(CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD)
 /* Linked list of all TF sessions. */
 HLIST_HEAD(bnxt_ulp_session_list);
-
 /* Mutex to synchronize bnxt_ulp_session_list operations. */
 DEFINE_MUTEX(bnxt_ulp_global_mutex);
 
 /* Spin lock to protect context global list */
+u32 bnxt_ulp_ctxt_lock_created;
 DEFINE_MUTEX(bnxt_ulp_ctxt_lock);
 static HLIST_HEAD(ulp_cntx_list);
-
-/* Static function declarations */
-static int bnxt_ulp_cntxt_list_add(struct bnxt_ulp_context *ulp_ctx);
-static void bnxt_ulp_cntxt_list_del(struct bnxt_ulp_context *ulp_ctx);
 
 /* Allow the deletion of context only for the bnxt device that
  * created the session.
@@ -55,12 +54,19 @@ ulp_ctx_deinit_allowed(struct bnxt_ulp_context *ulp_ctx)
 }
 
 int
-bnxt_ulp_devid_get(struct bnxt *bp)
+bnxt_ulp_devid_get(struct bnxt *bp,
+		   enum bnxt_ulp_device_id  *ulp_dev_id)
 {
-	if (BNXT_CHIP_THOR(bp))
-		return BNXT_ULP_DEVICE_ID_THOR;
+	if (BNXT_CHIP_P7(bp))
+		*ulp_dev_id = BNXT_ULP_DEVICE_ID_THOR2;
+	else if (BNXT_CHIP_P5(bp))
+		*ulp_dev_id = BNXT_ULP_DEVICE_ID_THOR;
+	else if (BNXT_CHIP_P4(bp))
+		*ulp_dev_id = BNXT_ULP_DEVICE_ID_WH_PLUS;
 	else
-		return BNXT_ULP_DEVICE_ID_WH_PLUS;
+		return -ENODEV;
+
+	return 0;
 }
 
 struct bnxt_ulp_app_capabilities_info *
@@ -81,6 +87,15 @@ bnxt_ulp_resource_resv_list_get(u32 *num_entries)
 	return ulp_resource_resv_list;
 }
 
+struct bnxt_ulp_resource_resv_info *
+bnxt_ulp_app_resource_resv_list_get(u32 *num_entries)
+{
+	if (!num_entries)
+		return NULL;
+	*num_entries = BNXT_ULP_APP_RESOURCE_RESV_LIST_MAX_SZ;
+	return ulp_app_resource_resv_list;
+}
+
 struct bnxt_ulp_glb_resource_info *
 bnxt_ulp_app_glb_resource_info_list_get(u32 *num_entries)
 {
@@ -90,405 +105,175 @@ bnxt_ulp_app_glb_resource_info_list_get(u32 *num_entries)
 	return ulp_app_glb_resource_tbl;
 }
 
-static int
-bnxt_ulp_unnamed_resources_calc(struct bnxt_ulp_context *ulp_ctx,
-				struct bnxt_ulp_resource_resv_info *info,
-				u32 num,
-				struct tf_session_resources *res)
-{
-	struct bnxt *bp;
-	u32 dev_id, res_type, i;
-	enum tf_dir dir;
-	int rc = 0;
-	u8 app_id;
-
-	if (!ulp_ctx || !res || !info || num == 0)
-		return -EINVAL;
-
-	bp = ulp_ctx->bp;
-
-	rc = bnxt_ulp_cntxt_app_id_get(ulp_ctx, &app_id);
-	if (rc) {
-		netdev_dbg(bp->dev, "Unable to get the app id from ulp.\n");
-		return -EINVAL;
-	}
-
-	dev_id = bnxt_ulp_devid_get(bp);
-
-	for (i = 0; i < num; i++) {
-		if (app_id != info[i].app_id || dev_id != info[i].device_id)
-			continue;
-		dir = info[i].direction;
-		res_type = info[i].resource_type;
-
-		switch (info[i].resource_func) {
-		case BNXT_ULP_RESOURCE_FUNC_IDENTIFIER:
-			res->ident_cnt[dir].cnt[res_type] = info[i].count;
-			break;
-		case BNXT_ULP_RESOURCE_FUNC_INDEX_TABLE:
-			res->tbl_cnt[dir].cnt[res_type] = info[i].count;
-			break;
-		case BNXT_ULP_RESOURCE_FUNC_TCAM_TABLE:
-			res->tcam_cnt[dir].cnt[res_type] = info[i].count;
-			break;
-		case BNXT_ULP_RESOURCE_FUNC_EM_TABLE:
-			res->em_cnt[dir].cnt[res_type] = info[i].count;
-			break;
-		default:
-			netdev_dbg(bp->dev, "Unsupported resource\n");
-			return -EINVAL;
-		}
-	}
-	return 0;
-}
-
-static int
-bnxt_ulp_tf_resources_get(struct bnxt_ulp_context *ulp_ctx,
-			  struct tf_session_resources *res)
-{
-	struct bnxt_ulp_resource_resv_info *unnamed = NULL;
-	struct bnxt *bp;
-	int rc = 0;
-	u32 unum;
-
-	if (!ulp_ctx || !res)
-		return -EINVAL;
-
-	bp = ulp_ctx->bp;
-
-	unnamed = bnxt_ulp_resource_resv_list_get(&unum);
-	if (!unnamed) {
-		netdev_dbg(bp->dev, "Unable to get resource resv list.\n");
-		return -EINVAL;
-	}
-
-	rc = bnxt_ulp_unnamed_resources_calc(ulp_ctx, unnamed, unum, res);
-	if (rc)
-		netdev_dbg(bp->dev, "Unable to calc resources for session.\n");
-
-	return rc;
-}
-
+/* Function to set the number for vxlan_ip (custom vxlan) port into the context */
 int
-bnxt_ulp_cntxt_app_caps_init(struct bnxt_ulp_context *ulp_ctx,
-			     u8 app_id, u32 dev_id)
+bnxt_ulp_cntxt_ecpri_udp_port_set(struct bnxt_ulp_context *ulp_ctx,
+				  u32 ecpri_udp_port)
 {
-	struct bnxt_ulp_app_capabilities_info *info;
-	struct bnxt *bp = ulp_ctx->bp;
-	bool found = false;
-	u32 num = 0;
-	u16 i;
-
-	if (ULP_APP_DEV_UNSUPPORTED_ENABLED(ulp_ctx->cfg_data->ulp_flags)) {
-		netdev_dbg(bp->dev, "%s: APP ID %d, Device ID: 0x%x not supported.\n",
-			   __func__,
-			    app_id, dev_id);
-		return -EINVAL;
-	}
-
-	info = bnxt_ulp_app_cap_list_get(&num);
-	if (!info || !num) {
-		netdev_dbg(bp->dev, "Failed to get app capabilities.\n");
-		return -EINVAL;
-	}
-
-	for (i = 0; i < num; i++) {
-		if (info[i].app_id != app_id || info[i].device_id != dev_id)
-			continue;
-		found = true;
-		if (info[i].flags & BNXT_ULP_APP_CAP_HOT_UPGRADE_EN)
-			ulp_ctx->cfg_data->ulp_flags |=
-				BNXT_ULP_HIGH_AVAIL_ENABLED;
-		if (info[i].flags & BNXT_ULP_APP_CAP_UNICAST_ONLY)
-			ulp_ctx->cfg_data->ulp_flags |=
-				BNXT_ULP_APP_UNICAST_ONLY;
-		bnxt_ulp_cntxt_ptr2_wc_num_slices_set(ulp_ctx,
-						      info[i].wc_num_slices);
-	}
-	if (!found) {
-		netdev_dbg(bp->dev, "%s: APP ID %d, Device ID: 0x%x not found.\n",
-			   __func__,
-			    app_id, dev_id);
-		ulp_ctx->cfg_data->ulp_flags |= BNXT_ULP_APP_DEV_UNSUPPORTED;
-		return -EINVAL;
-	}
-
-	return 0;
-}
-
-/* Initialize an ULP session.
- * An ULP session will contain all the resources needed to support flow
- * offloads. A session is initialized as part of switchdev mode transition.
- * A single vswitch instance can have multiple uplinks which means
- * switchdev mode transitino will be called for each of these devices.
- * ULP session manager will make sure that a single ULP session is only
- * initialized once. Apart from this, it also initializes MARK database,
- * EEM table & flow database. ULP session manager also manages a list of
- * all opened ULP sessions.
- */
-static int
-ulp_ctx_session_open(struct bnxt *bp,
-		     struct bnxt_ulp_session_state *session)
-{
-	u32 ulp_dev_id = BNXT_ULP_DEVICE_ID_LAST;
-	struct tf_session_resources *resources;
-	struct tf_open_session_parms params = {{ 0 }};
-	struct net_device *dev = bp->dev;
-	int	rc = 0;
-	struct tf *tfp;
-
-	memset(&params, 0, sizeof(params));
-	memset(params.ctrl_chan_name, '\0', TF_SESSION_NAME_MAX);
-	if ((strlen(dev_name(dev->dev.parent)) >= strlen(params.ctrl_chan_name)) ||
-	    (strlen(dev_name(dev->dev.parent)) >= sizeof(params.ctrl_chan_name))) {
-		strncpy(params.ctrl_chan_name, dev_name(dev->dev.parent), TF_SESSION_NAME_MAX - 1);
-		/* Make sure the string is terminated */
-		params.ctrl_chan_name[TF_SESSION_NAME_MAX - 1] = '\0';
-	} else {
-		strcpy(params.ctrl_chan_name, dev_name(dev->dev.parent));
-	}
-
-	ulp_dev_id = bnxt_ulp_devid_get(bp);
-
-	switch (ulp_dev_id) {
-	case BNXT_ULP_DEVICE_ID_WH_PLUS:
-		params.device_type = TF_DEVICE_TYPE_WH;
-		break;
-	case BNXT_ULP_DEVICE_ID_THOR:
-		params.device_type = TF_DEVICE_TYPE_THOR;
-		break;
-	default:
-		netdev_dbg(bp->dev, "Unable to determine device for opening session.\n");
-		return rc;
-	}
-
-	resources = &params.resources;
-	rc = bnxt_ulp_tf_resources_get(bp->ulp_ctx, resources);
-	if (rc)
-		return rc;
-
-	params.bp = bp;
-	params.wc_num_slices = bnxt_ulp_cntxt_ptr2_wc_num_slices_get(bp->ulp_ctx);
-	rc = tf_open_session(bp->tfp, &params);
-	if (rc) {
-		netdev_dbg(bp->dev, "Failed to open TF session - %s, rc = %d\n",
-			   params.ctrl_chan_name, rc);
-		return -EINVAL;
-	}
-	if (!session->session_opened) {
-		session->session_opened = 1;
-		session->g_tfp = vzalloc(sizeof(*tfp));
-		tfp = (struct tf *)bp->tfp;
-		session->g_tfp->session = tfp->session;
-	}
-	return rc;
-}
-
-/* Close the ULP session.
- * It takes the ulp context pointer.
- */
-static void
-ulp_ctx_session_close(struct bnxt *bp,
-		      struct bnxt_ulp_session_state *session)
-{
-	/* close the session in the hardware */
-	if (session->session_opened)
-		tf_close_session(bp->tfp);
-	session->session_opened = 0;
-	vfree(session->g_tfp);
-	session->g_tfp = NULL;
-}
-
-static void
-bnxt_init_tbl_scope_parms(struct bnxt *bp,
-			  struct tf_alloc_tbl_scope_parms *params)
-{
-	struct bnxt_ulp_device_params *dparms;
-	u32 dev_id;
-
-	dev_id = bnxt_ulp_devid_get(bp);
-	dparms = bnxt_ulp_device_params_get(dev_id);
-
-	/* Set the flush timer for EEM entries. The value is in 100ms intervals,
-	 * so 100 is 10s.
-	 */
-	params->hw_flow_cache_flush_timer = 100;
-
-	if (!dparms) {
-		params->rx_max_key_sz_in_bits = BNXT_ULP_DFLT_RX_MAX_KEY;
-		params->rx_max_action_entry_sz_in_bits =
-			BNXT_ULP_DFLT_RX_MAX_ACTN_ENTRY;
-		params->rx_mem_size_in_mb = BNXT_ULP_DFLT_RX_MEM;
-		params->rx_num_flows_in_k = BNXT_ULP_RX_NUM_FLOWS;
-
-		params->tx_max_key_sz_in_bits = BNXT_ULP_DFLT_TX_MAX_KEY;
-		params->tx_max_action_entry_sz_in_bits =
-			BNXT_ULP_DFLT_TX_MAX_ACTN_ENTRY;
-		params->tx_mem_size_in_mb = BNXT_ULP_DFLT_TX_MEM;
-		params->tx_num_flows_in_k = BNXT_ULP_TX_NUM_FLOWS;
-	} else {
-		params->rx_max_key_sz_in_bits = BNXT_ULP_DFLT_RX_MAX_KEY;
-		params->rx_max_action_entry_sz_in_bits =
-			BNXT_ULP_DFLT_RX_MAX_ACTN_ENTRY;
-		params->rx_mem_size_in_mb = BNXT_ULP_DFLT_RX_MEM;
-		params->rx_num_flows_in_k =
-			dparms->ext_flow_db_num_entries / 1024;
-
-		params->tx_max_key_sz_in_bits = BNXT_ULP_DFLT_TX_MAX_KEY;
-		params->tx_max_action_entry_sz_in_bits =
-			BNXT_ULP_DFLT_TX_MAX_ACTN_ENTRY;
-		params->tx_mem_size_in_mb = BNXT_ULP_DFLT_TX_MEM;
-		params->tx_num_flows_in_k =
-			dparms->ext_flow_db_num_entries / 1024;
-	}
-	netdev_dbg(bp->dev, "Table Scope initialized with %uK flows.\n",
-		   params->rx_num_flows_in_k);
-}
-
-/* Initialize Extended Exact Match host memory. */
-static int
-ulp_eem_tbl_scope_init(struct bnxt *bp)
-{
-	struct tf_alloc_tbl_scope_parms params = {0};
-	struct bnxt_ulp_device_params *dparms;
-	enum bnxt_ulp_flow_mem_type mtype;
-	u32 dev_id;
-
-	dev_id = bnxt_ulp_devid_get(bp);
-
-	dparms = bnxt_ulp_device_params_get(dev_id);
-	if (!dparms) {
-		netdev_dbg(bp->dev, "could not fetch the device params\n");
-		return -ENODEV;
-	}
-
-	if (bnxt_ulp_cntxt_mem_type_get(bp->ulp_ctx, &mtype))
-		return -EINVAL;
-	if (mtype != BNXT_ULP_FLOW_MEM_TYPE_EXT) {
-		netdev_dbg(bp->dev, "Table Scope alloc is not required\n");
-		return 0;
-	}
-
-	bnxt_init_tbl_scope_parms(bp, &params);
-
-	return 0;
-}
-
-/* Free Extended Exact Match host memory */
-static int
-ulp_eem_tbl_scope_deinit(struct bnxt *bp, struct bnxt_ulp_context *ulp_ctx)
-{
-	struct bnxt_ulp_device_params *dparms;
-	enum bnxt_ulp_flow_mem_type mtype;
-	struct tf *tfp;
-	u32 dev_id;
-
 	if (!ulp_ctx || !ulp_ctx->cfg_data)
 		return -EINVAL;
 
-	tfp = bnxt_ulp_cntxt_tfp_get(ulp_ctx);
-	if (!tfp) {
-		netdev_dbg(bp->dev, "Failed to get the truflow pointer\n");
-		return -EINVAL;
-	}
+	ulp_ctx->cfg_data->ecpri_udp_port = ecpri_udp_port;
 
-	dev_id = bnxt_ulp_devid_get(bp);
+	return 0;
+}
 
-	dparms = bnxt_ulp_device_params_get(dev_id);
-	if (!dparms) {
-		netdev_dbg(bp->dev, "could not fetch the device params\n");
-		return -ENODEV;
-	}
-
-	if (bnxt_ulp_cntxt_mem_type_get(ulp_ctx, &mtype))
-		return -EINVAL;
-	if (mtype != BNXT_ULP_FLOW_MEM_TYPE_EXT) {
-		netdev_dbg(bp->dev, "Table Scope free is not required\n");
+/* Function to retrieve the vxlan_ip (custom vxlan) port from the context. */
+unsigned int
+bnxt_ulp_cntxt_ecpri_udp_port_get(struct bnxt_ulp_context *ulp_ctx)
+{
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
 		return 0;
-	}
+
+	return (unsigned int)ulp_ctx->cfg_data->ecpri_udp_port;
+}
+
+/* Function to set the number for vxlan_ip (custom vxlan) port into the context */
+int
+bnxt_ulp_cntxt_vxlan_ip_port_set(struct bnxt_ulp_context *ulp_ctx,
+				 u32 vxlan_ip_port)
+{
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return -EINVAL;
+
+	ulp_ctx->cfg_data->vxlan_ip_port = vxlan_ip_port;
 
 	return 0;
 }
 
-/* The function to free and deinit the ulp context data. */
-static int
-ulp_ctx_deinit(struct bnxt *bp,
-	       struct bnxt_ulp_session_state *session)
+/* Function to retrieve the vxlan_ip (custom vxlan) port from the context. */
+unsigned int
+bnxt_ulp_cntxt_vxlan_ip_port_get(struct bnxt_ulp_context *ulp_ctx)
 {
-	struct bnxt_ulp_context *ulp_ctx = bp->ulp_ctx;
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return 0;
 
-	/* close the tf session */
-	ulp_ctx_session_close(bp, session);
+	return (unsigned int)ulp_ctx->cfg_data->vxlan_ip_port;
+}
 
-	/* Free the contents */
-	vfree(session->cfg_data);
-	ulp_ctx->cfg_data = NULL;
-	session->cfg_data = NULL;
+/* Function to set the number for vxlan_gpe next_proto into the context */
+u32
+bnxt_ulp_vxlan_gpe_next_proto_set(struct bnxt_ulp_context *ulp_ctx,
+				  u8 tunnel_next_proto)
+{
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return -EINVAL;
+
+	ulp_ctx->cfg_data->tunnel_next_proto = tunnel_next_proto;
+
 	return 0;
 }
 
-/* The function to allocate and initialize the ulp context data. */
-static int
-ulp_ctx_init(struct bnxt *bp,
-	     struct bnxt_ulp_session_state *session)
+/* Function to retrieve the vxlan_gpe next_proto from the context. */
+uint8_t
+bnxt_ulp_vxlan_gpe_next_proto_get(struct bnxt_ulp_context *ulp_ctx)
 {
-	struct bnxt_ulp_context *ulp_ctx = bp->ulp_ctx;
-	struct bnxt_ulp_data *ulp_data;
-	enum bnxt_ulp_device_id devid;
-	int rc = 0;
-	u8 app_id = 0;
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return 0;
 
-	/* Add the context to the context entries list */
-	rc = bnxt_ulp_cntxt_list_add(ulp_ctx);
-	if (rc) {
-		netdev_dbg(bp->dev, "Failed to add the context list entry\n");
-		return -ENOMEM;
-	}
+	return ulp_ctx->cfg_data->tunnel_next_proto;
+}
 
-	/* Allocate memory to hold ulp context data. */
-	ulp_data = vzalloc(sizeof(*ulp_data));
-	if (!ulp_data)
-		goto error_deinit;
+/* Function to set the number for vxlan port into the context */
+int
+bnxt_ulp_cntxt_vxlan_port_set(struct bnxt_ulp_context *ulp_ctx,
+			      u32 vxlan_port)
+{
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return -EINVAL;
 
-	/* Increment the ulp context data reference count usage. */
-	ulp_ctx->cfg_data = ulp_data;
-	session->cfg_data = ulp_data;
-	ulp_data->ref_cnt++;
-	ulp_data->ulp_flags |= BNXT_ULP_VF_REP_ENABLED;
+	ulp_ctx->cfg_data->vxlan_port = vxlan_port;
 
-	devid = bnxt_ulp_devid_get(bp);
+	return 0;
+}
 
-	if (!(bp->app_id & BNXT_ULP_APP_ID_SET_CONFIGURED)) {
-		bp->app_id = BNXT_ULP_APP_ID_CONFIG;
-		bp->app_id |= BNXT_ULP_APP_ID_SET_CONFIGURED;
-	}
-	app_id = bp->app_id & ~BNXT_ULP_APP_ID_SET_CONFIGURED;
+/* Function to retrieve the vxlan port from the context. */
+unsigned int
+bnxt_ulp_cntxt_vxlan_port_get(struct bnxt_ulp_context *ulp_ctx)
+{
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return 0;
 
-	rc = bnxt_ulp_cntxt_app_id_set(ulp_ctx, app_id);
-	if (rc) {
-		netdev_dbg(bp->dev, "Unable to set app_id for ULP init.\n");
-		goto error_deinit;
-	}
+	return (unsigned int)ulp_ctx->cfg_data->vxlan_port;
+}
 
-	rc = bnxt_ulp_cntxt_app_caps_init(ulp_ctx, app_id, devid);
-	if (rc) {
-		netdev_dbg(bp->dev, "Unable to set caps for app(%x)/dev(%x)\n",
-			   app_id, devid);
-		goto error_deinit;
-	}
+int
+bnxt_ulp_default_app_priority_set(struct bnxt_ulp_context *ulp_ctx,
+				  u32 prio)
+{
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return -EINVAL;
 
-	/* Open the ulp session. */
-	rc = ulp_ctx_session_open(bp, session);
-	if (rc)
-		goto error_deinit;
+	ulp_ctx->cfg_data->default_priority = prio;
+	return 0;
+}
 
-	bnxt_ulp_cntxt_tfp_set(ulp_ctx, bp->tfp);
+/* Function to retrieve the default app priority from the context. */
+unsigned int
+bnxt_ulp_default_app_priority_get(struct bnxt_ulp_context *ulp_ctx)
+{
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return 0;
 
-	return rc;
+	return (unsigned int)ulp_ctx->cfg_data->default_priority;
+}
 
-error_deinit:
-	(void)ulp_ctx_deinit(bp, session);
-	return rc;
+int
+bnxt_ulp_max_def_priority_set(struct bnxt_ulp_context *ulp_ctx,
+			      u32 prio)
+{
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return -EINVAL;
+
+	ulp_ctx->cfg_data->max_def_priority = prio;
+	return 0;
+}
+
+unsigned int
+bnxt_ulp_max_def_priority_get(struct bnxt_ulp_context *ulp_ctx)
+{
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return 0;
+
+	return (unsigned int)ulp_ctx->cfg_data->max_def_priority;
+}
+
+int
+bnxt_ulp_min_flow_priority_set(struct bnxt_ulp_context *ulp_ctx, u32 prio)
+{
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return -EINVAL;
+
+	ulp_ctx->cfg_data->min_flow_priority = prio;
+	return 0;
+}
+
+unsigned int
+bnxt_ulp_min_flow_priority_get(struct bnxt_ulp_context *ulp_ctx)
+{
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return 0;
+
+	return ulp_ctx->cfg_data->min_flow_priority;
+}
+
+int
+bnxt_ulp_max_flow_priority_set(struct bnxt_ulp_context *ulp_ctx, u32 prio)
+{
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return -EINVAL;
+
+	ulp_ctx->cfg_data->max_flow_priority = prio;
+	return 0;
+}
+
+unsigned int
+bnxt_ulp_max_flow_priority_get(struct bnxt_ulp_context *ulp_ctx)
+{
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return 0;
+
+	return ulp_ctx->cfg_data->max_flow_priority;
 }
 
 /* The function to initialize bp flags with truflow features */
@@ -507,88 +292,21 @@ ulp_dparms_dev_port_intf_update(struct bnxt *bp,
 	return 0;
 }
 
-static int
-ulp_ctx_attach(struct bnxt *bp,
-	       struct bnxt_ulp_session_state *session)
-{
-	struct bnxt_ulp_context *ulp_ctx = bp->ulp_ctx;
-	u32 flags, dev_id = BNXT_ULP_DEVICE_ID_LAST;
-	int rc = 0;
-	struct tf *tfp;
-	u8 app_id;
-
-	/* Increment the ulp context data reference count usage. */
-	ulp_ctx->cfg_data = session->cfg_data;
-	ulp_ctx->cfg_data->ref_cnt++;
-
-	/* update the session details in bnxt tfp */
-	tfp = (struct tf *)bp->tfp;
-	tfp->session = session->g_tfp->session;
-
-	/* Add the context to the context entries list */
-	rc = bnxt_ulp_cntxt_list_add(ulp_ctx);
-	if (rc) {
-		netdev_dbg(bp->dev, "Failed to add the context list entry\n");
-		return -EINVAL;
-	}
-
-	/* The supported flag will be set during the init. Use it now to
-	 * know if we should go through the attach.
-	 */
-	rc = bnxt_ulp_cntxt_app_id_get(ulp_ctx, &app_id);
-	if (rc) {
-		netdev_dbg(bp->dev, "Unable to get the app id from ulp.\n");
-		return -EINVAL;
-	}
-
-	dev_id = bnxt_ulp_devid_get(bp);
-
-	flags = ulp_ctx->cfg_data->ulp_flags;
-	if (ULP_APP_DEV_UNSUPPORTED_ENABLED(flags)) {
-		netdev_dbg(bp->dev, "%s: APP ID %d, Device ID: 0x%x not supported.\n",
-			   __func__,
-			    app_id, dev_id);
-		return -EINVAL;
-	}
-
-	/* Create a TF Client */
-	rc = ulp_ctx_session_open(bp, session);
-	if (rc) {
-		netdev_dbg(bp->dev, "Failed to open ctxt session, rc:%d\n", rc);
-		tfp->session = NULL;
-		return rc;
-	}
-
-	bnxt_ulp_cntxt_tfp_set(ulp_ctx, bp->tfp);
-
-	return rc;
-}
-
-static void
-ulp_ctx_detach(struct bnxt *bp)
-{
-	struct tf *tfp;
-
-	tfp = (struct tf *)bp->tfp;
-	if (tfp->session) {
-		tf_close_session(bp->tfp);
-		tfp->session = NULL;
-	}
-}
-
 /* Initialize the state of an ULP session.
  * If the state of an ULP session is not initialized, set it's state to
  * initialized. If the state is already initialized, do nothing.
  */
-static bool
-ulp_context_initialized(struct bnxt_ulp_session_state *session)
+static void
+ulp_context_initialized(struct bnxt_ulp_session_state *session, bool *init)
 {
+	mutex_lock(&session->bnxt_ulp_mutex);
 	if (!session->bnxt_ulp_init) {
 		session->bnxt_ulp_init = true;
-		return false;
+		*init = false;
 	} else {
-		return true;
+		*init = true;
 	}
+	mutex_unlock(&session->bnxt_ulp_mutex);
 }
 
 /* Check if an ULP session is already allocated for a specific PCI
@@ -629,10 +347,11 @@ ulp_session_init(struct bnxt *bp,
 		} else {
 			/* Add it to the queue */
 			memcpy(session->dsn, bp->dsn, sizeof(bp->dsn));
+			mutex_init(&session->bnxt_ulp_mutex);
 			hlist_add_head(&session->next, &bnxt_ulp_session_list);
 		}
 	}
-	*init = ulp_context_initialized(session);
+	ulp_context_initialized(session, init);
 	mutex_unlock(&bnxt_ulp_global_mutex);
 	return session;
 }
@@ -649,54 +368,10 @@ ulp_session_deinit(struct bnxt_ulp_session_state *session)
 	if (!session->cfg_data) {
 		mutex_lock(&bnxt_ulp_global_mutex);
 		hlist_del(&session->next);
+		mutex_destroy(&session->bnxt_ulp_mutex);
 		vfree(session);
 		mutex_unlock(&bnxt_ulp_global_mutex);
 	}
-}
-
-/* Internal api to enable NAT feature.
- * Set set_flag to 1 to set the value or zero to reset the value.
- * returns 0 on success.
- */
-static int
-bnxt_ulp_global_cfg_update(struct bnxt *bp,
-			   enum tf_dir dir,
-			   enum tf_global_config_type type,
-			   u32 offset,
-			   u32 value,
-			   u32 set_flag)
-{
-	struct tf_global_cfg_parms parms = { 0 };
-	u32 global_cfg = 0;
-	int rc;
-
-	/* Initialize the params */
-	parms.dir = dir,
-	parms.type = type,
-	parms.offset = offset,
-	parms.config = (u8 *)&global_cfg,
-	parms.config_sz_in_bytes = sizeof(global_cfg);
-
-	rc = tf_get_global_cfg(bp->tfp, &parms);
-	if (rc) {
-		netdev_dbg(bp->dev, "Failed to get global cfg 0x%x rc:%d\n",
-			   type, rc);
-		return rc;
-	}
-
-	if (set_flag)
-		global_cfg |= value;
-	else
-		global_cfg &= ~value;
-
-	/* SET the register RE_CFA_REG_ACT_TECT */
-	rc = tf_set_global_cfg(bp->tfp, &parms);
-	if (rc) {
-		netdev_dbg(bp->dev, "Failed to set global cfg 0x%x rc:%d\n",
-			   type, rc);
-		return rc;
-	}
-	return rc;
 }
 
 /* Internal function to delete all the flows belonging to the given port */
@@ -715,150 +390,30 @@ bnxt_ulp_flush_port_flows(struct bnxt *bp)
 	(void)ulp_flow_db_function_flow_flush(bp->ulp_ctx, func_id);
 }
 
-/* When a port is deinit'ed. This function is called
- * and this function clears the ULP context and rest of the
- * infrastructure associated with it.
- */
-static void
-bnxt_ulp_deinit(struct bnxt *bp,
-		struct bnxt_ulp_session_state *session)
+static const struct bnxt_ulp_core_ops *
+bnxt_ulp_port_func_ops_get(struct bnxt *bp)
 {
-	struct bnxt_ulp_context *ulp_ctx = bp->ulp_ctx;
-
-	if (!ulp_ctx || !ulp_ctx->cfg_data)
-		return;
-
-	/* clean up default flows */
-	bnxt_ulp_destroy_df_rules(bp, true);
-
-	/* clean up regular flows */
-	ulp_flow_db_flush_flows(ulp_ctx, BNXT_ULP_FDB_TYPE_REGULAR);
-
-	/* cleanup the eem table scope */
-	ulp_eem_tbl_scope_deinit(bp, ulp_ctx);
-
-	/* cleanup the flow database */
-	ulp_flow_db_deinit(ulp_ctx);
-
-	/* Delete the Mark database */
-	ulp_mark_db_deinit(ulp_ctx);
-
-	/* cleanup the ulp mapper */
-	ulp_mapper_deinit(ulp_ctx);
-
-	/* Delete the Flow Counter Manager */
-	ulp_fc_mgr_deinit(ulp_ctx);
-
-	/* Delete the Port database */
-	ulp_port_db_deinit(ulp_ctx);
-
-	/* Disable NAT feature */
-	(void)bnxt_ulp_global_cfg_update(bp, TF_DIR_RX, TF_TUNNEL_ENCAP,
-					 TF_TUNNEL_ENCAP_NAT,
-					 BNXT_ULP_NAT_OUTER_MOST_FLAGS, 0);
-
-	(void)bnxt_ulp_global_cfg_update(bp, TF_DIR_TX, TF_TUNNEL_ENCAP,
-					 TF_TUNNEL_ENCAP_NAT,
-					 BNXT_ULP_NAT_OUTER_MOST_FLAGS, 0);
-
-	/* Delete the ulp context and tf session and free the ulp context */
-	ulp_ctx_deinit(bp, session);
-	netdev_dbg(bp->dev, "ulp ctx has been deinitialized\n");
-}
-
-/* When a port is initialized. This functions is called
- * and this function initializes the ULP context and rest of the
- * infrastructure associated with it.
- */
-static int
-bnxt_ulp_init(struct bnxt *bp,
-	      struct bnxt_ulp_session_state *session)
-{
-	struct bnxt_ulp_context *ulp_ctx = bp->ulp_ctx;
+	const struct bnxt_ulp_core_ops *func_ops;
+	enum bnxt_ulp_device_id  dev_id;
 	int rc;
 
-	/* Allocate and Initialize the ulp context. */
-	rc = ulp_ctx_init(bp, session);
-	if (rc) {
-		netdev_dbg(bp->dev, "Failed to create the ulp context\n");
-		goto err;
+	rc = bnxt_ulp_devid_get(bp, &dev_id);
+	if (rc)
+		return NULL;
+
+	switch (dev_id) {
+	case BNXT_ULP_DEVICE_ID_THOR2:
+		func_ops = &bnxt_ulp_tfc_core_ops;
+		break;
+	case BNXT_ULP_DEVICE_ID_THOR:
+	case BNXT_ULP_DEVICE_ID_WH_PLUS:
+		func_ops = &bnxt_ulp_tf_core_ops;
+		break;
+	default:
+		func_ops = NULL;
+		break;
 	}
-
-	mutex_init(&ulp_ctx->cfg_data->flow_db_lock);
-
-	/* Defaults to Internal */
-	rc = bnxt_ulp_cntxt_mem_type_set(ulp_ctx, BNXT_ULP_FLOW_MEM_TYPE_INT);
-	if (rc) {
-		netdev_dbg(bp->dev, "Failed to write mem_type in ulp ctxt\n");
-		goto err;
-	}
-
-	/* create the port database */
-	rc = ulp_port_db_init(ulp_ctx, bp->port_count);
-	if (rc) {
-		netdev_dbg(bp->dev, "Failed to create the port database\n");
-		goto err;
-	}
-
-	/* Create the Mark database. */
-	rc = ulp_mark_db_init(ulp_ctx);
-	if (rc) {
-		netdev_dbg(bp->dev, "Failed to create the mark database\n");
-		goto err;
-	}
-
-	/* Create the flow database. */
-	rc = ulp_flow_db_init(ulp_ctx);
-	if (rc) {
-		netdev_dbg(bp->dev, "Failed to create the flow database\n");
-		goto err;
-	}
-
-	/* Create the eem table scope. */
-	rc = ulp_eem_tbl_scope_init(bp);
-	if (rc) {
-		netdev_dbg(bp->dev, "Failed to create the eem scope table\n");
-		goto err;
-	}
-
-	rc = ulp_mapper_init(ulp_ctx);
-	if (rc) {
-		netdev_dbg(bp->dev, "Failed to initialize ulp mapper\n");
-		goto err;
-	}
-
-	rc = ulp_fc_mgr_init(ulp_ctx);
-	if (rc) {
-		netdev_dbg(bp->dev, "Failed to initialize ulp flow counter mgr\n");
-		goto err;
-	}
-
-	/* Enable NAT feature. Set the global configuration register
-	 * Tunnel encap to enable NAT with the reuse of existing inner
-	 * L2 header smac and dmac
-	 */
-	rc = bnxt_ulp_global_cfg_update(bp, TF_DIR_RX, TF_TUNNEL_ENCAP,
-					TF_TUNNEL_ENCAP_NAT,
-					BNXT_ULP_NAT_OUTER_MOST_FLAGS, 1);
-	if (rc) {
-		netdev_dbg(bp->dev, "Failed to set rx global configuration\n");
-		goto err;
-	}
-
-	rc = bnxt_ulp_global_cfg_update(bp, TF_DIR_TX, TF_TUNNEL_ENCAP,
-					TF_TUNNEL_ENCAP_NAT,
-					BNXT_ULP_NAT_OUTER_MOST_FLAGS, 1);
-	if (rc) {
-		netdev_dbg(bp->dev, "Failed to set tx global configuration\n");
-		goto err;
-	}
-
-	netdev_dbg(bp->dev, "ulp ctx has been initialized\n");
-	return rc;
-
-err:
-	bnxt_ulp_deinit(bp, session);
-	return rc;
+	return func_ops;
 }
 
 /* Entry point for Truflow feature initialization.
@@ -867,14 +422,28 @@ int
 bnxt_ulp_port_init(struct bnxt *bp)
 {
 	struct bnxt_ulp_session_state *session;
-	struct bnxt_ulp_context *ulp_ctx;
+	enum bnxt_ulp_device_id dev_id;
 	bool initialized;
-	int rc = 0;
 	u32 ulp_flags;
+	enum cfa_app_type app_type = CFA_APP_TYPE_TF;
+	int rc = 0;
+
+	if (!BNXT_TRUFLOW_EN(bp)) {
+		netdev_dbg(bp->dev,
+			   "Skip ULP init for port:%d, truflow is not enabled\n",
+			   bp->pf.fw_fid);
+		return -EINVAL;
+	}
 
 	if (!(bp->flags & BNXT_FLAG_DSN_VALID)) {
 		netdev_dbg(bp->dev, "Invalid DSN, don't create ULP session\n");
 		return -EINVAL;
+	}
+
+	rc = bnxt_ulp_devid_get(bp, &dev_id);
+	if (rc) {
+		netdev_dbg(bp->dev, "Unsupported device %x\n", rc);
+		return rc;
 	}
 
 	if (bp->ulp_ctx) {
@@ -886,17 +455,39 @@ bnxt_ulp_port_init(struct bnxt *bp)
 	if (rc)
 		return rc;
 
+	if (BNXT_TF_RX_NIC_FLOW_CAP(bp))
+		app_type = CFA_APP_TYPE_AFM;
+
 	bp->ulp_ctx = vzalloc(sizeof(struct bnxt_ulp_context));
 	if (!bp->ulp_ctx)
 		return -ENOMEM;
 
-	ulp_ctx = bp->ulp_ctx;
-	ulp_ctx->bp = bp;
-
-	bp->tfp = vzalloc(sizeof(struct tf));
-	if (!bp->tfp) {
+	rc = bnxt_ulp_cntxt_bp_set(bp->ulp_ctx, bp);
+	if (rc) {
+		netdev_dbg(bp->dev, "Failed to set bp in ulp_ctx\n");
 		vfree(bp->ulp_ctx);
-		return -ENOMEM;
+		return -EIO;
+	}
+
+	/* This shouldn't fail, unless we have a unknown device */
+	((struct bnxt_ulp_context *)bp->ulp_ctx)->ops = bnxt_ulp_port_func_ops_get(bp);
+	if (!((struct bnxt_ulp_context *)bp->ulp_ctx)->ops) {
+		netdev_dbg(bp->dev, "Failed to get ulp ops\n");
+		vfree(bp->ulp_ctx);
+		bp->ulp_ctx = NULL;
+		return -EIO;
+	}
+
+	if (!BNXT_CHIP_P7(bp)) {
+		/* Thor needs to initialize tfp structure during ulp init only.
+		 * Thor2 has done this at bnxt open due to requirements regarding
+		 * table scopes which is shared by truflow and cfa.
+		 */
+		bp->tfp = vzalloc(sizeof(*bp->tfp) * BNXT_SESSION_TYPE_LAST);
+		if (!bp->tfp) {
+			vfree(bp->ulp_ctx);
+			return -ENOMEM;
+		}
 	}
 
 	/* Multiple uplink ports can be associated with a single vswitch.
@@ -907,58 +498,74 @@ bnxt_ulp_port_init(struct bnxt *bp)
 	if (!session) {
 		netdev_dbg(bp->dev, "Failed to initialize the tf session\n");
 		rc = -EIO;
-		goto error;
+		goto jump_to_error;
 	}
 
 	if (initialized) {
 		/* If ULP is already initialized for a specific domain then
 		 * simply assign the ulp context to this netdev as well.
 		 */
-		rc = ulp_ctx_attach(bp, session);
+		 rc = ((struct bnxt_ulp_context *)bp->ulp_ctx)->ops->ulp_ctx_attach(bp, session,
+										    app_type);
 		if (rc) {
 			netdev_dbg(bp->dev, "Failed to attach the ulp context\n");
-			goto error;
+			goto jump_to_error;
 		}
 	} else {
-		rc = bnxt_ulp_init(bp, session);
+		rc = ((struct bnxt_ulp_context *)bp->ulp_ctx)->ops->ulp_init(bp, session,
+									     app_type);
 		if (rc) {
 			netdev_dbg(bp->dev, "Failed to initialize the ulp init\n");
-			goto error;
+			goto jump_to_error;
 		}
 	}
 
 	/* Update bnxt driver flags */
-	rc = ulp_dparms_dev_port_intf_update(bp, ulp_ctx);
+	rc = ulp_dparms_dev_port_intf_update(bp, bp->ulp_ctx);
 	if (rc) {
 		netdev_dbg(bp->dev, "Failed to update driver flags\n");
-		goto error;
+		goto jump_to_error;
 	}
 
 	/* update the port database for the given interface */
-	rc = ulp_port_db_dev_port_intf_update(ulp_ctx, bp, NULL);
+	rc = ulp_port_db_dev_port_intf_update(bp->ulp_ctx, bp, NULL);
 	if (rc) {
 		netdev_dbg(bp->dev, "Failed to update port database\n");
-		goto error;
+		goto jump_to_error;
 	}
+
 	/* create the default rules */
 	rc = bnxt_ulp_create_df_rules(bp);
 	if (rc) {
 		netdev_dbg(bp->dev, "Failed to create default flow\n");
-		goto error;
+		goto jump_to_error;
 	}
 
-	netdev_dbg(bp->dev, "BNXT Port:%d ULP port init, accum_stats:%d\n",
-		   bp->pf.fw_fid, ulp_ctx->cfg_data->accum_stats);
-
 	/* set the unicast mode */
-	if (bnxt_ulp_cntxt_ptr2_ulp_flags_get(ulp_ctx, &ulp_flags)) {
+	if (bnxt_ulp_cntxt_ptr2_ulp_flags_get(bp->ulp_ctx, &ulp_flags)) {
 		netdev_dbg(bp->dev, "Error in getting ULP context flags\n");
-		goto error;
+		goto jump_to_error;
+	}
+	/* NIC flow doesn't need VNIC Metadata update */
+	if (app_type == CFA_APP_TYPE_AFM)
+		return rc;
+
+	if (BNXT_CHIP_P7(bp)) {
+		struct bnxt_vnic_info *vnic = bp->vnic_info;
+
+		vnic->metadata_format = VNIC_UPDATE_REQ_METADATA_FORMAT_TYPE_3;
+		rc = bnxt_hwrm_vnic_update(bp,
+					   vnic,
+					   VNIC_UPDATE_REQ_ENABLES_METADATA_FORMAT_TYPE_VALID);
+		if (rc) {
+			netdev_dbg(bp->dev, "Failed to set metadata format\n");
+			goto jump_to_error;
+		}
 	}
 
 	return rc;
 
-error:
+jump_to_error:
 	bnxt_ulp_port_deinit(bp);
 	return rc;
 }
@@ -972,13 +579,6 @@ bnxt_ulp_port_deinit(struct bnxt *bp)
 	struct bnxt_ulp_context *ulp_ctx = bp->ulp_ctx;
 	struct bnxt_ulp_session_state *session;
 
-	if (!BNXT_PF(bp) && !BNXT_VF_IS_TRUSTED(bp)) {
-		netdev_dbg(bp->dev,
-			   "Skip ULP deinit port:%d, not a TVF or PF\n",
-			   bp->pf.fw_fid);
-		return;
-	}
-
 	if (!BNXT_TRUFLOW_EN(bp)) {
 		netdev_dbg(bp->dev,
 			   "Skip ULP deinit for port:%d, truflow is not enabled\n",
@@ -986,16 +586,20 @@ bnxt_ulp_port_deinit(struct bnxt *bp)
 		return;
 	}
 
-	if (!ulp_ctx) {
+	if (!BNXT_PF(bp) && !BNXT_VF_IS_TRUSTED(bp)) {
+		netdev_dbg(bp->dev,
+			   "Skip ULP deinit port:%d, not a TVF or PF\n",
+			   bp->pf.fw_fid);
+		return;
+	}
+
+	if (!bp->ulp_ctx) {
 		netdev_dbg(bp->dev, "ulp ctx already de-allocated\n");
 		return;
 	}
 
 	netdev_dbg(bp->dev, "BNXT Port:%d ULP port deinit\n",
 		   bp->pf.fw_fid);
-
-	/* Free the ulp context in the context entry list */
-	bnxt_ulp_cntxt_list_del(ulp_ctx);
 
 	/* Get the session details  */
 	mutex_lock(&bnxt_ulp_global_mutex);
@@ -1008,10 +612,11 @@ bnxt_ulp_port_deinit(struct bnxt *bp)
 		vfree(bp->tfp);
 
 		bp->ulp_ctx = NULL;
+		bp->tfp = NULL;
 		return;
 	}
 
-	/* Check the reference count to deinit or deattach*/
+	/* Check the reference count to deinit or deattach */
 	if (ulp_ctx->cfg_data && ulp_ctx->cfg_data->ref_cnt) {
 		ulp_ctx->cfg_data->ref_cnt--;
 		if (ulp_ctx->cfg_data->ref_cnt) {
@@ -1023,20 +628,34 @@ bnxt_ulp_port_deinit(struct bnxt *bp)
 			bnxt_ulp_flush_port_flows(bp);
 
 			/* close the session associated with this port */
-			ulp_ctx_detach(bp);
+			((struct bnxt_ulp_context *)bp->ulp_ctx)->ops->ulp_ctx_detach(bp, session);
 		} else {
+			/* Free the default flow rule associated to this port */
+			bnxt_ulp_destroy_df_rules(bp, true);
+
+			/* free flows associated with this port */
+			bnxt_ulp_flush_port_flows(bp);
+
 			/* Perform ulp ctx deinit */
-			bnxt_ulp_deinit(bp, session);
+			((struct bnxt_ulp_context *)bp->ulp_ctx)->ops->ulp_deinit(bp, session);
 		}
 	}
+
+	/* Free the ulp context in the context entry list */
+	bnxt_ulp_cntxt_list_del(bp->ulp_ctx);
 
 	/* clean up the session */
 	ulp_session_deinit(session);
 
 	/* Free the ulp context */
 	vfree(bp->ulp_ctx);
-	vfree(bp->tfp);
-	bp->tfp = NULL;
+	if (!BNXT_CHIP_P7(bp)) {
+		/* Only free resources for Thor. Thor2 remains
+		 * available for table scope operations.
+		 */
+		vfree(bp->tfp);
+		bp->tfp = NULL;
+	}
 	bp->ulp_ctx = NULL;
 }
 
@@ -1064,24 +683,26 @@ bnxt_ulp_cntxt_ptr2_mark_db_get(struct bnxt_ulp_context *ulp_ctx)
 	return ulp_ctx->cfg_data->mark_tbl;
 }
 
+bool bnxt_ulp_cntxt_shared_session_enabled(struct bnxt_ulp_context *ulp_ctx)
+{
+	return ULP_SHARED_SESSION_IS_ENABLED(ulp_ctx->cfg_data->ulp_flags);
+}
+
+bool
+bnxt_ulp_cntxt_multi_shared_session_enabled(struct bnxt_ulp_context *ulp_ctx)
+{
+	return ULP_MULTI_SHARED_IS_SUPPORTED(ulp_ctx);
+}
+
 int
 bnxt_ulp_cntxt_app_id_set(struct bnxt_ulp_context *ulp_ctx, u8 app_id)
 {
 	if (!ulp_ctx)
 		return -EINVAL;
 	ulp_ctx->cfg_data->app_id = app_id;
-	netdev_info(ulp_ctx->bp->dev, "Truflow APP ID is %d\n", app_id);
+	netdev_dbg(ulp_ctx->bp->dev, "%s: Truflow APP ID is %d\n", __func__,
+		   app_id & ~BNXT_ULP_APP_ID_SET_CONFIGURED);
 	return 0;
-}
-
-/* Function to get the shared tfp session details from the ulp context. */
-struct tf *
-bnxt_ulp_cntxt_shared_tfp_get(struct bnxt_ulp_context *ulp)
-{
-	if (!ulp)
-		return NULL;
-
-	return ulp->g_shared_tfp;
 }
 
 int
@@ -1090,8 +711,36 @@ bnxt_ulp_cntxt_app_id_get(struct bnxt_ulp_context *ulp_ctx, u8 *app_id)
 	/* Default APP id is zero */
 	if (!ulp_ctx || !app_id)
 		return -EINVAL;
-	*app_id = ulp_ctx->cfg_data->app_id;
+	*app_id = ulp_ctx->cfg_data->app_id & ~BNXT_ULP_APP_ID_SET_CONFIGURED;
+	netdev_dbg(ulp_ctx->bp->dev, "%s: Truflow APP ID is %d\n", __func__,
+		   ulp_ctx->cfg_data->app_id & ~BNXT_ULP_APP_ID_SET_CONFIGURED);
 	return 0;
+}
+
+/* Function to set the device id of the hardware. */
+int
+bnxt_ulp_cntxt_dev_id_set(struct bnxt_ulp_context *ulp_ctx,
+			  u32 dev_id)
+{
+	if (ulp_ctx && ulp_ctx->cfg_data) {
+		ulp_ctx->cfg_data->dev_id = dev_id;
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
+/* Function to get the device id of the hardware. */
+int
+bnxt_ulp_cntxt_dev_id_get(struct bnxt_ulp_context *ulp_ctx,
+			  u32 *dev_id)
+{
+	if (ulp_ctx && ulp_ctx->cfg_data) {
+		*dev_id = ulp_ctx->cfg_data->dev_id;
+		return 0;
+	}
+	*dev_id = BNXT_ULP_DEVICE_ID_LAST;
+	return -EINVAL;
 }
 
 int
@@ -1114,6 +763,7 @@ bnxt_ulp_cntxt_mem_type_get(struct bnxt_ulp_context *ulp_ctx,
 		*mem_type = ulp_ctx->cfg_data->mem_type;
 		return 0;
 	}
+
 	*mem_type = BNXT_ULP_FLOW_MEM_TYPE_LAST;
 	return -EINVAL;
 }
@@ -1144,25 +794,157 @@ bnxt_ulp_cntxt_tbl_scope_id_set(struct bnxt_ulp_context *ulp_ctx,
 	return -EINVAL;
 }
 
-/* Function to set the tfp session details from the ulp context. */
+/* Function to set the v3 table scope id, only works for tfc objects */
 int
-bnxt_ulp_cntxt_tfp_set(struct bnxt_ulp_context *ulp, struct tf *tfp)
+bnxt_ulp_cntxt_tsid_set(struct bnxt_ulp_context *ulp_ctx, uint8_t tsid)
 {
-	if (!ulp)
-		return -EINVAL;
+	if (ulp_ctx && ulp_ctx->tfo_type == BNXT_ULP_TFO_TYPE_P7) {
+		ulp_ctx->tsid = tsid;
+		ULP_BITMAP_SET(ulp_ctx->tfo_flags, BNXT_ULP_TFO_TSID_FLAG);
+		return 0;
+	}
+	return -EINVAL;
+}
 
-	ulp->g_tfp = tfp;
+/* Function to reset the v3 table scope id, only works for tfc objects */
+void
+bnxt_ulp_cntxt_tsid_reset(struct bnxt_ulp_context *ulp_ctx)
+{
+	if (ulp_ctx && ulp_ctx->tfo_type == BNXT_ULP_TFO_TYPE_P7)
+		ULP_BITMAP_RESET(ulp_ctx->tfo_flags, BNXT_ULP_TFO_TSID_FLAG);
+}
+
+/* Function to set the v3 table scope id, only works for tfc objects */
+int
+bnxt_ulp_cntxt_tsid_get(struct bnxt_ulp_context *ulp_ctx, uint8_t *tsid)
+{
+	if (ulp_ctx && tsid &&
+	    ulp_ctx->tfo_type == BNXT_ULP_TFO_TYPE_P7 &&
+	    ULP_BITMAP_ISSET(ulp_ctx->tfo_flags, BNXT_ULP_TFO_TSID_FLAG)) {
+		*tsid = ulp_ctx->tsid;
+		return 0;
+	}
+	return -EINVAL;
+}
+
+/* Function to set the v3 session id, only works for tfc objects */
+int
+bnxt_ulp_cntxt_sid_set(struct bnxt_ulp_context *ulp_ctx,
+		       uint16_t sid)
+{
+	if (ulp_ctx && ulp_ctx->tfo_type == BNXT_ULP_TFO_TYPE_P7) {
+		ulp_ctx->sid = sid;
+		ULP_BITMAP_SET(ulp_ctx->tfo_flags, BNXT_ULP_TFO_SID_FLAG);
+		return 0;
+	}
+	return -EINVAL;
+}
+
+/* Function to reset the v3 session id, only works for tfc objects
+ * There isn't a known invalid value for sid, so this is necessary
+ */
+void
+bnxt_ulp_cntxt_sid_reset(struct bnxt_ulp_context *ulp_ctx)
+{
+	if (ulp_ctx && ulp_ctx->tfo_type == BNXT_ULP_TFO_TYPE_P7)
+		ULP_BITMAP_RESET(ulp_ctx->tfo_flags, BNXT_ULP_TFO_SID_FLAG);
+}
+
+/* Function to get the v3 session id, only works for tfc objects */
+int
+bnxt_ulp_cntxt_sid_get(struct bnxt_ulp_context *ulp_ctx,
+		       uint16_t *sid)
+{
+	if (ulp_ctx && sid &&
+	    ulp_ctx->tfo_type == BNXT_ULP_TFO_TYPE_P7 &&
+	    ULP_BITMAP_ISSET(ulp_ctx->tfo_flags, BNXT_ULP_TFO_SID_FLAG)) {
+		*sid = ulp_ctx->sid;
+		return 0;
+	}
+	return -EINVAL;
+}
+
+/* Function to set the number of shared clients */
+int
+bnxt_ulp_cntxt_num_shared_clients_set(struct bnxt_ulp_context *ulp, bool incr)
+{
+	if (!ulp || !ulp->cfg_data)
+		return 0;
+
+	if (incr)
+		ulp->cfg_data->num_shared_clients++;
+	else if (ulp->cfg_data->num_shared_clients)
+		ulp->cfg_data->num_shared_clients--;
+
+	netdev_dbg(ulp->bp->dev, "%d:clients(%d)\n", incr,
+		   ulp->cfg_data->num_shared_clients);
+
 	return 0;
 }
 
-/* Function to get the tfp session details from the ulp context. */
-struct tf *
-bnxt_ulp_cntxt_tfp_get(struct bnxt_ulp_context *ulp)
+int
+bnxt_ulp_cntxt_bp_set(struct bnxt_ulp_context *ulp, struct bnxt *bp)
 {
-	if (!ulp)
-		return NULL;
+	if (!ulp) {
+		netdev_dbg(bp->dev, "Invalid arguments\n");
+		return -EINVAL;
+	}
+	ulp->bp = bp;
+	return 0;
+}
 
-	return ulp->g_tfp;
+struct bnxt*
+bnxt_ulp_cntxt_bp_get(struct bnxt_ulp_context *ulp)
+{
+	if (!ulp) {
+		netdev_dbg(NULL, "Invalid arguments\n");
+		return NULL;
+	}
+	return ulp->bp;
+}
+
+int
+bnxt_ulp_cntxt_fid_get(struct bnxt_ulp_context *ulp, uint16_t *fid)
+{
+	if (!ulp || !fid)
+		return -EINVAL;
+
+	*fid = ulp->bp->pf.fw_fid;
+	return 0;
+}
+
+void
+bnxt_ulp_cntxt_ptr2_default_class_bits_set(struct bnxt_ulp_context *ulp_ctx,
+					   u64 bits)
+{
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return;
+	ulp_ctx->cfg_data->default_class_bits = bits;
+}
+
+u64
+bnxt_ulp_cntxt_ptr2_default_class_bits_get(struct bnxt_ulp_context *ulp_ctx)
+{
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return 0;
+	return ulp_ctx->cfg_data->default_class_bits;
+}
+
+void
+bnxt_ulp_cntxt_ptr2_default_act_bits_set(struct bnxt_ulp_context *ulp_ctx,
+					 u64 bits)
+{
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return;
+	ulp_ctx->cfg_data->default_act_bits = bits;
+}
+
+u64
+bnxt_ulp_cntxt_ptr2_default_act_bits_get(struct bnxt_ulp_context *ulp_ctx)
+{
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return 0;
+	return ulp_ctx->cfg_data->default_act_bits;
 }
 
 /**
@@ -1230,6 +1012,26 @@ bnxt_ulp_cntxt_ptr2_mapper_data_get(struct bnxt_ulp_context *ulp_ctx)
 		return NULL;
 
 	return ulp_ctx->cfg_data->mapper_data;
+}
+
+int
+bnxt_ulp_cntxt_ptr2_matcher_data_set(struct bnxt_ulp_context *ulp_ctx,
+				     void *matcher_data)
+{
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return -EINVAL;
+
+	ulp_ctx->cfg_data->matcher_data = matcher_data;
+	return 0;
+}
+
+void *
+bnxt_ulp_cntxt_ptr2_matcher_data_get(struct bnxt_ulp_context *ulp_ctx)
+{
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return NULL;
+
+	return ulp_ctx->cfg_data->matcher_data;
 }
 
 /* Function to set the port database to the ulp context. */
@@ -1300,7 +1102,17 @@ bnxt_ulp_cntxt_ptr2_ulp_vfr_info_get(struct bnxt_ulp_context *ulp_ctx,
 	return &ulp_ctx->cfg_data->vfr_rule_info[port_id];
 }
 
-static int
+int
+bnxt_ulp_cntxt_list_init(void)
+{
+	/* Create the cntxt spin lock only once*/
+	if (!bnxt_ulp_ctxt_lock_created)
+		mutex_init(&bnxt_ulp_ctxt_lock);
+	bnxt_ulp_ctxt_lock_created = 1;
+	return 0;
+}
+
+int
 bnxt_ulp_cntxt_list_add(struct bnxt_ulp_context *ulp_ctx)
 {
 	struct ulp_context_list_entry	*entry;
@@ -1317,7 +1129,7 @@ bnxt_ulp_cntxt_list_add(struct bnxt_ulp_context *ulp_ctx)
 	return 0;
 }
 
-static void
+void
 bnxt_ulp_cntxt_list_del(struct bnxt_ulp_context *ulp_ctx)
 {
 	struct ulp_context_list_entry	*entry;
@@ -1362,6 +1174,117 @@ bnxt_ulp_cntxt_lock_release(void)
 	mutex_unlock(&bnxt_ulp_ctxt_lock);
 }
 
+/* Function to convert ulp dev id to regular dev id. */
+u32
+bnxt_ulp_cntxt_convert_dev_id(struct bnxt *bp, u32 ulp_dev_id)
+{
+	enum tf_device_type type = 0;
+
+	switch (ulp_dev_id) {
+	case BNXT_ULP_DEVICE_ID_WH_PLUS:
+		type = TF_DEVICE_TYPE_P4;
+		break;
+	case BNXT_ULP_DEVICE_ID_THOR:
+		type = TF_DEVICE_TYPE_P5;
+		break;
+	default:
+		netdev_dbg(bp->dev, "Invalid device id\n");
+		break;
+	}
+	return type;
+}
+
+/* CFA code retrieval for THOR2
+ * This process differs from THOR in that the code is kept in the
+ * metadata field instead of the errors_v2 field.
+ */
+int
+bnxt_ulp_get_mark_from_cfacode_p7(struct bnxt *bp, struct rx_cmp_ext *rxcmp1,
+				  struct bnxt_tpa_info *tpa_info, u32 *mark_id)
+{
+	bool gfid = false;
+	u32 vfr_flag;
+	u32 cfa_code;
+	u32 meta_fmt;
+	u32 flags2;
+	u32 meta;
+	int rc;
+
+	if (rxcmp1) {
+		cfa_code = RX_CMP_CFA_V3_CODE(rxcmp1);
+		flags2 = le32_to_cpu(rxcmp1->rx_cmp_flags2);
+		meta = le32_to_cpu(rxcmp1->rx_cmp_meta_data);
+	} else {
+		cfa_code = le16_to_cpu(tpa_info->cfa_code);
+		flags2 = le32_to_cpu(tpa_info->flags2);
+		meta = le32_to_cpu(tpa_info->metadata);
+	}
+
+	/* The flags field holds extra bits of info from [6:4]
+	 * which indicate if the flow is in TCAM or EM or EEM
+	 */
+	meta_fmt = (flags2 & BNXT_CFA_META_FMT_MASK) >>
+		BNXT_CFA_META_FMT_SHFT;
+	switch (meta_fmt) {
+	case 0:
+		if (BNXT_GFID_ENABLED(bp))
+			/* Not an LFID or GFID, a flush cmd. */
+			goto skip_mark;
+		break;
+	case 4:
+		fallthrough;
+	case 5:
+		/* EM/TCAM case
+		 * Assume that EM doesn't support Mark due to GFID
+		 * collisions with EEM.  Simply return without setting the mark
+		 * in the mbuf.
+		 */
+		/* If it is not EM then it is a TCAM entry, so it is an LFID.
+		 * The TCAM IDX and Mode can also be determined
+		 * by decoding the meta_data. We are not
+		 * using these for now.
+		 */
+		if (BNXT_CFA_META_EM_TEST(meta)) {
+			/*This is EM hit {EM(1), GFID[27:16], 19'd0 or vtag } */
+			gfid = true;
+			meta >>= BNXT_RX_META_CFA_CODE_SHIFT;
+			cfa_code |= meta << BNXT_CFA_CODE_META_SHIFT;
+		}
+		break;
+	case 6:
+		fallthrough;
+	case 7:
+		/* EEM Case, only using gfid in EEM for now. */
+		gfid = true;
+
+		/* For EEM flows, The first part of cfa_code is 16 bits.
+		 * The second part is embedded in the
+		 * metadata field from bit 19 onwards. The driver needs to
+		 * ignore the first 19 bits of metadata and use the next 12
+		 * bits as higher 12 bits of cfa_code.
+		 */
+		meta >>= BNXT_RX_META_CFA_CODE_SHIFT;
+		cfa_code |= meta << BNXT_CFA_CODE_META_SHIFT;
+		break;
+	default:
+		/* For other values, the cfa_code is assumed to be an LFID. */
+		break;
+	}
+
+	rc = ulp_mark_db_mark_get(bp->ulp_ctx, gfid,
+				  cfa_code, &vfr_flag, mark_id);
+	if (!rc) {
+		/* mark_id is the fw_fid of the endpoint vf's and
+		 * it is used to identify the VFR.
+		 */
+		if (vfr_flag)
+			return 0;
+	}
+
+skip_mark:
+	return -EINVAL;
+}
+
 int
 bnxt_ulp_get_mark_from_cfacode(struct bnxt *bp, struct rx_cmp_ext *rxcmp1,
 			       struct bnxt_tpa_info *tpa_info, u32 *mark_id)
@@ -1389,7 +1312,6 @@ bnxt_ulp_get_mark_from_cfacode(struct bnxt *bp, struct rx_cmp_ext *rxcmp1,
 	 */
 	meta_fmt = (flags2 & BNXT_CFA_META_FMT_MASK) >>
 		BNXT_CFA_META_FMT_SHFT;
-
 	switch (meta_fmt) {
 	case 0:
 		if (BNXT_GFID_ENABLED(bp))
@@ -1479,6 +1401,67 @@ int bnxt_ulp_alloc_vf_rep(struct bnxt *bp, void *vfr)
 	return 0;
 }
 
+int bnxt_ulp_alloc_vf_rep_p7(struct bnxt *bp, void *vfr)
+{
+	struct bnxt_vf_rep *vf_rep = vfr;
+	u16 vfr_fid;
+	int rc;
+
+	rc = ulp_port_db_dev_port_intf_update(bp->ulp_ctx, bp, vf_rep);
+	if (rc) {
+		netdev_dbg(bp->dev, "Failed to update port database\n");
+		return -EINVAL;
+	}
+
+	vfr_fid = bnxt_vfr_get_fw_func_id(vf_rep);
+	rc = bnxt_hwrm_release_afm_func(bp,
+					vfr_fid,
+					bp->pf.fw_fid,
+					CFA_RELEASE_AFM_FUNC_REQ_TYPE_EFID,
+					0);
+
+	if (rc) {
+		netdev_dbg(bp->dev,
+			   "Failed to release EFID:%d from RFID:%d rc=%d\n",
+			   vfr_fid, bp->pf.fw_fid, rc);
+		goto error_del_rules;
+	}
+	netdev_dbg(bp->dev, "Released EFID:%d from RFID:%d\n", vfr_fid, bp->pf.fw_fid);
+
+	/* This will add the vfr endpoint to the session. */
+	rc = bnxt_ulp_vfr_session_fid_add(bp->ulp_ctx, vfr_fid);
+	if (rc)
+		goto error_del_rules;
+	else
+		netdev_dbg(bp->dev, "VFR EFID %d created and initialized\n", vfr_fid);
+
+	/* Create the VFR default rules once we've initialized the VF rep.  */
+	rc = bnxt_ulp_create_vfr_default_rules(vf_rep);
+	if (rc) {
+		netdev_dbg(bp->dev, "Failed to create VFR default rules\n");
+		return rc;
+	}
+
+	/* bnxt vfrep cfact update */
+	vf_rep->dst = metadata_dst_alloc(0, METADATA_HW_PORT_MUX, GFP_KERNEL);
+	if (!vf_rep->dst)
+		return -ENOMEM;
+
+	/* only cfa_action is needed to mux a packet while TXing */
+	vf_rep->dst->u.port_info.port_id = vf_rep->tx_cfa_action;
+	vf_rep->dst->u.port_info.lower_dev = bp->dev;
+
+	/* disable TLS on the VFR */
+	vf_rep->dev->hw_features &= ~(NETIF_F_HW_TLS_TX | NETIF_F_HW_TLS_RX);
+	vf_rep->dev->features &= ~(NETIF_F_HW_TLS_TX | NETIF_F_HW_TLS_RX);
+
+	return rc;
+
+error_del_rules:
+	(void)bnxt_ulp_delete_vfr_default_rules(vf_rep);
+	return rc;
+}
+
 void bnxt_ulp_free_vf_rep(struct bnxt *bp, void *vfr)
 {
 	int rc;
@@ -1490,26 +1473,104 @@ void bnxt_ulp_free_vf_rep(struct bnxt *bp, void *vfr)
 	bnxt_hwrm_cfa_pair_free(bp, vfr);
 }
 
-/* Function to set the number of slices for WC into the context */
-int
-bnxt_ulp_cntxt_ptr2_wc_num_slices_set(struct bnxt_ulp_context *ulp_ctx,
-				      u8 wc_num_slices)
+void bnxt_ulp_free_vf_rep_p7(struct bnxt *bp, void *vfr)
 {
-	if (!ulp_ctx || !ulp_ctx->cfg_data)
-		return -EINVAL;
+	u16 vfr_fid = bnxt_vfr_get_fw_func_id(vfr);
+	int rc;
 
-	ulp_ctx->cfg_data->wc_num_slices = wc_num_slices;
+	rc = bnxt_ulp_delete_vfr_default_rules(vfr);
+	if (rc)
+		netdev_dbg(bp->dev, "Failed to delete VFR default rules\n");
 
-	return 0;
+	rc = bnxt_ulp_vfr_session_fid_rem(bp->ulp_ctx, vfr_fid);
+	if (rc)
+		netdev_dbg(bp->dev,
+			   "Failed to remove  VFR EFID %d from session\n", vfr_fid);
 }
 
-/* Function to retrieve the number of slices for WC from the context. */
-unsigned int
-bnxt_ulp_cntxt_ptr2_wc_num_slices_get(struct bnxt_ulp_context *ulp_ctx)
+/* Function to check if allowing multicast and broadcast flow offload. */
+bool
+bnxt_ulp_validate_bcast_mcast(struct bnxt *bp)
+{
+	struct bnxt_ulp_context *ulp_ctx;
+	u8 app_id;
+
+	ulp_ctx = bnxt_ulp_bp_ptr2_cntxt_get(bp);
+	if (!ulp_ctx) {
+		netdev_dbg(bp->dev, "%s: ULP context is not initialized\n",
+			   __func__);
+		return false;
+	}
+
+	if (bnxt_ulp_cntxt_app_id_get(ulp_ctx, &app_id)) {
+		netdev_dbg(bp->dev, "%s: Failed to get the app id\n", __func__);
+		return false;
+	}
+
+	/* app_id=0 supports mc/bc flow offload */
+	if (app_id != 0)
+		return false;
+
+	return true;
+}
+
+/* This function sets the number of key recipes supported
+ * Generally, this should be set to the number of flexible keys
+ * supported
+ */
+void
+bnxt_ulp_num_key_recipes_set(struct bnxt_ulp_context *ulp_ctx,
+			     u16 num_recipes)
+{
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return;
+	ulp_ctx->cfg_data->num_key_recipes_per_dir = num_recipes;
+}
+
+/* This function gets the number of key recipes supported */
+int
+bnxt_ulp_num_key_recipes_get(struct bnxt_ulp_context *ulp_ctx)
 {
 	if (!ulp_ctx || !ulp_ctx->cfg_data)
 		return 0;
+	return ulp_ctx->cfg_data->num_key_recipes_per_dir;
+}
 
-	return (unsigned int)ulp_ctx->cfg_data->wc_num_slices;
+/* This function gets the feature bits */
+u64
+bnxt_ulp_feature_bits_get(struct bnxt_ulp_context *ulp_ctx)
+{
+	if (!ulp_ctx || !ulp_ctx->cfg_data)
+		return 0;
+	return ulp_ctx->cfg_data->feature_bits;
+}
+
+/* Add the VF Rep endpoint to the session */
+int
+bnxt_ulp_vfr_session_fid_add(struct bnxt_ulp_context *ulp_ctx,
+			     u16 vfr_fid)
+{
+	int rc = 0;
+
+	if (!ulp_ctx || !ulp_ctx->ops)
+		return -EINVAL;
+	if (ulp_ctx->ops->ulp_vfr_session_fid_add)
+		rc = ulp_ctx->ops->ulp_vfr_session_fid_add(ulp_ctx, vfr_fid);
+
+	return rc;
+}
+
+/* Remove the VF Rep endpoint from the session */
+int
+bnxt_ulp_vfr_session_fid_rem(struct bnxt_ulp_context *ulp_ctx,
+			     u16 vfr_fid)
+{
+	int rc = 0;
+
+	if (!ulp_ctx || !ulp_ctx->ops)
+		return -EINVAL;
+	if (ulp_ctx->ops->ulp_vfr_session_fid_rem)
+		rc = ulp_ctx->ops->ulp_vfr_session_fid_rem(ulp_ctx, vfr_fid);
+	return rc;
 }
 #endif /* CONFIG_BNXT_FLOWER_OFFLOAD */

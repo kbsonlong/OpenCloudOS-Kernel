@@ -69,6 +69,24 @@ struct bnxt_coredump_record {
 	__le16 rsvd3[313];
 };
 
+struct bnxt_driver_segment_record {
+	__le32 max_entries;
+	__le32 entry_size;
+	__le32 offset;
+	__u8 wrapped:1;
+	__u8 unused[3];
+};
+
+#define DRV_COREDUMP_COMP_ID 0xD
+
+#define DRV_SEG_SRT_TRACE            1
+#define DRV_SEG_SRT2_TRACE           2
+#define DRV_SEG_CRT_TRACE            3
+#define DRV_SEG_CRT2_TRACE           4
+#define DRV_SEG_RIGP0_TRACE          5
+#define DRV_SEG_LOG_HWRM_L2_TRACE    6
+#define DRV_SEG_LOG_HWRM_ROCE_TRACE  7
+
 #define BNXT_CRASH_DUMP_LEN	(8 << 20)
 
 #define COREDUMP_LIST_BUF_LEN		2048
@@ -84,7 +102,8 @@ struct bnxt_time {
 	struct tm tm;
 };
 
-#define BNXT_COREDUMP_BUF_LEN(len) ((len) - sizeof(struct bnxt_coredump_record))
+#define BNXT_COREDUMP_BUF_LEN(len) ((len) - sizeof(struct bnxt_coredump_record) - \
+				    sizeof(struct bnxt_coredump_segment_hdr))
 
 struct bnxt_hwrm_dbg_dma_info {
 	void *dest_buf;
@@ -126,5 +145,15 @@ struct hwrm_dbg_cmn_output {
 u32 bnxt_get_coredump_length(struct bnxt *bp, u16 dump_type);
 int bnxt_hwrm_get_dump_len(struct bnxt *bp, u16 dump_type, u32 *dump_len);
 int bnxt_get_coredump(struct bnxt *bp, u16 dump_type, void *buf, u32 *dump_len);
-
+void bnxt_fill_coredump_seg_hdr(struct bnxt *bp,
+				struct bnxt_coredump_segment_hdr *seg_hdr,
+				struct coredump_segment_record *seg_rec,
+				u32 seg_len, int status, u32 duration,
+				u32 instance, u32 comp_id, u32 seg_id);
+struct bnxt_time bnxt_get_current_time(struct bnxt *bp);
+void bnxt_fill_empty_seg(struct bnxt *bp, void *buf, u32 len);
+void
+bnxt_fill_coredump_record(struct bnxt *bp, struct bnxt_coredump_record *record,
+			  struct bnxt_time start, s16 start_utc, u16 total_segs,
+			  int status);
 #endif

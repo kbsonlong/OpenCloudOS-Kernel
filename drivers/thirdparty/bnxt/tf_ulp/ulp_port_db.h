@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2019-2021 Broadcom
+ * Copyright(c) 2019-2023 Broadcom
  * All rights reserved.
  */
 
@@ -49,12 +49,14 @@ struct ulp_func_if_info {
 	u16		func_spif;
 	u16		func_parif;
 	u16		func_vnic;
+	u16		func_roce_vnic;
 	u8		func_mac[ETH_ALEN];
 	u16		func_parent_vnic;
 	u8		func_parent_mac[ETH_ALEN];
 	u16		phy_port_id;
 	u16		ifindex;
 	u16		vf_meta_data;
+	u8		table_scope;
 };
 
 /* Structure for the Port database resource information. */
@@ -63,6 +65,8 @@ struct ulp_interface_info {
 	u16		drv_func_id;
 	u16		vf_func_id;
 	u16		type_is_pf;
+	u16		rdma_sriov_en;
+	u8		udcc_en;
 };
 
 struct ulp_phy_port_info {
@@ -100,6 +104,15 @@ int
 ulp_port_db_function_id_get(struct bnxt_ulp_context *ulp_ctxt,
 			    u32 ifindex, u32 fid_type,
 			    u16 *func_id);
+int
+ulp_port_db_vf_roce_get(struct bnxt_ulp_context *ulp_ctxt,
+			u32 port_id,
+			u16 *vf_roce);
+
+int
+ulp_port_db_udcc_get(struct bnxt_ulp_context *ulp_ctxt,
+		     u32 port_id,
+		     u8 *udcc);
 
 int
 ulp_port_db_svif_get(struct bnxt_ulp_context *ulp_ctxt,
@@ -167,4 +180,17 @@ int
 ulp_port_db_port_meta_data_get(struct bnxt_ulp_context *ulp_ctxt,
 			       u16 port_id, u8 **meta_data);
 
+int
+ulp_port_db_port_vf_fid_get(struct bnxt_ulp_context *ulp_ctxt,
+			    u16 port_id, u8 **fid_data);
+
+int
+ulp_port_db_port_table_scope_get(struct bnxt_ulp_context *ulp_ctxt,
+				 u16 port_id, u8 **tsid);
+
+u16 bnxt_vfr_get_fw_func_id(void *vf_rep);
+
+int
+ulp_port_db_drv_roce_vnic_get(struct bnxt_ulp_context *ulp_ctxt,
+			      u32 port_id, u8 **roce_vnic);
 #endif /* _ULP_PORT_DB_H_ */

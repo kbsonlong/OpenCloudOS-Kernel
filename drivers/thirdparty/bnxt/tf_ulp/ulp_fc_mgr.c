@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-/* Copyright(c) 2019-2021 Broadcom
+/* Copyright(c) 2019-2023 Broadcom
  * All rights reserved.
  */
 
@@ -7,6 +7,7 @@
 #include "bnxt_hsi.h"
 #include "bnxt.h"
 #include "bnxt_tf_ulp.h"
+#include "bnxt_tf_ulp_p5.h"
 #include "bnxt_tf_common.h"
 #include "ulp_fc_mgr.h"
 #include "ulp_flow_db.h"
@@ -14,7 +15,33 @@
 #include "ulp_template_struct.h"
 #include "tf_tbl.h"
 
-#ifdef CONFIG_BNXT_FLOWER_OFFLOAD
+#if defined(CONFIG_BNXT_FLOWER_OFFLOAD) || defined(CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD)
+static const struct bnxt_ulp_fc_core_ops *
+bnxt_ulp_fc_ops_get(struct bnxt_ulp_context *ctxt)
+{
+	const struct bnxt_ulp_fc_core_ops *func_ops;
+	enum bnxt_ulp_device_id  dev_id;
+	int rc;
+
+	rc = bnxt_ulp_cntxt_dev_id_get(ctxt, &dev_id);
+	if (rc)
+		return NULL;
+
+	switch (dev_id) {
+	case BNXT_ULP_DEVICE_ID_THOR2:
+		func_ops = &ulp_fc_tfc_core_ops;
+		break;
+	case BNXT_ULP_DEVICE_ID_THOR:
+	case BNXT_ULP_DEVICE_ID_WH_PLUS:
+		func_ops = &ulp_fc_tf_core_ops;
+		break;
+	default:
+		func_ops = NULL;
+		break;
+	}
+	return func_ops;
+}
+
 static int
 ulp_fc_mgr_shadow_mem_alloc(struct bnxt_ulp_context *ulp_ctx,
 			    struct hw_fc_mem_info *parms, int size)
@@ -48,14 +75,21 @@ int
 ulp_fc_mgr_init(struct bnxt_ulp_context *ctxt)
 {
 	u32 dev_id, sw_acc_cntr_tbl_sz, hw_fc_mem_info_sz;
+	const struct bnxt_ulp_fc_core_ops *fc_ops;
 	struct bnxt_ulp_device_params *dparms;
 	struct bnxt_ulp_fc_info *ulp_fc_info;
+	uint32_t flags = 0;
 	int i, rc;
 
-	if (!ctxt)
+	if (!ctxt) {
+		netdev_dbg(NULL, "Invalid ULP CTXT\n");
 		return -EINVAL;
+	}
 
-	dev_id = bnxt_ulp_devid_get(ctxt->bp);
+	if (bnxt_ulp_cntxt_dev_id_get(ctxt, &dev_id)) {
+		netdev_dbg(ctxt->bp->dev, "Failed to get device id\n");
+		return -EINVAL;
+	}
 
 	dparms = bnxt_ulp_device_params_get(dev_id);
 	if (!dparms) {
@@ -63,9 +97,24 @@ ulp_fc_mgr_init(struct bnxt_ulp_context *ctxt)
 		return -EINVAL;
 	}
 
+	/* update the features list */
+	if (dparms->dev_features & BNXT_ULP_DEV_FT_STAT_SW_AGG)
+		flags = ULP_FLAG_FC_SW_AGG_EN;
+	if (dparms->dev_features & BNXT_ULP_DEV_FT_STAT_PARENT_AGG)
+		flags |= ULP_FLAG_FC_PARENT_AGG_EN;
+
+	fc_ops = bnxt_ulp_fc_ops_get(ctxt);
+	if (!fc_ops) {
+		netdev_dbg(ctxt->bp->dev, "Failed to get the counter ops\n");
+		return -EINVAL;
+	}
+
 	ulp_fc_info = kzalloc(sizeof(*ulp_fc_info), GFP_KERNEL);
 	if (!ulp_fc_info)
 		goto error;
+
+	ulp_fc_info->fc_ops = fc_ops;
+	ulp_fc_info->flags = flags;
 
 	mutex_init(&ulp_fc_info->fc_lock);
 
@@ -78,6 +127,10 @@ ulp_fc_mgr_init(struct bnxt_ulp_context *ctxt)
 		netdev_dbg(ctxt->bp->dev, "Sw flow counter support not enabled\n");
 		return 0;
 	}
+
+	/* no need to allocate sw aggregation memory if agg is disabled */
+	if (!(ulp_fc_info->flags & ULP_FLAG_FC_SW_AGG_EN))
+		return 0;
 
 	sw_acc_cntr_tbl_sz = sizeof(struct sw_acc_counter) *
 				dparms->flow_count_db_entries;
@@ -127,9 +180,12 @@ ulp_fc_mgr_deinit(struct bnxt_ulp_context *ctxt)
 	if (!ulp_fc_info)
 		return -EINVAL;
 
-	ulp_fc_mgr_thread_cancel(ctxt);
+	if (ulp_fc_info->flags & ULP_FLAG_FC_SW_AGG_EN)
+		ulp_fc_mgr_thread_cancel(ctxt);
 
-	if (ulp_fc_info->num_counters) {
+	mutex_destroy(&ulp_fc_info->fc_lock);
+
+	if (ulp_fc_info->flags & ULP_FLAG_FC_SW_AGG_EN) {
 		for (i = 0; i < TF_DIR_MAX; i++)
 			kfree(ulp_fc_info->sw_acc_tbl[i]);
 
@@ -175,10 +231,15 @@ bool ulp_fc_mgr_thread_isstarted(struct bnxt_ulp_context *ctxt)
 void
 ulp_fc_mgr_thread_start(struct bnxt_ulp_context *ctxt)
 {
+	struct bnxt_ulp_fc_info *ulp_fc_info;
 	struct delayed_work *work = &ctxt->cfg_data->fc_work;
+
+	ulp_fc_info = bnxt_ulp_cntxt_ptr2_fc_info_get(ctxt);
 
 	INIT_DELAYED_WORK(work, ulp_fc_mgr_alarm_cb);
 	schedule_delayed_work(work, msecs_to_jiffies(1000));
+	if (ulp_fc_info)
+		ulp_fc_info->flags |= ULP_FLAG_FC_THREAD;
 }
 
 /**
@@ -189,96 +250,12 @@ ulp_fc_mgr_thread_start(struct bnxt_ulp_context *ctxt)
  */
 void ulp_fc_mgr_thread_cancel(struct bnxt_ulp_context *ctxt)
 {
+	struct bnxt_ulp_fc_info *ulp_fc_info;
+
+	ulp_fc_info = bnxt_ulp_cntxt_ptr2_fc_info_get(ctxt);
 	cancel_delayed_work_sync(&ctxt->cfg_data->fc_work);
-}
-
-static int
-ulp_tf_fc_tf_flow_stat_get(struct bnxt_ulp_context *ctxt,
-			   struct ulp_flow_db_res_params *res,
-			   u64 *packets, u64 *bytes)
-{
-	struct tf_get_tbl_entry_parms parms = { 0 };
-	struct bnxt_ulp_device_params *dparms;
-	struct bnxt *bp;
-	u32 dev_id = 0;
-	struct tf *tfp;
-	u64 stats = 0;
-	int rc = 0;
-
-	tfp = bnxt_ulp_cntxt_tfp_get(ctxt);
-	if (!tfp)
-		return -EINVAL;
-
-	bp = tfp->bp;
-
-	dev_id = bnxt_ulp_devid_get(bp);
-
-	dparms = bnxt_ulp_device_params_get(dev_id);
-	if (!dparms) {
-		netdev_dbg(bp->dev, "Failed to device parms\n");
-		return -EINVAL;
-	}
-	parms.dir = res->direction;
-	parms.type = TF_TBL_TYPE_ACT_STATS_64;
-	parms.idx = res->resource_hndl;
-	parms.data_sz_in_bytes = sizeof(u64);
-	parms.data = (u8 *)&stats;
-	rc = tf_get_tbl_entry(tfp, &parms);
-	if (rc) {
-		netdev_dbg(bp->dev,
-			   "Get failed for id:0x%x rc:%d\n",
-			   parms.idx, rc);
-		return rc;
-	}
-
-	*packets = FLOW_CNTR_PKTS(stats, dparms);
-	*bytes = FLOW_CNTR_BYTES(stats, dparms);
-
-	return rc;
-}
-
-static int ulp_get_single_flow_stat(struct bnxt_ulp_context *ctxt,
-				    struct tf *tfp,
-				    struct bnxt_ulp_fc_info *fc_info,
-				    enum tf_dir dir,
-				    u32 hw_cntr_id,
-				    struct bnxt_ulp_device_params *dparms)
-{
-	struct sw_acc_counter *sw_acc_tbl_entry = NULL;
-	struct tf_get_tbl_entry_parms parms = { 0 };
-	struct bnxt *bp = tfp->bp;
-	u32 sw_cntr_indx = 0;
-	u64 stats = 0;
-	int rc = 0;
-
-	parms.dir = dir;
-	parms.type = TF_TBL_TYPE_ACT_STATS_64;
-	parms.idx = hw_cntr_id;
-	/* TODO:
-	 * Size of an entry needs to obtained from template
-	 */
-	parms.data_sz_in_bytes = sizeof(u64);
-	parms.data = (u8 *)&stats;
-	rc = tf_get_tbl_entry(tfp, &parms);
-	if (rc) {
-		netdev_dbg(bp->dev,
-			   "Get failed for id:0x%x rc:%d\n",
-			   parms.idx, rc);
-		return rc;
-	}
-
-	/* TBD - Get PKT/BYTE COUNT SHIFT/MASK from Template */
-	sw_cntr_indx = hw_cntr_id - fc_info->shadow_hw_tbl[dir].start_idx;
-	sw_acc_tbl_entry = &fc_info->sw_acc_tbl[dir][sw_cntr_indx];
-	/* Some applications may accumulate the flow counters while some
-	 * may not. In cases where the application is accumulating the counters
-	 * the PMD need not do the accumulation itself and viceversa to report
-	 * the correct flow counters.
-	 */
-	sw_acc_tbl_entry->pkt_count += FLOW_CNTR_PKTS(stats, dparms);
-	sw_acc_tbl_entry->byte_count += FLOW_CNTR_BYTES(stats, dparms);
-
-	return rc;
+	if (ulp_fc_info)
+		ulp_fc_info->flags &= ~ULP_FLAG_FC_THREAD;
 }
 
 /**
@@ -299,10 +276,10 @@ ulp_fc_mgr_alarm_cb(struct work_struct *work)
 	struct bnxt_ulp_data *cfg_data;
 	struct bnxt_ulp_context *ctxt;
 	struct bnxt *bp;
-	struct tf *tfp;
+	enum tf_dir dir;
 	unsigned int j;
-	enum tf_dir i;
 	int rc = 0;
+	void *tfp;
 
 	cfg_data = container_of(work, struct bnxt_ulp_data, fc_work.work);
 	fc_work = &cfg_data->fc_work;
@@ -320,17 +297,14 @@ ulp_fc_mgr_alarm_cb(struct work_struct *work)
 	if (!ulp_fc_info)
 		goto err;
 
-	dev_id = bnxt_ulp_devid_get(bp);
-
-	dparms = bnxt_ulp_device_params_get(dev_id);
-	if (!dparms) {
-		netdev_dbg(bp->dev, "Failed to device parms\n");
+	if (bnxt_ulp_cntxt_dev_id_get(ctxt, &dev_id)) {
+		netdev_dbg(ctxt->bp->dev, "Failed to get dev_id from ulp\n");
 		goto err;
 	}
 
-	tfp = bnxt_ulp_cntxt_tfp_get(ctxt);
-	if (!tfp) {
-		netdev_dbg(bp->dev, "Failed to get the truflow pointer\n");
+	dparms = bnxt_ulp_device_params_get(dev_id);
+	if (!dparms) {
+		netdev_dbg(ctxt->bp->dev, "Failed to device parms\n");
 		goto err;
 	}
 
@@ -345,12 +319,20 @@ ulp_fc_mgr_alarm_cb(struct work_struct *work)
 	}
 
 	num_entries = dparms->flow_count_db_entries / 2;
-	for (i = 0; i < TF_DIR_MAX; i++) {
+	for (dir = 0; dir < TF_DIR_MAX; dir++) {
 		for (j = 0; j < num_entries; j++) {
-			if (!ulp_fc_info->sw_acc_tbl[i][j].valid)
+			if (!ulp_fc_info->sw_acc_tbl[dir][j].valid)
 				continue;
-			hw_cntr_id = ulp_fc_info->sw_acc_tbl[i][j].hw_cntr_id;
-			rc = ulp_get_single_flow_stat(ctxt, tfp, ulp_fc_info, i,
+			hw_cntr_id = ulp_fc_info->sw_acc_tbl[dir][j].hw_cntr_id;
+			tfp = ctxt->ops->ulp_tfp_get(ctxt,
+						     ulp_fc_info->sw_acc_tbl[dir][j].session_type);
+			if (!tfp) {
+				mutex_unlock(&ulp_fc_info->fc_lock);
+				netdev_dbg(bp->dev,
+					   "Failed to get the truflow pointer\n");
+				goto err;
+			}
+			rc = ulp_get_single_flow_stat(ctxt, tfp, ulp_fc_info, dir,
 						      hw_cntr_id, dparms);
 			if (rc)
 				break;
@@ -358,6 +340,7 @@ ulp_fc_mgr_alarm_cb(struct work_struct *work)
 	}
 
 	mutex_unlock(&ulp_fc_info->fc_lock);
+
 err:
 	bnxt_ulp_cntxt_lock_release();
 	if (fc_work)
@@ -430,7 +413,7 @@ int ulp_fc_mgr_start_idx_set(struct bnxt_ulp_context *ctxt, enum tf_dir dir,
  *
  */
 int ulp_fc_mgr_cntr_set(struct bnxt_ulp_context *ctxt, enum tf_dir dir,
-			u32 hw_cntr_id)
+			u32 hw_cntr_id, enum bnxt_ulp_session_type session_type)
 {
 	struct bnxt_ulp_fc_info *ulp_fc_info;
 	u32 sw_cntr_idx;
@@ -446,6 +429,7 @@ int ulp_fc_mgr_cntr_set(struct bnxt_ulp_context *ctxt, enum tf_dir dir,
 	sw_cntr_idx = hw_cntr_id - ulp_fc_info->shadow_hw_tbl[dir].start_idx;
 	ulp_fc_info->sw_acc_tbl[dir][sw_cntr_idx].valid = true;
 	ulp_fc_info->sw_acc_tbl[dir][sw_cntr_idx].hw_cntr_id = hw_cntr_id;
+	ulp_fc_info->sw_acc_tbl[dir][sw_cntr_idx].session_type = session_type;
 	ulp_fc_info->num_entries++;
 	mutex_unlock(&ulp_fc_info->fc_lock);
 
@@ -481,8 +465,12 @@ int ulp_fc_mgr_cntr_reset(struct bnxt_ulp_context *ctxt, enum tf_dir dir,
 	sw_cntr_idx = hw_cntr_id - ulp_fc_info->shadow_hw_tbl[dir].start_idx;
 	ulp_fc_info->sw_acc_tbl[dir][sw_cntr_idx].valid = false;
 	ulp_fc_info->sw_acc_tbl[dir][sw_cntr_idx].hw_cntr_id = 0;
+	ulp_fc_info->sw_acc_tbl[dir][sw_cntr_idx].session_type = 0;
 	ulp_fc_info->sw_acc_tbl[dir][sw_cntr_idx].pkt_count = 0;
 	ulp_fc_info->sw_acc_tbl[dir][sw_cntr_idx].byte_count = 0;
+	ulp_fc_info->sw_acc_tbl[dir][sw_cntr_idx].pc_flow_idx = 0;
+	ulp_fc_info->sw_acc_tbl[dir][sw_cntr_idx].pkt_count_last_polled = 0;
+	ulp_fc_info->sw_acc_tbl[dir][sw_cntr_idx].byte_count_last_polled = 0;
 	ulp_fc_info->num_entries--;
 	mutex_unlock(&ulp_fc_info->fc_lock);
 
@@ -500,14 +488,17 @@ int ulp_fc_mgr_cntr_reset(struct bnxt_ulp_context *ctxt, enum tf_dir dir,
  * @packets:
  * @bytes:
  * @lastused:
+ * @resource_hndl: if not null return the hw counter index
  *
  */
 
 int ulp_tf_fc_mgr_query_count_get(struct bnxt_ulp_context *ctxt,
 				  u32 flow_id,
 			       u64 *packets, u64 *bytes,
-			       unsigned long *lastused)
+			       unsigned long *lastused,
+			       u64 *resource_hndl)
 {
+	const struct bnxt_ulp_fc_core_ops *fc_ops;
 	struct sw_acc_counter *sw_acc_tbl_entry;
 	struct bnxt_ulp_fc_info *ulp_fc_info;
 	struct ulp_flow_db_res_params params;
@@ -520,6 +511,8 @@ int ulp_tf_fc_mgr_query_count_get(struct bnxt_ulp_context *ctxt,
 	ulp_fc_info = bnxt_ulp_cntxt_ptr2_fc_info_get(ctxt);
 	if (!ulp_fc_info)
 		return -ENODEV;
+
+	fc_ops = ulp_fc_info->fc_ops;
 
 	mutex_lock(&ctxt->cfg_data->flow_db_lock);
 	do {
@@ -539,19 +532,34 @@ int ulp_tf_fc_mgr_query_count_get(struct bnxt_ulp_context *ctxt,
 			found_cntr_resource = true;
 			break;
 		}
+		if (params.resource_func == BNXT_ULP_RESOURCE_FUNC_CMM_STAT) {
+			found_cntr_resource = true;
+			break;
+		}
 	} while (!rc && nxt_resource_index);
-	mutex_unlock(&ctxt->cfg_data->flow_db_lock);
 
 	if (rc || !found_cntr_resource)
-		return rc;
+		goto exit;
 
 	dir = params.direction;
+	if (resource_hndl)
+		*resource_hndl = params.resource_hndl;
+
+	if (!(ulp_fc_info->flags & ULP_FLAG_FC_SW_AGG_EN)) {
+		rc = fc_ops->ulp_flow_stat_get(ctxt, &params,
+					       packets, bytes);
+		goto exit;
+	}
 	hw_cntr_id = params.resource_hndl;
+
 	if (params.resource_sub_type ==
 			BNXT_ULP_RESOURCE_SUB_TYPE_INDEX_TABLE_INT_COUNT) {
-		if (!ulp_fc_info->num_counters)
-			return ulp_tf_fc_tf_flow_stat_get(ctxt, &params,
-							  packets, bytes);
+		hw_cntr_id = params.resource_hndl;
+		if (!ulp_fc_info->num_counters) {
+			rc = fc_ops->ulp_flow_stat_get(ctxt, &params,
+						       packets, bytes);
+			goto exit;
+		}
 
 		/* TODO:
 		 * Think about optimizing with try_lock later
@@ -568,11 +576,14 @@ int ulp_tf_fc_mgr_query_count_get(struct bnxt_ulp_context *ctxt,
 			*lastused = jiffies;
 		}
 		mutex_unlock(&ulp_fc_info->fc_lock);
+	} else if (params.resource_func == BNXT_ULP_RESOURCE_FUNC_CMM_STAT) {
+		rc = fc_ops->ulp_flow_stat_get(ctxt, &params, packets, bytes);
 	} else {
-		/* TBD: Handle External counters */
 		rc = -EINVAL;
 	}
 
+exit:
+	mutex_unlock(&ctxt->cfg_data->flow_db_lock);
 	return rc;
 }
 #endif /* CONFIG_BNXT_FLOWER_OFFLOAD */

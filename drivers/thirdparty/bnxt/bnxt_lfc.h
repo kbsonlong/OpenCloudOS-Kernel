@@ -59,9 +59,7 @@ struct bnxt_lfc_dev {
 	struct net_device *ndev;
 
 	struct bnxt *bp;
-	struct bnxt_en_dev *en_dev;
 
-	struct bnxt_ulp_ops uops;
 	int domain;
 	u32 bus;
 	u32 devfn;
@@ -82,18 +80,6 @@ struct bnxt_gloabl_dev {
 	struct file_operations fops;
 
 	struct mutex bnxt_lfc_lock;
-};
-
-struct bnxt_eem_dmabuf_info {
-	int	fd;
-	u32	dir;
-	int	type;
-	int	pg_count;
-	struct dma_buf	*buf;
-	struct sg_table	sg;
-	struct device	*dev;
-	struct page	**pages;
-	struct bnxt_ctx_pg_info	*tbl;
 };
 
 int32_t bnxt_lfc_init(void);

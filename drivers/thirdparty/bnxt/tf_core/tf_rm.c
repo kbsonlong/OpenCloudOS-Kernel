@@ -328,7 +328,8 @@ static int tf_rm_update_parent_reservations(struct tf *tfp,
 					    struct tf_dev_info *dev,
 					    struct tf_rm_element_cfg *cfg,
 					    u16 *alloc_cnt, u16 num_elements,
-					    u16 *req_cnt)
+					    u16 *req_cnt,
+					    bool shared_session)
 {
 	const char *type_str = "Invalid";
 	int parent, child;
@@ -339,12 +340,17 @@ static int tf_rm_update_parent_reservations(struct tf *tfp,
 
 		/* If I am a parent */
 		if (cfg[parent].cfg_type == TF_RM_ELEM_CFG_HCAPI_BA_PARENT) {
-			/* start with my own count */
-			WARN_ON(!(cfg[parent].slices));
-			combined_cnt =
-				alloc_cnt[parent] / cfg[parent].slices;
+			u8 p_slices = 1;
 
-			if (alloc_cnt[parent] % cfg[parent].slices)
+			/* Shared session doesn't support slices */
+			if (!shared_session)
+				p_slices = cfg[parent].slices;
+
+			WARN_ON(!p_slices);
+
+			combined_cnt = alloc_cnt[parent] / p_slices;
+
+			if (alloc_cnt[parent] % p_slices)
 				combined_cnt++;
 
 			if (alloc_cnt[parent]) {
@@ -355,7 +361,7 @@ static int tf_rm_update_parent_reservations(struct tf *tfp,
 					   "%s:%s cnt(%d) slices(%d)\n",
 					   type_str, tf_tbl_type_2_str(parent),
 					   alloc_cnt[parent],
-					   cfg[parent].slices);
+					   p_slices);
 			}
 
 			/* Search again through all the elements */
@@ -365,9 +371,13 @@ static int tf_rm_update_parent_reservations(struct tf *tfp,
 				    TF_RM_ELEM_CFG_HCAPI_BA_CHILD &&
 				    cfg[child].parent_subtype == parent &&
 				    alloc_cnt[child]) {
+					u8 c_slices = 1;
 					u16 cnt = 0;
 
-					WARN_ON(!(cfg[child].slices));
+					if (!shared_session)
+						c_slices = cfg[child].slices;
+
+					WARN_ON(!c_slices);
 
 					dev->ops->tf_dev_get_resource_str(tfp,
 							  cfg[child].hcapi_type,
@@ -377,17 +387,16 @@ static int tf_rm_update_parent_reservations(struct tf *tfp,
 						   type_str,
 						   tf_tbl_type_2_str(child),
 						   alloc_cnt[child],
-						   cfg[child].slices);
+						   c_slices);
 
 					/* Increment the parents combined
 					 * count with each child's count
 					 * adjusted for number of slices per
-					 * RM alloced item.
+					 * RM alloc item.
 					 */
-					cnt =
-					 alloc_cnt[child] / cfg[child].slices;
+					cnt = alloc_cnt[child] / c_slices;
 
-					if (alloc_cnt[child] % cfg[child].slices)
+					if (alloc_cnt[child] % c_slices)
 						cnt++;
 
 					combined_cnt += cnt;
@@ -448,6 +457,7 @@ int tf_rm_create_db(struct tf *tfp, struct tf_rm_create_db_parms *parms)
 	struct tf_rm_new_db *rm_db = NULL;
 	struct tf_rm_element *db = NULL;
 	struct tf_dev_info *dev;
+	bool shared_session = 0;
 	struct tf_session *tfs;
 	u8 fw_session_id;
 	size_t len;
@@ -504,11 +514,14 @@ int tf_rm_create_db(struct tf *tfp, struct tf_rm_create_db_parms *parms)
 
 	memcpy(req_cnt, parms->alloc_cnt, parms->num_elements * sizeof(u16));
 
+	shared_session = tf_session_is_shared_session(tfs);
+
 	/* Update the req_cnt based upon the element configuration */
 	tf_rm_update_parent_reservations(tfp, dev, parms->cfg,
 					 parms->alloc_cnt,
 					 parms->num_elements,
-					 req_cnt);
+					 req_cnt,
+					 shared_session);
 
 	/* Process capabilities against DB requirements. However, as a
 	 * DB can hold elements that are not HCAPI we can reduce the
@@ -655,8 +668,7 @@ int tf_rm_create_db(struct tf *tfp, struct tf_rm_create_db_parms *parms)
 					goto fail_db;
 				}
 
-				rc = bnxt_ba_init(db[i].pool,
-						  resv[j].stride,
+				rc = bnxt_ba_init(db[i].pool, resv[j].stride,
 						  true);
 				if (rc) {
 					netdev_dbg(tfp->bp->dev,
@@ -721,6 +733,7 @@ int tf_rm_create_db_no_reservation(struct tf *tfp,
 	struct tf_rm_new_db *rm_db = NULL;
 	u16 hcapi_items, *req_cnt = NULL;
 	struct tf_rm_element *db = NULL;
+	bool shared_session = 0;
 	struct tf_dev_info *dev;
 	struct tf_session *tfs;
 	u8 fw_session_id;
@@ -757,6 +770,12 @@ int tf_rm_create_db_no_reservation(struct tf *tfp,
 
 	memcpy(req_cnt, parms->alloc_cnt, len);
 
+	shared_session = tf_session_is_shared_session(tfs);
+
+	/* Update the req_cnt based upon the element configuration */
+	tf_rm_update_parent_reservations(tfp, dev, parms->cfg,
+					 parms->alloc_cnt, parms->num_elements,
+					 req_cnt, shared_session);
 	/* Process capabilities against DB requirements. However, as a
 	 * DB can hold elements that are not HCAPI we can reduce the
 	 * req msg content by removing those out of the request yet
@@ -851,6 +870,7 @@ int tf_rm_create_db_no_reservation(struct tf *tfp,
 
 		db[i].cfg_type = cfg->cfg_type;
 		db[i].hcapi_type = cfg->hcapi_type;
+		db[i].slices = cfg->slices;
 
 		/* Save the parent subtype for later use to find the pool */
 		if (cfg->cfg_type == TF_RM_ELEM_CFG_HCAPI_BA_CHILD)

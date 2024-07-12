@@ -54,7 +54,12 @@ int tf_tbl_bind(struct tf *tfp, struct tf_tbl_cfg_parms *parms)
 		db_cfg.cfg = &parms->cfg[d ? TF_TBL_TYPE_MAX : 0];
 		db_cfg.alloc_cnt = parms->resources->tbl_cnt[d].cnt;
 		db_cfg.rm_db = (void *)&tbl_db->tbl_db[d];
-		db_rc[d] = tf_rm_create_db(tfp, &db_cfg);
+		if (tf_session_is_shared_session(tfs) &&
+		    (!tf_session_is_shared_session_creator(tfs)))
+			db_rc[d] = tf_rm_create_db_no_reservation(tfp,
+								  &db_cfg);
+		else
+			db_rc[d] = tf_rm_create_db(tfp, &db_cfg);
 
 		if (db_rc[d]) {
 			netdev_dbg(tfp->bp->dev,

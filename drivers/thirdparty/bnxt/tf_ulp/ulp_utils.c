@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-/* Copyright(c) 2019-2021 Broadcom
+/* Copyright(c) 2019-2023 Broadcom
  * All rights reserved.
  */
 
@@ -7,7 +7,7 @@
 #include "bnxt_hsi.h"
 #include "ulp_utils.h"
 
-#ifdef CONFIG_BNXT_FLOWER_OFFLOAD
+#if defined(CONFIG_BNXT_FLOWER_OFFLOAD) || defined(CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD)
 /**
  * Initialize the regfile structure for writing
  *
@@ -74,14 +74,14 @@ ulp_regfile_write(struct ulp_regfile *regfile,
 		return -EINVAL;
 
 	regfile->entry[field].data = data;
-	return 0;
+	return 0; /* Success */
 }
 
 static void
 ulp_bs_put_msb(u8 *bs, u16 bitpos, u8 bitlen, u8 val)
 {
 	u8 bitoffs = bitpos % 8;
-	u16 index  = bitpos / 8;
+	u16 index = bitpos / 8;
 	s8 shift;
 	u8 mask;
 	u8 tmp;
@@ -111,7 +111,7 @@ static void
 ulp_bs_put_lsb(u8 *bs, u16 bitpos, u8 bitlen, u8 val)
 {
 	u8 bitoffs = bitpos % 8;
-	u16 index  = bitpos / 8;
+	u16 index = bitpos / 8;
 	u8 partial;
 	u8 shift;
 	u8 mask;
@@ -194,7 +194,6 @@ u32
 ulp_bs_push_msb(u8 *bs, u16 pos, u8 len, u8 *val)
 {
 	int cnt = (len + 7) / 8;
-	int tlen = len;
 	int i;
 
 	/* Handle any remainder bits */
@@ -206,12 +205,10 @@ ulp_bs_push_msb(u8 *bs, u16 pos, u8 len, u8 *val)
 	ulp_bs_put_msb(bs, pos, tmp, val[0]);
 
 	pos += tmp;
-	tlen -= tmp;
 
 	for (i = 1; i < cnt; i++) {
 		ulp_bs_put_msb(bs, pos, 8, val[i]);
 		pos += 8;
-		tlen -= 8;
 	}
 
 	return len;
@@ -514,7 +511,7 @@ ulp_blob_pad_align(struct ulp_blob *blob,
 static void
 ulp_bs_get_lsb(u8 *src, u16 bitpos, u8 bitlen, u8 *dst)
 {
-	u16 index  = ULP_BITS_2_BYTE_NR(bitpos);
+	u16 index = ULP_BITS_2_BYTE_NR(bitpos);
 	u8 bitoffs = bitpos % ULP_BLOB_BYTE;
 	u8 mask, partial, shift;
 
@@ -572,7 +569,7 @@ ulp_bs_pull_lsb(u8 *src, u8 *dst, u32 size,
 static void
 ulp_bs_get_msb(u8 *src, u16 bitpos, u8 bitlen, u8 *dst)
 {
-	u16 index  = ULP_BITS_2_BYTE_NR(bitpos);
+	u16 index = ULP_BITS_2_BYTE_NR(bitpos);
 	u8 bitoffs = bitpos % ULP_BLOB_BYTE;
 	int shift;
 	u8 mask;
@@ -645,7 +642,6 @@ ulp_blob_pull(struct ulp_blob *blob, u8 *data, u32 data_size,
 		ulp_bs_pull_msb(blob->data, data, offset, len);
 	else
 		ulp_bs_pull_lsb(blob->data, data, data_size, offset, len);
-
 	return 0;
 }
 
@@ -665,7 +661,7 @@ ulp_blob_data_get(struct ulp_blob *blob,
 {
 	/* validate the arguments */
 	if (!blob)
-		return NULL;
+		return NULL; /* failure */
 
 	*datalen = blob->write_idx;
 	return blob->data;
@@ -701,7 +697,7 @@ ulp_blob_encap_swap_idx_set(struct ulp_blob *blob)
 {
 	/* validate the arguments */
 	if (!blob)
-		return;
+		return; /* failure */
 
 	blob->encap_swap_idx = blob->write_idx;
 }
@@ -721,7 +717,7 @@ ulp_blob_perform_encap_swap(struct ulp_blob *blob)
 
 	/* validate the arguments */
 	if (!blob)
-		return;
+		return; /* failure */
 
 	idx = ULP_BITS_2_BYTE_NR(blob->encap_swap_idx);
 	end_idx = ULP_BITS_2_BYTE(blob->write_idx);
@@ -763,7 +759,7 @@ ulp_blob_perform_byte_reverse(struct ulp_blob *blob,
 
 	/* validate the arguments */
 	if (!blob)
-		return;
+		return; /* failure */
 
 	buff = blob->data;
 	num = ULP_BITS_2_BYTE(blob->write_idx) / chunk_size;
@@ -795,7 +791,7 @@ ulp_blob_perform_64B_word_swap(struct ulp_blob *blob)
 
 	/* validate the arguments */
 	if (!blob)
-		return;
+		return; /* failure */
 
 	num = ULP_BITS_2_BYTE(blob->write_idx);
 	for (i = 0; i < num; i = i + ULP_64B_IN_BYTES) {
@@ -825,7 +821,7 @@ ulp_blob_perform_64B_byte_swap(struct ulp_blob *blob)
 
 	/* validate the arguments */
 	if (!blob)
-		return;
+		return; /* failure */
 
 	num = ULP_BITS_2_BYTE(blob->write_idx);
 	for (i = 0; i < num; i = i + ULP_64B_IN_BYTES) {
@@ -932,7 +928,7 @@ ulp_blob_append(struct ulp_blob *dst, struct ulp_blob *src,
 		bluff = src_buf[src_offset / ULP_BLOB_BYTE] & ((u8)-1 >>
 				      (ULP_BLOB_BYTE - remaining));
 		ulp_bs_put_msb(dst->data, dst->write_idx,
-			       ULP_BLOB_BYTE, bluff);
+			       remaining, bluff);
 		dst->write_idx += remaining;
 		src_offset += remaining;
 	}
@@ -948,7 +944,10 @@ ulp_blob_append(struct ulp_blob *dst, struct ulp_blob *src,
 	}
 
 	/* Handle the remaining if length is not a byte boundary */
-	remaining = src_len % ULP_BLOB_BYTE;
+	if (src_len > remaining)
+		remaining = (src_len - remaining) % ULP_BLOB_BYTE;
+	else
+		remaining = 0;
 	if (remaining) {
 		bluff = (*src_buf) & ((u8)-1 <<
 				      (ULP_BLOB_BYTE - remaining));
@@ -1005,44 +1004,6 @@ ulp_operand_read(u8 *operand,
 
 	memcpy(val, operand, bytes);
 	return 0;
-}
-
-/**
- * copy the buffer in the encap format which is 2 bytes.
- * The MSB of the src is placed at the LSB of dst.
- *
- * @dst: The destination buffer
- * @src: The source buffer dst
- * @size:size of the buffer.
- * @align:The alignment is either 8 or 16.
- */
-void
-ulp_encap_buffer_copy(u8 *dst,
-		      const u8 *src,
-		      u16 size,
-		      u16 align)
-{
-	u16	idx, tmp_size = 0;
-
-	do {
-		dst += tmp_size;
-		src += tmp_size;
-		idx = 0;
-		if (size > align) {
-			tmp_size = align;
-			size -= align;
-		} else {
-			tmp_size = size;
-			size = 0;
-		}
-		/* copy 2 bytes at a time. Write MSB to LSB */
-		while ((idx + sizeof(u16)) <= tmp_size) {
-			memcpy(&dst[idx],
-			       &src[tmp_size - idx - sizeof(u16)],
-			       sizeof(u16));
-			idx += sizeof(u16);
-		}
-	} while (size);
 }
 
 /**

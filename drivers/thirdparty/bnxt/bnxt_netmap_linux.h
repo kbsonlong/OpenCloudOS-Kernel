@@ -53,7 +53,7 @@
  *
  * Some portions are:
  *
- *	Copyright (c) 2018-2022 Broadcom Inc.
+ *	Copyright (c) 2018-2023 Broadcom Inc.
  *
  *       Redistribution and use in source and binary forms, with or
  *       without modification, are permitted provided that the following
@@ -89,6 +89,9 @@
 
 #define NM_BNXT_ADAPTER bnxt
 
+/* No: of shadow AGG rings; for now stick to 1 ==> same size as normal ring */
+#define AGG_NM_RINGS	1
+
 /*
  * Register/unregister. We are already under netmap lock.
  * Only called on the first register or the last unregister.
@@ -106,13 +109,16 @@ int bnxt_netmap_reg(struct netmap_adapter *na, int onoff)
 	/* enable or disable flags and callbacks in na and ifp */
 	if (onoff) {
 		nm_set_native_flags(na);
-		bp->flags &= ~BNXT_FLAG_AGG_RINGS;
-		bp->flags |= BNXT_FLAG_NO_AGG_RINGS;
-		if (bp->flags & BNXT_FLAG_LRO) {
-			bp->dev->hw_features &= ~NETIF_F_LRO;
-			bp->dev->features &= ~NETIF_F_LRO;
-			netdev_update_features(bp->dev);
+		if (!(bp->flags & BNXT_FLAG_JUMBO)) {
+			bp->flags &= ~BNXT_FLAG_AGG_RINGS;
+			bp->flags |= BNXT_FLAG_NO_AGG_RINGS;
+			if (bp->flags & BNXT_FLAG_LRO) {
+				bp->dev->hw_features &= ~NETIF_F_LRO;
+				bp->dev->features &= ~NETIF_F_LRO;
+				netdev_update_features(bp->dev);
+			}
 		}
+		bp->flags |= BNXT_FLAG_DIM;
 	} else {
 		bp->flags |= BNXT_FLAG_AGG_RINGS;
 		bp->flags &= ~BNXT_FLAG_NO_AGG_RINGS;
@@ -121,6 +127,7 @@ int bnxt_netmap_reg(struct netmap_adapter *na, int onoff)
 			bp->dev->features |= NETIF_F_LRO;
 			netdev_update_features(bp->dev);
 		}
+		bp->flags &= ~(BNXT_FLAG_DIM);
 		nm_clear_native_flags(na);
 	}
 
@@ -218,6 +225,7 @@ int bnxt_netmap_txsync(struct netmap_kring *kring, int flags)
 	u32 raw_cons, tgl = 0;
 	struct tx_cmp *txcmp;
 	struct bnxt_db_info *db;
+	u16 prod0;
 
 	if (!netif_carrier_ok(ifp) || !netif_running(ifp))
 		return 0;
@@ -256,7 +264,7 @@ int bnxt_netmap_txsync(struct netmap_kring *kring, int flags)
 
 		for (n = 0; nm_i != head; n++) {
 			struct netmap_slot *slot = &ring->slot[nm_i];
-			u_int len = slot->len;
+			u_int len = slot->len, bd0_len;
 			uint64_t paddr;
 			uint64_t offset = nm_get_offset(kring, slot);
 
@@ -266,12 +274,12 @@ int bnxt_netmap_txsync(struct netmap_kring *kring, int flags)
 				break;
 			}
 			prod = txr->tx_prod; /* producer index */
-			txbd = &txr->tx_desc_ring[TX_RING(prod)][TX_IDX(prod)];
+			txbd = &txr->tx_desc_ring[TX_RING(bp, prod)][TX_IDX(prod)];
 
-			tx_buf = &txr->tx_buf_ring[RING_TX(prod)];
+			tx_buf = &txr->tx_buf_ring[RING_TX(bp, prod)];
 			/* prefetch for next round */
 			__builtin_prefetch(&ring->slot[nm_i + 1]);
-			__builtin_prefetch(&txr->tx_desc_ring[TX_RING(prod + 1)][TX_IDX(prod + 1)]);
+			__builtin_prefetch(&txr->tx_desc_ring[TX_RING(bp, prod + 1)][TX_IDX(prod + 1)]);
 
 			PNMB(na, slot, &paddr);
 			NM_CHECK_ADDR_LEN_OFF(na, len, offset);
@@ -285,7 +293,10 @@ int bnxt_netmap_txsync(struct netmap_kring *kring, int flags)
 				bnxt_lhint_arr[len >> 9];
 			txbd->tx_bd_len_flags_type = cpu_to_le32(flags);
 			txbd0 = txbd;
+			prod0 = prod;
+			bd0_len = len;
 			if (slot->flags & NS_MOREFRAG) {
+				nr_frags++;
 				for (;;) {
 					nm_i = nm_next(nm_i, lim);
 					/* remember that we have to ask for a
@@ -301,18 +312,24 @@ int bnxt_netmap_txsync(struct netmap_kring *kring, int flags)
 					PNMB(na, slot, &paddr);
 					offset = nm_get_offset(kring, slot);
 					NM_CHECK_ADDR_LEN_OFF(na, len, offset);
-					if (!(slot->flags & NS_MOREFRAG))
-						break;
 					prod = NEXT_TX(prod);
-					txbd = &txr->tx_desc_ring[TX_RING(prod)][TX_IDX(prod)];
+					txbd = &txr->tx_desc_ring[TX_RING(bp, prod)][TX_IDX(prod)];
 					txbd->tx_bd_haddr = cpu_to_le64(paddr + offset);
 					flags = len << TX_BD_LEN_SHIFT;
 					txbd->tx_bd_len_flags_type = cpu_to_le32(flags);
 					netmap_sync_map_dev(na, (bus_dma_tag_t)na->pdev,
 							    &paddr, len, NR_TX);
+					if (!(slot->flags & NS_MOREFRAG))
+						break;
 					nr_frags++;
 				}
 				tx_buf->nr_frags = nr_frags;
+				nr_frags = 0;
+
+				flags = (bd0_len << TX_BD_LEN_SHIFT) |
+					((tx_buf->nr_frags + 1) << TX_BD_FLAGS_BD_CNT_SHIFT) |
+					bnxt_lhint_arr[bd0_len >> 9];
+				txbd0->tx_bd_len_flags_type = cpu_to_le32(flags);
 			}
 			slot->flags &= ~(NS_REPORT | NS_BUF_CHANGED | NS_MOREFRAG);
 
@@ -320,7 +337,8 @@ int bnxt_netmap_txsync(struct netmap_kring *kring, int flags)
 			txbd->tx_bd_len_flags_type = cpu_to_le32(((len) << TX_BD_LEN_SHIFT) |
 							flags | TX_BD_FLAGS_PACKET_END);
 			prod = NEXT_TX(prod);
-			txbd0->tx_bd_opaque = SET_TX_OPAQUE(txr, RING_TX(prod));
+			txbd0->tx_bd_opaque = SET_TX_OPAQUE(bp, txr, prod0,
+							    tx_buf->nr_frags);
 			txr->tx_prod = prod;
 			nm_i = nm_next(nm_i, lim);
 		}
@@ -379,7 +397,7 @@ int bnxt_netmap_txsync(struct netmap_kring *kring, int flags)
 	cons = txr->tx_cons;
 	n = 0;
 
-	while (RING_TX(cons) != hw_cons) {
+	while (RING_TX(bp, cons) != hw_cons) {
 		/* some tx completed, increment avail */
 		/* sync all buffers that we are returning to userspace */
 		struct netmap_slot *slot = &ring->slot[tosync];
@@ -388,7 +406,7 @@ int bnxt_netmap_txsync(struct netmap_kring *kring, int flags)
 		int j, last;
 
 		(void)PNMB_O(kring, slot, &paddr);
-		tx_buf = &txr->tx_buf_ring[RING_TX(cons)];
+		tx_buf = &txr->tx_buf_ring[RING_TX(bp, cons)];
 		netmap_sync_map_cpu(na, (bus_dma_tag_t)na->pdev, &paddr, slot->len, NR_TX);
 		tosync = nm_next(tosync, lim);
 		kring->nr_hwtail = nm_prev(tosync, lim);
@@ -417,19 +435,7 @@ int bnxt_netmap_txsync(struct netmap_kring *kring, int flags)
 	return 0;
 }
 
-/*
- * Reconcile kernel and user view of the receive ring.
- * Same as for the txsync, this routine must be efficient.
- * The caller guarantees a single invocations, but races against
- * the rest of the driver should be handled here.
- *
- * When called, userspace has released buffers up to ring->head
- * (last one excluded).
- *
- * If (flags & NAF_FORCE_READ) also check for incoming packets irrespective
- * of whether or not we received an interrupt.
- */
-int bnxt_netmap_rxsync(struct netmap_kring *kring, int flags)
+int __bnxt_netmap_rxsync(struct netmap_kring *kring, int flags)
 {
 	u_int const lim = kring->nkr_num_slots - 1;
 	struct netmap_adapter *na = kring->na;
@@ -452,12 +458,6 @@ int bnxt_netmap_rxsync(struct netmap_kring *kring, int flags)
 	struct rx_cmp *rxcmp;
 	u32 tgl = 0, len;
 	uint64_t paddr;
-
-	if (!netif_carrier_ok(ifp) || !netif_running(ifp))
-		return 0;
-
-	if (unlikely(head > lim))
-		return netmap_ring_reinit(kring);
 
 	rxr = &bp->rx_ring[kring->ring_id];
 	cpr = rxr->rx_cpr;
@@ -494,7 +494,7 @@ int bnxt_netmap_rxsync(struct netmap_kring *kring, int flags)
 			if (slot->flags & NS_BUF_CHANGED)
 				slot->flags &= ~NS_BUF_CHANGED;
 
-			rxbd = &rxr->rx_desc_ring[RX_RING(prod)][RX_IDX(prod)];
+			rxbd = &rxr->rx_desc_ring[RX_RING(bp, prod)][RX_IDX(prod)];
 			netmap_sync_map_dev(na, (bus_dma_tag_t)na->pdev, &paddr,
 					    NETMAP_BUF_SIZE(na), NR_RX);
 			rxbd->rx_bd_haddr = cpu_to_le64(paddr + offset);
@@ -561,6 +561,250 @@ ring_reset:
 	return netmap_ring_reinit(kring);
 }
 
+#define SLOT_SWAP(s1, s2) do { \
+	u32 tmp; \
+	tmp = (s1)->buf_idx; \
+	(s1)->buf_idx = (s2)->buf_idx; \
+	(s2)->buf_idx = tmp; \
+	(s1)->flags |= NS_BUF_CHANGED; \
+	(s2)->flags |= NS_BUF_CHANGED; \
+} while (0)
+
+int bnxt_netmap_rxsync_jumbo(struct netmap_kring *kring, int flags)
+{
+	u_int const lim = kring->nkr_num_slots - 1;
+	struct netmap_adapter *na = kring->na;
+	struct netmap_ring *ring = kring->ring;
+	struct netmap_kring *base_kring;
+	struct netmap_ring *base_nmring;
+	struct netmap_kring *agg_kring;
+	struct netmap_ring *agg_nmring;
+	u_int const head = kring->rhead;
+	u_int stop_i = nm_prev(head, lim); /* stop reclaiming here */
+	struct ifnet *ifp = na->ifp;
+	uint16_t slot_flags = 0;
+	uint32_t rx_ring_id = 0;
+	u_int nm_i = 0; /* index into the netmap ring */
+
+	/* device-specific */
+	struct NM_BNXT_ADAPTER *bp = netdev_priv(ifp);
+	u32 cp_cons, tmp_raw_cons = 0, real_cons = 0;
+	struct bnxt_rx_ring_info *rxr;
+	struct bnxt_cp_ring_info *cpr;
+	u32 lflags, work_done = 0;
+	struct rx_cmp_ext *rxcmp1;
+	struct bnxt_db_info *db;
+
+	/* jumbo specific */
+	u32 tgl = 0, len, misc, total_frag_len = 0;
+	u16 rx_prod, rx_agg_prod, rx_sw_agg_prod;
+	struct rx_cmp *rxcmp;
+	struct rx_bd *rxbd;
+	uint64_t paddr;
+	u8 agg_bufs;
+	int i;
+
+	/* 0,3,6,N... are the actual rings that will be used by app/userspace
+	 * while [1,2, 4,5, N+1,N+2...] are the shadow rings that map to the base HW
+	 * ring and AGG rings respectively
+	 */
+	if ((kring->ring_id % (2 + AGG_NM_RINGS)) != 0)
+		return 0;
+
+	rx_ring_id = kring->ring_id / (2 + AGG_NM_RINGS);
+	rxr = &bp->rx_ring[rx_ring_id];
+	cpr = rxr->rx_cpr;
+
+	base_kring = na->rx_rings[kring->ring_id + 1];
+	base_nmring = base_kring->ring;
+
+	agg_kring = na->rx_rings[kring->ring_id + 2];
+	agg_nmring = agg_kring->ring;
+
+	if (unlikely(kring->nr_mode == NKR_NETMAP_OFF) ||
+	    base_kring->nr_mode == NKR_NETMAP_OFF || agg_kring->nr_mode == NKR_NETMAP_OFF)
+		return 0;
+
+	/*
+	 * First part: reclaim buffers that userspace has released:
+	 * (from kring->nr_hwcur to second last [*] slot before ring->head)
+	 * and make the buffers available for reception.
+	 * For ring N+0 nothing to be done for the buffers that userspace has released.
+	 * Those are not to be published to the hardware RX ring because the buffer refill
+	 * has happened at slot swap time. So a simple kring->nr_hwcur = kring->rhead
+	 * should be enough. Also, since tail, head and cur are frozen for rings N+1 and N+2,
+	 * rxsync would be a NOP for those.
+	 * In the end, all real work happens in the "import newly received packets" part of the
+	 * rxsync for ring N+0.
+	 */
+
+	kring->nr_hwcur = kring->rhead;
+
+	/*
+	 * Second part: import newly received packets.
+	 * We are told about received packets by CQEs in the CQ.
+	 *
+	 * nm_i is the index of the next free slot in the netmap ring:
+	 */
+	rmb();
+	real_cons = cpr->cp_raw_cons;
+	cp_cons = RING_CMP(real_cons);
+	nm_i = kring->nr_hwtail;
+	stop_i = nm_prev(kring->nr_hwcur, lim);
+
+	while (nm_i != stop_i) {
+		rx_agg_prod = rxr->rx_agg_prod;
+		rx_sw_agg_prod = rxr->rx_sw_agg_prod;
+
+		rx_prod = rxr->rx_prod;
+
+		rxcmp = (struct rx_cmp *)&cpr->cp_desc_ring[CP_RING(cp_cons)][CP_IDX(cp_cons)];
+		tmp_raw_cons = NEXT_RAW_CMP(real_cons);
+		cp_cons = RING_CMP(tmp_raw_cons);
+
+		rxcmp1 = (struct rx_cmp_ext *)
+			&cpr->cp_desc_ring[CP_RING(cp_cons)][CP_IDX(cp_cons)];
+
+		if (!RX_CMP_VALID(rxcmp1, tmp_raw_cons))
+			break;
+
+		dma_rmb();
+
+		lflags = le32_to_cpu(rxcmp->rx_cmp_len_flags_type);
+		len = lflags >> RX_CMP_LEN_SHIFT;
+		misc = le32_to_cpu(rxcmp->rx_cmp_misc_v1);
+		agg_bufs = (misc & RX_CMP_AGG_BUFS) >> RX_CMP_AGG_BUFS_SHIFT;
+
+		if (agg_bufs) {
+			int space = stop_i - nm_i;
+
+			if (!bnxt_agg_bufs_valid(bp, cpr, agg_bufs, &tmp_raw_cons))
+				break;
+
+			if (space < 0)
+				space += kring->nkr_num_slots;
+			if (space < agg_bufs) {
+				nm_prinf(" Not enough space!! space_rem: %d agg_bufs: %d\n",
+					 space, agg_bufs);
+				break;
+			}
+			slot_flags |= NS_MOREFRAG;
+		}
+
+		BUG_ON(rxcmp->rx_cmp_opaque > lim);
+		SLOT_SWAP(&ring->slot[nm_i], &base_nmring->slot[rxcmp->rx_cmp_opaque]);
+		/* Now that the SLOT SWAP is done, refill the base HW ring BD
+		 * with the new address got from the application ring
+		 */
+		rxbd = &rxr->rx_desc_ring[RX_RING(bp, rx_prod)][RX_IDX(rx_prod)];
+		PNMB_O(base_kring, &base_nmring->slot[rxcmp->rx_cmp_opaque], &paddr);
+		rxbd->rx_bd_haddr = cpu_to_le64(paddr);
+		rxbd->rx_bd_opaque = RING_RX(bp, rx_prod);
+
+		ring->slot[nm_i].len = len;
+		ring->slot[nm_i].flags = slot_flags;
+		PNMB_O(kring, &ring->slot[nm_i], &paddr);
+		netmap_sync_map_cpu(na, (bus_dma_tag_t)na->pdev,
+				    &paddr, len, NR_RX);
+		nm_prdis("BEG kring->nr_hwtail: %d slot[%d].len: %d flags: %d agg_bufs: %d rx_cmp_opaque: %d\n",
+			 kring->nr_hwtail, nm_i, len, ring->slot[nm_i].flags, agg_bufs, rxcmp->rx_cmp_opaque);
+		nm_i = nm_next(nm_i, lim);
+		if (agg_bufs) {
+			cp_cons = NEXT_CMP(cp_cons);
+			for (i = 0; i < agg_bufs; i++) {
+				u16 cons, frag_len;
+				struct rx_agg_cmp *agg;
+
+				agg = bnxt_get_agg(bp, cpr, cp_cons, i);
+				cons = agg->rx_agg_cmp_opaque;
+				frag_len = (le32_to_cpu(agg->rx_agg_cmp_len_flags_type) &
+						RX_AGG_CMP_LEN) >> RX_AGG_CMP_LEN_SHIFT;
+				agg_nmring = agg_kring->ring;
+				BUG_ON(cons > lim);
+				SLOT_SWAP(&ring->slot[nm_i], &agg_nmring->slot[cons]);
+				/* Now that the SLOT SWAP is done, refill the AGG HW ring BD
+				 * with the new address got from the application ring
+				 */
+				rxbd = &rxr->rx_agg_desc_ring[RX_AGG_RING(bp, rx_agg_prod)][RX_IDX(rx_agg_prod)];
+				PNMB_O(agg_kring, &agg_nmring->slot[cons], &paddr);
+				rxbd->rx_bd_haddr = cpu_to_le64(paddr);
+				rxbd->rx_bd_opaque = rx_sw_agg_prod;
+
+				slot_flags = (i < (agg_bufs - 1)) ? NS_MOREFRAG : 0;
+				ring->slot[nm_i].len = frag_len;
+				ring->slot[nm_i].flags = slot_flags;
+				PNMB_O(kring, &ring->slot[nm_i], &paddr);
+				netmap_sync_map_cpu(na, (bus_dma_tag_t)na->pdev,
+						    &paddr, len, NR_RX);
+				total_frag_len += frag_len;
+				nm_prdis("slot[%d].len: %d flags: %d agg_ring_cons: %d bd_opaque: %d rx_agg_prod: %d\n",
+					 nm_i, ring->slot[nm_i].len, ring->slot[nm_i].flags, cons, rxbd->rx_bd_opaque, rx_agg_prod);
+				nm_i = nm_next(nm_i, lim);
+				rx_agg_prod = NEXT_RX_AGG(rx_agg_prod);
+				rx_sw_agg_prod = RING_RX_AGG(bp, NEXT_RX_AGG(rx_sw_agg_prod));
+			}
+			rxr->rx_agg_prod = rx_agg_prod;
+			rxr->rx_sw_agg_prod = rx_sw_agg_prod;
+		}
+		tmp_raw_cons = NEXT_RAW_CMP(tmp_raw_cons);
+		cp_cons = RING_CMP(tmp_raw_cons);
+		real_cons = tmp_raw_cons;
+		rxr->rx_prod = NEXT_RX(rx_prod);
+		work_done++;
+	}
+
+	if (work_done) {
+		kring->nr_hwtail = nm_i;
+		cpr->cp_raw_cons = real_cons;
+		tgl = cpr->toggle;
+		db = &cpr->cp_db;
+		/* barrier - TBD revisit? */
+		wmb();
+		bnxt_writeq(bp, db->db_key64 | DBR_TYPE_CQ_ARMALL | DB_TOGGLE(tgl) |
+			    DB_RING_IDX(db, cpr->cp_raw_cons), db->doorbell);
+		kring->nr_kflags &= ~NKR_PENDINTR;
+		bnxt_db_write(bp, &rxr->rx_db, rxr->rx_prod);
+		bnxt_db_write(bp, &rxr->rx_agg_db, rxr->rx_agg_prod);
+		nm_prdis("END cp_raw_cons: %d kring->nr_hwtail : %d rx_prod: %d rx_agg_prod: %d\n",
+			 cpr->cp_raw_cons, kring->nr_hwtail, rxr->rx_prod, rxr->rx_agg_prod);
+	}
+	return 0;
+}
+
+/*
+ * Reconcile kernel and user view of the receive ring.
+ * Same as for the txsync, this routine must be efficient.
+ * The caller guarantees a single invocations, but races against
+ * the rest of the driver should be handled here.
+ *
+ * When called, userspace has released buffers up to ring->head
+ * (last one excluded).
+ *
+ * If (flags & NAF_FORCE_READ) also check for incoming packets irrespective
+ * of whether or not we received an interrupt.
+ */
+int bnxt_netmap_rxsync(struct netmap_kring *kring, int flags)
+{
+	u_int const lim = kring->nkr_num_slots - 1;
+	struct netmap_adapter *na = kring->na;
+	u_int const head = kring->rhead;
+	struct ifnet *ifp = na->ifp;
+
+	/* device-specific */
+	struct NM_BNXT_ADAPTER *bp = netdev_priv(ifp);
+
+	if (!netif_carrier_ok(ifp) || !netif_running(ifp))
+		return 0;
+
+	if (unlikely(head > lim))
+		return netmap_ring_reinit(kring);
+
+	if (!(bp->flags & BNXT_FLAG_JUMBO))
+		return __bnxt_netmap_rxsync(kring, flags);
+
+	return bnxt_netmap_rxsync_jumbo(kring, flags);
+}
+
 /*
  * if in netmap mode, attach the netmap buffers to the ring and return true.
  * Otherwise return false.
@@ -598,7 +842,7 @@ int bnxt_netmap_configure_rx_ring(struct NM_BNXT_ADAPTER *adapter, struct bnxt_r
 	 */
 	struct netmap_adapter *na = NA(adapter->dev);
 	struct netmap_slot *slot;
-	int count = 0;
+	int count = 0, i;
 	int lim, ring_nr = rxr->netmap_idx;
 	struct rx_bd *rxbd;
 	u32 prod;
@@ -613,28 +857,72 @@ int bnxt_netmap_configure_rx_ring(struct NM_BNXT_ADAPTER *adapter, struct bnxt_r
 	rxr->rx_prod = 0;
 	prod = rxr->rx_prod;
 
-	while ((count < lim)) {
-		uint64_t paddr;
+	/* Add this so that even if the NM ring reset fails
+	 * the netmapped flag is set and we will not timeout ring_free
+	 * during teardown
+	 */
+	rxr->rx_cpr->netmapped = 1;
+	if (bp->flags & BNXT_FLAG_JUMBO) {
+		slot = netmap_reset(na, NR_RX, ring_nr + 1, 0);
+		if (!slot)
+			return 0; /* not in native netmap mode */
 
-		rxbd = &rxr->rx_desc_ring[RX_RING(prod)][RX_IDX(prod)];
-		PNMB_O(na->rx_rings[ring_nr], slot + count, &paddr);
-		rxbd->rx_bd_haddr = cpu_to_le64(paddr);
-		rxbd->rx_bd_opaque = prod;
-		prod = NEXT_RX(prod);
-		count++;
+		while (count < lim) {
+			uint64_t paddr;
+
+			rxbd = &rxr->rx_desc_ring[RX_RING(bp, prod)][RX_IDX(prod)];
+			PNMB_O(na->rx_rings[ring_nr + 1], &slot[count], &paddr);
+			rxbd->rx_bd_haddr = cpu_to_le64(paddr);
+			rxbd->rx_bd_opaque = prod;
+			prod = NEXT_RX(prod);
+			count++;
+		}
+		nm_prdis("populated %d Rx bufs in ring %d rxr: %p lim = %d",
+			 count, ring_nr + 1, rxr, lim);
+		rxr->rx_prod = prod;
+		rxr->rx_next_cons = 0;
+
+		rxr->rx_agg_prod = 0;
+		prod = rxr->rx_agg_prod;
+		for (i = 0; i < AGG_NM_RINGS; i++) {
+			slot = netmap_reset(na, NR_RX, ring_nr + 2 + i, 0);
+			if (!slot)
+				return 0; /* not in native netmap mode */
+
+			count = 0;
+			while (count < lim) {
+				uint64_t paddr;
+
+				rxbd = &rxr->rx_agg_desc_ring[RX_AGG_RING(bp, prod)][RX_IDX(prod)];
+				PNMB_O(na->rx_rings[ring_nr + 2 + i], &slot[count], &paddr);
+				rxbd->rx_bd_haddr = cpu_to_le64(paddr);
+				rxbd->rx_bd_opaque = prod;
+				prod = NEXT_RX_AGG(prod);
+				count++;
+			}
+			nm_prdis("populated %d Rx AGG bufs in ring %d prod = %d",
+				 count, ring_nr + 2 + i, prod);
+		}
+		rxr->rx_agg_prod = prod;
+		rxr->rx_sw_agg_prod = prod;
+	} else {
+		while (count < lim) {
+			uint64_t paddr;
+
+			rxbd = &rxr->rx_desc_ring[RX_RING(bp, prod)][RX_IDX(prod)];
+			PNMB_O(na->rx_rings[ring_nr], slot + count, &paddr);
+			rxbd->rx_bd_haddr = cpu_to_le64(paddr);
+			rxbd->rx_bd_opaque = prod;
+			prod = NEXT_RX(prod);
+			count++;
+		}
+		nm_prdis("populated %d Rx bufs in ring %d lim = %d", count, ring_nr, lim);
 	}
-
-	nm_prdis("populated %d WQEs in ring %d lim = %d", count, ring_nr, lim);
-
-	/* tell netmap how many buffers we have prepared */
-	na->rx_rings[ring_nr]->nr_hwcur = count;
 
 	/* ensure wqes are visible to device before updating doorbell record */
 	wmb();
-	rxr->rx_cpr->netmapped = 1;
-	rxr->bnapi->cp_ring.netmapped = 1;
-	rxr->rx_prod = prod;
-	rxr->rx_next_cons = 0;
+	if (bp->flags & BNXT_FLAG_JUMBO)
+		bnxt_db_write(bp, &rxr->rx_agg_db, rxr->rx_agg_prod);
 	bnxt_db_write(bp, &rxr->rx_db, rxr->rx_prod);
 
 	return 1;
@@ -648,10 +936,14 @@ int bnxt_netmap_config(struct netmap_adapter *na, struct nm_config_info *info)
 	bp = netdev_priv(ifp);
 	info->num_tx_rings = bp->tx_nr_rings_per_tc;
 	info->num_rx_rings = bp->rx_nr_rings;
-	info->num_rx_descs = bp->rx_ring_size;
-	info->num_tx_descs = bp->tx_ring_size;
-
-	info->rx_buf_maxsize = NETMAP_BUF_SIZE(na);
+	if (bp->dev->mtu > NETMAP_BUF_SIZE(na) || bp->flags & BNXT_FLAG_JUMBO) {
+		info->num_rx_rings = 2 * info->num_rx_rings + info->num_rx_rings * AGG_NM_RINGS;
+		info->rx_buf_maxsize = BNXT_RX_PAGE_SIZE;
+	} else {
+		info->rx_buf_maxsize = NETMAP_BUF_SIZE(na);
+	}
+	info->num_tx_descs = bp->tx_ring_size + 1;
+	info->num_rx_descs = bp->rx_ring_size + 1;
 
 	return 0;
 }
@@ -671,6 +963,7 @@ void bnxt_netmap_attach(struct NM_BNXT_ADAPTER *adapter)
 
 	na.ifp = adapter->dev;
 	na.pdev = &adapter->pdev->dev;
+	na.na_flags = NAF_MOREFRAG;
 	na.num_tx_desc = adapter->tx_ring_size + 1;
 	na.num_rx_desc = adapter->rx_ring_size + 1;
 	na.nm_txsync = bnxt_netmap_txsync;
@@ -679,8 +972,8 @@ void bnxt_netmap_attach(struct NM_BNXT_ADAPTER *adapter)
 	na.nm_config = bnxt_netmap_config;
 
 	/* each channel has 1 rx ring and a tx for each tc */
-	na.num_tx_rings = adapter->rx_nr_rings;
-	na.num_rx_rings = adapter->tx_nr_rings_per_tc;
+	na.num_tx_rings = adapter->tx_nr_rings_per_tc;
+	na.num_rx_rings = adapter->rx_nr_rings;
 	na.rx_buf_maxsize = 1500; /* will be overwritten by nm_config */
 	netmap_attach(&na);
 }

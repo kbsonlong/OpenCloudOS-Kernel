@@ -9,14 +9,14 @@
 #include <linux/types.h>
 #include <linux/bitops.h>
 
-
-#define BITALLOC_MAX_SIZE (32 * 32 * 32 * 32 * 32 * 32)
-
 struct bitalloc {
 	u32		size;
 	u32		free_count;
 	unsigned long	*bitmap;
 };
+
+#define BITALLOC_SIZEOF(size) (sizeof(struct bitalloc) + ((size) + 31) / 32)
+#define BITALLOC_MAX_SIZE (32 * 32 * 32 * 32 * 32 * 32)
 
 /* Initialize the struct bitalloc and alloc bitmap memory */
 int bnxt_ba_init(struct bitalloc *pool, int size, bool free);

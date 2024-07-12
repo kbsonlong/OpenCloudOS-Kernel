@@ -25,6 +25,12 @@
 #define BNXT_VF_MIN_L2_CTX	1
 #define BNXT_VF_MAX_L2_CTX	4
 
+#ifdef CONFIG_BNXT_SRIOV
+#define BNXT_SUPPORTS_SRIOV(pdev)	((pdev)->sriov)
+#else
+#define BNXT_SUPPORTS_SRIOV(pdev)	0
+#endif
+
 #ifdef HAVE_NDO_GET_VF_CONFIG
 int bnxt_get_vf_config(struct net_device *, int, struct ifla_vf_info *);
 int bnxt_set_vf_mac(struct net_device *, int, u8 *);
@@ -72,4 +78,5 @@ bool bnxt_is_trusted_vf(struct bnxt *bp, struct bnxt_vf_info *vf);
 int bnxt_alloc_vf_stats_mem(struct bnxt *bp);
 void bnxt_free_vf_stats_mem(struct bnxt *bp);
 void bnxt_reset_vf_stats(struct bnxt *bp);
+int bnxt_hwrm_tf_oem_cmd(struct bnxt *bp, u32 *in, u16 in_len, u32 *out, u16 out_len);
 #endif

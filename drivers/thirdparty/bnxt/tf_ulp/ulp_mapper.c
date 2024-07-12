@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-/* Copyright(c) 2019-2021 Broadcom
+/* Copyright(c) 2014-2023 Broadcom
  * All rights reserved.
  */
 
@@ -21,8 +21,11 @@
 #include "ulp_port_db.h"
 #include "ulp_template_debug_proto.h"
 #include "ulp_tf_debug.h"
+#include "bnxt_vfr.h"
+#include "bnxt_tf_tc_shim.h"
+#include "bnxt_tf_ulp_p5.h"
 
-#ifdef CONFIG_BNXT_FLOWER_OFFLOAD
+#if defined(CONFIG_BNXT_FLOWER_OFFLOAD) || defined(CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD)
 static u8 mapper_fld_zeros[16] = { 0 };
 
 static u8 mapper_fld_ones[16] = {
@@ -34,6 +37,46 @@ static u8 mapper_fld_one[16] = {
 	0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
 	0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01
 };
+
+static int
+ulp_mapper_cond_opc_list_process(struct bnxt_ulp_mapper_parms *parms,
+				 struct bnxt_ulp_mapper_cond_list_info *info,
+				 int *res);
+
+static const struct ulp_mapper_core_ops *
+bnxt_ulp_mapper_ops_get(struct bnxt *bp)
+{
+	const struct ulp_mapper_core_ops *func_ops;
+	enum bnxt_ulp_device_id  dev_id;
+	int rc;
+
+	rc = bnxt_ulp_devid_get(bp, &dev_id);
+	if (rc)
+		return NULL;
+
+	switch (dev_id) {
+	case BNXT_ULP_DEVICE_ID_THOR2:
+		func_ops = &ulp_mapper_tfc_core_ops;
+		break;
+	case BNXT_ULP_DEVICE_ID_THOR:
+	case BNXT_ULP_DEVICE_ID_WH_PLUS:
+		func_ops = &ulp_mapper_tf_core_ops;
+		break;
+	default:
+		func_ops = NULL;
+		break;
+	}
+	return func_ops;
+}
+
+static const struct ulp_mapper_core_ops *
+ulp_mapper_data_oper_get(struct bnxt_ulp_context *ulp_ctx)
+{
+	struct bnxt_ulp_mapper_data *m_data;
+
+	m_data = (struct bnxt_ulp_mapper_data *)ulp_ctx->cfg_data->mapper_data;
+	return m_data->mapper_oper;
+}
 
 static const char *
 ulp_mapper_tmpl_name_str(enum bnxt_ulp_template_type tmpl_type)
@@ -63,7 +106,7 @@ ulp_mapper_glb_resource_info_list_get(u32 *num_entries)
  *
  * returns 0 on success
  */
-static int
+int
 ulp_mapper_glb_resource_read(struct bnxt_ulp_mapper_data *mapper_data,
 			     enum tf_dir dir,
 			     u16 idx,
@@ -85,7 +128,7 @@ ulp_mapper_glb_resource_read(struct bnxt_ulp_mapper_data *mapper_data,
  *
  * return 0 on success.
  */
-static int
+int
 ulp_mapper_glb_resource_write(struct bnxt_ulp_mapper_data *data,
 			      struct bnxt_ulp_glb_resource_info *res,
 			      u64 regval, bool shared)
@@ -110,52 +153,52 @@ ulp_mapper_glb_resource_write(struct bnxt_ulp_mapper_data *data,
  *
  * returns 0 on success
  */
-static int
+int
 ulp_mapper_resource_ident_allocate(struct bnxt_ulp_context *ulp_ctx,
 				   struct bnxt_ulp_mapper_data *mapper_data,
-				   struct bnxt_ulp_glb_resource_info *glb_res)
+				   struct bnxt_ulp_glb_resource_info *glb_res,
+				   bool shared)
 {
-	struct tf_alloc_identifier_parms iparms = { 0 };
-	struct tf_free_identifier_parms fparms;
-	struct tf *tfp;
+	const struct ulp_mapper_core_ops *op = mapper_data->mapper_oper;
+	u32 session_type = BNXT_ULP_SESSION_TYPE_DEFAULT;
+	struct ulp_flow_db_res_params res = { 0 };
+	struct bnxt *bp = ulp_ctx->bp;
+	u64 regval, id = 0;
 	int rc = 0;
-	u64 regval;
 
-	tfp = bnxt_ulp_cntxt_tfp_get(ulp_ctx);
-	if (!tfp)
-		return -EINVAL;
+	session_type = shared ?  BNXT_ULP_SESSION_TYPE_SHARED :
+				 BNXT_ULP_SESSION_TYPE_DEFAULT;
 
-	iparms.ident_type = glb_res->resource_type;
-	iparms.dir = glb_res->direction;
-
-	/* Allocate the Identifier using tf api */
-	rc = tf_alloc_identifier(tfp, &iparms);
-	if (rc) {
-		netdev_dbg(ulp_ctx->bp->dev, "Failed to alloc identifier [%s][%d]\n",
-			   tf_dir_2_str(iparms.dir),
-			   iparms.ident_type);
+	/* This function only called for Thor so track type ignored */
+	rc = op->ulp_mapper_core_ident_alloc_process(ulp_ctx,
+						     session_type,
+						     glb_res->resource_type,
+						     glb_res->direction,
+						     CFA_TRACK_TYPE_SID,
+						     &id);
+	if (rc)
 		return rc;
-	}
 
 	/* entries are stored as big-endian format */
-	regval = cpu_to_be64((u64)iparms.id);
-	/* write to the mapper global resource
+	regval = cpu_to_be64(id);
+	/*
+	 * write to the mapper global resource
 	 * Shared resources are never allocated through this method, so the
 	 * shared flag is always false.
 	 */
-	rc = ulp_mapper_glb_resource_write(mapper_data, glb_res, regval, false);
+	rc = ulp_mapper_glb_resource_write(mapper_data, glb_res, regval, shared);
 	if (rc) {
-		netdev_dbg(ulp_ctx->bp->dev, "Failed to write to global resource id\n");
+		netdev_dbg(bp->dev, "Failed to write to global resource id\n");
 		/* Free the identifier when update failed */
-		fparms.dir = iparms.dir;
-		fparms.ident_type = iparms.ident_type;
-		fparms.id = iparms.id;
-		tf_free_identifier(tfp, &fparms);
+		res.direction = glb_res->direction;
+		res.resource_type = glb_res->resource_type;
+		res.resource_hndl = id;
+		op->ulp_mapper_core_ident_free(ulp_ctx, &res);
 		return rc;
 	}
-	netdev_dbg(ulp_ctx->bp->dev, "Allocated Glb Res Ident [%s][%d][%d] = 0x%04x\n",
-		   tf_dir_2_str(iparms.dir),
-		   glb_res->glb_regfile_index, iparms.ident_type, iparms.id);
+	netdev_dbg(bp->dev, "Allocated %s Glb Res Ident [%s][%d][%d] = 0x%04llx\n",
+		   shared ? "Shared" : "Regular", tf_dir_2_str(glb_res->direction),
+		   glb_res->glb_regfile_index, glb_res->resource_type, id);
 	return rc;
 }
 
@@ -163,60 +206,47 @@ ulp_mapper_resource_ident_allocate(struct bnxt_ulp_context *ulp_ctx,
  *
  * returns 0 on success
  */
-static int
+int
 ulp_mapper_resource_index_tbl_alloc(struct bnxt_ulp_context *ulp_ctx,
 				    struct bnxt_ulp_mapper_data *mapper_data,
-				    struct bnxt_ulp_glb_resource_info *glb_res)
+				    struct bnxt_ulp_glb_resource_info *glb_res,
+				    bool shared)
 {
-	struct tf_alloc_tbl_entry_parms	aparms = { 0 };
-	struct tf_free_tbl_entry_parms	free_parms = { 0 };
-	u32 tbl_scope_id;
-	struct tf *tfp;
+	const struct ulp_mapper_core_ops *op = mapper_data->mapper_oper;
+	u32 session_type = BNXT_ULP_SESSION_TYPE_DEFAULT;
+	struct ulp_flow_db_res_params res = { 0 };
+	struct bnxt *bp = ulp_ctx->bp;
+	u64 regval, index = 0;
 	int rc = 0;
-	u64 regval;
 
-	tfp = bnxt_ulp_cntxt_tfp_get(ulp_ctx);
-	if (!tfp)
-		return -EINVAL;
+	session_type = shared ? BNXT_ULP_SESSION_TYPE_SHARED :
+				BNXT_ULP_SESSION_TYPE_DEFAULT;
 
-	/* Get the scope id */
-	rc = bnxt_ulp_cntxt_tbl_scope_id_get(ulp_ctx, &tbl_scope_id);
-	if (rc) {
-		netdev_dbg(ulp_ctx->bp->dev, "Failed to get table scope rc=%d\n", rc);
-		return rc;
-	}
-
-	aparms.type = glb_res->resource_type;
-	aparms.dir = glb_res->direction;
-	aparms.tbl_scope_id = tbl_scope_id;
-
-	/* Allocate the index tbl using tf api */
-	rc = tf_alloc_tbl_entry(tfp, &aparms);
-	if (rc) {
-		netdev_dbg(ulp_ctx->bp->dev, "Failed to alloc index table [%s][%d]\n",
-			   tf_dir_2_str(aparms.dir), aparms.type);
-		return rc;
-	}
+	op->ulp_mapper_core_index_tbl_alloc_process(ulp_ctx, session_type,
+						    glb_res->resource_type,
+						    glb_res->direction,
+						    &index);
 
 	/* entries are stored as big-endian format */
-	regval = cpu_to_be64((u64)aparms.idx);
-	/* write to the mapper global resource
+	regval = cpu_to_be64((u64)index);
+	/*
+	 * write to the mapper global resource
 	 * Shared resources are never allocated through this method, so the
 	 * shared flag is always false.
 	 */
-	rc = ulp_mapper_glb_resource_write(mapper_data, glb_res, regval, false);
+	rc = ulp_mapper_glb_resource_write(mapper_data, glb_res, regval, shared);
 	if (rc) {
-		netdev_dbg(ulp_ctx->bp->dev, "Failed to write to global resource id\n");
-		/* Free the identifier when update failed */
-		free_parms.dir = aparms.dir;
-		free_parms.type = aparms.type;
-		free_parms.idx = aparms.idx;
-		tf_free_tbl_entry(tfp, &free_parms);
+		netdev_dbg(bp->dev, "Failed to write to global resource id\n");
+		/* Free the index when update failed */
+		res.direction = glb_res->direction;
+		res.resource_type = glb_res->resource_type;
+		res.resource_hndl = index;
+		rc = op->ulp_mapper_core_cmm_entry_free(ulp_ctx, &res, NULL);
 		return rc;
 	}
-	netdev_dbg(ulp_ctx->bp->dev, "Allocated Glb Res Index [%s][%d][%d] = 0x%04x\n",
-		   tf_dir_2_str(aparms.dir),
-		   glb_res->glb_regfile_index, aparms.type, aparms.idx);
+	netdev_dbg(bp->dev, "Allocated Glb ReRs Index [%s][%d][%d] = %llu\n",
+		   tf_dir_2_str(glb_res->direction),
+		   glb_res->glb_regfile_index, glb_res->resource_type, index);
 	return rc;
 }
 
@@ -227,22 +257,15 @@ ulp_mapper_glb_field_tbl_get(struct bnxt_ulp_mapper_parms *parms,
 {
 	u32 t_idx;
 
-	t_idx = parms->app_id << (BNXT_ULP_APP_ID_SHIFT +
-				  BNXT_ULP_HDR_SIG_ID_SHIFT +
-				  BNXT_ULP_GLB_FIELD_TBL_SHIFT);
-	t_idx += parms->class_tid << (BNXT_ULP_HDR_SIG_ID_SHIFT +
-				      BNXT_ULP_GLB_FIELD_TBL_SHIFT);
-	t_idx += ULP_COMP_FLD_IDX_RD(parms, BNXT_ULP_CF_IDX_HDR_SIG_ID) <<
-		BNXT_ULP_GLB_FIELD_TBL_SHIFT;
-	t_idx += operand;
-
-	if (t_idx >= BNXT_ULP_GLB_FIELD_TBL_SIZE) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid hdr field index %x:%x:%x\n",
-			   parms->class_tid, t_idx, operand);
+	if (operand >= BNXT_ULP_GLB_FIELD_TBL_SIZE) {
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid hdr field index %x:%x\n",
+			   parms->class_tid, operand);
 		*val = 0;
 		return -EINVAL; /* error */
 	}
-	*val = ulp_glb_field_tbl[t_idx];
+
+	t_idx = ULP_COMP_FLD_IDX_RD(parms, BNXT_ULP_CF_IDX_HDR_SIG_ID);
+	*val = ulp_class_match_list[t_idx].field_list[operand];
 	return 0;
 }
 
@@ -261,37 +284,37 @@ ulp_mapper_act_prop_size_get(u32 idx)
 	return ulp_act_prop_map_table[idx];
 }
 
-static struct bnxt_ulp_mapper_cond_info *
+static struct bnxt_ulp_mapper_cond_list_info *
 ulp_mapper_tmpl_reject_list_get(struct bnxt_ulp_mapper_parms *mparms,
-				u32 tid,
-				u32 *num_tbls,
-				enum bnxt_ulp_cond_list_opc *opc)
+				u32 tid)
 {
 	const struct bnxt_ulp_template_device_tbls *dev_tbls;
-	u32 idx;
 
 	dev_tbls = &mparms->device_params->dev_tbls[mparms->tmpl_type];
-	*num_tbls = dev_tbls->tmpl_list[tid].reject_info.cond_nums;
-	*opc = dev_tbls->tmpl_list[tid].reject_info.cond_list_opcode;
-	idx = dev_tbls->tmpl_list[tid].reject_info.cond_start_idx;
+	return &dev_tbls->tmpl_list[tid].reject_info;
+}
 
-	return &dev_tbls->cond_list[idx];
+static struct bnxt_ulp_mapper_cond_list_info *
+ulp_mapper_cond_oper_list_get(struct bnxt_ulp_mapper_parms *mparms,
+			      u32 idx)
+{
+	const struct bnxt_ulp_template_device_tbls *dev_tbls;
+
+	dev_tbls = &mparms->device_params->dev_tbls[mparms->tmpl_type];
+	if (idx >= dev_tbls->cond_oper_list_size)
+		return NULL;
+	return &dev_tbls->cond_oper_list[idx];
 }
 
 static struct bnxt_ulp_mapper_cond_info *
-ulp_mapper_tbl_execute_list_get(struct bnxt_ulp_mapper_parms *mparms,
-				struct bnxt_ulp_mapper_tbl_info *tbl,
-				u32 *num_tbls,
-				enum bnxt_ulp_cond_list_opc *opc)
+ulp_mapper_tmpl_cond_list_get(struct bnxt_ulp_mapper_parms *mparms,
+			      u32 idx)
 {
 	const struct bnxt_ulp_template_device_tbls *dev_tbls;
-	u32 idx;
 
 	dev_tbls = &mparms->device_params->dev_tbls[mparms->tmpl_type];
-	*num_tbls = tbl->execute_info.cond_nums;
-	*opc = tbl->execute_info.cond_list_opcode;
-	idx = tbl->execute_info.cond_start_idx;
-
+	if (idx >= dev_tbls->cond_list_size)
+		return NULL;
 	return &dev_tbls->cond_list[idx];
 }
 
@@ -335,7 +358,7 @@ ulp_mapper_tbl_list_get(struct bnxt_ulp_mapper_parms *mparms,
  *
  * Returns array of Key fields, or NULL on error.
  */
-static struct bnxt_ulp_mapper_key_info *
+struct bnxt_ulp_mapper_key_info *
 ulp_mapper_key_fields_get(struct bnxt_ulp_mapper_parms *mparms,
 			  struct bnxt_ulp_mapper_tbl_info *tbl,
 			  u32 *num_flds)
@@ -355,8 +378,28 @@ ulp_mapper_key_fields_get(struct bnxt_ulp_mapper_parms *mparms,
 	return &dev_tbls->key_info_list[idx];
 }
 
-/**
- * Get the list of data fields that implement the flow.
+/*
+ * Get the list of partial key fields that implement the flow.
+ *
+ * @mparms: The mapper parms with information about the flow
+ *
+ * @tbl: A single table instance to get the key fields from
+ *
+ * Return number of partial fields.return 0 if no partial fields
+ */
+u32
+ulp_mapper_partial_key_fields_get(struct bnxt_ulp_mapper_parms *mparms,
+				  struct bnxt_ulp_mapper_tbl_info *tbl)
+{
+	const struct bnxt_ulp_template_device_tbls *dev_tbls;
+
+	dev_tbls = &mparms->device_params->dev_tbls[mparms->tmpl_type];
+	if (!dev_tbls->key_info_list)
+		return 0;
+	return tbl->partial_key_num_fields;
+}
+
+/* Get the list of data fields that implement the flow.
  *
  * @mparms: The mapper parms with information about the flow
  *
@@ -420,175 +463,16 @@ ulp_mapper_ident_fields_get(struct bnxt_ulp_mapper_parms *mparms,
 	return &dev_tbls->ident_list[idx];
 }
 
-static enum tf_tbl_type
-ulp_mapper_dyn_tbl_type_get(struct bnxt_ulp_mapper_parms *mparms,
-			    struct bnxt_ulp_mapper_tbl_info *tbl,
-			    struct ulp_blob *bdata,
-			    u16 *out_len)
+static struct bnxt_ulp_mapper_field_info *
+ulp_mapper_tmpl_key_ext_list_get(struct bnxt_ulp_mapper_parms *mparms,
+				 u32 idx)
 {
-	struct bnxt_ulp_device_params *d_params = mparms->device_params;
-	u16 blob_len = ulp_blob_data_len_get(bdata);
-	struct bnxt_ulp_dyn_size_map *size_map;
-	u32 i;
+	const struct bnxt_ulp_template_device_tbls *dev_tbls;
 
-	if (d_params->dynamic_sram_en) {
-		switch (tbl->resource_type) {
-		case TF_TBL_TYPE_ACT_ENCAP_8B:
-		case TF_TBL_TYPE_ACT_ENCAP_16B:
-		case TF_TBL_TYPE_ACT_ENCAP_32B:
-		case TF_TBL_TYPE_ACT_ENCAP_64B:
-			size_map = d_params->dyn_encap_sizes;
-			for (i = 0; i < d_params->dyn_encap_list_size; i++) {
-				if (blob_len <= size_map[i].slab_size) {
-					*out_len = size_map[i].slab_size;
-					return size_map[i].tbl_type;
-				}
-			}
-			break;
-		case TF_TBL_TYPE_ACT_MODIFY_8B:
-		case TF_TBL_TYPE_ACT_MODIFY_16B:
-		case TF_TBL_TYPE_ACT_MODIFY_32B:
-		case TF_TBL_TYPE_ACT_MODIFY_64B:
-			size_map = d_params->dyn_modify_sizes;
-			for (i = 0; i < d_params->dyn_modify_list_size; i++) {
-				if (blob_len <= size_map[i].slab_size) {
-					*out_len = size_map[i].slab_size;
-					return size_map[i].tbl_type;
-				}
-			}
-			break;
-		default:
-			break;
-		}
-	}
-	return tbl->resource_type;
-}
-
-static u16
-ulp_mapper_dyn_blob_size_get(struct bnxt_ulp_mapper_parms *mparms,
-			     struct bnxt_ulp_mapper_tbl_info *tbl)
-{
-	struct bnxt_ulp_device_params *d_params = mparms->device_params;
-
-	if (d_params->dynamic_sram_en) {
-		switch (tbl->resource_type) {
-		case TF_TBL_TYPE_ACT_ENCAP_8B:
-		case TF_TBL_TYPE_ACT_ENCAP_16B:
-		case TF_TBL_TYPE_ACT_ENCAP_32B:
-		case TF_TBL_TYPE_ACT_ENCAP_64B:
-		case TF_TBL_TYPE_ACT_MODIFY_8B:
-		case TF_TBL_TYPE_ACT_MODIFY_16B:
-		case TF_TBL_TYPE_ACT_MODIFY_32B:
-		case TF_TBL_TYPE_ACT_MODIFY_64B:
-			/* return max size */
-			return BNXT_ULP_FLMP_BLOB_SIZE_IN_BITS;
-		default:
-			break;
-		}
-	} else if (tbl->encap_num_fields) {
-		return BNXT_ULP_FLMP_BLOB_SIZE_IN_BITS;
-	}
-	return tbl->result_bit_size;
-}
-
-static inline int
-ulp_mapper_tcam_entry_free(struct bnxt_ulp_context *ulp,
-			   struct tf *tfp,
-			   struct ulp_flow_db_res_params *res)
-{
-	struct tf_free_tcam_entry_parms fparms = {
-		.dir		= res->direction,
-		.tcam_tbl_type	= res->resource_type,
-		.idx		= (u16)res->resource_hndl
-	};
-
-	return tf_free_tcam_entry(tfp, &fparms);
-}
-
-static int
-ulp_mapper_clear_full_action_record(struct tf *tfp,
-				    struct bnxt_ulp_context *ulp_ctx,
-				    struct tf_free_tbl_entry_parms *fparms)
-{
-	struct tf_set_tbl_entry_parms sparms = { 0 };
-	u32 dev_id = BNXT_ULP_DEVICE_ID_LAST;
-	int rc = 0;
-
-	dev_id = bnxt_ulp_devid_get(ulp_ctx->bp);
-	if (dev_id != BNXT_ULP_DEVICE_ID_THOR)
-		goto done;
-
-	sparms.dir = fparms->dir;
-	sparms.data = mapper_fld_zeros;
-	sparms.type = fparms->type;
-	sparms.data_sz_in_bytes = 16; /* FULL ACT REC SIZE - THOR */
-	sparms.idx = fparms->idx;
-	sparms.tbl_scope_id = fparms->tbl_scope_id;
-	rc = tf_set_tbl_entry(tfp, &sparms);
-	if (rc) {
-		netdev_dbg(ulp_ctx->bp->dev, "Index table[%s][%s][%x] write fail rc=%d\n",
-			   tf_tbl_type_2_str(sparms.type), tf_dir_2_str(sparms.dir),
-			   sparms.idx, rc);
-		return rc;
-	}
-
-done:
-	return 0;
-}
-
-static inline int
-ulp_mapper_index_entry_free(struct bnxt_ulp_context *ulp,
-			    struct tf *tfp,
-			    struct ulp_flow_db_res_params *res)
-{
-	struct tf_free_tbl_entry_parms fparms = {
-		.dir	= res->direction,
-		.type	= res->resource_type,
-		.idx	= (u32)res->resource_hndl
-	};
-
-	/* Just get the table scope, it will be ignored if not necessary
-	 * by the tf_free_tbl_entry
-	 */
-	(void)bnxt_ulp_cntxt_tbl_scope_id_get(ulp, &fparms.tbl_scope_id);
-
-	if (fparms.type == TF_TBL_TYPE_FULL_ACT_RECORD)
-		(void)ulp_mapper_clear_full_action_record(tfp, ulp, &fparms);
-
-	return tf_free_tbl_entry(tfp, &fparms);
-}
-
-static inline int
-ulp_mapper_em_entry_free(struct bnxt_ulp_context *ulp,
-			 struct tf *tfp,
-			 struct ulp_flow_db_res_params *res)
-{
-	struct tf_delete_em_entry_parms fparms = { 0 };
-	int rc;
-
-	fparms.dir		= res->direction;
-	fparms.flow_handle	= res->resource_hndl;
-
-	rc = bnxt_ulp_cntxt_tbl_scope_id_get(ulp, &fparms.tbl_scope_id);
-	if (rc) {
-		netdev_dbg(ulp->bp->dev, "Failed to get table scope\n");
-		return -EINVAL;
-	}
-
-	return tf_delete_em_entry(tfp, &fparms);
-}
-
-static inline int
-ulp_mapper_ident_free(struct tf *tfp,
-		      struct ulp_flow_db_res_params *res)
-{
-	struct tf_free_identifier_parms fparms = {
-		.dir		= res->direction,
-		.ident_type	= res->resource_type,
-		.id		= (u16)res->resource_hndl
-	};
-
-	return tf_free_identifier(tfp, &fparms);
+	dev_tbls = &mparms->device_params->dev_tbls[mparms->tmpl_type];
+	if (idx >= dev_tbls->key_ext_list_size)
+		return NULL;
+	return &dev_tbls->key_ext_list[idx];
 }
 
 static inline int
@@ -616,8 +500,7 @@ ulp_mapper_fdb_opc_alloc_rid(struct bnxt_ulp_mapper_parms *parms,
 				   BNXT_ULP_FDB_TYPE_RID,
 				   0, &rid);
 	if (rc) {
-		netdev_dbg(parms->ulp_ctx->bp->dev,
-			   "Unable to allocate flow table entry\n");
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Unable to allocate flow table entry\n");
 		return -EINVAL;
 	}
 	/* Store the allocated fid in regfile*/
@@ -625,31 +508,34 @@ ulp_mapper_fdb_opc_alloc_rid(struct bnxt_ulp_mapper_parms *parms,
 	rc = ulp_regfile_write(parms->regfile, tbl->fdb_operand,
 			       cpu_to_be64(val64));
 	if (rc) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Write regfile[%d] failed\n",
-			   tbl->fdb_operand);
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Write regfile[%d] failed\n", tbl->fdb_operand);
 		ulp_flow_db_fid_free(parms->ulp_ctx,
 				     BNXT_ULP_FDB_TYPE_RID, rid);
 		return -EINVAL;
 	}
+	/* save the rid into the parms in case a flow fails before pushing the
+	 * rid into the fid
+	 */
+	parms->rid = rid;
 	return 0;
 }
 
 /* Process the flow database opcode action.
  * returns 0 on success.
  */
-static int
+int
 ulp_mapper_fdb_opc_process(struct bnxt_ulp_mapper_parms *parms,
 			   struct bnxt_ulp_mapper_tbl_info *tbl,
 			   struct ulp_flow_db_res_params *fid_parms)
 {
-	enum bnxt_ulp_fdb_type flow_type;
 	u32 push_fid;
-	int rc = 0;
 	u64 val64;
+	enum bnxt_ulp_fdb_type flow_type;
+	int rc = 0;
 
 	switch (tbl->fdb_opcode) {
 	case BNXT_ULP_FDB_OPC_PUSH_FID:
-		push_fid = parms->fid;
+		push_fid = parms->flow_id;
 		flow_type = parms->flow_type;
 		break;
 	case BNXT_ULP_FDB_OPC_PUSH_RID_REGFILE:
@@ -664,6 +550,11 @@ ulp_mapper_fdb_opc_process(struct bnxt_ulp_mapper_parms *parms,
 		/* Use the extracted fid to update the flow resource */
 		push_fid = (u32)be64_to_cpu(val64);
 		flow_type = BNXT_ULP_FDB_TYPE_RID;
+		break;
+	case BNXT_ULP_FDB_OPC_PUSH_FID_SW_ONLY:
+		push_fid = parms->flow_id;
+		flow_type = parms->flow_type;
+		fid_parms->reserve_flag = 0x1;
 		break;
 	default:
 		return rc; /* Nothing to be done */
@@ -681,16 +572,17 @@ ulp_mapper_fdb_opc_process(struct bnxt_ulp_mapper_parms *parms,
 /* Process the flow database opcode action.
  * returns 0 on success.
  */
-static int
+int
 ulp_mapper_priority_opc_process(struct bnxt_ulp_mapper_parms *parms,
 				struct bnxt_ulp_mapper_tbl_info *tbl,
 				u32 *priority)
 {
+	u64 regval = 0;
 	int rc = 0;
 
 	switch (tbl->pri_opcode) {
 	case BNXT_ULP_PRI_OPC_NOT_USED:
-		*priority = 0;
+		*priority = bnxt_ulp_default_app_priority_get(parms->ulp_ctx);
 		break;
 	case BNXT_ULP_PRI_OPC_CONST:
 		*priority = tbl->pri_operand;
@@ -698,12 +590,38 @@ ulp_mapper_priority_opc_process(struct bnxt_ulp_mapper_parms *parms,
 	case BNXT_ULP_PRI_OPC_APP_PRI:
 		*priority = parms->app_priority;
 		break;
+	case BNXT_ULP_PRI_OPC_APP_PRI_OR_CONST:
+		if (parms->app_priority)
+			*priority = parms->app_priority;
+		else
+			*priority = tbl->pri_operand;
+		break;
+	case BNXT_ULP_PRI_OPC_REGFILE:
+		if (ulp_regfile_read(parms->regfile, tbl->pri_operand,
+				     &regval)) {
+			netdev_dbg(parms->ulp_ctx->bp->dev, "regfile[%u] read oob\n",
+				   tbl->pri_operand);
+			rc = -EINVAL;
+		}
+		*priority = (uint32_t)be64_to_cpu(regval);
+		break;
+	case BNXT_ULP_PRI_OPC_COMP_FIELD:
+		if (tbl->pri_operand < BNXT_ULP_CF_IDX_LAST) {
+			regval = ULP_COMP_FLD_IDX_RD(parms, tbl->pri_operand);
+			*priority = regval;
+		} else {
+			netdev_dbg(parms->ulp_ctx->bp->dev, "comp field out of bounds %u\n",
+				   tbl->pri_operand);
+			rc = -EINVAL;
+		}
+		break;
 	default:
 		netdev_dbg(parms->ulp_ctx->bp->dev, "Priority opcode not supported %d\n",
 			   tbl->pri_opcode);
 		rc = -EINVAL;
 		break;
 	}
+	netdev_dbg(parms->ulp_ctx->bp->dev, "Tcam priority = 0x%x\n", *priority);
 	return rc;
 }
 
@@ -712,7 +630,7 @@ ulp_mapper_priority_opc_process(struct bnxt_ulp_mapper_parms *parms,
  * write it to the reg file.
  * returns 0 on success.
  */
-static int
+int
 ulp_mapper_tbl_ident_scan_ext(struct bnxt_ulp_mapper_parms *parms,
 			      struct bnxt_ulp_mapper_tbl_info *tbl,
 			      u8 *byte_data,
@@ -775,38 +693,32 @@ ulp_mapper_ident_process(struct bnxt_ulp_mapper_parms *parms,
 			 struct bnxt_ulp_mapper_ident_info *ident,
 			 u16 *val)
 {
-	struct tf_alloc_identifier_parms iparms = { 0 };
-	struct tf_free_identifier_parms free_parms = { 0 };
-	struct ulp_flow_db_res_params fid_parms;
-	struct tf *tfp;
+	const struct ulp_mapper_core_ops *op = parms->mapper_data->mapper_oper;
+	struct ulp_flow_db_res_params fid_parms = { 0 };
 	u64 id = 0;
 	int idx;
 	int rc;
 
-	tfp = bnxt_ulp_cntxt_tfp_get(parms->ulp_ctx);
-	if (!tfp) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to get tf pointer\n");
-		return -EINVAL;
-	}
+	fid_parms.direction = tbl->direction;
+	fid_parms.resource_func = ident->resource_func;
+	fid_parms.resource_type = ident->ident_type;
+	fid_parms.critical_resource = tbl->critical_resource;
+	ulp_flow_db_shared_session_set(&fid_parms, tbl->session_type);
 
-	idx = ident->regfile_idx;
-
-	iparms.ident_type = ident->ident_type;
-	iparms.dir = tbl->direction;
-
-	rc = tf_alloc_identifier(tfp, &iparms);
+	rc = op->ulp_mapper_core_ident_alloc_process(parms->ulp_ctx,
+						     tbl->session_type,
+						     ident->ident_type,
+						     tbl->direction,
+						     tbl->track_type,
+						     &id);
 	if (rc) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Alloc ident %s:%s failed.\n",
-			   tf_dir_2_str(iparms.dir),
-			   tf_ident_2_str(iparms.ident_type));
+		netdev_dbg(parms->ulp_ctx->bp->dev, "identifier process failed\n");
 		return rc;
 	}
-	netdev_dbg(parms->ulp_ctx->bp->dev, "Alloc ident %s:%s.success.\n",
-		   tf_dir_2_str(iparms.dir),
-		   tf_ident_2_str(iparms.ident_type));
 
-	id = (u64)cpu_to_be64(iparms.id);
-	if (ulp_regfile_write(parms->regfile, idx, id)) {
+	fid_parms.resource_hndl = id;
+	idx = ident->regfile_idx;
+	if (ulp_regfile_write(parms->regfile, idx, cpu_to_be64(id))) {
 		netdev_dbg(parms->ulp_ctx->bp->dev, "Regfile[%d] write failed.\n", idx);
 		rc = -EINVAL;
 		/* Need to free the identifier, so goto error */
@@ -815,13 +727,6 @@ ulp_mapper_ident_process(struct bnxt_ulp_mapper_parms *parms,
 
 	/* Link the resource to the flow in the flow db */
 	if (!val) {
-		memset(&fid_parms, 0, sizeof(fid_parms));
-		fid_parms.direction		= tbl->direction;
-		fid_parms.resource_func	= ident->resource_func;
-		fid_parms.resource_type	= ident->ident_type;
-		fid_parms.resource_hndl	= iparms.id;
-		fid_parms.critical_resource = tbl->critical_resource;
-
 		rc = ulp_mapper_fdb_opc_process(parms, tbl, &fid_parms);
 		if (rc) {
 			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to link res to flow rc = %d\n",
@@ -830,22 +735,14 @@ ulp_mapper_ident_process(struct bnxt_ulp_mapper_parms *parms,
 			goto error;
 		}
 	} else {
-		*val = iparms.id;
+		*val = id;
 	}
-	ulp_mapper_ident_field_dump(parms->ulp_ctx, "Ident", ident, tbl, iparms.id);
+	ulp_mapper_ident_field_dump(parms->ulp_ctx, "Ident", ident, tbl, id);
 	return 0;
 
 error:
 	/* Need to free the identifier */
-	free_parms.dir		= tbl->direction;
-	free_parms.ident_type	= ident->ident_type;
-	free_parms.id		= iparms.id;
-
-	(void)tf_free_identifier(tfp, &free_parms);
-
-	netdev_dbg(parms->ulp_ctx->bp->dev, "Ident process failed for %s:%s\n",
-		   ident->description,
-		   tf_dir_2_str(tbl->direction));
+	op->ulp_mapper_core_ident_free(parms->ulp_ctx, &fid_parms);
 	return rc;
 }
 
@@ -882,16 +779,34 @@ ulp_mapper_field_port_db_process(struct bnxt_ulp_mapper_parms *parms,
 	case BNXT_ULP_PORT_TABLE_PORT_IS_PF:
 		if (ulp_port_db_port_is_pf_get(parms->ulp_ctx, port_id,
 					       val)) {
-			netdev_dbg(parms->ulp_ctx->bp->dev,
-				   "Invalid port id %u\n", port_id);
+			netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid port id %u\n", port_id);
 			return -EINVAL;
 		}
 		break;
 	case BNXT_ULP_PORT_TABLE_VF_FUNC_METADATA:
 		if (ulp_port_db_port_meta_data_get(parms->ulp_ctx, port_id,
 						   val)) {
-			netdev_dbg(parms->ulp_ctx->bp->dev,
-				   "Invalid port id %u\n", port_id);
+			netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid port id %u\n", port_id);
+			return -EINVAL;
+		}
+		break;
+	case BNXT_ULP_PORT_TABLE_TABLE_SCOPE:
+		if (ulp_port_db_port_table_scope_get(parms->ulp_ctx,
+						     port_id, val)) {
+			netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid port id %u\n", port_id);
+			return -EINVAL;
+		}
+		break;
+	case BNXT_ULP_PORT_TABLE_VF_FUNC_FID:
+		if (ulp_port_db_port_vf_fid_get(parms->ulp_ctx, port_id, val)) {
+			netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid port id %u\n", port_id);
+			return -EINVAL;
+		}
+		break;
+	case BNXT_ULP_PORT_TABLE_DRV_FUNC_ROCE_VNIC:
+		if (ulp_port_db_drv_roce_vnic_get(parms->ulp_ctx, port_id,
+						  val)) {
+			netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid port id %u\n", port_id);
 			return -EINVAL;
 		}
 		break;
@@ -913,12 +828,14 @@ ulp_mapper_field_src_process(struct bnxt_ulp_mapper_parms *parms,
 			     u32 *val_len,
 			     u64 *value)
 {
+	struct bnxt_ulp_mapper_cond_list_info info = { 0 };
 	u32 bytelen = ULP_BITS_2_BYTE(bitlen);
 	u32 port_id, val_size, field_size;
 	struct bnxt_ulp_mapper_data *m;
 	u16 idx, size_idx, offset;
-	bool shared;
+	int cond_res;
 	u64 lregval;
+	bool shared;
 	u8 *buffer;
 	u8 i = 0;
 	u8 bit;
@@ -945,8 +862,8 @@ ulp_mapper_field_src_process(struct bnxt_ulp_mapper_parms *parms,
 		}
 		idx = be16_to_cpu(idx);
 		if (idx >= BNXT_ULP_CF_IDX_LAST || bytelen > sizeof(u64)) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "comp field [%d] read oob %d\n", idx,
-				   bytelen);
+			netdev_dbg(parms->ulp_ctx->bp->dev, "comp field [%d] read oob %d\n",
+				   idx, bytelen);
 			return -EINVAL;
 		}
 		buffer = (u8 *)&parms->comp_fld[idx];
@@ -964,8 +881,8 @@ ulp_mapper_field_src_process(struct bnxt_ulp_mapper_parms *parms,
 		/* Uninitialized regfile entries return 0 */
 		if (ulp_regfile_read(parms->regfile, idx, &lregval) ||
 		    sizeof(u64) < bytelen) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "regfile[%d] read oob %u\n", idx,
-				   bytelen);
+			netdev_dbg(parms->ulp_ctx->bp->dev, "regfile[%d] read oob %u\n",
+				   idx, bytelen);
 			return -EINVAL;
 		}
 		buffer = (u8 *)&parms->regfile->entry[idx].data;
@@ -1066,7 +983,11 @@ ulp_mapper_field_src_process(struct bnxt_ulp_mapper_parms *parms,
 			buffer = parms->hdr_field[bit].mask;
 
 		field_size = parms->hdr_field[bit].size;
-		if (bytelen > field_size) {
+		if (!field_size) {
+			/* To support field processing of undefined fields */
+			*val = mapper_fld_zeros;
+			break;
+		} else if (bytelen > field_size) {
 			netdev_dbg(parms->ulp_ctx->bp->dev, "Hdr field[%d] size small %u\n",
 				   bit, field_size);
 			return -EINVAL;
@@ -1077,7 +998,7 @@ ulp_mapper_field_src_process(struct bnxt_ulp_mapper_parms *parms,
 			/* get the offset next */
 			if (ulp_operand_read(&field_opr[sizeof(u16)],
 					     (u8 *)&offset,
-					      sizeof(u16))) {
+					     sizeof(u16))) {
 				netdev_dbg(parms->ulp_ctx->bp->dev, "Hdr fld size read failed\n");
 				return -EINVAL;
 			}
@@ -1141,15 +1062,13 @@ ulp_mapper_field_src_process(struct bnxt_ulp_mapper_parms *parms,
 	case BNXT_ULP_FIELD_SRC_PORT_TABLE:
 		if (ulp_operand_read(field_opr,
 				     (u8 *)&idx, sizeof(u16))) {
-			netdev_dbg(parms->ulp_ctx->bp->dev,
-				   "CF operand read failed\n");
+			netdev_dbg(parms->ulp_ctx->bp->dev, "CF operand read failed\n");
 			return -EINVAL;
 		}
 		idx = be16_to_cpu(idx);
 		if (idx >= BNXT_ULP_CF_IDX_LAST || bytelen > sizeof(u64)) {
-			netdev_dbg(parms->ulp_ctx->bp->dev,
-				   "comp field [%d] read oob %d\n", idx,
-				    bytelen);
+			netdev_dbg(parms->ulp_ctx->bp->dev, "comp field [%d] read oob %d\n",
+				   idx, bytelen);
 			return -EINVAL;
 		}
 
@@ -1158,20 +1077,19 @@ ulp_mapper_field_src_process(struct bnxt_ulp_mapper_parms *parms,
 		/* get the port table enum  */
 		if (ulp_operand_read(field_opr + sizeof(u16),
 				     (u8 *)&idx, sizeof(u16))) {
-			netdev_dbg(parms->ulp_ctx->bp->dev,
-				   "Port table enum read failed\n");
+			netdev_dbg(parms->ulp_ctx->bp->dev, "Port table enum read failed\n");
 			return -EINVAL;
 		}
 		idx = be16_to_cpu(idx);
 		if (ulp_mapper_field_port_db_process(parms, port_id, idx,
 						     val)) {
-			netdev_dbg(parms->ulp_ctx->bp->dev,
-				   "field port table failed\n");
+			netdev_dbg(parms->ulp_ctx->bp->dev, "field port table failed\n");
 			return -EINVAL;
 		}
 		break;
 	case BNXT_ULP_FIELD_SRC_ENC_HDR_BIT:
-		if (ulp_operand_read(field_opr, (u8 *)&lregval, sizeof(u64))) {
+		if (ulp_operand_read(field_opr,
+				     (u8 *)&lregval, sizeof(u64))) {
 			netdev_dbg(parms->ulp_ctx->bp->dev, "Header bit read failed\n");
 			return -EINVAL;
 		}
@@ -1184,7 +1102,8 @@ ulp_mapper_field_src_process(struct bnxt_ulp_mapper_parms *parms,
 		}
 		break;
 	case BNXT_ULP_FIELD_SRC_ENC_FIELD:
-		if (ulp_operand_read(field_opr, (u8 *)&idx, sizeof(u16))) {
+		if (ulp_operand_read(field_opr,
+				     (u8 *)&idx, sizeof(u16))) {
 			netdev_dbg(parms->ulp_ctx->bp->dev, "Header field read failed\n");
 			return -EINVAL;
 		}
@@ -1211,6 +1130,42 @@ ulp_mapper_field_src_process(struct bnxt_ulp_mapper_parms *parms,
 		break;
 	case BNXT_ULP_FIELD_SRC_REJECT:
 		return -EINVAL;
+	case BNXT_ULP_FIELD_SRC_LIST_AND:
+	case BNXT_ULP_FIELD_SRC_LIST_OR:
+		/* read the cond table index and count */
+		if (ulp_operand_read(field_opr,
+				     (u8 *)&idx, sizeof(u16))) {
+			netdev_dbg(parms->ulp_ctx->bp->dev, "Cond idx operand read failed\n");
+			return -EINVAL;
+		}
+		idx = be16_to_cpu(idx);
+
+		if (ulp_operand_read(field_opr + sizeof(u16),
+				     (u8 *)&size_idx, sizeof(u16))) {
+			netdev_dbg(parms->ulp_ctx->bp->dev, "Cond count operand read failed\n");
+			return -EINVAL;
+		}
+		size_idx = be16_to_cpu(size_idx);
+
+		/* populate the extracted vales to create a temp cond list */
+		if (field_src == BNXT_ULP_FIELD_SRC_LIST_AND)
+			info.cond_list_opcode = BNXT_ULP_COND_LIST_OPC_AND;
+		else
+			info.cond_list_opcode = BNXT_ULP_COND_LIST_OPC_OR;
+		info.cond_start_idx = idx;
+		info.cond_nums = size_idx;
+		if (ulp_mapper_cond_opc_list_process(parms, &info, &cond_res)) {
+			netdev_dbg(parms->ulp_ctx->bp->dev, "Cond evaluation failed\n");
+			return -EINVAL;
+		}
+		if (cond_res) {
+			*val = mapper_fld_one;
+			*value = 1;
+		} else {
+			*val = mapper_fld_zeros;
+			*value = 0;
+		}
+		break;
 	default:
 		netdev_dbg(parms->ulp_ctx->bp->dev, "invalid field opcode 0x%x\n", field_src);
 		return -EINVAL;
@@ -1275,6 +1230,628 @@ static int ulp_mapper_field_blob_write(struct bnxt_ulp_mapper_parms *parms,
 }
 
 static int
+ulp_mapper_field_opc_next(struct bnxt_ulp_mapper_parms *parms,
+			  enum tf_dir dir,
+			  u8 *field_opr,
+			  struct ulp_blob *blob,
+			  u8 is_key,
+			  const char *name)
+{
+	struct bnxt_ulp_mapper_field_info *field_info;
+	u16 idx;
+
+	/* read the cond table index and count */
+	if (ulp_operand_read(field_opr,
+			     (u8 *)&idx, sizeof(u16))) {
+		netdev_dbg(parms->ulp_ctx->bp->dev, "field idx operand read failed\n");
+		return -EINVAL;
+	}
+	idx = be16_to_cpu(idx);
+
+	field_info = ulp_mapper_tmpl_key_ext_list_get(parms, idx);
+	if (!field_info) {
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid field idx %d\n", idx);
+		return -EINVAL;
+	}
+
+	return ulp_mapper_field_opc_process(parms, dir, field_info,
+					    blob, is_key, name);
+}
+
+static void
+ulp_mapper_key_recipe_tbl_deinit(struct bnxt_ulp_mapper_data *mdata)
+{
+	struct bnxt_ulp_key_recipe_entry **recipes;
+	enum bnxt_ulp_direction dir;
+	uint32_t idx, ftype;
+
+	/* If recipe table is not initialized then exit */
+	if (!mdata->key_recipe_info.num_recipes)
+		return;
+
+	for (dir = 0; dir < BNXT_ULP_DIRECTION_LAST; dir++) {
+		for (ftype = 0; ftype < ULP_RECIPE_TYPE_MAX; ftype++) {
+			recipes = mdata->key_recipe_info.recipes[dir][ftype];
+			for (idx = 0; idx < mdata->key_recipe_info.num_recipes;
+			      idx++) {
+				if (recipes[idx])
+					vfree(recipes[idx]);
+			}
+			vfree(mdata->key_recipe_info.recipes[dir][ftype]);
+			mdata->key_recipe_info.recipes[dir][ftype] = NULL;
+			vfree(mdata->key_recipe_info.recipe_ba[dir][ftype]);
+			mdata->key_recipe_info.recipe_ba[dir][ftype] = NULL;
+		}
+	}
+	mdata->key_recipe_info.num_recipes = 0;
+}
+
+static int
+ulp_mapper_key_recipe_tbl_init(struct bnxt_ulp_context *ulp_ctx,
+			       struct bnxt_ulp_mapper_data *mdata)
+{
+	struct bnxt_ulp_key_recipe_entry **recipes;
+	enum bnxt_ulp_direction dir;
+	u32 dev_id = 0, size_val;
+	u32 num_recipes, ftype, pool_size;
+	int rc = 0;
+	struct bitalloc *recipe_ba;
+
+	rc = bnxt_ulp_cntxt_dev_id_get(ulp_ctx, &dev_id);
+	if (rc) {
+		netdev_dbg(ulp_ctx->bp->dev, "Unable to get device id from ulp.\n");
+		return rc;
+	}
+	num_recipes = bnxt_ulp_num_key_recipes_get(ulp_ctx);
+	if (!num_recipes)
+		return rc;
+
+	/* Need to write these values so that a failure will result in freeing
+	 * the memory in the deinit
+	 */
+	mdata->key_recipe_info.num_recipes = num_recipes;
+	mdata->key_recipe_info.max_fields = BNXT_ULP_KEY_RECIPE_MAX_FLDS;
+
+	size_val = sizeof(struct bnxt_ulp_key_recipe_entry *);
+	pool_size = BITALLOC_SIZEOF(num_recipes);
+
+	/* The caller will deinit if failures occur, so just return fail instead
+	 * of attempting to free allocated memory
+	 **/
+	for (dir = 0; dir < BNXT_ULP_DIRECTION_LAST; dir++) {
+		for (ftype = 0; ftype < ULP_RECIPE_TYPE_MAX; ftype++) {
+			recipes = vzalloc(size_val * num_recipes);
+			if (!recipes)
+				return -ENOMEM;
+			mdata->key_recipe_info.recipes[dir][ftype] = recipes;
+
+			recipe_ba = vzalloc(pool_size);
+			if (!recipe_ba)
+				return -ENOMEM;
+			mdata->key_recipe_info.recipe_ba[dir][ftype] =
+				recipe_ba;
+			rc = bnxt_ba_init(recipe_ba, num_recipes, true);
+			if (rc) {
+				netdev_dbg(ulp_ctx->bp->dev,
+					   "Unable to alloc recipe ba\n");
+				return -ENOMEM;
+			}
+		}
+	}
+	return rc;
+}
+
+static struct bnxt_ulp_mapper_data *
+ulp_mapper_key_recipe_args_validate(struct bnxt_ulp_context *ulp_ctx,
+				    enum bnxt_ulp_direction dir,
+				    enum bnxt_ulp_resource_sub_type stype,
+				    u32 recipe_id)
+{
+	struct bnxt_ulp_mapper_data *mdata;
+
+	mdata = (struct bnxt_ulp_mapper_data *)
+		bnxt_ulp_cntxt_ptr2_mapper_data_get(ulp_ctx);
+	if (!mdata) {
+		netdev_dbg(ulp_ctx->bp->dev, "Unable to get mapper data.\n");
+		return NULL;
+	}
+	if (dir >= BNXT_ULP_DIRECTION_LAST) {
+		netdev_dbg(ulp_ctx->bp->dev, "Invalid dir (%d) in key recipe\n", dir);
+		return NULL;
+	}
+	if (mdata->key_recipe_info.num_recipes == 0) {
+		netdev_dbg(ulp_ctx->bp->dev, "Recipes are not supported\n");
+		return NULL;
+	}
+	if (stype != BNXT_ULP_RESOURCE_SUB_TYPE_KEY_RECIPE_TABLE_WM &&
+	    stype != BNXT_ULP_RESOURCE_SUB_TYPE_KEY_RECIPE_TABLE_EM) {
+		netdev_dbg(ulp_ctx->bp->dev, "Invalid type (%d) for key recipe.\n", stype);
+		return NULL;
+	}
+	if (recipe_id >= mdata->key_recipe_info.num_recipes ||
+	    !mdata->key_recipe_info.num_recipes) {
+		netdev_dbg(ulp_ctx->bp->dev, "Key recipe id out of range(%u >= %u)\n",
+			   recipe_id, mdata->key_recipe_info.num_recipes);
+		return NULL;
+	}
+	return mdata;
+}
+
+static struct bnxt_ulp_key_recipe_entry *
+ulp_mapper_key_recipe_alloc(struct bnxt_ulp_context *ulp_ctx,
+			    enum bnxt_ulp_direction dir,
+			    enum bnxt_ulp_resource_sub_type stype,
+			    u32 recipe_id, bool alloc_only,
+			    u8 *max_fields)
+{
+	struct bnxt_ulp_key_recipe_entry **recipes;
+	struct bnxt_ulp_mapper_data *mdata = NULL;
+	uint32_t size_s = sizeof(struct bnxt_ulp_key_recipe_entry);
+
+	mdata = ulp_mapper_key_recipe_args_validate(ulp_ctx, dir,
+						    stype, recipe_id);
+	if (!mdata)
+		return NULL;
+
+	recipes = mdata->key_recipe_info.recipes[dir][stype];
+	if (alloc_only && !recipes[recipe_id]) {
+		recipes[recipe_id] = vzalloc(size_s);
+		if (!recipes[recipe_id])
+			return NULL;
+		netdev_dbg(ulp_ctx->bp->dev, "Alloc key recipe [%s]:[%s] = 0x%X\n",
+			   (dir == BNXT_ULP_DIRECTION_INGRESS) ? "rx" : "tx",
+			   ulp_mapper_key_recipe_type_to_str(stype), recipe_id);
+	} else if (alloc_only) {
+		netdev_dbg(ulp_ctx->bp->dev, "Recipe ID (%d) already allocated\n", recipe_id);
+	}
+	*max_fields = mdata->key_recipe_info.max_fields;
+	return recipes[recipe_id];
+}
+
+/* The free just marks the entry as not in use and resets the number of entries
+ * to zero.
+ */
+static int
+ulp_mapper_key_recipe_free(struct bnxt_ulp_context *ulp_ctx,
+			   enum bnxt_ulp_direction dir,
+			   enum bnxt_ulp_resource_sub_type stype,
+			   u32 index)
+{
+	struct bnxt_ulp_key_recipe_entry **recipes;
+	struct bnxt_ulp_mapper_data *mdata = NULL;
+	struct bitalloc *recipe_ba = NULL;
+	int rc;
+
+	mdata = ulp_mapper_key_recipe_args_validate(ulp_ctx, dir,
+						    stype, index);
+	if (!mdata)
+		return -EINVAL;
+
+	recipe_ba = mdata->key_recipe_info.recipe_ba[dir][stype];
+	rc = bnxt_ba_free(recipe_ba, index);
+	if (rc < 0)
+		netdev_dbg(ulp_ctx->bp->dev, "Unable to free recipe id[%s][%u] = (%d)\n",
+			   (dir == BNXT_ULP_DIRECTION_INGRESS) ? "rx" : "tx",
+			   stype, index);
+
+	recipes = mdata->key_recipe_info.recipes[dir][stype];
+	if (!recipes[index])  {
+		netdev_dbg(ulp_ctx->bp->dev, "recipe id[%s][%u] = (%d) already freed\n",
+			   (dir == BNXT_ULP_DIRECTION_INGRESS) ? "rx" : "tx",
+			   stype, index);
+		return 0;
+	}
+	vfree(recipes[index]);
+	recipes[index] = NULL;
+	netdev_dbg(ulp_ctx->bp->dev, "Free key recipe [%s]:[%s] = 0x%X\n",
+		   (dir == BNXT_ULP_DIRECTION_INGRESS) ? "rx" : "tx",
+		   ulp_mapper_key_recipe_type_to_str(stype), index);
+	return 0;
+}
+
+static void
+ulp_mapper_key_recipe_copy_to_src1(struct bnxt_ulp_mapper_field_info *dst,
+				   enum bnxt_ulp_field_src field_src,
+				   u8 *field_opr,
+				   struct bnxt_ulp_mapper_field_info *src,
+				   bool *written)
+{
+	if (field_src != BNXT_ULP_FIELD_SRC_SKIP) {
+		dst->field_opc = BNXT_ULP_FIELD_OPC_SRC1;
+		dst->field_src1 = field_src;
+		memcpy(dst->field_opr1, field_opr, 16);
+		memcpy(dst->description, src->description, 64);
+		dst->field_bit_size = src->field_bit_size;
+		*written = true;
+	}
+}
+
+struct bnxt_ulp_mapper_key_info *
+ulp_mapper_key_recipe_fields_get(struct bnxt_ulp_mapper_parms *parms,
+				 struct bnxt_ulp_mapper_tbl_info *tbl,
+				 u32 *num_flds)
+{
+	struct bnxt_ulp_key_recipe_entry **recipes;
+	enum bnxt_ulp_resource_sub_type stype;
+	struct bnxt_ulp_mapper_data *mdata = NULL;
+	u64 regval = 0;
+	u32 recipe_id = 0;
+
+	/* Don't like this, but need to convert from a tbl resource func to the
+	 * subtype for key_recipes.
+	 */
+	switch (tbl->resource_func) {
+	case BNXT_ULP_RESOURCE_FUNC_EM_TABLE:
+		stype = BNXT_ULP_RESOURCE_SUB_TYPE_KEY_RECIPE_TABLE_EM;
+		break;
+	case BNXT_ULP_RESOURCE_FUNC_TCAM_TABLE:
+		stype = BNXT_ULP_RESOURCE_SUB_TYPE_KEY_RECIPE_TABLE_WM;
+		break;
+	default:
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid res func(%d) for recipe fields\n",
+			   tbl->resource_func);
+		return NULL;
+	};
+
+	/* Get the recipe index from the registry file */
+	if (ulp_regfile_read(parms->regfile,
+			     tbl->key_recipe_operand,
+			     &regval)) {
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to get tbl idx from regfile[%d].\n",
+			   tbl->tbl_operand);
+		return NULL;
+	}
+	recipe_id = (u32)be64_to_cpu(regval);
+	mdata = ulp_mapper_key_recipe_args_validate(parms->ulp_ctx,
+						    tbl->direction,
+						    stype, recipe_id);
+	if (!mdata)
+		return NULL;
+
+	recipes = mdata->key_recipe_info.recipes[tbl->direction][stype];
+	if (!recipes[recipe_id])
+		return NULL;
+
+	*num_flds = recipes[recipe_id]->cnt;
+	return &recipes[recipe_id]->flds[0];
+}
+
+static int
+ulp_mapper_key_recipe_field_opc_next(struct bnxt_ulp_mapper_parms *parms,
+				     enum bnxt_ulp_direction dir,
+				     u8 *field_opr,
+				     u8 is_key,
+				     const char *name,
+				     bool *written,
+				     struct bnxt_ulp_mapper_field_info *ofld)
+{
+	struct bnxt_ulp_mapper_field_info *field_info;
+	u16 idx;
+
+	/* read the cond table index and count */
+	if (ulp_operand_read(field_opr,
+			     (u8 *)&idx, sizeof(u16))) {
+		netdev_dbg(parms->ulp_ctx->bp->dev, "field idx operand read failed\n");
+		return -EINVAL;
+	}
+	idx = be16_to_cpu(idx);
+
+	field_info = ulp_mapper_tmpl_key_ext_list_get(parms, idx);
+	if (!field_info) {
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid field idx %d\n", idx);
+		return -EINVAL;
+	}
+
+	return ulp_mapper_key_recipe_field_opc_process(parms, dir, field_info,
+						       is_key, name,
+						       written, ofld);
+}
+
+int
+ulp_mapper_key_recipe_field_opc_process(struct bnxt_ulp_mapper_parms *parms,
+					enum bnxt_ulp_direction dir,
+					struct bnxt_ulp_mapper_field_info *fld,
+					u8 is_key,
+					const char *name,
+					bool *written,
+					struct bnxt_ulp_mapper_field_info *ofld)
+{
+	u8 process_src1 = 0;
+	u32 val1_len = 0;
+	u64 value1 = 0;
+	int rc = 0;
+	u8 *val1;
+
+	/* prepare the field source and values */
+	switch (fld->field_opc) {
+	case BNXT_ULP_FIELD_OPC_SRC1:
+		/* No logic, just take SRC1 and return */
+		ulp_mapper_key_recipe_copy_to_src1(ofld, fld->field_src1,
+						   fld->field_opr1, fld,
+						   written);
+		return rc;
+	case BNXT_ULP_FIELD_OPC_SKIP:
+		*written = false;
+		return rc;
+	case BNXT_ULP_FIELD_OPC_SRC1_THEN_SRC2_ELSE_SRC3:
+	case BNXT_ULP_FIELD_OPC_TERNARY_LIST:
+		process_src1 = 1;
+		break;
+	default:
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid fld opcode %u\n", fld->field_opc);
+		rc = -EINVAL;
+		return rc;
+	}
+
+	/* process the src1 opcode  */
+	if (process_src1) {
+		if (ulp_mapper_field_src_process(parms, fld->field_src1,
+						 fld->field_opr1, (enum tf_dir)dir, is_key,
+						 fld->field_bit_size, &val1,
+						 &val1_len, &value1)) {
+			netdev_dbg(parms->ulp_ctx->bp->dev, "fld src1 process failed\n");
+			return -EINVAL;
+		}
+	}
+
+	if (fld->field_opc == BNXT_ULP_FIELD_OPC_SRC1_THEN_SRC2_ELSE_SRC3) {
+		if (value1)
+			ulp_mapper_key_recipe_copy_to_src1(ofld,
+							   fld->field_src2,
+							   fld->field_opr2,
+							   fld, written);
+		else
+			ulp_mapper_key_recipe_copy_to_src1(ofld,
+							   fld->field_src3,
+							   fld->field_opr3,
+							   fld, written);
+	} else if (fld->field_opc == BNXT_ULP_FIELD_OPC_TERNARY_LIST) {
+		if (value1) {
+			/* check if src2 is next */
+			if (fld->field_src2 == BNXT_ULP_FIELD_SRC_NEXT) {
+				/* get the next field info */
+				if (ulp_mapper_key_recipe_field_opc_next(parms,
+									 dir,
+									fld->field_opr2,
+									is_key,
+									name,
+									written,
+									ofld)) {
+					netdev_dbg(parms->ulp_ctx->bp->dev,
+						   "recipe fld next process fail\n");
+					return -EINVAL;
+				} else {
+					return rc;
+				}
+			} else {
+				ulp_mapper_key_recipe_copy_to_src1(ofld,
+								   fld->field_src2,
+								   fld->field_opr2,
+								   fld, written);
+			}
+		} else {
+			/* check if src3 is next */
+			if (fld->field_src3 == BNXT_ULP_FIELD_SRC_NEXT) {
+				/* get the next field info */
+				if (ulp_mapper_key_recipe_field_opc_next(parms,
+									 dir,
+									fld->field_opr3,
+									is_key,
+									name,
+									written,
+									ofld)) {
+					netdev_dbg(parms->ulp_ctx->bp->dev,
+						   "recipt fld next process fail\n");
+					return -EINVAL;
+				} else {
+					return rc;
+				}
+			} else {
+				ulp_mapper_key_recipe_copy_to_src1(ofld,
+								   fld->field_src3,
+								   fld->field_opr3,
+								   fld, written);
+			}
+		}
+	}
+	if (*written && is_key)
+		netdev_dbg(parms->ulp_ctx->bp->dev, "%-20s bits = %-3d\n", fld->description,
+			   fld->field_bit_size);
+
+	return rc;
+}
+
+static int
+ulp_mapper_key_recipe_tbl_process(struct bnxt_ulp_mapper_parms *parms,
+				  struct bnxt_ulp_mapper_tbl_info *tbl)
+{
+	bool alloc = false, write = false, regfile = false;
+	struct bnxt_ulp_mapper_key_info	*kflds, *rflds;
+	struct bnxt_ulp_mapper_field_info *kfld, *rfld;
+	struct bnxt_ulp_mapper_data *mdata = NULL;
+	struct bnxt_ulp_key_recipe_entry *recipe;
+	struct ulp_flow_db_res_params fid_parms;
+	int32_t rc = 0, free_rc, tmp_recipe_id;
+	enum bnxt_ulp_resource_sub_type stype;
+	uint8_t max_rflds = 0, rnum_flds = 0;
+	enum bnxt_ulp_direction dir;
+	struct bitalloc *recipe_ba = NULL;
+	uint32_t recipe_id = 0;
+	uint32_t i, num_kflds;
+	bool written = false;
+	uint64_t regval = 0;
+
+	dir = tbl->direction;
+	stype = tbl->resource_sub_type;
+
+	switch (tbl->tbl_opcode) {
+	case BNXT_ULP_KEY_RECIPE_TBL_OPC_ALLOC_WR_REGFILE:
+		alloc = true;
+		write = true;
+		regfile = true;
+		break;
+	case BNXT_ULP_KEY_RECIPE_TBL_OPC_ALLOC_REGFILE:
+		alloc = true;
+		regfile = true;
+		break;
+	case BNXT_ULP_KEY_RECIPE_TBL_OPC_WR_REGFILE:
+		alloc = false;
+		regfile = true;
+		write = true;
+		break;
+	default:
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid recipe table opcode %d\n",
+			   tbl->tbl_opcode);
+		return -EINVAL;
+	};
+
+	/* Get the recipe_id from the regfile */
+	if (!alloc && regfile) {
+		if (ulp_regfile_read(parms->regfile,
+				     tbl->tbl_operand,
+				     &regval)) {
+			netdev_dbg(parms->ulp_ctx->bp->dev,
+				   "Fail to get tbl idx from regfile[%d].\n",
+				   tbl->tbl_operand);
+			return -EINVAL;
+		}
+		recipe_id = (u32)be64_to_cpu(regval);
+	}
+
+	if (alloc) {
+		/* Allocate a recipe id based on the direction and type
+		 * only supported types are EM and WC for now.
+		 */
+		mdata = ulp_mapper_key_recipe_args_validate(parms->ulp_ctx, dir,
+							    stype, 0);
+		if (!mdata)
+			return -EINVAL;
+
+		recipe_ba = mdata->key_recipe_info.recipe_ba[dir][stype];
+		tmp_recipe_id = bnxt_ba_alloc(recipe_ba);
+		if (tmp_recipe_id < 0) {
+			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to allocate a recipe id\n");
+			return -EINVAL;
+		} else if ((uint32_t)tmp_recipe_id >=
+			   mdata->key_recipe_info.num_recipes) {
+			/* Shouldn't get here, but could be an issue with the
+			 * allocator, so free the recipe_id
+			 */
+			netdev_dbg(parms->ulp_ctx->bp->dev,
+				   "Allocated recipe id(%d) >= max(%d)\n",
+				   tmp_recipe_id,
+				   mdata->key_recipe_info.num_recipes);
+			(void)bnxt_ba_free(recipe_ba, tmp_recipe_id);
+			return -EINVAL;
+		}
+		/* any error after this must goto error in order to free
+		 * the recipe_id
+		 */
+		recipe_id = tmp_recipe_id;
+	}
+
+	if (alloc && regfile) {
+		regval = be64_to_cpu(recipe_id);
+		rc = ulp_regfile_write(parms->regfile, tbl->tbl_operand,
+				       regval);
+		if (rc) {
+			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to write regfile[%d] rc=%d\n",
+				   tbl->tbl_operand, rc);
+			if (recipe_ba)
+				(void)bnxt_ba_free(recipe_ba, recipe_id);
+			return -EINVAL;
+		}
+	}
+
+	/* allocate or Get the recipe entry based on alloc */
+	recipe = ulp_mapper_key_recipe_alloc(parms->ulp_ctx, dir, stype,
+					     recipe_id, alloc, &max_rflds);
+	if (!recipe || !max_rflds) {
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to get the recipe slot\n");
+		if (recipe_ba)
+			(void)bnxt_ba_free(recipe_ba, recipe_id);
+		return -EINVAL;
+	}
+
+	/* We have a recipe_id by now, write the data */
+	if (write) {
+		/* Get the key fields to process */
+		kflds = ulp_mapper_key_fields_get(parms, tbl, &num_kflds);
+		if (!kflds || !num_kflds) {
+			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to get the key fields\n");
+			rc = -EINVAL;
+			goto error;
+		}
+
+		rflds = &recipe->flds[0];
+		/* iterate over the key fields and write the recipe */
+		for (i = 0; i < num_kflds; i++) {
+			if (rnum_flds >= max_rflds) {
+				netdev_dbg(parms->ulp_ctx->bp->dev,
+					   "Max recipe fields exceeded (%d)\n",
+					   rnum_flds);
+				goto error;
+			}
+			written = false;
+			kfld = &kflds[i].field_info_spec;
+			rfld = &rflds[rnum_flds].field_info_spec;
+
+			rc = ulp_mapper_key_recipe_field_opc_process(parms,
+								     dir,
+								     kfld, 1,
+								     "KEY",
+								     &written,
+								     rfld);
+			if (rc)
+				goto error;
+
+			if (stype ==
+			    BNXT_ULP_RESOURCE_SUB_TYPE_KEY_RECIPE_TABLE_WM) {
+				kfld = &kflds[i].field_info_mask;
+				rfld = &rflds[rnum_flds].field_info_mask;
+				rc = ulp_mapper_key_recipe_field_opc_process(parms,
+									     dir,
+									     kfld,
+									     0,
+									     "MASK",
+									     &written,
+									     rfld);
+				if (rc)
+					goto error;
+			}
+			if (written)
+				rnum_flds++;
+		}
+		recipe->cnt = rnum_flds;
+	}
+
+	memset(&fid_parms, 0, sizeof(fid_parms));
+	fid_parms.direction	= tbl->direction;
+	fid_parms.resource_func	= tbl->resource_func;
+	fid_parms.resource_type	= tbl->resource_type;
+	fid_parms.resource_sub_type = tbl->resource_sub_type;
+	fid_parms.resource_hndl	= recipe_id;
+	fid_parms.critical_resource = tbl->critical_resource;
+
+	rc = ulp_mapper_fdb_opc_process(parms, tbl, &fid_parms);
+	if (rc) {
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to link resource to flow rc = %d\n",
+			   rc);
+		goto error;
+	}
+
+	return rc;
+error:
+	/* Free the actual recipe */
+	free_rc = ulp_mapper_key_recipe_free(parms->ulp_ctx, tbl->direction,
+					     tbl->resource_sub_type, recipe_id);
+	if (free_rc)
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to free recipe on error: %d\n",
+			   free_rc);
+	return rc;
+}
+
+int
 ulp_mapper_field_opc_process(struct bnxt_ulp_mapper_parms *parms,
 			     enum tf_dir dir,
 			     struct bnxt_ulp_mapper_field_info *fld,
@@ -1297,6 +1874,7 @@ ulp_mapper_field_opc_process(struct bnxt_ulp_mapper_parms *parms,
 		process_src1 = 1;
 		break;
 	case BNXT_ULP_FIELD_OPC_SRC1_THEN_SRC2_ELSE_SRC3:
+	case BNXT_ULP_FIELD_OPC_TERNARY_LIST:
 		process_src1 = 1;
 		break;
 	case BNXT_ULP_FIELD_OPC_SRC1_OR_SRC2_OR_SRC3:
@@ -1347,6 +1925,42 @@ ulp_mapper_field_opc_process(struct bnxt_ulp_mapper_parms *parms,
 			process_src2 = 1;
 		else
 			process_src3 = 1;
+	} else if (fld->field_opc == BNXT_ULP_FIELD_OPC_TERNARY_LIST) {
+		if (value1) {
+			/* check if src2 is next */
+			if (fld->field_src2 == BNXT_ULP_FIELD_SRC_NEXT) {
+				/* get the next field info */
+				if (ulp_mapper_field_opc_next(parms, dir,
+							      fld->field_opr2,
+							      blob, is_key,
+							      name)) {
+					netdev_dbg(parms->ulp_ctx->bp->dev,
+						   "fld next process fail\n");
+					goto error;
+				} else {
+					return rc;
+				}
+			} else {
+				process_src2 = 1;
+			}
+		} else {
+			/* check if src2 is next */
+			if (fld->field_src3 == BNXT_ULP_FIELD_SRC_NEXT) {
+				/* get the next field info */
+				if (ulp_mapper_field_opc_next(parms, dir,
+							      fld->field_opr3,
+							      blob, is_key,
+							      name)) {
+					netdev_dbg(parms->ulp_ctx->bp->dev,
+						   "fld next process fail\n");
+					goto error;
+				} else {
+					return rc;
+				}
+			} else {
+				process_src3 = 1;
+			}
+		}
 	}
 
 	/* process src2 opcode */
@@ -1394,6 +2008,7 @@ ulp_mapper_field_opc_process(struct bnxt_ulp_mapper_parms *parms,
 		val_len = val1_len;
 		break;
 	case BNXT_ULP_FIELD_OPC_SRC1_THEN_SRC2_ELSE_SRC3:
+	case BNXT_ULP_FIELD_OPC_TERNARY_LIST:
 		if (value1) {
 			rc = ulp_mapper_field_blob_write(parms, fld->field_src2, blob,
 							 val2, val2_len, &val);
@@ -1473,7 +2088,7 @@ error:
  * Result table process and fill the result blob.
  * @data: - the result blob data
  */
-static int
+int
 ulp_mapper_tbl_result_build(struct bnxt_ulp_mapper_parms *parms,
 			    struct bnxt_ulp_mapper_tbl_info *tbl,
 			    struct ulp_blob *data,
@@ -1481,6 +2096,7 @@ ulp_mapper_tbl_result_build(struct bnxt_ulp_mapper_parms *parms,
 {
 	struct bnxt_ulp_mapper_field_info *dflds;
 	u32 i = 0, num_flds = 0, encap_flds = 0;
+	const struct ulp_mapper_core_ops *oper;
 	struct ulp_blob encap_blob;
 	int rc = 0;
 
@@ -1489,10 +2105,7 @@ ulp_mapper_tbl_result_build(struct bnxt_ulp_mapper_parms *parms,
 					     &encap_flds);
 
 	/* validate the result field list counts */
-	if ((tbl->resource_func == BNXT_ULP_RESOURCE_FUNC_INDEX_TABLE &&
-	     (!num_flds && !encap_flds)) || !dflds ||
-	    (tbl->resource_func != BNXT_ULP_RESOURCE_FUNC_INDEX_TABLE &&
-		(!num_flds || encap_flds))) {
+	if (!dflds || (!num_flds && !encap_flds)) {
 		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to get data fields %x:%x\n",
 			   num_flds, encap_flds);
 		return -EINVAL;
@@ -1512,11 +2125,6 @@ ulp_mapper_tbl_result_build(struct bnxt_ulp_mapper_parms *parms,
 	if (encap_flds) {
 		u32 pad = 0;
 		/* Initialize the encap blob */
-		if (!tbl->record_size &&
-		    !parms->device_params->dynamic_sram_en) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "Encap tbl record size incorrect\n");
-			return -EINVAL;
-		}
 		if (ulp_blob_init(&encap_blob,
 				  ULP_BYTE_2_BITS(tbl->record_size),
 				  parms->device_params->encap_byte_order)) {
@@ -1536,17 +2144,22 @@ ulp_mapper_tbl_result_build(struct bnxt_ulp_mapper_parms *parms,
 		/* add the dynamic pad push */
 		if (parms->device_params->dynamic_sram_en) {
 			u16 rec_s = ULP_BYTE_2_BITS(tbl->record_size);
+			u16 blob_len;
 
-			(void)ulp_mapper_dyn_tbl_type_get(parms, tbl,
-							  &encap_blob, &rec_s);
-			pad = rec_s - ulp_blob_data_len_get(&encap_blob);
+			oper = parms->mapper_data->mapper_oper;
+			blob_len = ulp_blob_data_len_get(&encap_blob);
+
+			/* Get the padding size */
+			oper->ulp_mapper_core_dyn_tbl_type_get(parms, tbl,
+							       blob_len,
+							       &rec_s);
+			pad = rec_s - blob_len;
 		} else {
 			pad = ULP_BYTE_2_BITS(tbl->record_size) -
 				ulp_blob_data_len_get(&encap_blob);
 		}
-		if (ulp_blob_pad_push(&encap_blob, pad) < 0) {
-			netdev_dbg(parms->ulp_ctx->bp->dev,
-				   "encap buffer padding failed\n");
+		if (ulp_blob_pad_push(&encap_blob, pad)) {
+			netdev_dbg(parms->ulp_ctx->bp->dev, "encap buffer padding failed\n");
 			return -EINVAL;
 		}
 
@@ -1564,7 +2177,7 @@ ulp_mapper_tbl_result_build(struct bnxt_ulp_mapper_parms *parms,
 	return rc;
 }
 
-static int
+int
 ulp_mapper_mark_gfid_process(struct bnxt_ulp_mapper_parms *parms,
 			     struct bnxt_ulp_mapper_tbl_info *tbl,
 			     u64 flow_id)
@@ -1586,7 +2199,7 @@ ulp_mapper_mark_gfid_process(struct bnxt_ulp_mapper_parms *parms,
 	mark = be32_to_cpu(mark);
 
 	TF_GET_GFID_FROM_FLOW_ID(flow_id, gfid);
-	mark_flag  = BNXT_ULP_MARK_GLOBAL_HW_FID;
+	mark_flag = BNXT_ULP_MARK_GLOBAL_HW_FID;
 
 	rc = ulp_mark_db_mark_add(parms->ulp_ctx, mark_flag,
 				  gfid, mark);
@@ -1599,6 +2212,7 @@ ulp_mapper_mark_gfid_process(struct bnxt_ulp_mapper_parms *parms,
 	fid_parms.critical_resource = tbl->critical_resource;
 	fid_parms.resource_type	= mark_flag;
 	fid_parms.resource_hndl	= gfid;
+	ulp_flow_db_shared_session_set(&fid_parms, tbl->session_type);
 
 	rc = ulp_mapper_fdb_opc_process(parms, tbl, &fid_parms);
 	if (rc)
@@ -1606,7 +2220,7 @@ ulp_mapper_mark_gfid_process(struct bnxt_ulp_mapper_parms *parms,
 	return rc;
 }
 
-static int
+int
 ulp_mapper_mark_act_ptr_process(struct bnxt_ulp_mapper_parms *parms,
 				struct bnxt_ulp_mapper_tbl_info *tbl)
 {
@@ -1634,7 +2248,7 @@ ulp_mapper_mark_act_ptr_process(struct bnxt_ulp_mapper_parms *parms,
 		return -EINVAL;
 	}
 	act_idx = be64_to_cpu(val64);
-	mark_flag  = BNXT_ULP_MARK_LOCAL_HW_FID;
+	mark_flag = BNXT_ULP_MARK_LOCAL_HW_FID;
 	rc = ulp_mark_db_mark_add(parms->ulp_ctx, mark_flag,
 				  act_idx, mark);
 	if (rc) {
@@ -1646,6 +2260,7 @@ ulp_mapper_mark_act_ptr_process(struct bnxt_ulp_mapper_parms *parms,
 	fid_parms.critical_resource = tbl->critical_resource;
 	fid_parms.resource_type	= mark_flag;
 	fid_parms.resource_hndl	= act_idx;
+	ulp_flow_db_shared_session_set(&fid_parms, tbl->session_type);
 
 	rc = ulp_mapper_fdb_opc_process(parms, tbl, &fid_parms);
 	if (rc)
@@ -1653,15 +2268,15 @@ ulp_mapper_mark_act_ptr_process(struct bnxt_ulp_mapper_parms *parms,
 	return rc;
 }
 
-static int
+int
 ulp_mapper_mark_vfr_idx_process(struct bnxt_ulp_mapper_parms *parms,
 				struct bnxt_ulp_mapper_tbl_info *tbl)
 {
-	enum bnxt_ulp_mark_db_opc mark_op = tbl->mark_db_opcode;
-	struct ulp_flow_db_res_params fid_parms = { 0 };
+	struct ulp_flow_db_res_params fid_parms;
 	u32 act_idx, mark, mark_flag;
-	int rc = 0;
 	u64 val64;
+	enum bnxt_ulp_mark_db_opc mark_op = tbl->mark_db_opcode;
+	int rc = 0;
 
 	if (mark_op == BNXT_ULP_MARK_DB_OPC_NOP ||
 	    mark_op == BNXT_ULP_MARK_DB_OPC_PUSH_IF_MARK_ACTION)
@@ -1680,7 +2295,7 @@ ulp_mapper_mark_vfr_idx_process(struct bnxt_ulp_mapper_parms *parms,
 	act_idx = be64_to_cpu(val64);
 
 	/* Set the mark flag to local fid and vfr flag */
-	mark_flag  = BNXT_ULP_MARK_LOCAL_HW_FID | BNXT_ULP_MARK_VFR_ID;
+	mark_flag = BNXT_ULP_MARK_LOCAL_HW_FID | BNXT_ULP_MARK_VFR_ID;
 
 	rc = ulp_mark_db_mark_add(parms->ulp_ctx, mark_flag,
 				  act_idx, mark);
@@ -1693,6 +2308,7 @@ ulp_mapper_mark_vfr_idx_process(struct bnxt_ulp_mapper_parms *parms,
 	fid_parms.critical_resource = tbl->critical_resource;
 	fid_parms.resource_type	= mark_flag;
 	fid_parms.resource_hndl	= act_idx;
+	ulp_flow_db_shared_session_set(&fid_parms, tbl->session_type);
 
 	rc = ulp_mapper_fdb_opc_process(parms, tbl, &fid_parms);
 	if (rc)
@@ -1701,9 +2317,9 @@ ulp_mapper_mark_vfr_idx_process(struct bnxt_ulp_mapper_parms *parms,
 }
 
 /* Tcam table scan the identifier list and allocate each identifier */
-static int
-ulp_mapper_tcam_tbl_scan_ident_alloc(struct bnxt_ulp_mapper_parms *parms,
-				     struct bnxt_ulp_mapper_tbl_info *tbl)
+int
+ulp_mapper_tcam_tbl_ident_alloc(struct bnxt_ulp_mapper_parms *parms,
+				struct bnxt_ulp_mapper_tbl_info *tbl)
 {
 	struct bnxt_ulp_mapper_ident_info *idents;
 	u32 num_idents;
@@ -1716,57 +2332,6 @@ ulp_mapper_tcam_tbl_scan_ident_alloc(struct bnxt_ulp_mapper_parms *parms,
 			return -EINVAL;
 	}
 	return 0;
-}
-
-/* Internal function to write the tcam entry */
-static int
-ulp_mapper_tcam_tbl_entry_write(struct bnxt_ulp_mapper_parms *parms,
-				struct bnxt_ulp_mapper_tbl_info *tbl,
-				struct ulp_blob *key,
-				struct ulp_blob *mask,
-				struct ulp_blob *data,
-				u16 idx)
-{
-	struct tf_set_tcam_entry_parms sparms = { 0 };
-	struct tf *tfp;
-	u16 tmplen;
-	int rc;
-
-	tfp = bnxt_ulp_cntxt_tfp_get(parms->ulp_ctx);
-	if (!tfp) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to get truflow pointer\n");
-		return -EINVAL;
-	}
-
-	sparms.dir		= tbl->direction;
-	sparms.tcam_tbl_type	= tbl->resource_type;
-	sparms.idx		= idx;
-	sparms.key		= ulp_blob_data_get(key, &tmplen);
-	sparms.key_sz_in_bits	= tmplen;
-	sparms.mask		= ulp_blob_data_get(mask, &tmplen);
-	sparms.result		= ulp_blob_data_get(data, &tmplen);
-	sparms.result_sz_in_bits = tmplen;
-	if (tf_set_tcam_entry(tfp, &sparms)) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "tcam[%s][%s][%x] write failed.\n",
-			   tf_tcam_tbl_2_str(sparms.tcam_tbl_type),
-			   tf_dir_2_str(sparms.dir), sparms.idx);
-		return -EIO;
-	}
-	netdev_dbg(parms->ulp_ctx->bp->dev,
-		   "tcam[%s][%s][%x] write success.\n",
-		   tf_tcam_tbl_2_str(sparms.tcam_tbl_type),
-		   tf_dir_2_str(sparms.dir), sparms.idx);
-
-	/* Mark action */
-	rc = ulp_mapper_mark_act_ptr_process(parms, tbl);
-	if (rc) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "failed mark action processing\n");
-		return rc;
-	}
-
-	ulp_mapper_tcam_entry_dump(parms->ulp_ctx,
-				   "TCAM", idx, tbl, key, mask, data);
-	return rc;
 }
 
 /**
@@ -1784,7 +2349,7 @@ ulp_mapper_tcam_tbl_entry_write(struct bnxt_ulp_mapper_parms *parms,
  *
  * returns zero on success, non-zero on failure
  */
-static u32
+u32
 ulp_mapper_wc_tcam_tbl_dyn_post_process(struct bnxt_ulp_context *ulp_ctx,
 					struct bnxt_ulp_device_params *dparms,
 					struct ulp_blob *key,
@@ -1800,7 +2365,6 @@ ulp_mapper_wc_tcam_tbl_dyn_post_process(struct bnxt_ulp_context *ulp_ctx,
 	slice_width = dparms->wc_slice_width;
 	clen = dparms->wc_ctl_size_bits;
 	max_slices = dparms->wc_max_slices;
-
 	blen = ulp_blob_data_len_get(key);
 
 	/* Get the length of the key based on number of slices and width */
@@ -1868,10 +2432,8 @@ ulp_mapper_wc_tcam_tbl_dyn_post_process(struct bnxt_ulp_context *ulp_ctx,
 	return 0;
 }
 
-/* internal function to post process the key/mask blobs for wildcard tcam tbl */
-static void ulp_mapper_wc_tcam_tbl_post_process(struct bnxt_ulp_context
-						*ulp_ctx,
-						struct ulp_blob *blob)
+/* Post process the key/mask blobs for wildcard tcam tbl */
+void ulp_mapper_wc_tcam_tbl_post_process(struct bnxt_ulp_context *ulp_ctx, struct ulp_blob *blob)
 {
 	ulp_blob_perform_64B_word_swap(blob);
 	ulp_blob_perform_64B_byte_swap(blob);
@@ -1880,827 +2442,56 @@ static void ulp_mapper_wc_tcam_tbl_post_process(struct bnxt_ulp_context
 }
 
 static int
-ulp_mapper_tcam_is_wc_tcam(struct bnxt_ulp_mapper_tbl_info *tbl)
+ulp_mapper_gen_tbl_ref_cnt_process(struct bnxt_ulp_mapper_parms *parms,
+				   struct bnxt_ulp_mapper_tbl_info *tbl,
+				   struct ulp_mapper_gen_tbl_entry *entry)
 {
-	if (tbl->resource_type == TF_TCAM_TBL_TYPE_WC_TCAM)
-		return true;
-	return false;
-}
-
-static int
-ulp_mapper_tcam_tbl_process(struct bnxt_ulp_mapper_parms *parms,
-			    struct bnxt_ulp_mapper_tbl_info *tbl)
-{
-	struct bnxt_ulp_device_params *dparms = parms->device_params;
-	struct ulp_blob okey, omask, data, update_data;
-	struct tf_free_tcam_entry_parms *free_parms;
-	struct ulp_flow_db_res_params	*fid_parms;
-	struct tf_alloc_tcam_entry_parms *aparms;
-	enum bnxt_ulp_byte_order key_byte_order;
-	struct bnxt_ulp_mapper_key_info	*kflds;
-	struct ulp_blob tkey, tmask; /* transform key and mask */
-	struct ulp_blob *key, *mask;
-	u32 i, num_kflds;
-	struct tf *tfp;
-	u16 tmplen = 0;
-	int rc, trc;
-	u32 hit = 0;
-	u16 idx = 0;
-
-	aparms = vzalloc(sizeof(*aparms));
-	if (!aparms)
-		return -ENOMEM;
-
-	fid_parms = vzalloc(sizeof(*fid_parms));
-	if (!fid_parms) {
-		vfree(aparms);
-		return -ENOMEM;
-	}
-
-	free_parms = vzalloc(sizeof(*free_parms));
-	if (!free_parms) {
-		vfree(aparms);
-		vfree(fid_parms);
-		return -ENOMEM;
-	}
-
-	/* Set the key and mask to the original key and mask. */
-	key = &okey;
-	mask = &omask;
-
-	/* Skip this if table opcode is NOP */
-	if (tbl->tbl_opcode == BNXT_ULP_TCAM_TBL_OPC_NOT_USED ||
-	    tbl->tbl_opcode >= BNXT_ULP_TCAM_TBL_OPC_LAST) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid tcam table opcode %d\n",
-			   tbl->tbl_opcode);
-		goto done;
-	}
-
-	tfp = bnxt_ulp_cntxt_tfp_get(parms->ulp_ctx);
-	if (!tfp) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to get truflow pointer\n");
-		rc = -EINVAL;
-		goto free_mem;
-	}
-
-	/* If only allocation of identifier then perform and exit */
-	if (tbl->tbl_opcode == BNXT_ULP_TCAM_TBL_OPC_ALLOC_IDENT) {
-		rc = ulp_mapper_tcam_tbl_scan_ident_alloc(parms, tbl);
-		goto free_mem;
-	}
-
-	kflds = ulp_mapper_key_fields_get(parms, tbl, &num_kflds);
-	if (!kflds || !num_kflds) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to get key fields\n");
-		rc = -EINVAL;
-		goto free_mem;
-	}
-
-	if (ulp_mapper_tcam_is_wc_tcam(tbl))
-		key_byte_order = dparms->wc_key_byte_order;
-	else
-		key_byte_order = dparms->key_byte_order;
-
-	if (ulp_blob_init(key, tbl->blob_key_bit_size, key_byte_order) ||
-	    ulp_blob_init(mask, tbl->blob_key_bit_size, key_byte_order) ||
-	    ulp_blob_init(&data, tbl->result_bit_size,
-			  dparms->result_byte_order) ||
-	    ulp_blob_init(&update_data, tbl->result_bit_size,
-			  dparms->result_byte_order)) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "blob inits failed.\n");
-		rc = -EINVAL;
-		goto free_mem;
-	}
-
-	/* create the key/mask */
-	/* NOTE: The WC table will require some kind of flag to handle the
-	 * mode bits within the key/mask
-	 */
-	for (i = 0; i < num_kflds; i++) {
-		/* Setup the key */
-		rc = ulp_mapper_field_opc_process(parms, tbl->direction,
-						  &kflds[i].field_info_spec,
-						  key, 1, "TCAM Key");
-		if (rc) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "Key field set failed %s\n",
-				   kflds[i].field_info_spec.description);
-			goto free_mem;
-		}
-
-		/* Setup the mask */
-		rc = ulp_mapper_field_opc_process(parms, tbl->direction,
-						  &kflds[i].field_info_mask,
-						  mask, 0, "TCAM Mask");
-		if (rc) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "Mask field set failed %s\n",
-				   kflds[i].field_info_mask.description);
-			goto free_mem;
-		}
-	}
-
-	/* For wild card tcam perform the post process to swap the blob */
-	if (ulp_mapper_tcam_is_wc_tcam(tbl)) {
-		if (dparms->wc_dynamic_pad_en) {
-			/* Sets up the slices for writing to the WC TCAM */
-			rc = ulp_mapper_wc_tcam_tbl_dyn_post_process(parms->ulp_ctx,
-								     dparms,
-								     key, mask,
-								     &tkey,
-								     &tmask);
-			if (rc) {
-				netdev_dbg(parms->ulp_ctx->bp->dev,
-					   "Failed to post proc WC entry.\n");
-				goto free_mem;
-			}
-			/* Now need to use the transform Key/Mask */
-			key = &tkey;
-			mask = &tmask;
-		} else {
-			ulp_mapper_wc_tcam_tbl_post_process(parms->ulp_ctx,
-							    key);
-			ulp_mapper_wc_tcam_tbl_post_process(parms->ulp_ctx,
-							    mask);
-		}
-	}
-
-	if (tbl->tbl_opcode == BNXT_ULP_TCAM_TBL_OPC_ALLOC_WR_REGFILE) {
-		/* allocate the tcam index */
-		aparms->dir = tbl->direction;
-		aparms->tcam_tbl_type = tbl->resource_type;
-		aparms->key = ulp_blob_data_get(key, &tmplen);
-		aparms->key_sz_in_bits = tmplen;
-		aparms->mask = ulp_blob_data_get(mask, &tmplen);
-
-		/* calculate the entry priority */
-		rc = ulp_mapper_priority_opc_process(parms, tbl,
-						     &aparms->priority);
-		if (rc) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "entry priority process failed\n");
-			goto free_mem;
-		}
-
-		rc = tf_alloc_tcam_entry(tfp, aparms);
-		if (rc) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "tcam alloc failed rc=%d.\n", rc);
-			goto free_mem;
-		}
-		idx = aparms->idx;
-		hit = aparms->hit;
-	} else {
-		rc = -EINVAL;
-		/* Need to free the tcam idx, so goto error */
-		goto error;
-	}
-
-	/* Write the tcam index into the regfile*/
-	if (ulp_regfile_write(parms->regfile, tbl->tbl_operand,
-			      (u64)cpu_to_be64(idx))) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Regfile[%d] write failed.\n",
-			   tbl->tbl_operand);
-		rc = -EINVAL;
-		/* Need to free the tcam idx, so goto error */
-		goto error;
-	}
-
-	/* if it is miss then it is same as no search before alloc */
-	if (!hit || tbl->tbl_opcode == BNXT_ULP_TCAM_TBL_OPC_ALLOC_WR_REGFILE) {
-		/*Scan identifier list, allocate identifier and update regfile*/
-		rc = ulp_mapper_tcam_tbl_scan_ident_alloc(parms, tbl);
-		/* Create the result blob */
-		if (!rc)
-			rc = ulp_mapper_tbl_result_build(parms, tbl, &data,
-							 "TCAM Result");
-		/* write the tcam entry */
-		if (!rc)
-			rc = ulp_mapper_tcam_tbl_entry_write(parms, tbl, key,
-							     mask, &data, idx);
-	}
-
-	if (rc)
-		goto error;
-
-	/* Add the tcam index to the flow database */
-	fid_parms->direction = tbl->direction;
-	fid_parms->resource_func = tbl->resource_func;
-	fid_parms->resource_type = tbl->resource_type;
-	fid_parms->critical_resource = tbl->critical_resource;
-	fid_parms->resource_hndl = idx;
-
-	rc = ulp_mapper_fdb_opc_process(parms, tbl, fid_parms);
-	if (rc) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to link resource to flow rc = %d\n",
-			   rc);
-		/* Need to free the identifier, so goto error */
-		goto error;
-	}
-
-done:
-	vfree(aparms);
-	vfree(fid_parms);
-	vfree(free_parms);
-	return 0;
-
-error:
-	free_parms->dir			= tbl->direction;
-	free_parms->tcam_tbl_type	= tbl->resource_type;
-	free_parms->idx			= idx;
-	trc = tf_free_tcam_entry(tfp, free_parms);
-	if (trc)
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to free tcam[%d][%d][%d] on failure\n",
-			   tbl->resource_type, tbl->direction, idx);
-free_mem:
-	vfree(aparms);
-	vfree(fid_parms);
-	vfree(free_parms);
-
-	return rc;
-}
-
-static int
-ulp_mapper_em_tbl_process(struct bnxt_ulp_mapper_parms *parms,
-			  struct bnxt_ulp_mapper_tbl_info *tbl)
-{
-	struct bnxt_ulp_device_params *dparms = parms->device_params;
-	struct tf_delete_em_entry_parms free_parms = { 0 };
-	struct ulp_flow_db_res_params	fid_parms = { 0 };
-	struct tf_insert_em_entry_parms iparms = { 0 };
-	enum bnxt_ulp_byte_order key_order, res_order;
-	struct bnxt_ulp_mapper_key_info	*kflds;
-	enum bnxt_ulp_flow_mem_type mtype;
-	struct ulp_blob key, data;
-	u32 i, num_kflds;
-	struct tf *tfp;
-	int pad = 0;
 	int rc = 0;
-	u16 tmplen;
-	int trc;
+	u64 val64;
 
-	tfp = bnxt_ulp_cntxt_tfp_get(parms->ulp_ctx);
-	rc = bnxt_ulp_cntxt_mem_type_get(parms->ulp_ctx, &mtype);
-	if (rc) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to get the mem type for EM\n");
-		return -EINVAL;
-	}
-
-	kflds = ulp_mapper_key_fields_get(parms, tbl, &num_kflds);
-	if (!kflds || !num_kflds) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to get key fields\n");
-		return -EINVAL;
-	}
-
-	key_order = dparms->em_byte_order;
-	res_order = dparms->em_byte_order;
-
-	/* Initialize the key/result blobs */
-	if (ulp_blob_init(&key, tbl->blob_key_bit_size, key_order) ||
-	    ulp_blob_init(&data, tbl->result_bit_size, res_order)) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "blob inits failed.\n");
-		return -EINVAL;
-	}
-
-	/* create the key */
-	for (i = 0; i < num_kflds; i++) {
-		/* Setup the key */
-		rc = ulp_mapper_field_opc_process(parms, tbl->direction,
-						  &kflds[i].field_info_spec,
-						  &key, 1, "EM Key");
-		if (rc) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "Key field set failed.\n");
-			return rc;
-		}
-	}
-
-	/* if dynamic padding is enabled then add padding to result data */
-	if (dparms->em_dynamic_pad_en) {
-		/* add padding to make sure key is at byte boundary */
-		ulp_blob_pad_align(&key, ULP_BUFFER_ALIGN_8_BITS);
-
-		/* add the pad */
-		pad = dparms->em_blk_align_bits - dparms->em_blk_size_bits;
-		if (pad < 0) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid em blk size and align\n");
-			return -EINVAL;
-		}
-		ulp_blob_pad_push(&data, (u32)pad);
-	}
-
-	/* Create the result data blob */
-	rc = ulp_mapper_tbl_result_build(parms, tbl, &data, "EM Result");
-	if (rc) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to build the result blob\n");
-		return rc;
-	}
-	ulp_mapper_result_dump(parms->ulp_ctx, "EM Result", tbl, &data);
-	if (dparms->em_dynamic_pad_en) {
-		u32 abits = dparms->em_blk_align_bits;
-
-		/* when dynamic padding is enabled merge result + key */
-		rc = ulp_blob_block_merge(&data, &key, abits, pad);
-		if (rc) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to merge the result blob\n");
-			return rc;
-		}
-
-		/* add padding to make sure merged result is at slice boundary*/
-		ulp_blob_pad_align(&data, abits);
-
-		ulp_blob_perform_byte_reverse(&data, ULP_BITS_2_BYTE(abits));
-		ulp_mapper_result_dump(parms->ulp_ctx, "EM Merged Result", tbl,
-				       &data);
-	}
-
-	/* do the transpose for the internal EM keys */
-	if (tbl->resource_type == TF_MEM_INTERNAL) {
-		if (dparms->em_key_align_bytes) {
-			int b = ULP_BYTE_2_BITS(dparms->em_key_align_bytes);
-
-			tmplen = ulp_blob_data_len_get(&key);
-			ulp_blob_pad_push(&key, b - tmplen);
-		}
-		tmplen = ulp_blob_data_len_get(&key);
-		ulp_mapper_result_dump(parms->ulp_ctx, "EM Key Transpose", tbl,
-				       &key);
-	}
-
-	rc = bnxt_ulp_cntxt_tbl_scope_id_get(parms->ulp_ctx,
-					     &iparms.tbl_scope_id);
-	if (rc) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to get table scope rc=%d\n", rc);
-		return rc;
-	}
-
-	/* NOTE: the actual blob size will differ from the size in the tbl
-	 * entry due to the padding.
-	 */
-	iparms.dup_check		= 0;
-	iparms.dir			= tbl->direction;
-	iparms.mem			= tbl->resource_type;
-	iparms.key			= ulp_blob_data_get(&key, &tmplen);
-	iparms.key_sz_in_bits		= tbl->key_bit_size;
-	iparms.em_record		= ulp_blob_data_get(&data, &tmplen);
-	if (tbl->result_bit_size)
-		iparms.em_record_sz_in_bits	= tbl->result_bit_size;
-	else
-		iparms.em_record_sz_in_bits	= tmplen;
-
-	rc = tf_insert_em_entry(tfp, &iparms);
-	if (rc) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to insert em entry rc=%d.\n", rc);
-		return rc;
-	}
-
-	ulp_mapper_em_dump(parms->ulp_ctx, "EM", &key, &data, &iparms);
-	/* tf_dump_tables(tfp, iparms.tbl_scope_id); */
-	/* Mark action process */
-	if (mtype == BNXT_ULP_FLOW_MEM_TYPE_EXT &&
-	    tbl->resource_type == TF_MEM_EXTERNAL)
-		rc = ulp_mapper_mark_gfid_process(parms, tbl, iparms.flow_id);
-	else if (mtype == BNXT_ULP_FLOW_MEM_TYPE_INT &&
-		 tbl->resource_type == TF_MEM_INTERNAL)
-		rc = ulp_mapper_mark_act_ptr_process(parms, tbl);
-	if (rc) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to add mark to flow\n");
-		goto error;
-	}
-
-	/* Link the EM resource to the flow in the flow db */
-	memset(&fid_parms, 0, sizeof(fid_parms));
-	fid_parms.direction		= tbl->direction;
-	fid_parms.resource_func		= tbl->resource_func;
-	fid_parms.resource_type		= tbl->resource_type;
-	fid_parms.critical_resource	= tbl->critical_resource;
-	fid_parms.resource_hndl		= iparms.flow_handle;
-
-	rc = ulp_mapper_fdb_opc_process(parms, tbl, &fid_parms);
-	if (rc) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Fail to link res to flow rc = %d\n",
-			   rc);
-		/* Need to free the identifier, so goto error */
-		goto error;
-	}
-
-	return 0;
-error:
-	free_parms.dir		= iparms.dir;
-	free_parms.mem		= iparms.mem;
-	free_parms.tbl_scope_id	= iparms.tbl_scope_id;
-	free_parms.flow_handle	= iparms.flow_handle;
-
-	trc = tf_delete_em_entry(tfp, &free_parms);
-	if (trc)
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to delete EM entry on failed add\n");
-
-	return rc;
-}
-
-static int
-ulp_mapper_index_tbl_process(struct bnxt_ulp_mapper_parms *parms,
-			     struct bnxt_ulp_mapper_tbl_info *tbl)
-{
-	struct tf_free_tbl_entry_parms free_parms = { 0 };
-	struct bnxt_ulp_glb_resource_info glb_res = { 0 };
-	struct tf_alloc_tbl_entry_parms aparms = { 0 };
-	enum tf_tbl_type tbl_type = tbl->resource_type;
-	struct tf_set_tbl_entry_parms sparms = { 0 };
-	struct tf_get_tbl_entry_parms gparms = { 0 };
-	struct ulp_flow_db_res_params fid_parms;
-	struct ulp_blob	data;
-	bool global = false;
-	bool shared = false;
-	int rc = 0, trc = 0;
-	bool alloc = false;
-	bool write = false;
-	u64 act_rec_size;
-	u32 tbl_scope_id;
-	u64 regval = 0;
-	struct tf *tfp;
-	u16 bit_size;
-	u16 tmplen;
-	u32 index;
-
-	tfp = bnxt_ulp_cntxt_tfp_get(parms->ulp_ctx);
-	/* compute the blob size */
-	bit_size = ulp_mapper_dyn_blob_size_get(parms, tbl);
-
-	/* Initialize the blob data */
-	if (ulp_blob_init(&data, bit_size,
-			  parms->device_params->result_byte_order)) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to initialize index table blob\n");
-		return -EINVAL;
-	}
-
-	/* Get the scope id first */
-	rc = bnxt_ulp_cntxt_tbl_scope_id_get(parms->ulp_ctx, &tbl_scope_id);
-	if (rc) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to get table scope rc=%d\n", rc);
-		return rc;
-	}
-
-	switch (tbl->tbl_opcode) {
-	case BNXT_ULP_INDEX_TBL_OPC_ALLOC_REGFILE:
-		alloc = true;
+	/* Allow the template to manage the reference count */
+	switch (tbl->ref_cnt_opcode) {
+	case BNXT_ULP_REF_CNT_OPC_INC:
+		ULP_GEN_TBL_REF_CNT_INC(entry);
 		break;
-	case BNXT_ULP_INDEX_TBL_OPC_ALLOC_WR_REGFILE:
-		/* Build the entry, alloc an index, write the table, and store
-		 * the data in the regfile.
-		 */
-		alloc = true;
-		write = true;
-		break;
-	case BNXT_ULP_INDEX_TBL_OPC_WR_REGFILE:
-		/* get the index to write to from the regfile and then write
-		 * the table entry.
-		 */
-		if (ulp_regfile_read(parms->regfile,
-				     tbl->tbl_operand,
-				     &regval)) {
-			netdev_dbg(parms->ulp_ctx->bp->dev,
-				   "Failed to get tbl idx from regfile[%d].\n",
-				   tbl->tbl_operand);
+	case BNXT_ULP_REF_CNT_OPC_DEC:
+		/* writes never decrement the ref count */
+		if (tbl->tbl_opcode == BNXT_ULP_GENERIC_TBL_OPC_WRITE)
 			return -EINVAL;
-		}
-		index = be64_to_cpu(regval);
-		/* For external, we need to reverse shift */
-		if (tbl->resource_type == TF_TBL_TYPE_EXT)
-			index = TF_ACT_REC_PTR_2_OFFSET(index);
 
-		write = true;
+		ULP_GEN_TBL_REF_CNT_DEC(entry);
 		break;
-	case BNXT_ULP_INDEX_TBL_OPC_ALLOC_WR_GLB_REGFILE:
-		/* Build the entry, alloc an index, write the table, and store
-		 * the data in the global regfile.
+	case BNXT_ULP_REF_CNT_OPC_NOP:
+		/* Nothing to be done, generally used when
+		 * template gets the ref_cnt to make a decision
 		 */
-		alloc = true;
-		global = true;
-		write = true;
-		glb_res.direction = tbl->direction;
-		glb_res.resource_func = tbl->resource_func;
-		glb_res.resource_type = tbl->resource_type;
-		glb_res.glb_regfile_index = tbl->tbl_operand;
 		break;
-	case BNXT_ULP_INDEX_TBL_OPC_WR_GLB_REGFILE:
-		if (tbl->fdb_opcode != BNXT_ULP_FDB_OPC_NOP) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "Template error, wrong fdb opcode\n");
-			return -EINVAL;
-		}
-		/* get the index to write to from the global regfile and then
-		 * write the table.
+	case BNXT_ULP_REF_CNT_OPC_DEFAULT:
+		/* This is the default case and is backward
+		 * compatible with older templates
 		 */
-		if (ulp_mapper_glb_resource_read(parms->mapper_data,
-						 tbl->direction,
-						 tbl->tbl_operand,
-						 &regval, &shared)) {
-			netdev_dbg(parms->ulp_ctx->bp->dev,
-				   "Failed to get tbl idx from Glb RF[%d].\n",
-				   tbl->tbl_operand);
-			return -EINVAL;
-		}
-		index = be64_to_cpu(regval);
-		/* For external, we need to reverse shift */
-		if (tbl->resource_type == TF_TBL_TYPE_EXT)
-			index = TF_ACT_REC_PTR_2_OFFSET(index);
-		write = true;
+		if (tbl->fdb_opcode != BNXT_ULP_FDB_OPC_NOP)
+			ULP_GEN_TBL_REF_CNT_INC(entry);
 		break;
-	case BNXT_ULP_INDEX_TBL_OPC_RD_REGFILE:
-		/* The read is different from the rest and can be handled here
-		 * instead of trying to use common code.  Simply read the table
-		 * with the index from the regfile, scan and store the
-		 * identifiers, and return.
-		 */
-		if (tbl->resource_type == TF_TBL_TYPE_EXT) {
-			/* Not currently supporting with EXT */
-			netdev_dbg(parms->ulp_ctx->bp->dev,
-				   "Ext Table Read Opcode not supported.\n");
-			return -EINVAL;
-		}
-		if (ulp_regfile_read(parms->regfile,
-				     tbl->tbl_operand, &regval)) {
-			netdev_dbg(parms->ulp_ctx->bp->dev,
-				   "Failed to get tbl idx from regfile[%d]\n",
-				   tbl->tbl_operand);
-			return -EINVAL;
-		}
-		index = be64_to_cpu(regval);
-		gparms.dir = tbl->direction;
-		gparms.type = tbl->resource_type;
-		gparms.data = ulp_blob_data_get(&data, &tmplen);
-		gparms.data_sz_in_bytes = ULP_BITS_2_BYTE(tbl->result_bit_size);
-		gparms.idx = index;
-		rc = tf_get_tbl_entry(tfp, &gparms);
-		if (rc) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to read the tbl entry %d:%d\n",
-				   tbl->resource_type, index);
-			return rc;
-		}
-		/* Scan the fields in the entry and push them into the regfile.
-		 */
-		rc = ulp_mapper_tbl_ident_scan_ext(parms, tbl,
-						   gparms.data,
-						   gparms.data_sz_in_bytes,
-						   data.byte_order);
-		if (rc) {
-			netdev_dbg(parms->ulp_ctx->bp->dev,
-				   "Failed to get flds on tbl read rc=%d\n",
-				   rc);
-			return rc;
-		}
-		return 0;
 	default:
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid index table opcode %d\n",
-			   tbl->tbl_opcode);
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid REF_CNT_OPC %d\n",
+			   tbl->ref_cnt_opcode);
 		return -EINVAL;
 	}
 
-	if (write) {
-		/* Get the result fields list */
-		rc = ulp_mapper_tbl_result_build(parms,
-						 tbl,
-						 &data,
-						 "Indexed Result");
+	if (tbl->tbl_opcode == BNXT_ULP_GENERIC_TBL_OPC_READ) {
+		/* Add ref_cnt to the regfile for template to use. */
+		val64 = (u32)ULP_GEN_TBL_REF_CNT(entry);
+		val64 = cpu_to_be64(val64);
+		rc = ulp_regfile_write(parms->regfile,
+				       BNXT_ULP_RF_IDX_REF_CNT,
+				       val64);
 		if (rc) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to build the result blob\n");
+			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to write regfile[ref_cnt]\n");
 			return rc;
 		}
 	}
 
-	if (alloc) {
-		aparms.dir		= tbl->direction;
-		tbl_type = ulp_mapper_dyn_tbl_type_get(parms, tbl,
-						       &data, &tmplen);
-		aparms.type = tbl_type;
-		aparms.tbl_scope_id	= tbl_scope_id;
-
-		/* All failures after the alloc succeeds require a free */
-		rc = tf_alloc_tbl_entry(tfp, &aparms);
-		if (rc) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "Alloc table[%s][%s] failed rc=%d\n",
-				   tf_tbl_type_2_str(aparms.type),
-				   tf_dir_2_str(tbl->direction), rc);
-			return rc;
-		}
-		index = aparms.idx;
-
-		/* Store the index in the regfile since we either allocated it
-		 * or it was a hit.
-		 *
-		 * Calculate the idx for the result record, for external EM the
-		 * offset needs to be shifted accordingly.
-		 * If external non-inline table types are used then need to
-		 * revisit this logic.
-		 */
-		if (tbl->resource_type == TF_TBL_TYPE_EXT)
-			regval = TF_ACT_REC_OFFSET_2_PTR(index);
-		else
-			regval = index;
-		regval = cpu_to_be64(regval);
-
-		if (global) {
-			/* Shared resources are never allocated through this
-			 * method, so the shared flag is always false.
-			 */
-			rc = ulp_mapper_glb_resource_write(parms->mapper_data,
-							   &glb_res, regval,
-							   false);
-		} else {
-			rc = ulp_regfile_write(parms->regfile,
-					       tbl->tbl_operand, regval);
-		}
-		if (rc) {
-			netdev_dbg(parms->ulp_ctx->bp->dev,
-				   "Failed to write %s regfile[%d] rc=%d\n",
-				   (global) ? "global" : "reg",
-				   tbl->tbl_operand, rc);
-			goto error;
-		}
-	}
-
-	if (write) {
-		sparms.dir = tbl->direction;
-		sparms.data = ulp_blob_data_get(&data, &tmplen);
-		tbl_type = ulp_mapper_dyn_tbl_type_get(parms, tbl, &data,
-						       &tmplen);
-		sparms.type = tbl_type;
-		sparms.data_sz_in_bytes = ULP_BITS_2_BYTE(tmplen);
-		sparms.idx = index;
-		sparms.tbl_scope_id = tbl_scope_id;
-		if (shared)
-			tfp = bnxt_ulp_cntxt_shared_tfp_get(parms->ulp_ctx);
-		rc = tf_set_tbl_entry(tfp, &sparms);
-		if (rc) {
-			netdev_dbg(parms->ulp_ctx->bp->dev,
-				   "Index table[%s][%s][%x] write fail rc=%d\n",
-				   tf_tbl_type_2_str(sparms.type),
-				   tf_dir_2_str(sparms.dir),
-				   sparms.idx, rc);
-			goto error;
-		}
-		netdev_dbg(parms->ulp_ctx->bp->dev,
-			   "Index table[%s][%s][%x] write successful.\n",
-			   tf_tbl_type_2_str(sparms.type),
-			   tf_dir_2_str(sparms.dir), sparms.idx);
-
-		/* Calculate action record size */
-		if (tbl->resource_type == TF_TBL_TYPE_EXT) {
-			act_rec_size = (ULP_BITS_2_BYTE_NR(tmplen) + 15) / 16;
-			act_rec_size--;
-			if (ulp_regfile_write(parms->regfile,
-					      BNXT_ULP_RF_IDX_ACTION_REC_SIZE,
-					      cpu_to_be64(act_rec_size)))
-				netdev_dbg(parms->ulp_ctx->bp->dev,
-					   "Failed write the act rec size\n");
-		}
-	}
-
-	/* Link the resource to the flow in the flow db */
-	memset(&fid_parms, 0, sizeof(fid_parms));
-	fid_parms.direction	= tbl->direction;
-	fid_parms.resource_func	= tbl->resource_func;
-	fid_parms.resource_type	= tbl_type;
-	fid_parms.resource_sub_type = tbl->resource_sub_type;
-	fid_parms.resource_hndl	= index;
-	fid_parms.critical_resource = tbl->critical_resource;
-
-	rc = ulp_mapper_fdb_opc_process(parms, tbl, &fid_parms);
-	if (rc) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to link resource to flow rc = %d\n",
-			   rc);
-		goto error;
-	}
-
-	/* Perform the VF rep action */
-	rc = ulp_mapper_mark_vfr_idx_process(parms, tbl);
-	if (rc) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to add vfr mark rc = %d\n", rc);
-		goto error;
-	}
-	return rc;
-error:
-	/* Shared resources are not freed */
-	if (shared)
-		return rc;
-	/* Free the allocated resource since we failed to either
-	 * write to the entry or link the flow
-	 */
-	free_parms.dir	= tbl->direction;
-	free_parms.type	= tbl_type;
-	free_parms.idx	= index;
-	free_parms.tbl_scope_id = tbl_scope_id;
-
-	trc = tf_free_tbl_entry(tfp, &free_parms);
-	if (trc)
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to free tbl entry on failure\n");
-
-	return rc;
-}
-
-static int
-ulp_mapper_if_tbl_process(struct bnxt_ulp_mapper_parms *parms,
-			  struct bnxt_ulp_mapper_tbl_info *tbl)
-{
-	struct tf_set_if_tbl_entry_parms iftbl_params = { 0 };
-	struct tf_get_if_tbl_entry_parms get_parms = { 0 };
-	enum bnxt_ulp_if_tbl_opc if_opc = tbl->tbl_opcode;
-	struct ulp_blob	data, res_blob;
-	struct tf *tfp;
-	u32 res_size;
-	u16 tmplen;
-	int rc = 0;
-	u64 idx;
-
-	tfp = bnxt_ulp_cntxt_tfp_get(parms->ulp_ctx);
-	/* Initialize the blob data */
-	if (ulp_blob_init(&data, tbl->result_bit_size,
-			  parms->device_params->result_byte_order)) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed initial index table blob\n");
-		return -EINVAL;
-	}
-
-	/* create the result blob */
-	rc = ulp_mapper_tbl_result_build(parms, tbl, &data, "IFtable Result");
-	if (rc) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to build the result blob\n");
-		return rc;
-	}
-
-	/* Get the index details */
-	switch (if_opc) {
-	case BNXT_ULP_IF_TBL_OPC_WR_COMP_FIELD:
-		idx = ULP_COMP_FLD_IDX_RD(parms, tbl->tbl_operand);
-		break;
-	case BNXT_ULP_IF_TBL_OPC_WR_REGFILE:
-		if (ulp_regfile_read(parms->regfile, tbl->tbl_operand, &idx)) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "regfile[%d] read oob\n",
-				   tbl->tbl_operand);
-			return -EINVAL;
-		}
-		idx = be64_to_cpu(idx);
-		break;
-	case BNXT_ULP_IF_TBL_OPC_WR_CONST:
-		idx = tbl->tbl_operand;
-		break;
-	case BNXT_ULP_IF_TBL_OPC_RD_COMP_FIELD:
-		/* Initialize the result blob */
-		if (ulp_blob_init(&res_blob, tbl->result_bit_size,
-				  parms->device_params->result_byte_order)) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed initial result blob\n");
-			return -EINVAL;
-		}
-
-		/* read the interface table */
-		idx = ULP_COMP_FLD_IDX_RD(parms, tbl->tbl_operand);
-		res_size = ULP_BITS_2_BYTE(tbl->result_bit_size);
-		get_parms.dir = tbl->direction;
-		get_parms.type = tbl->resource_type;
-		get_parms.idx = idx;
-		get_parms.data = ulp_blob_data_get(&res_blob, &tmplen);
-		get_parms.data_sz_in_bytes = res_size;
-
-		rc = tf_get_if_tbl_entry(tfp, &get_parms);
-		if (rc) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "Get table[%d][%s][%x] failed rc=%d\n",
-				   get_parms.type,
-				   tf_dir_2_str(get_parms.dir),
-				   get_parms.idx, rc);
-			return rc;
-		}
-		rc = ulp_mapper_tbl_ident_scan_ext(parms, tbl,
-						   res_blob.data,
-						   res_size,
-						   res_blob.byte_order);
-		if (rc)
-			netdev_dbg(parms->ulp_ctx->bp->dev, "Scan and extract failed rc=%d\n", rc);
-		return rc;
-	case BNXT_ULP_IF_TBL_OPC_NOT_USED:
-		return rc; /* skip it */
-	default:
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid tbl index opcode\n");
-		return -EINVAL;
-	}
-
-	/* Perform the tf table set by filling the set params */
-	iftbl_params.dir = tbl->direction;
-	iftbl_params.type = tbl->resource_type;
-	iftbl_params.data = ulp_blob_data_get(&data, &tmplen);
-	iftbl_params.data_sz_in_bytes = ULP_BITS_2_BYTE(tmplen);
-	iftbl_params.idx = idx;
-
-	rc = tf_set_if_tbl_entry(tfp, &iftbl_params);
-	if (rc) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Set table[%d][%s][%x] failed rc=%d\n",
-			   iftbl_params.type,/* TBD: add tf_if_tbl_2_str */
-			   tf_dir_2_str(iftbl_params.dir),
-			   iftbl_params.idx, rc);
-		return rc;
-	}
-	netdev_dbg(parms->ulp_ctx->bp->dev,
-		   "Set table[%s][%s][%x] success.\n",
-		   tf_if_tbl_2_str(iftbl_params.type),
-		   tf_dir_2_str(iftbl_params.dir),
-		   iftbl_params.idx);
-
-	/* TBD: Need to look at the need to store idx in flow db for restore
-	 * the table to its original state on deletion of this entry.
-	 */
 	return rc;
 }
 
@@ -2709,18 +2500,20 @@ ulp_mapper_gen_tbl_process(struct bnxt_ulp_mapper_parms *parms,
 			   struct bnxt_ulp_mapper_tbl_info *tbl)
 {
 	struct ulp_mapper_gen_tbl_entry gen_tbl_ent = { 0 }, *g;
-	struct ulp_mapper_gen_tbl_list *gen_tbl_list;
 	struct ulp_gen_hash_entry_params *hash_entry = NULL;
+	struct ulp_mapper_gen_tbl_list *gen_tbl_list;
 	struct ulp_flow_db_res_params fid_parms;
 	struct bnxt_ulp_mapper_key_info *kflds;
-	u32 i, num_kflds = 0, key_index = 0;
+	enum ulp_gen_list_search_flag list_srch = ULP_GEN_LIST_SEARCH_MISSED;
+	u32 i, num_kflds = 0, key_index = 0, num_par_kflds = 0, pad = 0;
 	u32 gen_tbl_miss = 1, fdb_write = 0;
 	struct ulp_blob key, data;
-	u16 tmplen = 0, byte_data_size = 0;
+	u16 keylen, datalen = 0;
 	u8 *byte_data;
 	u8 *cache_key;
 	int tbl_idx;
 	int rc = 0;
+	u64 ref_cnt;
 
 	/* Get the key fields list and build the key. */
 	kflds = ulp_mapper_key_fields_get(parms, tbl, &num_kflds);
@@ -2729,25 +2522,39 @@ ulp_mapper_gen_tbl_process(struct bnxt_ulp_mapper_parms *parms,
 		return -EINVAL;
 	}
 
-	if (ulp_blob_init(&key, tbl->key_bit_size,
-			  parms->device_params->key_byte_order)) {
+	/* Get the partial key list number*/
+	num_par_kflds = ulp_mapper_partial_key_fields_get(parms, tbl);
+
+	if (num_par_kflds)
+		pad = ULP_BYTE_2_BITS(sizeof(u8)) -
+		ULP_BITS_IS_BYTE_NOT_ALIGNED(tbl->key_bit_size);
+
+	if (ulp_blob_init(&key, tbl->key_bit_size + pad +
+			   tbl->partial_key_bit_size,
+			   parms->device_params->key_byte_order)) {
 		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to alloc blob\n");
 		return -EINVAL;
 	}
-	for (i = 0; i < num_kflds; i++) {
+	for (i = 0; i < num_kflds + num_par_kflds; i++) {
 		/* Setup the key */
 		rc = ulp_mapper_field_opc_process(parms, tbl->direction,
 						  &kflds[i].field_info_spec,
 						  &key, 1, "Gen Tbl Key");
 		if (rc) {
 			netdev_dbg(parms->ulp_ctx->bp->dev,
-				   "Failed to create key for Gen tbl rc=%d\n",
-				   rc);
+				   "Failed to create key for Gen tbl rc=%d\n", rc);
 			return -EINVAL;
+		}
+		/* pad for the alignment between exact key and partial key */
+		if (num_par_kflds && i == num_kflds - 1) {
+			if (ulp_blob_pad_push(&key, pad)) {
+				netdev_dbg(parms->ulp_ctx->bp->dev, "key padding failed\n");
+				return -EINVAL;
+			}
 		}
 	}
 
-	/* Calculate the table index for the generic table*/
+	/* Calculate the table index for the generic table */
 	tbl_idx = ulp_mapper_gen_tbl_idx_calculate(parms->ulp_ctx, tbl->resource_sub_type,
 						   tbl->direction);
 	if (tbl_idx < 0) {
@@ -2757,47 +2564,78 @@ ulp_mapper_gen_tbl_process(struct bnxt_ulp_mapper_parms *parms,
 	}
 
 	/* The_key is a byte array convert it to a search index */
-	cache_key = ulp_blob_data_get(&key, &tmplen);
+	cache_key = ulp_blob_data_get(&key, &keylen);
 	ulp_mapper_gen_tbl_dump(parms->ulp_ctx,
 				tbl->resource_sub_type, tbl->direction, &key);
 	/* get the generic table  */
 	gen_tbl_list = &parms->mapper_data->gen_tbl_list[tbl_idx];
 
+	/* perform basic validation of generic table */
+	if ((gen_tbl_list->tbl_type == BNXT_ULP_GEN_TBL_TYPE_HASH_LIST &&
+	     !gen_tbl_list->hash_tbl) || !gen_tbl_list->mem_data) {
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Uninitialized gen table index %x:%x\n",
+			   tbl->resource_sub_type, tbl->direction);
+		return -EINVAL;
+	}
+
 	/* Check if generic hash table */
-	if (gen_tbl_list->hash_tbl) {
+	if (gen_tbl_list->tbl_type == BNXT_ULP_GEN_TBL_TYPE_HASH_LIST) {
 		if (tbl->gen_tbl_lkup_type !=
 		    BNXT_ULP_GENERIC_TBL_LKUP_TYPE_HASH) {
 			netdev_dbg(parms->ulp_ctx->bp->dev, "%s: Invalid template lkup type\n",
 				   gen_tbl_list->gen_tbl_name);
 			return -EINVAL;
 		}
-
-		hash_entry = rhashtable_lookup_fast(gen_tbl_list->hash_tbl,
-						    cache_key,
+		hash_entry = rhashtable_lookup_fast(gen_tbl_list->hash_tbl, cache_key,
 						    gen_tbl_list->hash_tbl_params);
-	} else {
+		if (hash_entry) {
+			hash_entry->search_flag = ULP_GEN_HASH_SEARCH_FOUND;
+			/* store the hash index in the fdb */
+			key_index = hash_entry->hash_index;
+		}
+	} else if (gen_tbl_list->tbl_type == BNXT_ULP_GEN_TBL_TYPE_KEY_LIST) {
 		/* convert key to index directly */
-		if (ULP_BITS_2_BYTE(tmplen) > (int)sizeof(key_index)) {
+		if (ULP_BITS_2_BYTE(keylen) > (int)sizeof(key_index)) {
 			netdev_dbg(parms->ulp_ctx->bp->dev, "%s: keysize is bigger then 4 bytes\n",
 				   gen_tbl_list->gen_tbl_name);
 			return -EINVAL;
 		}
-		memcpy(&key_index, cache_key, ULP_BITS_2_BYTE(tmplen));
+		memcpy(&key_index, cache_key, ULP_BITS_2_BYTE(keylen));
 		/* Get the generic table entry */
 		if (ulp_mapper_gen_tbl_entry_get(parms->ulp_ctx, gen_tbl_list, key_index,
 						 &gen_tbl_ent))
 			return -EINVAL;
+	} else if (gen_tbl_list->tbl_type ==
+		   BNXT_ULP_GEN_TBL_TYPE_SIMPLE_LIST) {
+		list_srch = ulp_gen_tbl_simple_list_search(gen_tbl_list,
+							   cache_key,
+							   &key_index);
+		/* Get the generic table entry */
+		if (ulp_mapper_gen_tbl_entry_get(parms->ulp_ctx, gen_tbl_list,
+						 key_index,
+						 &gen_tbl_ent))
+			return -EINVAL;
 	}
+
 	switch (tbl->tbl_opcode) {
 	case BNXT_ULP_GENERIC_TBL_OPC_READ:
-		if (gen_tbl_list->hash_tbl) {
+		if (gen_tbl_list->tbl_type == BNXT_ULP_GEN_TBL_TYPE_HASH_LIST &&
+		    gen_tbl_list->hash_tbl) {
+			if (hash_entry && hash_entry->search_flag != ULP_GEN_HASH_SEARCH_FOUND)
+				break; /* nothing to be done , no entry */
+		} else if (gen_tbl_list->tbl_type ==
+			   BNXT_ULP_GEN_TBL_TYPE_SIMPLE_LIST) {
+			if (list_srch == ULP_GEN_LIST_SEARCH_MISSED ||
+			    list_srch == ULP_GEN_LIST_SEARCH_FULL)
+				break;
+		}
+		if (gen_tbl_list->hash_tbl)
 			if (!hash_entry)
 				break; /* nothing to be done , no entry */
-		}
 
 		/* check the reference count */
 		if ((gen_tbl_list->hash_tbl && hash_entry->entry.hash_ref_count) ||
-		    (gen_tbl_ent.ref_count && ULP_GEN_TBL_REF_CNT(&gen_tbl_ent))) {
+		     (gen_tbl_ent.ref_count && ULP_GEN_TBL_REF_CNT(&gen_tbl_ent))) {
 			if (gen_tbl_list->hash_tbl)
 				g = &hash_entry->entry;
 			else
@@ -2808,17 +2646,12 @@ ulp_mapper_gen_tbl_process(struct bnxt_ulp_mapper_parms *parms,
 							   g->byte_data_size,
 							   g->byte_order);
 			if (rc) {
-				netdev_dbg(parms->ulp_ctx->bp->dev,
-					   "Failed to scan ident list\n");
+				netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to scan ident list\n");
 				return -EINVAL;
 			}
-			if (tbl->fdb_opcode != BNXT_ULP_FDB_OPC_NOP) {
-				/* increment the reference count */
-				if (gen_tbl_list->hash_tbl)
-					hash_entry->entry.hash_ref_count++;
-				else
-					ULP_GEN_TBL_REF_CNT_INC(&gen_tbl_ent);
-			}
+
+			if (hash_entry && tbl->fdb_opcode != BNXT_ULP_FDB_OPC_NOP)
+				hash_entry->entry.hash_ref_count++;
 
 			/* it is a hit */
 			gen_tbl_miss = 0;
@@ -2826,10 +2659,17 @@ ulp_mapper_gen_tbl_process(struct bnxt_ulp_mapper_parms *parms,
 		}
 		break;
 	case BNXT_ULP_GENERIC_TBL_OPC_WRITE:
+		if (gen_tbl_list->tbl_type ==
+		    BNXT_ULP_GEN_TBL_TYPE_SIMPLE_LIST) {
+			if (list_srch == ULP_GEN_LIST_SEARCH_FULL) {
+				netdev_dbg(parms->ulp_ctx->bp->dev, "failed to add gen entry\n");
+				return -ENOMEM;
+			}
+		}
 		/* Initialize the blob data */
 		if (ulp_blob_init(&data, tbl->result_bit_size,
 				  gen_tbl_list->container.byte_order)) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed initial index table blob\n");
+			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed initial result blob\n");
 			return -EINVAL;
 		}
 
@@ -2840,40 +2680,53 @@ ulp_mapper_gen_tbl_process(struct bnxt_ulp_mapper_parms *parms,
 			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to build the result blob\n");
 			return rc;
 		}
+		byte_data = ulp_blob_data_get(&data, &datalen);
 
-		byte_data = ulp_blob_data_get(&data, &byte_data_size);
-
-		if (gen_tbl_list->hash_tbl) {
+		if (gen_tbl_list->tbl_type == BNXT_ULP_GEN_TBL_TYPE_HASH_LIST &&
+		    gen_tbl_list->hash_tbl) {
 			hash_entry = kzalloc(sizeof(*hash_entry) +
-						ULP_BITS_2_BYTE(tmplen), GFP_KERNEL);
+						ULP_BITS_2_BYTE(keylen), GFP_KERNEL);
 			if (!hash_entry)
 				return -ENOMEM;
 
-			memcpy(hash_entry->key_data, cache_key, ULP_BITS_2_BYTE(tmplen));
-			hash_entry->key_length = ULP_BITS_2_BYTE(tmplen);
+			memcpy(hash_entry->key_data, cache_key, ULP_BITS_2_BYTE(keylen));
+			hash_entry->key_length = ULP_BITS_2_BYTE(datalen);
 
-			hash_entry->entry.byte_data_size = byte_data_size;
+			hash_entry->entry.byte_data_size = datalen;
 			hash_entry->entry.byte_data =
-				vzalloc(ULP_BITS_2_BYTE(byte_data_size));
+				vzalloc(ULP_BITS_2_BYTE(datalen));
 			hash_entry->entry.byte_order = gen_tbl_list->container.byte_order;
 			memcpy(hash_entry->entry.byte_data, byte_data,
-			       ULP_BITS_2_BYTE(byte_data_size));
+			       ULP_BITS_2_BYTE(datalen));
 			rc = rhashtable_insert_fast(gen_tbl_list->hash_tbl, &hash_entry->node,
 						    gen_tbl_list->hash_tbl_params);
-			hash_entry->entry.hash_ref_count++;
+			if (tbl->fdb_opcode != BNXT_ULP_FDB_OPC_NOP)
+				hash_entry->entry.hash_ref_count++;
+			/* store the hash index in the fdb */
+			key_index = hash_entry->hash_index;
 		} else {
-			rc = ulp_mapper_gen_tbl_entry_data_set(parms->ulp_ctx,
-							       &gen_tbl_ent,
-							       byte_data_size, byte_data,
-							       ULP_BITS_2_BYTE(byte_data_size));
-			if (rc) {
-				netdev_dbg(parms->ulp_ctx->bp->dev,
-					   "Failed to write generic table\n");
-				return -EINVAL;
+			/* check the reference count and ignore ref_cnt if NOP.
+			 * NOP allows a write as an update.
+			 */
+			if (tbl->ref_cnt_opcode != BNXT_ULP_REF_CNT_OPC_NOP &&
+			    ULP_GEN_TBL_REF_CNT(&gen_tbl_ent)) {
+				/* a hit then error */
+				netdev_dbg(parms->ulp_ctx->bp->dev, "generic entry already present\n");
+				return -EINVAL; /* success */
 			}
 
-			/* increment the reference count */
-			ULP_GEN_TBL_REF_CNT_INC(&gen_tbl_ent);
+			rc = ulp_mapper_gen_tbl_entry_data_set(parms->ulp_ctx,
+							       gen_tbl_list,
+							       &gen_tbl_ent,
+							       cache_key,
+							       ULP_BITS_2_BYTE(keylen),
+							       byte_data,
+							       ULP_BITS_2_BYTE(datalen));
+			if (rc) {
+				netdev_dbg(parms->ulp_ctx->bp->dev,
+						"Failed to write generic table\n");
+				return -EINVAL;
+			}
 		}
 
 		fdb_write = 1;
@@ -2908,11 +2761,41 @@ ulp_mapper_gen_tbl_process(struct bnxt_ulp_mapper_parms *parms,
 				   fid_parms.key_data);
 		}
 		fid_parms.critical_resource = tbl->critical_resource;
+		ulp_flow_db_shared_session_set(&fid_parms, tbl->session_type);
 
 		rc = ulp_mapper_fdb_opc_process(parms, tbl, &fid_parms);
-		if (rc)
+		if (rc) {
 			netdev_dbg(parms->ulp_ctx->bp->dev, "Fail to add gen ent flowdb %d\n", rc);
+			return rc;
+		}
+
+		/* Reset the in-flight RID when generic table is written and the
+		 * rid has been pushed into a handle (rid or fid).  Once it has
+		 * been written, we have persistent accounting of the resources.
+		 */
+		if (tbl->tbl_opcode == BNXT_ULP_GENERIC_TBL_OPC_WRITE &&
+		    (tbl->fdb_opcode == BNXT_ULP_FDB_OPC_PUSH_RID_REGFILE ||
+		     tbl->fdb_opcode == BNXT_ULP_FDB_OPC_PUSH_FID))
+			parms->rid = 0;
+
+		if (hash_entry && tbl->tbl_opcode == BNXT_ULP_GENERIC_TBL_OPC_READ) {
+			ref_cnt = hash_entry->entry.hash_ref_count;
+			/* Add ref_cnt to the regfile for template to use. */
+			ref_cnt = cpu_to_be64(ref_cnt);
+			rc = ulp_regfile_write(parms->regfile, BNXT_ULP_RF_IDX_REF_CNT,
+					       ref_cnt);
+			if (rc) {
+				netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to write regfile[ref_cnt]\n");
+				return rc;
+			}
+
+		} else {
+			if (gen_tbl_ent.ref_count)
+				rc = ulp_mapper_gen_tbl_ref_cnt_process(parms, tbl,
+									&gen_tbl_ent);
+		}
 	}
+
 	return rc;
 }
 
@@ -2920,7 +2803,9 @@ static int
 ulp_mapper_ctrl_tbl_process(struct bnxt_ulp_mapper_parms *parms,
 			    struct bnxt_ulp_mapper_tbl_info *tbl)
 {
+	u64 val64 = 0;
 	int rc = 0;
+	u32 rid;
 
 	/* process the fdb opcode for alloc push */
 	if (tbl->fdb_opcode == BNXT_ULP_FDB_OPC_ALLOC_RID_REGFILE) {
@@ -2929,7 +2814,215 @@ ulp_mapper_ctrl_tbl_process(struct bnxt_ulp_mapper_parms *parms,
 			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to do fdb alloc\n");
 			return rc;
 		}
+	} else if (tbl->fdb_opcode == BNXT_ULP_FDB_OPC_DELETE_RID_REGFILE) {
+		rc = ulp_regfile_read(parms->regfile, tbl->fdb_operand, &val64);
+		if (rc) {
+			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to get RID from regfile\n");
+			return rc;
+		}
+		rid = be64_to_cpu(val64);
+		rc = ulp_mapper_resources_free(parms->ulp_ctx,
+					       BNXT_ULP_FDB_TYPE_RID,
+					       rid,
+					       NULL);
 	}
+
+	return rc;
+}
+
+static int
+ulp_mapper_vnic_tbl_process(struct bnxt_ulp_mapper_parms *parms,
+			    struct bnxt_ulp_mapper_tbl_info *tbl)
+{
+	struct ulp_flow_db_res_params fid_parms;
+	struct bnxt *bp = parms->ulp_ctx->bp;
+	uint16_t vnic_idx = 0, vnic_id = 0;
+	int32_t rc = 0;
+
+	switch (tbl->resource_sub_type) {
+	case BNXT_ULP_RESOURCE_SUB_TYPE_VNIC_TABLE_QUEUE:
+		if (tbl->tbl_opcode != BNXT_ULP_VNIC_TBL_OPC_ALLOC_WR_REGFILE) {
+			netdev_err(bp->dev, "Invalid vnic table opcode\n");
+			return -EINVAL;
+		}
+		rc = bnxt_queue_action_create(parms, &vnic_idx, &vnic_id);
+		if (rc) {
+			netdev_err(bp->dev, "Failed create queue action\n");
+			return rc;
+		}
+		break;
+	default:
+		netdev_err(bp->dev, "Invalid vnic table sub type\n");
+		return -EINVAL;
+	}
+
+	/* Link the created vnic to the flow in the flow db */
+	memset(&fid_parms, 0, sizeof(fid_parms));
+	fid_parms.direction	= tbl->direction;
+	fid_parms.resource_func	= tbl->resource_func;
+	fid_parms.resource_type	= tbl->resource_type;
+	fid_parms.resource_sub_type = tbl->resource_sub_type;
+	fid_parms.resource_hndl	= vnic_idx;
+	fid_parms.critical_resource = tbl->critical_resource;
+	rc = ulp_mapper_fdb_opc_process(parms, tbl, &fid_parms);
+	if (rc) {
+		netdev_err(bp->dev, "Failed to link resource to flow rc = %d\n", rc);
+		return rc;
+	}
+	rc = ulp_regfile_write(parms->regfile, tbl->tbl_operand,
+			       (uint64_t)cpu_to_be64(vnic_id));
+	if (rc)
+		netdev_err(bp->dev, "Failed to write regfile[%d] rc=%d\n",
+			   tbl->tbl_operand, rc);
+
+	netdev_dbg(bp->dev, "Vnic id =0x%x\n", vnic_id);
+	return rc;
+}
+
+/* Free the vnic resource */
+static int32_t
+ulp_mapper_vnic_tbl_res_free(__maybe_unused struct bnxt_ulp_context *ulp,
+			     struct tf *tfp,
+			     struct ulp_flow_db_res_params *res)
+{
+	uint16_t vnic_idx = res->resource_hndl;
+
+	if (res->resource_sub_type ==
+	    BNXT_ULP_RESOURCE_SUB_TYPE_VNIC_TABLE_QUEUE)
+		return bnxt_queue_action_delete(tfp, vnic_idx);
+
+	return -EINVAL;
+}
+
+static int32_t
+ulp_mapper_udcc_v6subnet_tbl_process(struct bnxt_ulp_mapper_parms *parms,
+				     struct bnxt_ulp_mapper_tbl_info *tbl)
+{
+	struct ulp_flow_db_res_params fid_parms;
+	struct bnxt *bp = parms->ulp_ctx->bp;
+	struct bnxt_ulp_mapper_key_info *kflds;
+	u16 tmplen = 0, byte_data_size = 0;
+	struct ulp_blob key, mask, data;
+	u16 subnet_hndl = 0;
+	u32 i, num_kflds = 0;
+	u8 *byte_data;
+	u8 *byte_key;
+	u8 *byte_mask;
+	int32_t rc = 0;
+
+	/* Get the key fields list and build the key. */
+	kflds = ulp_mapper_key_fields_get(parms, tbl, &num_kflds);
+	if (!kflds || !num_kflds) {
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to get key fields\n");
+		return -EINVAL;
+	}
+
+	if (ulp_blob_init(&key, tbl->key_bit_size,
+			  BNXT_ULP_BYTE_ORDER_BE)) {
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to alloc key blob\n");
+		return -EINVAL;
+	}
+
+	if (ulp_blob_init(&mask, tbl->key_bit_size,
+			  BNXT_ULP_BYTE_ORDER_BE)) {
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to alloc mask blob\n");
+		return -EINVAL;
+	}
+
+	for (i = 0; i < num_kflds; i++) {
+		/* Setup the key */
+		rc = ulp_mapper_field_opc_process(parms, tbl->direction,
+						  &kflds[i].field_info_spec,
+						  &key, 1, "UDCC v6subnet Key");
+		if (rc) {
+			netdev_dbg(parms->ulp_ctx->bp->dev,
+				   "Failed to create key for v6subnet tbl rc=%d\n",
+				   rc);
+			return -EINVAL;
+		}
+		/* Setup the mask */
+		rc = ulp_mapper_field_opc_process(parms, tbl->direction,
+						  &kflds[i].field_info_mask,
+						  &mask, 0, "UDCC v6subnet Mask");
+		if (rc) {
+			netdev_dbg(parms->ulp_ctx->bp->dev, "Mask field set failed %s\n",
+				   kflds[i].field_info_mask.description);
+			return -EINVAL;
+		}
+	}
+
+	netdev_dbg(parms->ulp_ctx->bp->dev, "UDCC v6subnet Tbl[%s] - Dump Key\n",
+		   (tbl->direction == TF_DIR_RX) ? "RX" : "TX");
+	ulp_mapper_blob_dump(parms->ulp_ctx, &key);
+	netdev_dbg(parms->ulp_ctx->bp->dev, "UDCC v6subnet Tbl[%s] - Dump Mask\n",
+		   (tbl->direction == TF_DIR_RX) ? "RX" : "TX");
+	ulp_mapper_blob_dump(parms->ulp_ctx, &mask);
+
+	/* Initialize the blob data */
+	if (ulp_blob_init(&data, tbl->result_bit_size,
+			  BNXT_ULP_BYTE_ORDER_BE)) {
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed initial index table blob\n");
+		return -EINVAL;
+	}
+
+	/* Get the result fields list */
+	rc = ulp_mapper_tbl_result_build(parms, tbl, &data,
+					 "UDCC v6subnet Tbl Result");
+	if (rc) {
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to build the result blob\n");
+		return rc;
+	}
+
+	/* The_key is a byte array convert it to a search index */
+	byte_key = ulp_blob_data_get(&key, &tmplen);
+	byte_mask = ulp_blob_data_get(&mask, &tmplen);
+	byte_data = ulp_blob_data_get(&data, &byte_data_size);
+
+	rc = bnxt_ulp_tf_v6_subnet_add(bp, byte_key, byte_mask,
+				       byte_data, &subnet_hndl);
+	if (rc) {
+		netdev_err(bp->dev, "Failed to add v6 subnet rc=%d\n", rc);
+		return rc;
+	}
+
+	/* Link the created to the flow in the flow db */
+	memset(&fid_parms, 0, sizeof(fid_parms));
+	fid_parms.direction	= tbl->direction;
+	fid_parms.resource_func	= tbl->resource_func;
+	fid_parms.resource_type	= tbl->resource_type;
+	fid_parms.resource_sub_type = tbl->resource_sub_type;
+	fid_parms.resource_hndl	= subnet_hndl;
+	fid_parms.critical_resource = tbl->critical_resource;
+	rc = ulp_mapper_fdb_opc_process(parms, tbl, &fid_parms);
+	if (rc) {
+		netdev_err(bp->dev, "Failed to link resource to flow rc = %d\n", rc);
+		return rc;
+	}
+	rc = ulp_regfile_write(parms->regfile, tbl->tbl_operand,
+			       (uint64_t)cpu_to_be64(subnet_hndl));
+	if (rc)
+		netdev_err(bp->dev, "Failed to write regfile[%d] rc=%d\n",
+			   tbl->tbl_operand, rc);
+
+	netdev_dbg(bp->dev, "UDCC: subnet_hndl =0x%x\n", subnet_hndl);
+	return rc;
+}
+
+/* Free the subnet_hndl resource */
+static int32_t
+ulp_mapper_udcc_v6subnet_tbl_res_free(__maybe_unused struct bnxt_ulp_context *ulp,
+				      struct tf *tfp,
+				      struct ulp_flow_db_res_params *res)
+{
+	int rc;
+
+	rc = bnxt_ulp_tf_v6_subnet_del(tfp->bp, (u16)res->resource_hndl);
+	if (rc)
+		return rc;
+
+	/* STB:TODO
+	 * Notify L2 driver to cleanup its sessions that belong to this subnet
+	 */
 	return rc;
 }
 
@@ -2948,7 +3041,11 @@ ulp_mapper_glb_resource_info_init(struct bnxt_ulp_context *ulp_ctx,
 		return -EINVAL;
 	}
 
-	dev_id = bnxt_ulp_devid_get(ulp_ctx->bp);
+	rc = bnxt_ulp_devid_get(ulp_ctx->bp, &dev_id);
+	if (rc) {
+		netdev_dbg(ulp_ctx->bp->dev, "Unsupported device %x\n", rc);
+		return rc;
+	}
 
 	rc = bnxt_ulp_cntxt_app_id_get(ulp_ctx, &app_id);
 	if (rc) {
@@ -2966,12 +3063,14 @@ ulp_mapper_glb_resource_info_init(struct bnxt_ulp_context *ulp_ctx,
 		case BNXT_ULP_RESOURCE_FUNC_IDENTIFIER:
 			rc = ulp_mapper_resource_ident_allocate(ulp_ctx,
 								mapper_data,
-								&glb_res[idx]);
+								&glb_res[idx],
+								false);
 			break;
 		case BNXT_ULP_RESOURCE_FUNC_INDEX_TABLE:
 			rc = ulp_mapper_resource_index_tbl_alloc(ulp_ctx,
 								 mapper_data,
-								 &glb_res[idx]);
+								 &glb_res[idx],
+								 false);
 			break;
 		default:
 			netdev_dbg(ulp_ctx->bp->dev, "Global resource %x not supported\n",
@@ -2985,28 +3084,40 @@ ulp_mapper_glb_resource_info_init(struct bnxt_ulp_context *ulp_ctx,
 	return rc;
 }
 
-/* Common conditional opcode process routine that is used for both the template
+/** Iterate over the shared resources assigned during tf_open_session and store
+ * them in the global regfile with the shared flag.
+ */
+static int
+ulp_mapper_app_glb_resource_info_init(struct bnxt_ulp_context *ulp_ctx,
+				      struct bnxt_ulp_mapper_data *mapper_data)
+{
+	const struct ulp_mapper_core_ops *op = mapper_data->mapper_oper;
+
+	return op->ulp_mapper_core_app_glb_res_info_init(ulp_ctx, mapper_data);
+}
+
+/** Common conditional opcode process routine that is used for both the template
  * rejection and table conditional execution.
  */
 static int
 ulp_mapper_cond_opc_process(struct bnxt_ulp_mapper_parms *parms,
 			    enum bnxt_ulp_cond_opc opc,
-			    u32 operand,
+			    u64 operand,
 			    int *res)
 {
 	enum bnxt_ulp_flow_mem_type mtype = BNXT_ULP_FLOW_MEM_TYPE_INT;
+	struct bnxt *bp = parms->ulp_ctx->bp;
 	u64 regval, result = 0;
 	u32 field_size = 0;
-	u8 bit, tmp;
 	int rc = 0;
+	u8 bit, tmp;
 
 	switch (opc) {
 	case BNXT_ULP_COND_OPC_CF_IS_SET:
 		if (operand < BNXT_ULP_CF_IDX_LAST) {
 			result = ULP_COMP_FLD_IDX_RD(parms, operand);
 		} else {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "comp field out of bounds %d\n",
-				   operand);
+			netdev_dbg(bp->dev, "comp field out of bounds %llu\n", operand);
 			rc = -EINVAL;
 		}
 		break;
@@ -3014,8 +3125,7 @@ ulp_mapper_cond_opc_process(struct bnxt_ulp_mapper_parms *parms,
 		if (operand < BNXT_ULP_CF_IDX_LAST) {
 			result = !ULP_COMP_FLD_IDX_RD(parms, operand);
 		} else {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "comp field out of bounds %d\n",
-				   operand);
+			netdev_dbg(bp->dev, "comp field out of bounds %llu\n", operand);
 			rc = -EINVAL;
 		}
 		break;
@@ -3023,17 +3133,16 @@ ulp_mapper_cond_opc_process(struct bnxt_ulp_mapper_parms *parms,
 		if (operand < BNXT_ULP_ACT_BIT_LAST) {
 			result = ULP_BITMAP_ISSET(parms->act_bitmap->bits, operand);
 		} else {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "action bit out of bounds %d\n",
-				   operand);
+			netdev_dbg(bp->dev, "action bit out of bounds %llu\n", operand);
 			rc = -EINVAL;
 		}
 		break;
 	case BNXT_ULP_COND_OPC_ACT_BIT_NOT_SET:
 		if (operand < BNXT_ULP_ACT_BIT_LAST) {
-			result = !ULP_BITMAP_ISSET(parms->act_bitmap->bits, operand);
+			result = !ULP_BITMAP_ISSET(parms->act_bitmap->bits,
+					       operand);
 		} else {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "action bit out of bounds %d\n",
-				   operand);
+			netdev_dbg(bp->dev, "action bit out of bounds %llu\n", operand);
 			rc = -EINVAL;
 		}
 		break;
@@ -3041,8 +3150,7 @@ ulp_mapper_cond_opc_process(struct bnxt_ulp_mapper_parms *parms,
 		if (operand < BNXT_ULP_HDR_BIT_LAST) {
 			result = ULP_BITMAP_ISSET(parms->hdr_bitmap->bits, operand);
 		} else {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "header bit out of bounds %d\n",
-				   operand);
+			netdev_dbg(bp->dev, "header bit out of bounds %llu\n", operand);
 			rc = -EINVAL;
 		}
 		break;
@@ -3051,16 +3159,14 @@ ulp_mapper_cond_opc_process(struct bnxt_ulp_mapper_parms *parms,
 			result = !ULP_BITMAP_ISSET(parms->hdr_bitmap->bits,
 					       operand);
 		} else {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "header bit out of bounds %d\n",
-				   operand);
+			netdev_dbg(bp->dev, "header bit out of bounds %llu\n", operand);
 			rc = -EINVAL;
 		}
 		break;
 	case BNXT_ULP_COND_OPC_FIELD_BIT_IS_SET:
 		rc = ulp_mapper_glb_field_tbl_get(parms, operand, &bit);
 		if (rc) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "invalid ulp_glb_field_tbl idx %d\n",
-				   operand);
+			netdev_dbg(bp->dev, "invalid ulp_glb_field_tbl idx %llu\n", operand);
 			return -EINVAL;
 		}
 		result = ULP_INDEX_BITMAP_GET(parms->fld_bitmap->bits, bit);
@@ -3068,22 +3174,21 @@ ulp_mapper_cond_opc_process(struct bnxt_ulp_mapper_parms *parms,
 	case BNXT_ULP_COND_OPC_FIELD_BIT_NOT_SET:
 		rc = ulp_mapper_glb_field_tbl_get(parms, operand, &bit);
 		if (rc) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "invalid ulp_glb_field_tbl idx %d\n",
-				   operand);
+			netdev_dbg(bp->dev, "invalid ulp_glb_field_tbl idx %llu\n", operand);
 			return -EINVAL;
 		}
 		result = !ULP_INDEX_BITMAP_GET(parms->fld_bitmap->bits, bit);
 		break;
 	case BNXT_ULP_COND_OPC_RF_IS_SET:
 		if (ulp_regfile_read(parms->regfile, operand, &regval)) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "regfile[%d] read oob\n", operand);
+			netdev_dbg(bp->dev, "regfile[%llu] read oob\n", operand);
 			return -EINVAL;
 		}
 		result = regval != 0;
 		break;
 	case BNXT_ULP_COND_OPC_RF_NOT_SET:
 		if (ulp_regfile_read(parms->regfile, operand, &regval)) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "regfile[%d] read oob\n", operand);
+			netdev_dbg(bp->dev, "regfile[%llu] read oob\n", operand);
 			return -EINVAL;
 		}
 		result = regval == 0;
@@ -3096,14 +3201,14 @@ ulp_mapper_cond_opc_process(struct bnxt_ulp_mapper_parms *parms,
 		break;
 	case BNXT_ULP_COND_OPC_EXT_MEM_IS_SET:
 		if (bnxt_ulp_cntxt_mem_type_get(parms->ulp_ctx, &mtype)) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to get the mem type\n");
+			netdev_dbg(bp->dev, "Failed to get the mem type\n");
 			return -EINVAL;
 		}
 		result = (mtype == BNXT_ULP_FLOW_MEM_TYPE_INT) ? 0 : 1;
 		break;
 	case BNXT_ULP_COND_OPC_EXT_MEM_NOT_SET:
 		if (bnxt_ulp_cntxt_mem_type_get(parms->ulp_ctx, &mtype)) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to get the mem type\n");
+			netdev_dbg(bp->dev, "Failed to get the mem type\n");
 			return -EINVAL;
 		}
 		result = (mtype == BNXT_ULP_FLOW_MEM_TYPE_INT) ? 1 : 0;
@@ -3112,8 +3217,7 @@ ulp_mapper_cond_opc_process(struct bnxt_ulp_mapper_parms *parms,
 		if (operand < BNXT_ULP_HDR_BIT_LAST) {
 			result = ULP_BITMAP_ISSET(parms->enc_hdr_bitmap->bits, operand);
 		} else {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "header bit out of bounds %d\n",
-				   operand);
+			netdev_dbg(bp->dev, "header bit out of bounds %llu\n", operand);
 			rc = -EINVAL;
 		}
 		break;
@@ -3122,8 +3226,7 @@ ulp_mapper_cond_opc_process(struct bnxt_ulp_mapper_parms *parms,
 			result = !ULP_BITMAP_ISSET(parms->enc_hdr_bitmap->bits,
 						 operand);
 		} else {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "header bit out of bounds %d\n",
-				   operand);
+			netdev_dbg(bp->dev, "header bit out of bounds %llu\n", operand);
 			rc = -EINVAL;
 		}
 		break;
@@ -3131,24 +3234,63 @@ ulp_mapper_cond_opc_process(struct bnxt_ulp_mapper_parms *parms,
 	case BNXT_ULP_COND_OPC_ACT_PROP_NOT_SET:
 		/* only supporting 1-byte action properties for now */
 		if (operand >= BNXT_ULP_ACT_PROP_IDX_LAST) {
-			netdev_err(parms->ulp_ctx->bp->dev, "act_prop[%u] oob\n", operand);
+			netdev_dbg(bp->dev, "act_prop[%llu] oob\n", operand);
 			return -EINVAL;
 		}
 		field_size = ulp_mapper_act_prop_size_get(operand);
 		if (sizeof(tmp) != field_size) {
-			netdev_err(parms->ulp_ctx->bp->dev,
-				   "act_prop[%u] field mismatch %u\n",
+			netdev_dbg(bp->dev, "act_prop[%llu] field mismatch %u\n",
 				   operand, field_size);
 			return -EINVAL;
 		}
 		tmp = parms->act_prop->act_details[operand];
 		if (opc == BNXT_ULP_COND_OPC_ACT_PROP_IS_SET)
-			result = (int32_t)(tmp);
+			result = (int)(tmp);
 		else
-			result = (int32_t)(!tmp);
+			result = (int)(!tmp);
+		break;
+	case BNXT_ULP_COND_OPC_CF_BIT_IS_SET:
+	case BNXT_ULP_COND_OPC_CF_BIT_NOT_SET:
+		if (operand < BNXT_ULP_CF_BIT_LAST) {
+			result = ULP_BITMAP_ISSET(parms->cf_bitmap, operand);
+		} else {
+			netdev_dbg(bp->dev, "CF bit out of bounds %llu\n", operand);
+			rc = -EINVAL;
+		}
+		if (opc == BNXT_ULP_COND_OPC_CF_BIT_NOT_SET)
+			result = !result;
+		break;
+	case BNXT_ULP_COND_OPC_WC_FIELD_BIT_IS_SET:
+	case BNXT_ULP_COND_OPC_WC_FIELD_BIT_NOT_SET:
+		rc = ulp_mapper_glb_field_tbl_get(parms, operand, &bit);
+		if (rc) {
+			netdev_dbg(bp->dev, "invalid ulp_glb_field idx %llu\n", operand);
+			return -EINVAL;
+		}
+		result = ULP_INDEX_BITMAP_GET(parms->wc_field_bitmap, bit);
+		if (opc == BNXT_ULP_COND_OPC_WC_FIELD_BIT_NOT_SET)
+			result = !result;
+		break;
+	case BNXT_ULP_COND_OPC_EXCLUDE_FIELD_BIT_IS_SET:
+	case BNXT_ULP_COND_OPC_EXCLUDE_FIELD_BIT_NOT_SET:
+		rc = ulp_mapper_glb_field_tbl_get(parms, operand, &bit);
+		if (rc) {
+			netdev_dbg(bp->dev, "invalid ulp_glb_field idx %llu\n", operand);
+			return -EINVAL;
+		}
+		result = ULP_INDEX_BITMAP_GET(parms->exclude_field_bitmap, bit);
+		if (opc == BNXT_ULP_COND_OPC_EXCLUDE_FIELD_BIT_NOT_SET)
+			result = !result;
+		break;
+	case BNXT_ULP_COND_OPC_FEATURE_BIT_IS_SET:
+	case BNXT_ULP_COND_OPC_FEATURE_BIT_NOT_SET:
+		regval = bnxt_ulp_feature_bits_get(parms->ulp_ctx);
+		result = ULP_BITMAP_ISSET(regval, operand);
+		if (opc == BNXT_ULP_COND_OPC_FEATURE_BIT_NOT_SET)
+			result = !ULP_BITMAP_ISSET(regval, operand);
 		break;
 	default:
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid conditional opcode %d\n", opc);
+		netdev_dbg(bp->dev, "Invalid conditional opcode %d\n", opc);
 		rc = -EINVAL;
 		break;
 	}
@@ -3161,9 +3303,10 @@ static int
 ulp_mapper_func_opr_compute(struct bnxt_ulp_mapper_parms *parms,
 			    enum tf_dir dir,
 			    enum bnxt_ulp_func_src func_src,
-			    u16 func_opr,
+			    u64 func_opr,
 			    u64 *result)
 {
+	struct bnxt *bp = parms->ulp_ctx->bp;
 	bool shared;
 	u64 regval;
 
@@ -3171,14 +3314,14 @@ ulp_mapper_func_opr_compute(struct bnxt_ulp_mapper_parms *parms,
 	switch (func_src) {
 	case BNXT_ULP_FUNC_SRC_COMP_FIELD:
 		if (func_opr >= BNXT_ULP_CF_IDX_LAST) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "invalid index %u\n", func_opr);
+			netdev_dbg(bp->dev, "invalid index %u\n", (u32)func_opr);
 			return -EINVAL;
 		}
 		*result = ULP_COMP_FLD_IDX_RD(parms, func_opr);
 		break;
 	case BNXT_ULP_FUNC_SRC_REGFILE:
 		if (ulp_regfile_read(parms->regfile, func_opr, &regval)) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "regfile[%d] read oob\n", func_opr);
+			netdev_dbg(bp->dev, "regfile[%d] read oob\n", (u32)func_opr);
 			return -EINVAL;
 		}
 		*result = be64_to_cpu(regval);
@@ -3186,8 +3329,7 @@ ulp_mapper_func_opr_compute(struct bnxt_ulp_mapper_parms *parms,
 	case BNXT_ULP_FUNC_SRC_GLB_REGFILE:
 		if (ulp_mapper_glb_resource_read(parms->mapper_data, dir,
 						 func_opr, &regval, &shared)) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "global regfile[%d] read failed.\n",
-				   func_opr);
+			netdev_dbg(bp->dev, "global regfile[%d] read failed.\n", (u32)func_opr);
 			return -EINVAL;
 		}
 		*result = be64_to_cpu(regval);
@@ -3195,10 +3337,185 @@ ulp_mapper_func_opr_compute(struct bnxt_ulp_mapper_parms *parms,
 	case BNXT_ULP_FUNC_SRC_CONST:
 		*result = func_opr;
 		break;
+	case BNXT_ULP_FUNC_SRC_ACTION_BITMAP:
+		*result = parms->act_bitmap->bits;
+		break;
+	case BNXT_ULP_FUNC_SRC_HEADER_BITMAP:
+		*result = parms->hdr_bitmap->bits;
+		break;
 	default:
-		netdev_dbg(parms->ulp_ctx->bp->dev, "invalid src code %u\n", func_src);
+		netdev_dbg(bp->dev, "invalid src code %u\n", func_src);
 		return -EINVAL;
 	}
+	return 0;
+}
+
+static int
+ulp_mapper_vfr_mark_set(struct bnxt_ulp_mapper_parms *parms,
+			u32 key, u16 port_id,
+			struct bnxt_ulp_mapper_tbl_info *tbl)
+{
+	struct ulp_flow_db_res_params fid_parms;
+	u32 mark_flag;
+	int rc;
+
+	/* Set the mark flag to local fid and vfr flag */
+	mark_flag = BNXT_ULP_MARK_LOCAL_HW_FID | BNXT_ULP_MARK_VFR_ID;
+
+	rc = ulp_mark_db_mark_add(parms->ulp_ctx, mark_flag,
+				  key, port_id);
+	if (rc) {
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to add mark to flow\n");
+		return rc;
+	}
+	fid_parms.direction = tbl->direction;
+	fid_parms.resource_func = BNXT_ULP_RESOURCE_FUNC_HW_FID;
+	fid_parms.critical_resource = tbl->critical_resource;
+	fid_parms.resource_type	= mark_flag;
+	fid_parms.resource_hndl	= key;
+	fid_parms.resource_sub_type = 0;
+	ulp_flow_db_shared_session_set(&fid_parms, tbl->session_type);
+
+	rc = ulp_mapper_fdb_opc_process(parms, tbl, &fid_parms);
+	if (rc) {
+		int trc = 0;
+
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Fail to link res to flow rc = %d\n", rc);
+		trc = ulp_mark_db_mark_del(parms->ulp_ctx, mark_flag, key);
+		if (trc)
+			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to cleanup mark rc = %d\n", rc);
+	}
+	return rc;
+}
+
+static int
+ulp_mapper_bd_act_set(struct bnxt_ulp_mapper_parms *parms,
+		      u16 port_id, u32 action)
+{
+	struct bnxt *bp = parms->ulp_ctx->bp;
+#if !defined(CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD)
+	struct bnxt_vf_rep *vf_rep;
+	struct net_device *dev;
+#endif
+
+#ifdef CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD
+	return bnxt_bd_act_set(bp, port_id, action);
+#else
+	if (BNXT_CHIP_P7(bp)) {
+		dev = bnxt_get_vf_rep(bp, port_id);
+		if (!dev) {
+			netdev_err(bp->dev, "%s: vf_rep NULL\n", bp->dev->name);
+			return -1;
+		}
+
+		vf_rep = netdev_priv(dev);
+		if (bnxt_dev_is_vf_rep(vf_rep->dev))
+			vf_rep->tx_cfa_action = action;
+		else
+			bp->tx_cfa_action = action;
+	} else {
+		netdev_dbg(bp->dev, "Warning: Not support bd action\n");
+		return -1;
+	}
+	return 0;
+#endif
+}
+
+/* oper size is in bits and res size are in bytes */
+static int32_t
+ulp_mapper_func_cond_list_process(struct bnxt_ulp_mapper_parms *parms,
+				  u32 idx, u8 dir,
+				  u32 oper_size, u64 *res,
+				  u32 res_size)
+{
+	struct bnxt_ulp_mapper_field_info *fld;
+	u8 *val = NULL;
+	u32 val_len = 0;
+	u64 value = 0;
+	u16 ext_idx = 0;
+	u8 *res_local = (uint8_t *)res;
+
+	/* Get the field info from the key ext list */
+	fld = ulp_mapper_tmpl_key_ext_list_get(parms, idx);
+	if (!fld || fld->field_opc != BNXT_ULP_FIELD_OPC_TERNARY_LIST) {
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid field idx %d\n", idx);
+		return -EINVAL;
+	}
+
+	/* process the condition  list */
+	if (ulp_mapper_field_src_process(parms, fld->field_src1,
+					 fld->field_opr1, dir,
+					 1, oper_size, &val,
+					 &val_len, &value)) {
+		netdev_dbg(parms->ulp_ctx->bp->dev, "error processing func opcode %u\n",
+			   idx);
+		return -EINVAL;
+	}
+	if (value) {
+		if (fld->field_src2 == BNXT_ULP_FIELD_SRC_NEXT) {
+			/* read the next key ext table index */
+			if (ulp_operand_read(fld->field_opr2,
+					     (uint8_t *)&ext_idx,
+					     sizeof(uint16_t))) {
+				netdev_dbg(parms->ulp_ctx->bp->dev,
+					   "field idx operand read failed\n");
+				return -EINVAL;
+			}
+			ext_idx = be16_to_cpu(ext_idx);
+			return ulp_mapper_func_cond_list_process(parms, ext_idx,
+								 dir, oper_size,
+								 res, res_size);
+		} else {
+			/* get the value from then part */
+			if (ulp_mapper_field_src_process(parms, fld->field_src2,
+							 fld->field_opr2, dir,
+							 1, oper_size,
+							 &val, &val_len,
+							 &value)) {
+				netdev_dbg(parms->ulp_ctx->bp->dev,
+					   "error processing func oper %u\n",
+					   ext_idx);
+				return -EINVAL;
+			}
+		}
+	} else {
+		if (fld->field_src3 == BNXT_ULP_FIELD_SRC_NEXT) {
+			/* read the next key ext table index */
+			if (ulp_operand_read(fld->field_opr3,
+					     (uint8_t *)&ext_idx,
+					     sizeof(uint16_t))) {
+				netdev_dbg(parms->ulp_ctx->bp->dev,
+					   "field idx operand read failed\n");
+				return -EINVAL;
+			}
+			ext_idx = be16_to_cpu(ext_idx);
+			return ulp_mapper_func_cond_list_process(parms, ext_idx,
+								 dir, oper_size,
+								 res, res_size);
+		} else {
+			/* get the value from else part */
+			if (ulp_mapper_field_src_process(parms, fld->field_src3,
+							 fld->field_opr3, dir,
+							 1, oper_size,
+							 &val, &val_len,
+							 &value)) {
+				netdev_dbg(parms->ulp_ctx->bp->dev,
+					   "error processing func oper %u\n",
+					   ext_idx);
+				return -EINVAL;
+			}
+		}
+	}
+	/* write the value into result */
+	if (ulp_operand_read(val, res_local + res_size -
+			      ULP_BITS_2_BYTE_NR(oper_size),
+			      ULP_BITS_2_BYTE_NR(val_len))) {
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Value read failed\n");
+		return -EINVAL;
+	}
+
+	/* convert the data to cpu format */
+	*res = be64_to_cpu(*res);
 	return 0;
 }
 
@@ -3206,6 +3523,7 @@ static int
 ulp_mapper_func_info_process(struct bnxt_ulp_mapper_parms *parms,
 			     struct bnxt_ulp_mapper_tbl_info *tbl)
 {
+	const struct ulp_mapper_core_ops *op = parms->mapper_data->mapper_oper;
 	struct bnxt_ulp_mapper_func_info *func_info = &tbl->func_info;
 	u32 process_src1 = 0, process_src2 = 0;
 	u64 res = 0, res1 = 0, res2 = 0;
@@ -3221,11 +3539,30 @@ ulp_mapper_func_info_process(struct bnxt_ulp_mapper_parms *parms,
 	case BNXT_ULP_FUNC_OPC_GT:
 	case BNXT_ULP_FUNC_OPC_LE:
 	case BNXT_ULP_FUNC_OPC_LT:
+	case BNXT_ULP_FUNC_OPC_LEFT_SHIFT:
+	case BNXT_ULP_FUNC_OPC_RIGHT_SHIFT:
+	case BNXT_ULP_FUNC_OPC_BIT_OR:
+	case BNXT_ULP_FUNC_OPC_BIT_AND:
+	case BNXT_ULP_FUNC_OPC_BIT_XOR:
+	case BNXT_ULP_FUNC_OPC_LOG_OR:
+	case BNXT_ULP_FUNC_OPC_LOG_AND:
+	case BNXT_ULP_FUNC_OPC_ADD:
+	case BNXT_ULP_FUNC_OPC_SUB:
 		process_src1 = 1;
 		process_src2 = 1;
 		break;
 	case BNXT_ULP_FUNC_OPC_COPY_SRC1_TO_RF:
 		process_src1 = 1;
+		break;
+	case BNXT_ULP_FUNC_OPC_HANDLE_TO_OFFSET:
+	case BNXT_ULP_FUNC_OPC_VFR_MARK_SET:
+	case BNXT_ULP_FUNC_OPC_BD_ACT_SET:
+		process_src1 = 1;
+		process_src2 = 1;
+		break;
+	case BNXT_ULP_FUNC_OPC_NOT_NOT:
+		process_src1 = 1;
+	case BNXT_ULP_FUNC_OPC_COND_LIST:
 		break;
 	default:
 		break;
@@ -3273,12 +3610,65 @@ ulp_mapper_func_info_process(struct bnxt_ulp_mapper_parms *parms,
 		if (res1 < res2)
 			res = 1;
 		break;
+	case BNXT_ULP_FUNC_OPC_LEFT_SHIFT:
+		res = res1 << res2;
+		break;
+	case BNXT_ULP_FUNC_OPC_RIGHT_SHIFT:
+		res = res1 >> res2;
+		break;
+	case BNXT_ULP_FUNC_OPC_ADD:
+		res = res1 + res2;
+		break;
+	case BNXT_ULP_FUNC_OPC_SUB:
+		res = res1 - res2;
+		break;
+	case BNXT_ULP_FUNC_OPC_NOT_NOT:
+		res = !!res1;
+		break;
+	case BNXT_ULP_FUNC_OPC_BIT_AND:
+		res = res1 & res2;
+		break;
+	case BNXT_ULP_FUNC_OPC_BIT_OR:
+		res = res1 | res2;
+		break;
+	case BNXT_ULP_FUNC_OPC_BIT_XOR:
+		res = res1 ^ res2;
+		break;
+	case BNXT_ULP_FUNC_OPC_LOG_AND:
+		res = res1 && res2;
+		break;
+	case BNXT_ULP_FUNC_OPC_LOG_OR:
+		res = res1 || res2;
+		break;
 	case BNXT_ULP_FUNC_OPC_COPY_SRC1_TO_RF:
 		res = res1;
 		break;
 	case BNXT_ULP_FUNC_OPC_GET_PARENT_MAC_ADDR:
 		bnxt_get_parent_mac_addr(parms->ulp_ctx->bp, (u8 *)&res);
 		res = be64_to_cpu(res);
+		break;
+	case BNXT_ULP_FUNC_OPC_HANDLE_TO_OFFSET:
+		rc = op->ulp_mapper_core_handle_to_offset(parms, res1,
+							  res2, &res);
+		break;
+	case BNXT_ULP_FUNC_OPC_VFR_MARK_SET:
+		/* res1 is key, res2 is portid */
+		return ulp_mapper_vfr_mark_set(parms, res1, res2, tbl);
+	case BNXT_ULP_FUNC_OPC_BD_ACT_SET:
+		/* res1 is port_id, res2 is action */
+		return ulp_mapper_bd_act_set(parms, res1, res2);
+	case BNXT_ULP_FUNC_OPC_COND_LIST:
+		if (func_info->func_src1 != BNXT_ULP_FUNC_SRC_KEY_EXT_LIST) {
+			netdev_dbg(parms->ulp_ctx->bp->dev, "invalid func source %u\n",
+				   func_info->func_opc);
+			return -EINVAL;
+		}
+		if (ulp_mapper_func_cond_list_process(parms,
+						      func_info->func_opr1,
+						      tbl->direction,
+						      func_info->func_oper_size,
+						      &res, sizeof(res)))
+			return -EINVAL;
 		break;
 	default:
 		netdev_dbg(parms->ulp_ctx->bp->dev, "invalid func code %u\n", func_info->func_opc);
@@ -3290,11 +3680,13 @@ ulp_mapper_func_info_process(struct bnxt_ulp_mapper_parms *parms,
 			   func_info->func_dst_opr);
 		return -EINVAL;
 	}
+	netdev_dbg(parms->ulp_ctx->bp->dev, "write the 0x%llX into func_opc %u\n", res,
+		   func_info->func_dst_opr);
 
 	return rc;
 }
 
-/* Processes a list of conditions and returns both a status and result of the
+/** Processes a list of conditions and returns both a status and result of the
  * list.  The status must be checked prior to verifying the result.
  *
  * returns 0 for success, negative on failure
@@ -3302,15 +3694,14 @@ ulp_mapper_func_info_process(struct bnxt_ulp_mapper_parms *parms,
  */
 static int
 ulp_mapper_cond_opc_list_process(struct bnxt_ulp_mapper_parms *parms,
-				 enum bnxt_ulp_cond_list_opc list_opc,
-				 struct bnxt_ulp_mapper_cond_info *list,
-				 u32 num,
+				 struct bnxt_ulp_mapper_cond_list_info *info,
 				 int *res)
 {
+	struct bnxt_ulp_mapper_cond_info *cond_list;
 	int rc = 0, trc = 0;
 	u32 i;
 
-	switch (list_opc) {
+	switch (info->cond_list_opcode) {
 	case BNXT_ULP_COND_LIST_OPC_AND:
 		/* AND Defaults to true. */
 		*res = 1;
@@ -3327,20 +3718,21 @@ ulp_mapper_cond_opc_list_process(struct bnxt_ulp_mapper_parms *parms,
 		return rc;
 	default:
 		netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid conditional list opcode %d\n",
-			   list_opc);
+			   info->cond_list_opcode);
 		*res = 0;
 		return -EINVAL;
 	}
 
-	for (i = 0; i < num; i++) {
+	cond_list = ulp_mapper_tmpl_cond_list_get(parms, info->cond_start_idx);
+	for (i = 0; i < info->cond_nums; i++) {
 		rc = ulp_mapper_cond_opc_process(parms,
-						 list[i].cond_opcode,
-						 list[i].cond_operand,
+						 cond_list[i].cond_opcode,
+						 cond_list[i].cond_operand,
 						 &trc);
 		if (rc)
 			return rc;
 
-		if (list_opc == BNXT_ULP_COND_LIST_OPC_AND) {
+		if (info->cond_list_opcode == BNXT_ULP_COND_LIST_OPC_AND) {
 			/* early return if result is ever zero */
 			if (!trc) {
 				*res = trc;
@@ -3358,7 +3750,138 @@ ulp_mapper_cond_opc_list_process(struct bnxt_ulp_mapper_parms *parms,
 	return rc;
 }
 
-/* Processes conflict resolution and returns both a status and result.
+static int
+ulp_mapper_cond_reject_list_process(struct bnxt_ulp_mapper_parms *parms,
+				    u32 tid, int *res)
+{
+	struct bnxt_ulp_mapper_cond_list_info *reject_info;
+	struct bnxt_ulp_mapper_cond_list_info *oper;
+	int cond_list_res = 0, cond_res = 0, rc = 0;
+	struct bnxt *bp = parms->ulp_ctx->bp;
+	u32 idx;
+
+	/* set the rejection result to accept */
+	*res = 0;
+
+	/* If act rej cond is not enabled then skip reject cond processing */
+	if (parms->tmpl_type == BNXT_ULP_TEMPLATE_TYPE_ACTION &&
+	    !ULP_COMP_FLD_IDX_RD(parms, BNXT_ULP_CF_IDX_ACT_REJ_COND_EN))
+		return rc;
+
+	/* get the reject condition list */
+	reject_info = ulp_mapper_tmpl_reject_list_get(parms, tid);
+
+	if (reject_info->cond_list_opcode == BNXT_ULP_COND_LIST_OPC_TRUE) {
+		cond_list_res  = 1;
+		goto jump_exit;
+	}
+
+	/* If there are no reject conditions then skip */
+	if (!reject_info->cond_nums)
+		return rc;
+
+	/* Iterate the list to process the conditions */
+	if (reject_info->cond_list_opcode == BNXT_ULP_COND_LIST_OPC_LIST_AND ||
+	    reject_info->cond_list_opcode == BNXT_ULP_COND_LIST_OPC_LIST_OR) {
+		/* Initialize the cond result */
+		if (reject_info->cond_list_opcode ==
+		    BNXT_ULP_COND_LIST_OPC_LIST_AND)
+			cond_res = 1;
+
+		for (idx = reject_info->cond_start_idx;
+		      idx < reject_info->cond_start_idx +
+		      reject_info->cond_nums; idx++) {
+			oper = ulp_mapper_cond_oper_list_get(parms, idx);
+			if (!oper) {
+				netdev_dbg(bp->dev, "Invalid cond oper idx %d\n", idx);
+				return -EINVAL;
+			}
+			rc = ulp_mapper_cond_opc_list_process(parms, oper,
+							      &cond_list_res);
+			/* if any error, then return */
+			if (rc)
+				goto jump_exit;
+
+			/* early return if result is ever zero */
+			if (cond_res /*and */ && !cond_list_res /*false*/)
+				goto jump_exit;
+
+			/* early return if result is ever non-zero */
+			if (!cond_res /*or */ && cond_list_res /*true*/)
+				goto jump_exit;
+		}
+	} else {
+		rc = ulp_mapper_cond_opc_list_process(parms, reject_info,
+						      &cond_list_res);
+	}
+jump_exit:
+	*res = cond_list_res;
+	/* Reject the template if True */
+	if (cond_list_res)
+		netdev_dbg(bp->dev, "%s Template %d rejected.\n",
+			   ulp_mapper_tmpl_name_str(parms->tmpl_type), tid);
+	return rc;
+}
+
+static int
+ulp_mapper_cond_execute_list_process(struct bnxt_ulp_mapper_parms *parms,
+				     struct bnxt_ulp_mapper_tbl_info *tbl,
+				     int *res)
+{
+	struct bnxt_ulp_mapper_cond_list_info *execute_info;
+	struct bnxt_ulp_mapper_cond_list_info *oper;
+	int cond_list_res, cond_res = 0, rc = 0;
+	struct bnxt *bp = parms->ulp_ctx->bp;
+	u32 idx;
+
+	/* set the execute result to true */
+	*res = 1;
+	execute_info = &tbl->execute_info;
+
+	/* If there are no execute conditions then skip */
+	if (!execute_info->cond_nums)
+		return rc;
+
+	/* Iterate the list to process the conditions */
+	if (execute_info->cond_list_opcode == BNXT_ULP_COND_LIST_OPC_LIST_AND ||
+	    execute_info->cond_list_opcode == BNXT_ULP_COND_LIST_OPC_LIST_OR) {
+		/* Initialize the cond result */
+		if (execute_info->cond_list_opcode ==
+		    BNXT_ULP_COND_LIST_OPC_LIST_AND)
+			cond_res = 1;
+
+		for (idx = execute_info->cond_start_idx;
+		      idx < execute_info->cond_start_idx +
+		      execute_info->cond_nums; idx++) {
+			oper = ulp_mapper_cond_oper_list_get(parms, idx);
+			if (!oper) {
+				netdev_dbg(bp->dev, "Invalid cond oper idx %d\n", idx);
+				return -EINVAL;
+			}
+			rc = ulp_mapper_cond_opc_list_process(parms, oper,
+							      &cond_list_res);
+			/* if any error, then return */
+			if (rc)
+				goto jump_exit;
+
+			/* early return if result is ever zero */
+			if (cond_res /*and */ && !cond_list_res /*false*/)
+				goto jump_exit;
+
+			/* early return if result is ever non-zero */
+			if (!cond_res /*or */ && cond_list_res /*true*/)
+				goto jump_exit;
+		}
+	} else {
+		rc = ulp_mapper_cond_opc_list_process(parms, execute_info,
+						      &cond_list_res);
+	}
+jump_exit:
+	*res = cond_list_res;
+	return rc;
+}
+
+/** Processes conflict resolution and returns both a status and result.
  * The status must be checked prior to verifying the result.
  *
  * returns 0 for success, negative on failure
@@ -3369,9 +3892,9 @@ ulp_mapper_conflict_resolution_process(struct bnxt_ulp_mapper_parms *parms,
 				       struct bnxt_ulp_mapper_tbl_info *tbl,
 				       int *res)
 {
-	u64 comp_sig;
+	struct bnxt *bp = parms->ulp_ctx->bp;
+	u64 regval, comp_sig;
 	int rc = 0;
-	u64 regval;
 
 	*res = 0;
 	switch (tbl->accept_opcode) {
@@ -3384,9 +3907,9 @@ ulp_mapper_conflict_resolution_process(struct bnxt_ulp_mapper_parms *parms,
 		    BNXT_ULP_RESOURCE_FUNC_GENERIC_TABLE) {
 			/* Perform the check that generic table is hit or not */
 			if (ulp_regfile_read(parms->regfile,
-					     BNXT_ULP_RF_IDX_GENERIC_TBL_MISS,
-					     &regval)) {
-				netdev_dbg(parms->ulp_ctx->bp->dev, "regfile[%d] read oob\n",
+					      BNXT_ULP_RF_IDX_GENERIC_TBL_MISS,
+					      &regval)) {
+				netdev_dbg(bp->dev, "regfile[%d] read oob\n",
 					   BNXT_ULP_RF_IDX_GENERIC_TBL_MISS);
 				return -EINVAL;
 			}
@@ -3398,9 +3921,9 @@ ulp_mapper_conflict_resolution_process(struct bnxt_ulp_mapper_parms *parms,
 		}
 		/* compare the new flow signature against stored one */
 		if (ulp_regfile_read(parms->regfile,
-				     BNXT_ULP_RF_IDX_FLOW_SIG_ID,
-				     &regval)) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "regfile[%d] read oob\n",
+				      BNXT_ULP_RF_IDX_FLOW_SIG_ID,
+				      &regval)) {
+			netdev_dbg(bp->dev, "regfile[%d] read oob\n",
 				   BNXT_ULP_RF_IDX_FLOW_SIG_ID);
 			return -EINVAL;
 		}
@@ -3410,56 +3933,98 @@ ulp_mapper_conflict_resolution_process(struct bnxt_ulp_mapper_parms *parms,
 		if (comp_sig == regval)
 			*res = 1;
 		else
-			netdev_dbg(parms->ulp_ctx->bp->dev,
-				   "failed signature match %x:%x\n",
-				   (u32)comp_sig, (u32)regval);
+			netdev_dbg(bp->dev, "failed signature match %llu:%x\n", comp_sig,
+				   (u32)regval);
 		break;
 	default:
-		netdev_dbg(parms->ulp_ctx->bp->dev, "Invalid accept opcode %d\n",
-			   tbl->accept_opcode);
+		netdev_dbg(bp->dev, "Invalid accept opcode %d\n", tbl->accept_opcode);
 		return -EINVAL;
 	}
 	return rc;
 }
 
 static int
-ulp_mapper_tbls_process(struct bnxt_ulp_mapper_parms *parms, u32 tid)
+ulp_mapper_allocator_tbl_process(struct bnxt_ulp_mapper_parms *parms,
+				 struct bnxt_ulp_mapper_tbl_info *tbl)
 {
-	struct bnxt_ulp_mapper_cond_info *cond_tbls = NULL;
+	struct ulp_flow_db_res_params fid_parms;
+	int alloc_index, rc = 0;
+	u64 regval = 0;
+
+	/* Only Alloc opcode is supported for now */
+	if (tbl->tbl_opcode != BNXT_ULP_ALLOC_TBL_OPC_ALLOC)
+		return 0; /* nothing to done */
+
+	/* allocate the index from the allocator */
+	rc = ulp_allocator_tbl_list_alloc(parms->mapper_data,
+					  tbl->resource_sub_type,
+					  tbl->direction, &alloc_index);
+	if (rc) {
+		netdev_dbg(parms->ulp_ctx->bp->dev, "unable to alloc index %x:%x\n",
+			   tbl->resource_sub_type, tbl->direction);
+		return -EINVAL;
+	}
+
+	/* Write to the regfile */
+	regval = cpu_to_be64(alloc_index);
+	rc = ulp_regfile_write(parms->regfile, tbl->tbl_operand, regval);
+	if (rc) {
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to write regfile[%d] rc=%d\n",
+			   tbl->tbl_operand, rc);
+		return -EINVAL;
+	}
+
+	/* update the flow database */
+	memset(&fid_parms, 0, sizeof(fid_parms));
+	fid_parms.direction	= tbl->direction;
+	fid_parms.resource_func	= tbl->resource_func;
+	fid_parms.resource_type	= tbl->resource_type;
+	fid_parms.resource_sub_type = tbl->resource_sub_type;
+	fid_parms.resource_hndl	= alloc_index;
+	fid_parms.critical_resource = tbl->critical_resource;
+
+	rc = ulp_mapper_fdb_opc_process(parms, tbl, &fid_parms);
+	if (rc) {
+		netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to link resource to flow rc = %d\n",
+			   rc);
+		goto error;
+	}
+	return rc;
+error:
+	/* Free the allocated index */
+	(void)ulp_allocator_tbl_list_free(parms->ulp_ctx->bp,
+					  parms->mapper_data,
+					  tbl->resource_sub_type,
+					  tbl->direction, alloc_index);
+	return rc;
+}
+
+static int
+ulp_mapper_tbls_process(struct bnxt_ulp_mapper_parms *parms, void *error)
+{
+	const struct ulp_mapper_core_ops *oper;
 	struct bnxt_ulp_mapper_tbl_info *tbls;
 	struct bnxt_ulp_mapper_tbl_info *tbl;
-	u32 num_tbls, tbl_idx, num_cond_tbls;
-	enum bnxt_ulp_cond_list_opc cond_opc;
+	struct bnxt *bp = parms->ulp_ctx->bp;
 	int rc = -EINVAL, cond_rc = 0;
+	u32 num_tbls, tbl_idx;
 	int cond_goto = 1;
+	u32 tid;
 
-	cond_tbls = ulp_mapper_tmpl_reject_list_get(parms, tid,
-						    &num_cond_tbls,
-						    &cond_opc);
-	/* Process the reject list if exists, otherwise assume that the
-	 * template is allowed.
-	 */
-	if (cond_tbls && num_cond_tbls) {
-		rc = ulp_mapper_cond_opc_list_process(parms,
-						      cond_opc,
-						      cond_tbls,
-						      num_cond_tbls,
-						      &cond_rc);
-		if (rc)
-			return rc;
+	oper = parms->mapper_data->mapper_oper;
 
-		/* Reject the template if True */
-		if (cond_rc) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "%s Template %d rejected.\n",
-				   ulp_mapper_tmpl_name_str(parms->tmpl_type),
-				   tid);
-			return -EINVAL;
-		}
-	}
+	/* assign the template id based on template type */
+	tid = (parms->tmpl_type == BNXT_ULP_TEMPLATE_TYPE_ACTION) ?
+		parms->act_tid : parms->class_tid;
+
+	rc = ulp_mapper_cond_reject_list_process(parms, tid, &cond_rc);
+	/* if rc is failure or cond_rc is a reject then exit tbl processing */
+	if (rc || cond_rc)
+		return -EINVAL;
 
 	tbls = ulp_mapper_tbl_list_get(parms, tid, &num_tbls);
 	if (!tbls || !num_tbls) {
-		netdev_dbg(parms->ulp_ctx->bp->dev, "No %s tables for %d:%d\n",
+		netdev_dbg(bp->dev, "No %s tables for %d:%d\n",
 			   ulp_mapper_tmpl_name_str(parms->tmpl_type),
 			   parms->dev_id, tid);
 		return -EINVAL;
@@ -3468,23 +4033,20 @@ ulp_mapper_tbls_process(struct bnxt_ulp_mapper_parms *parms, u32 tid)
 	for (tbl_idx = 0; tbl_idx < num_tbls && cond_goto;) {
 		tbl = &tbls[tbl_idx];
 		cond_goto = tbl->execute_info.cond_true_goto;
+
 		ulp_mapper_table_dump(parms->ulp_ctx, tbl, tbl_idx);
+
 		/* Process the conditional func code opcodes */
 		if (ulp_mapper_func_info_process(parms, tbl)) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to process cond update\n");
+			netdev_dbg(bp->dev, "Failed to process cond update\n");
 			rc = -EINVAL;
 			goto error;
 		}
 
-		cond_tbls = ulp_mapper_tbl_execute_list_get(parms, tbl,
-							    &num_cond_tbls,
-							    &cond_opc);
-		rc = ulp_mapper_cond_opc_list_process(parms, cond_opc,
-						      cond_tbls, num_cond_tbls,
-						      &cond_rc);
+		/* process the execute info of the table */
+		rc = ulp_mapper_cond_execute_list_process(parms, tbl, &cond_rc);
 		if (rc) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed to proc cond opc list (%d)\n",
-				   rc);
+			netdev_dbg(bp->dev, "Failed to proc cond opc list (%d)\n", rc);
 			goto error;
 		}
 		/* Skip the table if False */
@@ -3495,16 +4057,18 @@ ulp_mapper_tbls_process(struct bnxt_ulp_mapper_parms *parms, u32 tid)
 
 		switch (tbl->resource_func) {
 		case BNXT_ULP_RESOURCE_FUNC_TCAM_TABLE:
-			rc = ulp_mapper_tcam_tbl_process(parms, tbl);
+			rc = oper->ulp_mapper_core_tcam_tbl_process(parms, tbl);
 			break;
 		case BNXT_ULP_RESOURCE_FUNC_EM_TABLE:
-			rc = ulp_mapper_em_tbl_process(parms, tbl);
+			rc = oper->ulp_mapper_core_em_tbl_process(parms, tbl,
+								  error);
 			break;
 		case BNXT_ULP_RESOURCE_FUNC_INDEX_TABLE:
-			rc = ulp_mapper_index_tbl_process(parms, tbl);
+			rc = oper->ulp_mapper_core_index_tbl_process(parms,
+								     tbl);
 			break;
 		case BNXT_ULP_RESOURCE_FUNC_IF_TABLE:
-			rc = ulp_mapper_if_tbl_process(parms, tbl);
+			rc = oper->ulp_mapper_core_if_tbl_process(parms, tbl);
 			break;
 		case BNXT_ULP_RESOURCE_FUNC_GENERIC_TABLE:
 			rc = ulp_mapper_gen_tbl_process(parms, tbl);
@@ -3512,33 +4076,54 @@ ulp_mapper_tbls_process(struct bnxt_ulp_mapper_parms *parms, u32 tid)
 		case BNXT_ULP_RESOURCE_FUNC_CTRL_TABLE:
 			rc = ulp_mapper_ctrl_tbl_process(parms, tbl);
 			break;
+		case BNXT_ULP_RESOURCE_FUNC_CMM_TABLE:
+		case BNXT_ULP_RESOURCE_FUNC_CMM_STAT:
+			rc = oper->ulp_mapper_core_cmm_tbl_process(parms, tbl,
+								   error);
+			break;
+		case BNXT_ULP_RESOURCE_FUNC_VNIC_TABLE:
+			rc = ulp_mapper_vnic_tbl_process(parms, tbl);
+			break;
 		case BNXT_ULP_RESOURCE_FUNC_INVALID:
 			rc = 0;
 			break;
+		case BNXT_ULP_RESOURCE_FUNC_UDCC_V6SUBNET_TABLE:
+			rc = ulp_mapper_udcc_v6subnet_tbl_process(parms, tbl);
+			break;
+		case BNXT_ULP_RESOURCE_FUNC_KEY_RECIPE_TABLE:
+			rc = ulp_mapper_key_recipe_tbl_process(parms, tbl);
+			break;
+		case BNXT_ULP_RESOURCE_FUNC_ALLOCATOR_TABLE:
+			rc = ulp_mapper_allocator_tbl_process(parms, tbl);
+			break;
 		default:
-			netdev_dbg(parms->ulp_ctx->bp->dev, "Unexpected mapper resource %d\n",
-				   tbl->resource_func);
+			netdev_dbg(bp->dev, "Unexpected mapper resource %d\n", tbl->resource_func);
 			rc = -EINVAL;
 			goto error;
 		}
 
 		if (rc) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "Resource type %d failed\n",
-				   tbl->resource_func);
+			netdev_dbg(bp->dev, "Resource type %d failed\n", tbl->resource_func);
 			goto error;
 		}
 
 		/* perform the post table process */
-		rc  = ulp_mapper_conflict_resolution_process(parms, tbl,
-							     &cond_rc);
+		rc = ulp_mapper_conflict_resolution_process(parms, tbl, &cond_rc);
 		if (rc || !cond_rc) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "Failed due to conflict resolution\n");
+			netdev_dbg(bp->dev, "Failed due to conflict resolution\n");
 			rc = -EINVAL;
 			goto error;
 		}
 next_iteration:
 		if (cond_goto == BNXT_ULP_COND_GOTO_REJECT) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "reject the flow\n");
+			if (tbl->false_message || tbl->true_message) {
+				const char *msg = (tbl->false_message) ?
+					tbl->false_message :
+					tbl->true_message;
+				netdev_dbg(bp->dev, "%s\n", msg);
+				return -EINVAL;
+			}
+			netdev_dbg(bp->dev, "reject the flow\n");
 			rc = -EINVAL;
 			goto error;
 		} else if (cond_goto & BNXT_ULP_COND_GOTO_RF) {
@@ -3549,8 +4134,7 @@ next_iteration:
 			rf_idx = (u32)(cond_goto & 0xFFFF);
 			if (ulp_regfile_read(parms->regfile, rf_idx,
 					     &regval)) {
-				netdev_dbg(parms->ulp_ctx->bp->dev, "regfile[%d] read oob\n",
-					   rf_idx);
+				netdev_dbg(bp->dev, "regfile[%d] read oob\n", rf_idx);
 				rc = -EINVAL;
 				goto error;
 			}
@@ -3558,8 +4142,7 @@ next_iteration:
 		}
 
 		if (cond_goto < 0 && ((int)tbl_idx + cond_goto) < 0) {
-			netdev_dbg(parms->ulp_ctx->bp->dev, "invalid conditional goto %d\n",
-				   cond_goto);
+			netdev_dbg(bp->dev, "invalid conditional goto %d\n", cond_goto);
 			goto error;
 		}
 		tbl_idx += cond_goto;
@@ -3567,47 +4150,77 @@ next_iteration:
 
 	return rc;
 error:
-	netdev_dbg(parms->ulp_ctx->bp->dev, "%s tables failed creation for %d:%d\n",
+	netdev_dbg(bp->dev, "%s tables failed operation for %d:%d\n",
 		   ulp_mapper_tmpl_name_str(parms->tmpl_type),
 		   parms->dev_id, tid);
 	return rc;
 }
 
 static int
-ulp_mapper_resource_free(struct bnxt_ulp_context *ulp,
+ulp_mapper_resource_free(struct bnxt_ulp_context *ulp_ctx,
 			 u32 fid,
-			 struct ulp_flow_db_res_params *res)
+			 struct ulp_flow_db_res_params *res,
+			 void *error)
 {
+	const struct ulp_mapper_core_ops *mapper_op;
+	struct bnxt_ulp_mapper_data *mdata;
 	struct tf *tfp;
-	int rc = 0;
+	int	rc = 0;
 
-	if (!res || !ulp)
+	if (!res || !ulp_ctx)
 		return -EINVAL;
 
-	tfp = bnxt_ulp_cntxt_tfp_get(ulp);
+	tfp = ulp_ctx->ops->ulp_tfp_get(ulp_ctx, ulp_flow_db_shared_session_get(res));
 	if (!tfp) {
-		netdev_dbg(ulp->bp->dev, "Unable to free resource failed to get tfp\n");
+		netdev_dbg(ulp_ctx->bp->dev, "Unable to free resource failed to get tfp\n");
 		return -EINVAL;
 	}
 
+	mapper_op = ulp_mapper_data_oper_get(ulp_ctx);
 	switch (res->resource_func) {
 	case BNXT_ULP_RESOURCE_FUNC_TCAM_TABLE:
-		rc = ulp_mapper_tcam_entry_free(ulp, tfp, res);
+		rc = mapper_op->ulp_mapper_core_tcam_entry_free(ulp_ctx, res);
 		break;
 	case BNXT_ULP_RESOURCE_FUNC_EM_TABLE:
-		rc = ulp_mapper_em_entry_free(ulp, tfp, res);
+		rc = mapper_op->ulp_mapper_core_em_entry_free(ulp_ctx, res, error);
 		break;
 	case BNXT_ULP_RESOURCE_FUNC_INDEX_TABLE:
-		rc = ulp_mapper_index_entry_free(ulp, tfp, res);
+		rc = mapper_op->ulp_mapper_core_index_entry_free(ulp_ctx, res);
+		break;
+	case BNXT_ULP_RESOURCE_FUNC_CMM_TABLE:
+	case BNXT_ULP_RESOURCE_FUNC_CMM_STAT:
+		rc = mapper_op->ulp_mapper_core_cmm_entry_free(ulp_ctx, res, error);
 		break;
 	case BNXT_ULP_RESOURCE_FUNC_IDENTIFIER:
-		rc = ulp_mapper_ident_free(tfp, res);
+		rc = mapper_op->ulp_mapper_core_ident_free(ulp_ctx, res);
 		break;
 	case BNXT_ULP_RESOURCE_FUNC_HW_FID:
-		rc = ulp_mapper_mark_free(ulp, res);
+		rc = ulp_mapper_mark_free(ulp_ctx, res);
 		break;
 	case BNXT_ULP_RESOURCE_FUNC_GENERIC_TABLE:
-		rc = ulp_mapper_gen_tbl_res_free(ulp, res);
+		rc = ulp_mapper_gen_tbl_res_free(ulp_ctx, fid, res);
+		break;
+	case BNXT_ULP_RESOURCE_FUNC_KEY_RECIPE_TABLE:
+		rc = ulp_mapper_key_recipe_free(ulp_ctx, (enum bnxt_ulp_direction)res->direction,
+						res->resource_sub_type,
+						res->resource_hndl);
+		break;
+	case BNXT_ULP_RESOURCE_FUNC_ALLOCATOR_TABLE:
+		mdata = bnxt_ulp_cntxt_ptr2_mapper_data_get(ulp_ctx);
+		if (!mdata) {
+			netdev_dbg(ulp_ctx->bp->dev, "Unable to get mapper data\n");
+			return -EINVAL;
+		}
+		rc = ulp_allocator_tbl_list_free(ulp_ctx->bp, mdata,
+						 res->resource_sub_type,
+						 res->direction,
+						 res->resource_hndl);
+		break;
+	case BNXT_ULP_RESOURCE_FUNC_VNIC_TABLE:
+		rc = ulp_mapper_vnic_tbl_res_free(ulp_ctx, tfp, res);
+		break;
+	case BNXT_ULP_RESOURCE_FUNC_UDCC_V6SUBNET_TABLE:
+		rc = ulp_mapper_udcc_v6subnet_tbl_res_free(ulp_ctx, tfp, res);
 		break;
 	default:
 		break;
@@ -3619,15 +4232,18 @@ ulp_mapper_resource_free(struct bnxt_ulp_context *ulp,
 int
 ulp_mapper_resources_free(struct bnxt_ulp_context *ulp_ctx,
 			  enum bnxt_ulp_fdb_type flow_type,
-			  u32 fid)
+			  u32 fid,
+			  void *error)
 {
 	struct ulp_flow_db_res_params res_parms = { 0 };
-	int rc, trc;
+	int rc, trc, frc = 0;
 
-	if (!ulp_ctx)
+	if (!ulp_ctx) {
+		netdev_dbg(NULL, "Invalid parms, unable to free flow\n");
 		return -EINVAL;
+	}
 
-	/* Set the critical resource on the first resource del, then iterate
+	/** Set the critical resource on the first resource del, then iterate
 	 * while status is good
 	 */
 	res_parms.critical_resource = BNXT_ULP_CRITICAL_RESOURCE_YES;
@@ -3644,16 +4260,19 @@ ulp_mapper_resources_free(struct bnxt_ulp_context *ulp_ctx,
 	}
 
 	while (!rc) {
-		trc = ulp_mapper_resource_free(ulp_ctx, fid, &res_parms);
-		if (trc)
+		trc = ulp_mapper_resource_free(ulp_ctx, fid, &res_parms, error);
+		if (trc) {
 			/* On fail, we still need to attempt to free the
 			 * remaining resources.  Don't return
 			 */
 			netdev_dbg(ulp_ctx->bp->dev,
-				   "Flow[%d][0x%x] Res[%d] [%llu] failed rc=%d.\n",
+				   "Flow[%d][0x%x] Res[%d][%0llx] failed rc=%d.\n",
 				   flow_type, fid, res_parms.resource_func,
 				   res_parms.resource_hndl, trc);
 
+			/* Capture error in final rc */
+			frc = trc;
+		}
 		/* All subsequent call require the non-critical_resource */
 		res_parms.critical_resource = BNXT_ULP_CRITICAL_RESOURCE_NO;
 
@@ -3663,10 +4282,18 @@ ulp_mapper_resources_free(struct bnxt_ulp_context *ulp_ctx,
 					      &res_parms);
 	}
 
+	/* Expected that flow_db should return no entry */
+	if (rc != -ENOENT)
+		frc = rc;
+
 	/* Free the Flow ID since we've removed all resources */
 	rc = ulp_flow_db_fid_free(ulp_ctx, flow_type, fid);
 
-	return rc;
+	/* Ensure that any error will be reported */
+	if (rc)
+		frc = rc;
+
+	return frc;
 }
 
 static void
@@ -3692,7 +4319,7 @@ ulp_mapper_glb_resource_info_deinit(struct bnxt_ulp_context *ulp_ctx,
 			/*convert it from BE to cpu */
 			res.resource_hndl =
 				be64_to_cpu(ent->resource_hndl);
-			ulp_mapper_resource_free(ulp_ctx, 0, &res);
+			ulp_mapper_resource_free(ulp_ctx, 0, &res, NULL);
 		}
 	}
 }
@@ -3700,15 +4327,10 @@ ulp_mapper_glb_resource_info_deinit(struct bnxt_ulp_context *ulp_ctx,
 int
 ulp_mapper_flow_destroy(struct bnxt_ulp_context *ulp_ctx,
 			enum bnxt_ulp_fdb_type flow_type,
-			u32 fid)
+			u32 fid,
+			void *error)
 {
-	int rc;
-
-	if (!ulp_ctx)
-		return -EINVAL;
-
-	rc = ulp_mapper_resources_free(ulp_ctx, flow_type, fid);
-	return rc;
+	return ulp_mapper_resources_free(ulp_ctx, flow_type, fid, error);
 }
 
 /* Function to handle the mapping of the Flow to be compatible
@@ -3716,92 +4338,102 @@ ulp_mapper_flow_destroy(struct bnxt_ulp_context *ulp_ctx,
  */
 int
 ulp_mapper_flow_create(struct bnxt_ulp_context *ulp_ctx,
-		       struct bnxt_ulp_mapper_create_parms *cparms)
+		       struct bnxt_ulp_mapper_parms *parms, void *error)
 {
-	struct bnxt_ulp_mapper_parms parms;
-	struct ulp_regfile regfile;
-	int rc = 0, trc;
+	struct ulp_regfile *regfile;
+	int	 rc = 0, trc;
 
-	if (!ulp_ctx || !ulp_ctx->cfg_data || !cparms)
+	if (!ulp_ctx || !parms)
 		return -EINVAL;
 
-	/* Initialize the parms structure */
-	memset(&parms, 0, sizeof(parms));
-	parms.act_prop = cparms->act_prop;
-	parms.act_bitmap = cparms->act;
-	parms.hdr_bitmap = cparms->hdr_bitmap;
-	parms.enc_hdr_bitmap = cparms->enc_hdr_bitmap;
-	parms.regfile = &regfile;
-	parms.hdr_field = cparms->hdr_field;
-	parms.enc_field = cparms->enc_field;
-	parms.fld_bitmap = cparms->fld_bitmap;
-	parms.comp_fld = cparms->comp_fld;
-	parms.ulp_ctx = ulp_ctx;
-	parms.act_tid = cparms->act_tid;
-	parms.class_tid = cparms->class_tid;
-	parms.flow_type = cparms->flow_type;
-	parms.fid = cparms->flow_id;
-	parms.tun_idx = cparms->tun_idx;
-	parms.app_priority = cparms->app_priority;
-	parms.flow_pattern_id = cparms->flow_pattern_id;
-	parms.act_pattern_id = cparms->act_pattern_id;
-	parms.app_id = cparms->app_id;
-	parms.port_id = cparms->port_id;
+	regfile = vzalloc(sizeof(*regfile));
+	if (!regfile)
+		return -ENOMEM;
 
-	parms.dev_id = bnxt_ulp_devid_get(ulp_ctx->bp);
+	parms->regfile = regfile;
+	parms->ulp_ctx = ulp_ctx;
 
-	/* Get the device params, it will be used in later processing */
-	parms.device_params = bnxt_ulp_device_params_get(parms.dev_id);
-	if (!parms.device_params) {
-		netdev_dbg(ulp_ctx->bp->dev, "No device parms for device id %d\n",
-			   parms.dev_id);
-		return -EINVAL;
+	/* Get the device id from the ulp context */
+	if (bnxt_ulp_cntxt_dev_id_get(ulp_ctx, &parms->dev_id)) {
+		netdev_dbg(ulp_ctx->bp->dev, "Invalid ulp context\n");
+		rc = -EINVAL;
+		goto err;
+	}
+	if (bnxt_ulp_cntxt_fid_get(ulp_ctx, &parms->fw_fid)) {
+		netdev_dbg(ulp_ctx->bp->dev, "Unable to get the func_id\n");
+		rc = -EINVAL;
+		goto err;
 	}
 
-	/* Get the mapper data for dynamic mapper data such as default
+	/* Get the device params, it will be used in later processing */
+	parms->device_params = bnxt_ulp_device_params_get(parms->dev_id);
+	if (!parms->device_params) {
+		netdev_dbg(ulp_ctx->bp->dev, "No device parms for device id %d\n", parms->dev_id);
+		rc = -EINVAL;
+		goto err;
+	}
+
+	/*
+	 * Get the mapper data for dynamic mapper data such as default
 	 * ids.
 	 */
-	parms.mapper_data = (struct bnxt_ulp_mapper_data *)
+	parms->mapper_data = (struct bnxt_ulp_mapper_data *)
 		bnxt_ulp_cntxt_ptr2_mapper_data_get(ulp_ctx);
-	if (!parms.mapper_data) {
+	if (!parms->mapper_data) {
 		netdev_dbg(ulp_ctx->bp->dev, "Failed to get the ulp mapper data\n");
-		return -EINVAL;
+		rc = -EINVAL;
+		goto err;
 	}
 
 	/* initialize the registry file for further processing */
-	if (ulp_regfile_init(parms.regfile)) {
+	if (ulp_regfile_init(parms->regfile)) {
 		netdev_dbg(ulp_ctx->bp->dev, "regfile initialization failed.\n");
-		return -EINVAL;
+		rc = -EINVAL;
+		goto err;
 	}
 
 	/* Process the action template list from the selected action table*/
-	if (parms.act_tid) {
-		parms.tmpl_type = BNXT_ULP_TEMPLATE_TYPE_ACTION;
+	if (parms->act_tid) {
+		parms->tmpl_type = BNXT_ULP_TEMPLATE_TYPE_ACTION;
 		/* Process the action template tables */
-		rc = ulp_mapper_tbls_process(&parms, parms.act_tid);
+		rc = ulp_mapper_tbls_process(parms, error);
 		if (rc)
 			goto flow_error;
-		cparms->shared_hndl = parms.shared_hndl;
 	}
 
-	if (parms.class_tid) {
-		parms.tmpl_type = BNXT_ULP_TEMPLATE_TYPE_CLASS;
-
+	if (parms->class_tid) {
+		parms->tmpl_type = BNXT_ULP_TEMPLATE_TYPE_CLASS;
 		/* Process the class template tables.*/
-		rc = ulp_mapper_tbls_process(&parms, parms.class_tid);
+		rc = ulp_mapper_tbls_process(parms, error);
 		if (rc)
 			goto flow_error;
 	}
 
+	vfree(parms->regfile);
 	return rc;
 
 flow_error:
-	/* Free all resources that were allocated during flow creation */
-	trc = ulp_mapper_flow_destroy(ulp_ctx, parms.flow_type,
-				      parms.fid);
-	if (trc)
-		netdev_dbg(ulp_ctx->bp->dev, "Failed to free all resources rc=%d\n", trc);
+	if (parms->rid) {
+		/* An RID was in-flight but not pushed, free the resources */
+		trc = ulp_mapper_flow_destroy(ulp_ctx, BNXT_ULP_FDB_TYPE_RID,
+					      parms->rid, NULL);
+		if (trc)
+			netdev_dbg(ulp_ctx->bp->dev, "Failed to free resources rid=0x%08x rc=%d\n",
+				   parms->rid, trc);
+		parms->rid = 0;
+	}
 
+	/* Free all resources that were allocated during flow creation */
+	if (parms->flow_id) {
+		trc = ulp_mapper_flow_destroy(ulp_ctx, parms->flow_type,
+					      parms->flow_id, NULL);
+		if (trc)
+			netdev_dbg(ulp_ctx->bp->dev, "Failed to free resources fid=0x%08x rc=%d\n",
+				   parms->flow_id, trc);
+	}
+
+err:
+	vfree(parms->regfile);
 	return rc;
 }
 
@@ -3809,19 +4441,22 @@ int
 ulp_mapper_init(struct bnxt_ulp_context *ulp_ctx)
 {
 	struct bnxt_ulp_mapper_data *data;
-	struct tf *tfp;
 	int rc;
 
 	if (!ulp_ctx)
 		return -EINVAL;
 
-	tfp = bnxt_ulp_cntxt_tfp_get(ulp_ctx);
-	if (!tfp)
-		return -EINVAL;
-
 	data = vzalloc(sizeof(*data));
 	if (!data)
 		return -ENOMEM;
+
+	/* set the mapper operations for the current platform */
+	data->mapper_oper = bnxt_ulp_mapper_ops_get(ulp_ctx->bp);
+	if (!data->mapper_oper) {
+		vfree(data);
+		netdev_dbg(ulp_ctx->bp->dev, "Failed to get mapper ops\n");
+		return -ENOMEM;
+	}
 
 	if (bnxt_ulp_cntxt_ptr2_mapper_data_set(ulp_ctx, data)) {
 		netdev_dbg(ulp_ctx->bp->dev, "Failed to set mapper data in context\n");
@@ -3837,10 +4472,33 @@ ulp_mapper_init(struct bnxt_ulp_context *ulp_ctx)
 		goto error;
 	}
 
+	/** Only initialize the app global resources if a shared session was
+	 * created.
+	 */
+	if (bnxt_ulp_cntxt_shared_session_enabled(ulp_ctx)) {
+		rc = ulp_mapper_app_glb_resource_info_init(ulp_ctx, data);
+		if (rc) {
+			netdev_dbg(ulp_ctx->bp->dev, "Failed to init app glb resources\n");
+			goto error;
+		}
+	}
+
 	/* Allocate the generic table list */
 	rc = ulp_mapper_generic_tbl_list_init(ulp_ctx, data);
 	if (rc) {
 		netdev_dbg(ulp_ctx->bp->dev, "Failed to initialize generic tbl list\n");
+		goto error;
+	}
+
+	rc = ulp_mapper_key_recipe_tbl_init(ulp_ctx, data);
+	if (rc) {
+		netdev_dbg(ulp_ctx->bp->dev, "Failed to initialize key_recipe tbl\n");
+		goto error;
+	}
+
+	rc = ulp_allocator_tbl_list_init(ulp_ctx, data);
+	if (rc) {
+		netdev_dbg(ulp_ctx->bp->dev, "Failed to initialize allocator tbl\n");
 		goto error;
 	}
 
@@ -3855,7 +4513,6 @@ void
 ulp_mapper_deinit(struct bnxt_ulp_context *ulp_ctx)
 {
 	struct bnxt_ulp_mapper_data *data;
-	struct tf *tfp;
 
 	if (!ulp_ctx)
 		return;
@@ -3868,22 +4525,20 @@ ulp_mapper_deinit(struct bnxt_ulp_context *ulp_ctx)
 		return;
 	}
 
-	tfp = bnxt_ulp_cntxt_tfp_get(ulp_ctx);
-	if (!tfp) {
-		netdev_dbg(ulp_ctx->bp->dev, "Failed to acquire tfp.\n");
-		/* Free the mapper data regardless of errors. */
-		goto free_mapper_data;
-	}
-
 	/* Free the global resource info table entries */
 	ulp_mapper_glb_resource_info_deinit(ulp_ctx, data);
 
-free_mapper_data:
 	/* Free the generic table */
 	(void)ulp_mapper_generic_tbl_list_deinit(data);
+
+	/* Free the key recipe table */
+	(void)ulp_mapper_key_recipe_tbl_deinit(data);
+
+	/* Free the allocator table */
+	(void)ulp_allocator_tbl_list_deinit(data);
 
 	vfree(data);
 	/* Reset the data pointer within the ulp_ctx. */
 	bnxt_ulp_cntxt_ptr2_mapper_data_set(ulp_ctx, NULL);
 }
-#endif /* CONFIG_BNXT_FLOWER_OFFLOAD */
+#endif  /* CONFIG_BNXT_FLOWER_OFFLOAD */

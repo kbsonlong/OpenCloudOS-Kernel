@@ -2,7 +2,7 @@
  *
  * Copyright (c) 2014-2016 Broadcom Corporation
  * Copyright (c) 2016-2018 Broadcom Limited
- * Copyright (c) 2018-2022 Broadcom Inc.
+ * Copyright (c) 2018-2023 Broadcom Inc.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -41,6 +41,9 @@
 #include <linux/bpf.h>
 #endif
 #include <linux/filter.h>
+#ifdef HAVE_XDP_RXQ_INFO
+#include <net/xdp.h>
+#endif
 
 #ifndef IS_ENABLED
 #define __ARG_PLACEHOLDER_1	0,
@@ -210,7 +213,7 @@
 #define HAVE_ETHTOOL_FEC_LLRS
 #endif
 
-#if !defined(ETH_TEST_FL_EXTERNAL_LB)
+#if !defined(HAVE_ETH_TEST_FL_EXTERNAL_LB)
 #define ETH_TEST_FL_EXTERNAL_LB		0
 #define ETH_TEST_FL_EXTERNAL_LB_DONE	0
 #endif
@@ -273,6 +276,11 @@
 #define HAVE_GSO_PARTIAL_FEATURES	1
 #endif
 
+#ifndef NETIF_F_GSO_UDP_L4
+#define NETIF_F_GSO_UDP_L4	0
+#define SKB_GSO_UDP_L4		0
+#endif
+
 /* Tie rx checksum offload to tx checksum offload for older kernels. */
 #ifndef NETIF_F_RXCSUM
 #define NETIF_F_RXCSUM		NETIF_F_IP_CSUM
@@ -297,6 +305,14 @@
 #define HAVE_NETIF_F_GRO_HW	1
 #else
 #define NETIF_F_GRO_HW		0
+#endif
+
+#ifndef NETIF_F_HW_TLS_RX
+#define NETIF_F_HW_TLS_RX	0
+#endif
+
+#ifndef NETIF_F_HW_TLS_TX
+#define NETIF_F_HW_TLS_TX	0
 #endif
 
 #ifndef HAVE_SKB_GSO_UDP_TUNNEL_CSUM
@@ -361,31 +377,6 @@
 #define dma_unmap_page_attrs(dev, dma_addr, size, dir, attrs) \
 	dma_unmap_page(dev, dma_addr, size, dir)
 #endif
-
-static inline struct dma_buf *dma_buf_export_attr(void *priv, int pg_count,
-						  const struct dma_buf_ops *ops)
-{
-#ifdef HAVE_DMA_EXPORT
-	DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
-
-	exp_info.ops = ops;
-	exp_info.size = pg_count << PAGE_SHIFT;
-	exp_info.flags = O_RDWR;
-	exp_info.priv = priv;
-	exp_info.exp_name = "eem_dma_buf";
-	return dma_buf_export(&exp_info);
-#endif
-
-#ifdef HAVE_DMA_EXPORT_FLAG_RESV
-	return dma_buf_export(priv, ops, pg_count << PAGE_SHIFT, O_RDWR, NULL);
-#endif
-
-#ifdef HAVE_DMA_EXPORT_FLAG
-	return dma_buf_export(priv, ops, pg_count << PAGE_SHIFT, O_RDWR);
-#endif
-
-	return NULL;
-}
 
 #ifndef RHEL_RELEASE_VERSION
 #define RHEL_RELEASE_VERSION(a, b) 0
@@ -476,6 +467,27 @@ struct ethtool_eee {
 };
 #endif
 
+#ifndef HAVE_ETHTOOL_KEEE
+/* ethtool_keee must be compatible with ethtool_eee.  Do not follow
+ * the upstream structure.
+ */
+struct ethtool_keee {
+	__u32	cmd;
+	__u32	supported;
+	__u32	advertised;
+	__u32	lp_advertised;
+	__u32	eee_active;
+	__u32	eee_enabled;
+	__u32	tx_lpi_enabled;
+	__u32	tx_lpi_timer;
+	__u32	reserved[2];
+};
+
+#define _bnxt_fw_to_linkmode(mode, fw_speeds)	\
+	mode = _bnxt_fw_to_ethtool_adv_spds(fw_speeds, 0)
+
+#endif
+
 #ifndef HAVE_ETHTOOL_RESET_CRASHDUMP
 enum compat_ethtool_reset_flags { ETH_RESET_CRASHDUMP = 1 << 9 };
 #endif
@@ -520,7 +532,31 @@ static inline void __skb_frag_set_page(skb_frag_t *frag, struct page *page)
 #define skb_frag_dma_map(x, frag, y, len, z) \
 	pci_map_page(bp->pdev, (frag)->page, \
 		     (frag)->page_offset, (len), PCI_DMA_TODEVICE)
+#endif /* HAVE_SKB_FRAG_PAGE */
+
+#ifndef HAVE_SKB_FRAG_FILL_PAGE_DESC
+#ifdef SKB_FRAG_USES_BIO
+static inline void skb_frag_fill_page_desc(skb_frag_t *frag,
+					   struct page *page,
+					   int off, int size)
+{
+	frag->bv_page = page;
+	frag->bv_offset = off;
+	skb_frag_size_set(frag, size);
+}
+
+#else
+
+static inline void skb_frag_fill_page_desc(skb_frag_t *frag,
+					   struct page *page,
+					   int off, int size)
+{
+	frag->page_offset = off;
+	skb_frag_size_set(frag, size);
+	__skb_frag_set_page(frag, page);
+}
 #endif
+#endif /* HAVE_SKB_FRAG_FILL_PAGE_DESC */
 
 #ifndef HAVE_SKB_FRAG_ACCESSORS
 static inline void skb_frag_off_add(skb_frag_t *frag, int delta)
@@ -533,13 +569,6 @@ static inline void skb_frag_off_add(skb_frag_t *frag, int delta)
 static inline void skb_free_frag(void *addr)
 {
 	put_page(virt_to_head_page(addr));
-}
-#endif
-
-#ifndef HAVE_SKB_FRAG_OFF_SET
-static inline void skb_frag_off_set(skb_frag_t *frag, unsigned int offset)
-{
-	frag->page_offset = offset;
 }
 #endif
 
@@ -599,7 +628,8 @@ skb_set_hash(struct sk_buff *skb, __u32 hash, enum pkt_hash_types type)
 
 #define GET_NET_STATS(x) (unsigned long)le64_to_cpu(x)
 
-#if !defined(NETDEV_RX_FLOW_STEER) || (LINUX_VERSION_CODE < 0x030300) || defined(NO_NETDEV_CPU_RMAP)
+#if !defined(NETDEV_RX_FLOW_STEER) || (LINUX_VERSION_CODE < 0x030300) || \
+		defined(NO_NETDEV_CPU_RMAP)
 #undef CONFIG_RFS_ACCEL
 #endif
 
@@ -643,6 +673,10 @@ typedef unsigned long netdev_features_t;
 #define napi_alloc_frag(fragsz) netdev_alloc_frag(fragsz)
 #endif
 
+#ifndef HAVE_NAPI_BUILD_SKB
+#define napi_build_skb(data, frag_size) build_skb(data, frag_size)
+#endif
+
 #ifndef __rcu
 #define __rcu
 #endif
@@ -680,6 +714,10 @@ typedef unsigned long netdev_features_t;
 
 #ifndef VLAN_PRIO_SHIFT
 #define VLAN_PRIO_SHIFT		13
+#endif
+
+#ifndef IEEE_8021Q_MAX_PRIORITIES
+#define IEEE_8021Q_MAX_PRIORITIES	8
 #endif
 
 #ifndef NETIF_F_HW_VLAN_CTAG_TX
@@ -1014,10 +1052,12 @@ struct timespec64 {
 };
 #endif
 
+#ifndef HAVE_PTP_SYS_TIMESTAMP
 struct ptp_system_timestamp {
 	struct timespec64 pre_ts;
 	struct timespec64 post_ts;
 };
+#endif
 
 static inline void ptp_read_system_prets(struct ptp_system_timestamp *sts)
 {
@@ -1180,6 +1220,14 @@ static inline void netif_set_real_num_tx_queues(struct net_device *dev,
 }
 #endif
 
+#ifndef TSO_MAX_SEGS
+static inline void netif_set_tso_max_segs(struct net_device *dev,
+					  unsigned int segs)
+{
+	dev->gso_max_segs = segs;
+}
+#endif
+
 #ifndef HAVE_NETIF_GET_DEFAULT_RSS
 static inline int netif_get_num_default_rss_queues(void)
 {
@@ -1196,6 +1244,18 @@ static inline bool netif_is_rxfh_configured(const struct net_device *dev)
 }
 #endif
 
+#if defined(HAVE_NETDEV_TX_DROPPED)
+#if !defined(HAVE_NETDEV_TX_DROPPED_CORE_STATS)
+#if defined(HAVE_NETDEV_RH_TX_DROPPED)
+#define dev_core_stats_tx_dropped_inc(dev) atomic_long_inc(&(dev)->rh_tx_dropped)
+#else
+#define dev_core_stats_tx_dropped_inc(dev) atomic_long_inc(&(dev)->tx_dropped)
+#endif
+#endif
+#else
+#define dev_core_stats_tx_dropped_inc(dev)
+#endif
+
 #if !defined(HAVE_TCP_V6_CHECK)
 static __inline__ __sum16 tcp_v6_check(int len,
 				const struct in6_addr *saddr,
@@ -1203,6 +1263,21 @@ static __inline__ __sum16 tcp_v6_check(int len,
 				__wsum base)
 {
 	return csum_ipv6_magic(saddr, daddr, len, IPPROTO_TCP, base);
+}
+#endif
+
+#if !defined(HAVE_SKB_TCP_ALL_HEADERS)
+#include <linux/tcp.h>
+
+static inline int skb_tcp_all_headers(const struct sk_buff *skb)
+{
+	return skb_transport_offset(skb) + tcp_hdrlen(skb);
+}
+
+static inline int skb_inner_tcp_all_headers(const struct sk_buff *skb)
+{
+	return skb_inner_network_offset(skb) + skb_inner_network_header_len(skb) +
+	       inner_tcp_hdrlen(skb);
 }
 #endif
 
@@ -1849,7 +1924,7 @@ xdp_update_skb_shared_info(struct sk_buff *skb, u8 nr_frags,
 {
 }
 #endif /* HAVE_XDP_MULTI_BUFF */
-#if !defined(CONFIG_PAGE_POOL) || !defined(HAVE_PAGE_POOL_RELEASE_PAGE)
+#if !defined(CONFIG_PAGE_POOL) || !defined(HAVE_PAGE_POOL_RELEASE_PAGE) || defined(HAVE_SKB_MARK_RECYCLE)
 #define page_pool_release_page(page_pool, page)
 #endif
 
@@ -2015,6 +2090,12 @@ devlink_health_reporter_recovery_done(struct devlink_health_reporter *reporter)
 	bnxt_hw_recover(reporter, priv_ctx)
 #endif /* HAVE_DEVLINK_HEALTH_REPORT_EXTACK */
 #endif /* HAVE_DEVLINK_HEALTH_REPORT */
+
+#ifdef SET_NETDEV_DEVLINK_PORT
+#define HAVE_SET_NETDEV_DEVLINK_PORT	1
+#else
+#define SET_NETDEV_DEVLINK_PORT(dev, port)
+#endif
 
 #ifndef mmiowb
 #define mmiowb() do {} while (0)
@@ -2253,6 +2334,24 @@ int bnxt_get_settings(struct net_device *dev, struct ethtool_cmd *cmd);
 int bnxt_set_settings(struct net_device *dev, struct ethtool_cmd *cmd);
 #endif
 
+#if !defined(HAVE_ETHTOOL_RXFH_PARAM)
+#if defined(HAVE_ETH_RXFH_CONTEXT_ALLOC)
+int bnxt_set_rxfh_context(struct net_device *dev, const u32 *indir,
+			  const u8 *key, const u8 hfunc, u32 *rss_context,
+			  bool delete);
+int bnxt_get_rxfh_context(struct net_device *dev, u32 *indir, u8 *key,
+			  u8 *hfunc, u32 rss_context);
+#endif
+int bnxt_get_rxfh(struct net_device *dev, u32 *indir, u8 *key, u8 *hfunc);
+int bnxt_set_rxfh(struct net_device *dev, const u32 *indir, const u8 *key,
+		  const u8 hfunc);
+#endif
+
+#if !defined(HAVE_ETHTOOL_KEEE)
+int bnxt_set_eee(struct net_device *dev, struct ethtool_eee *edata);
+int bnxt_get_eee(struct net_device *dev, struct ethtool_eee *edata);
+#endif
+
 #if defined(HAVE_DEVLINK) && !defined(HAVE_DEVLINK_RELOAD_DISABLE)
 #define devlink_reload_enable(x)
 #define devlink_reload_disable(x)
@@ -2489,9 +2588,17 @@ static inline struct system_counterval_t convert_art_ns_to_tsc(u64 art_ns)
 #endif /* CONFIG_X86 */
 #endif /* HAVE_ARTNS_TO_TSC */
 
+#if ((LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)) && \
+	(defined(UEK_KABI_UNIQUE_ID)))
+#define UEK_KERNEL_WITH_NS_DMA_BUF
+#endif
+
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0)) || \
 	(defined(RHEL_RELEASE_CODE) && \
-		(RHEL_RELEASE_CODE >= RHEL_RELEASE_VERSION(9, 0)))
+	(RHEL_RELEASE_VERSION(9, 0) <= RHEL_RELEASE_CODE)) || \
+	(defined(CONFIG_SUSE_KERNEL) && \
+	((CONFIG_SUSE_VERSION == 15) && (CONFIG_SUSE_PATCHLEVEL >= 5))) || \
+	(defined(UEK_KERNEL_WITH_NS_DMA_BUF))
 #define HAVE_MODULE_IMPORT_NS_DMA_BUF
 #endif
 
@@ -2515,4 +2622,213 @@ struct netlink_ext_ack {
 #define struct_group_attr(NAME, ATTRS, MEMBERS...) \
 	__struct_group(/* no tag */, NAME, ATTRS, MEMBERS)
 #endif /* struct_group_attr */
+
+#ifndef HAVE_SKB_MARK_RECYCLE
+#define skb_mark_for_recycle(skb)
+#endif
+#ifdef HAVE_OLD_SKB_MARK_RECYCLE
+#define skb_mark_for_recycle(skb) skb_mark_for_recycle(skb, page, rxr->page_pool)
+#endif
+
+#ifdef CONFIG_BNXT_HWMON
+#include <linux/hwmon.h>
+#ifndef HWMON_CHANNEL_INFO
+#define HWMON_CHANNEL_INFO(stype, ...)	\
+	(&(struct hwmon_channel_info) {	\
+		.type = hwmon_##stype,	\
+		.config = (u32 []) {	\
+			__VA_ARGS__, 0	\
+		}			\
+	})
+#endif /* HWMON_CHANNEL_INFO */
+
+#ifndef HAVE_HWMON_NOTIFY_EVENT
+static inline void hwmon_notify_event(struct device *dev, enum hwmon_sensor_types type,
+				      u32 attr, int channel)
+{
+}
+#endif /* HAVE_HWMON_NOTIFY_EVENT */
+#endif /* CONFIG_BNXT_HWMON */
+
+#if !defined(HAVE_PAGE_POOL_PP_FRAG_BIT)
+#define PP_FLAG_PAGE_FRAG	0
+
+#define page_pool_dev_alloc_frag(page_pool, offset, size)	NULL
+#endif
+
+#ifndef PP_FLAG_DMA_SYNC_DEV
+#define PP_FLAG_DMA_SYNC_DEV	0
+#endif
+
+#if (defined(GRO_MAX_SIZE) && (GRO_MAX_SIZE > 65536))
+#define HAVE_IPV6_BIG_TCP
+#endif
+
+#ifndef HAVE_IPV6_HOPOPT_JUMBO_REMOVE
+#ifdef DHAVE_IPV6_BIG_TCP
+static inline int ipv6_hopopt_jumbo_remove(struct sk_buff *skb)
+{
+	const int hophdr_len = sizeof(struct hop_jumbo_hdr);
+	int nexthdr = ipv6_has_hopopt_jumbo(skb);
+	struct ipv6hdr *h6;
+
+	if (!nexthdr)
+		return 0;
+
+	if (skb_cow_head(skb, 0))
+		return -1;
+
+	/* Remove the HBH header.
+	 * Layout: [Ethernet header][IPv6 header][HBH][L4 Header]
+	 */
+	memmove(skb_mac_header(skb) + hophdr_len, skb_mac_header(skb),
+		skb_network_header(skb) - skb_mac_header(skb) +
+		sizeof(struct ipv6hdr));
+
+	__skb_pull(skb, hophdr_len);
+	skb->network_header += hophdr_len;
+	skb->mac_header += hophdr_len;
+
+	h6 = ipv6_hdr(skb);
+	h6->nexthdr = nexthdr;
+
+	return 0;
+}
+#else
+static inline int ipv6_hopopt_jumbo_remove(struct sk_buff *skb)
+{
+	return 0;
+}
+#endif /* DHAVE_IPV6_BIG_TCP */
+#endif /* HAVE_IPV6_HOPOPT_JUMBO_REMOVE */
+
+#ifndef HAVE_XDP_SET_REDIR_TARGET
+static inline void
+xdp_features_set_redirect_target(struct net_device *dev, bool support_sg)
+{
+}
+
+static inline void
+xdp_features_clear_redirect_target(struct net_device *dev)
+{
+}
+#endif /* HAVE_XDP_SET_REDIR_TARGET */
+
+#ifndef HAVE_PERNET_HASH
+#define __inet6_lookup_established(n, h, sa, sp, da, dp, dif, sdif)    \
+	__inet6_lookup_established(n, &tcp_hashinfo, sa, sp, da, dp, dif, sdif)
+#define inet_lookup_established(n, h, sa, sp, da, dp, dif)    \
+	inet_lookup_established(n, &tcp_hashinfo, sa, sp, da, dp, dif)
+#endif
+
+#ifndef HAVE_SYSFS_EMIT
+#define sysfs_emit	sprintf
+#endif /* HAVE_SYSFS_EMIT */
+
+#ifndef class_create
+#define class_create(owner, name)	class_create(name)
+#endif
+
+#ifndef HAVE_PCIE_ERROR_REPORTING
+#define pci_enable_pcie_error_reporting(pdev)
+#define pci_disable_pcie_error_reporting(pdev)
+#endif
+
+#ifndef HAVE_TLS_IS_SKB_TX_DEVICE_OFFLOADED
+#define tls_is_skb_tx_device_offloaded(skb)	tls_is_sk_tx_device_offloaded((skb)->sk)
+#endif
+
+#ifndef HAVE_XDP_DATA_META
+#define skb_metadata_set(skb, metasize)
+#endif
+
+#ifndef HAVE_TXQ_MAYBE_WAKE
+#define __netif_txq_maybe_wake(txq, get_desc, start_thrs, down_cond)	\
+	({								\
+		int _res;						\
+									\
+		_res = -1;						\
+		if (likely(get_desc > start_thrs)) {			\
+			/* Make sure that anybody stopping the queue after \
+			 * this sees the new next_to_clean.		\
+			 */						\
+			smp_mb();					\
+			_res = 1;					\
+			if (unlikely(netif_tx_queue_stopped(txq)) &&	\
+			    !(down_cond)) {				\
+				netif_tx_wake_queue(txq);		\
+				_res = 0;				\
+			}						\
+		}							\
+		_res;							\
+	})
+#endif /* HAVE_TXQ_MAYBE_WAKE */
+
+#ifndef HAVE_NEW_QUEUE_STOPWAKE
+static inline void
+netdev_txq_completed_mb(struct netdev_queue *dev_queue,
+		       unsigned int pkts, unsigned int bytes)
+{
+	if (IS_ENABLED(CONFIG_BQL))
+		netdev_tx_completed_queue(dev_queue, pkts, bytes);
+	else if (bytes)
+		smp_mb();
+}
+
+#define __netif_txq_completed_wake(txq, pkts, bytes,		   \
+				  get_desc, start_thrs, down_cond)     \
+	({							      \
+		int _res;					       \
+								       \
+		/* Report to BQL and piggy back on its barrier.	 \
+		* Barrier makes sure that anybody stopping the queue   \
+		* after this point sees the new consumer index.	\
+		* Pairs with barrier in netif_txq_try_stop().	  \
+		*/						     \
+		netdev_txq_completed_mb(txq, pkts, bytes);	      \
+								       \
+		_res = -1;					      \
+		if (pkts && likely(get_desc > start_thrs)) {	    \
+			_res = 1;				       \
+			if (unlikely(netif_tx_queue_stopped(txq)) &&    \
+			    !(down_cond)) {			     \
+				netif_tx_wake_queue(txq);	       \
+				_res = 0;			       \
+			}					       \
+		}						       \
+		_res;						   \
+	})
+
+#define netif_txq_try_stop(txq, get_desc, start_thrs)		  \
+	({							      \
+		int _res;					       \
+								       \
+		netif_tx_stop_queue(txq);			       \
+		/* Producer index and stop bit must be visible	  \
+		* to consumer before we recheck.		       \
+		* Pairs with a barrier in __netif_txq_completed_wake(). \
+		*/						     \
+		smp_mb__after_atomic();				 \
+								       \
+		/* We need to check again in a case another	     \
+		* CPU has just made room available.		    \
+		*/						     \
+		_res = 0;					       \
+		if (unlikely(get_desc >= start_thrs)) {		 \
+			netif_tx_start_queue(txq);		      \
+			_res = -1;				      \
+		}						       \
+		_res;						   \
+	})							      \
+
+#endif /* HAVE_NEW_QUEUE_STOPWAKE */
+
+#ifndef __counted_by
+#define __counted_by(member)
+#endif
+
+#ifndef struct_size
+#define struct_size(p, member, n) (sizeof(*(p)) + sizeof(*(p)->member) * (n))
+#endif
+
 #endif /* _BNXT_COMPAT_H_ */

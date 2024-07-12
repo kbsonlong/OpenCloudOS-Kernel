@@ -218,8 +218,12 @@ int tf_em_int_bind(struct tf *tfp, struct tf_em_cfg_parms *parms)
 		}
 
 		db_cfg.rm_db = (void *)&em_db->em_db[i];
-		db_rc[i] = tf_rm_create_db(tfp, &db_cfg);
-
+		if (tf_session_is_shared_session(tfs) &&
+		    (!tf_session_is_shared_session_creator(tfs)))
+			db_rc[i] = tf_rm_create_db_no_reservation(tfp,
+								  &db_cfg);
+		else
+			db_rc[i] = tf_rm_create_db(tfp, &db_cfg);
 		if (db_rc[i]) {
 			netdev_dbg(tfp->bp->dev,
 				   "%s: EM Int DB creation failed\n",
@@ -232,6 +236,9 @@ int tf_em_int_bind(struct tf *tfp, struct tf_em_cfg_parms *parms)
 		netdev_dbg(tfp->bp->dev, "EM Int DB creation failed\n");
 		return db_rc[TF_DIR_RX];
 	}
+
+	if (tf_session_is_shared_session(tfs))
+		return 0;
 
 	for (i = 0; i < TF_DIR_MAX; i++) {
 		iparms.rm_db = em_db->em_db[i];
@@ -285,10 +292,12 @@ int tf_em_int_unbind(struct tf *tfp)
 	if (rc)
 		return rc;
 
-	for (i = 0; i < TF_DIR_MAX; i++) {
-		if (!tfs->em_pool[i])
-			continue;
-		dpool_free_all(tfs->em_pool[i]);
+	if (!tf_session_is_shared_session(tfs)) {
+		for (i = 0; i < TF_DIR_MAX; i++) {
+			if (!tfs->em_pool[i])
+				continue;
+			dpool_free_all(tfs->em_pool[i]);
+		}
 	}
 
 	rc = tf_session_get_db(tfp, TF_MODULE_TYPE_EM, &em_db_ptr);

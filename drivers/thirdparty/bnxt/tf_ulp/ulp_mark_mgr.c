@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-/* Copyright(c) 2019-2021 Broadcom
+/* Copyright(c) 2019-2023 Broadcom
  * All rights reserved.
  */
 
@@ -14,7 +14,7 @@
 #include "ulp_template_db_enum.h"
 #include "ulp_template_struct.h"
 
-#ifdef CONFIG_BNXT_FLOWER_OFFLOAD
+#if defined(CONFIG_BNXT_FLOWER_OFFLOAD) || defined(CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD)
 #define ULP_MARK_DB_ENTRY_SET_VALID(mark_info) ((mark_info)->flags |=\
 						BNXT_ULP_MARK_VALID)
 #define ULP_MARK_DB_ENTRY_IS_INVALID(mark_info) (!((mark_info)->flags &\
@@ -61,7 +61,10 @@ ulp_mark_db_init(struct bnxt_ulp_context *ctxt)
 	if (!ctxt)
 		return -EINVAL;
 
-	dev_id = bnxt_ulp_devid_get(ctxt->bp);
+	if (bnxt_ulp_cntxt_dev_id_get(ctxt, &dev_id)) {
+		netdev_dbg(ctxt->bp->dev, "Failed to get dev_id from ulp\n");
+		return -EINVAL;
+	}
 
 	dparms = bnxt_ulp_device_params_get(dev_id);
 	if (!dparms) {
@@ -88,6 +91,9 @@ ulp_mark_db_init(struct bnxt_ulp_context *ctxt)
 
 	/* Need to allocate 2 * Num flows to account for hash type bit */
 	mark_tbl->gfid_num_entries = dparms->mark_db_gfid_entries;
+	if (!mark_tbl->gfid_num_entries)
+		goto gfid_not_required;
+
 	mark_tbl->gfid_tbl = vzalloc(mark_tbl->gfid_num_entries *
 				     sizeof(struct bnxt_gfid_mark_info));
 	if (!mark_tbl->gfid_tbl)
@@ -100,19 +106,15 @@ ulp_mark_db_init(struct bnxt_ulp_context *ctxt)
 	 * hash  The gfid type bit is used to get to the higher or lower hash
 	 * entries.
 	 */
-	if (mark_tbl->gfid_num_entries & (mark_tbl->gfid_num_entries - 1)) {
-		netdev_dbg(ctxt->bp->dev,
-			   "gfid_num_entries not a power of 2\n");
-		goto mem_error;
-	}
 
 	mark_tbl->gfid_mask	= (mark_tbl->gfid_num_entries / 2) - 1;
 	mark_tbl->gfid_type_bit = (mark_tbl->gfid_num_entries / 2);
 
-	netdev_dbg(ctxt->bp->dev, "GFID Max = 0x%08x\nGFID MASK = 0x%08x\n",
+	netdev_dbg(ctxt->bp->dev, "GFID Max = 0x%08x GFID MASK = 0x%08x\n",
 		   mark_tbl->gfid_num_entries - 1,
 		   mark_tbl->gfid_mask);
 
+gfid_not_required:
 	/* Add the mark tbl to the ulp context. */
 	bnxt_ulp_cntxt_ptr2_mark_db_set(ctxt, mark_tbl);
 	return 0;

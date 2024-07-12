@@ -56,8 +56,10 @@ static int tf_session_create(struct tf *tfp,
 	struct tf_session *session = NULL;
 	struct tf_session_client *client;
 	union tf_session_id *session_id;
+	bool shared_session_creator;
 	u8 fw_session_client_id;
 	struct tf_dev_info dev;
+	char *shared_name;
 	u8 fw_session_id;
 	void *core_data;
 	int rc;
@@ -71,7 +73,8 @@ static int tf_session_create(struct tf *tfp,
 	rc = tf_msg_session_open(parms->open_cfg->bp,
 				 parms->open_cfg->ctrl_chan_name,
 				 &fw_session_id,
-				 &fw_session_client_id);
+				 &fw_session_client_id,
+				 &shared_session_creator);
 	if (rc) {
 		/* Log error */
 		if (rc == -EEXIST) {
@@ -156,6 +159,15 @@ static int tf_session_create(struct tf *tfp,
 	session->em_ext_db_handle = NULL;
 
 	/* Populate the request */
+	shared_name = strstr(parms->open_cfg->ctrl_chan_name, "tf_shared");
+	if (shared_name)
+		session->shared_session = true;
+
+	if (session->shared_session && shared_session_creator) {
+		session->shared_session_creator = true;
+		parms->open_cfg->shared_session_creator = true;
+	}
+
 	rc = tf_dev_bind(tfp,
 			 parms->open_cfg->device_type,
 			 &parms->open_cfg->resources,
@@ -431,7 +443,7 @@ int tf_session_close_session(struct tf *tfp,
 	u16 fid;
 	int rc;
 
-	if (!tfp || !parms)
+	if (!tfp || !parms || !tfp->session)
 		return -EINVAL;
 
 	rc = tf_session_get_session(tfp, &tfs);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-/* Copyright(c) 2019-2021 Broadcom
+/* Copyright(c) 2019-2023 Broadcom
  * All rights reserved.
  */
 
@@ -9,7 +9,6 @@
 #include "ulp_tc_parser.h"
 
 #ifdef CONFIG_BNXT_FLOWER_OFFLOAD
-
 /* The below array is the list of parsing functions for each of the flow
  * dissector keys that are supported.
  * NOTE: Updating this table with new keys requires that the corresponding
@@ -108,6 +107,16 @@ struct bnxt_ulp_tc_act_info ulp_act_info[] = {
 	.act_type                = BNXT_ULP_ACT_TYPE_SUPPORTED,
 	.proto_act_func          = ulp_tc_redirect_act_handler
 	},
+	[FLOW_ACTION_MIRRED] = {
+	.act_type                = BNXT_ULP_ACT_TYPE_SUPPORTED,
+	.proto_act_func          = ulp_tc_egress_mirror_act_handler
+	},
+#if defined(HAVE_FLOW_ACTION_MIRRED_INGRESS)
+	[FLOW_ACTION_MIRRED_INGRESS] = {
+	.act_type                = BNXT_ULP_ACT_TYPE_SUPPORTED,
+	.proto_act_func          = ulp_tc_ingress_mirror_act_handler
+	},
+#endif
 	[FLOW_ACTION_MANGLE] = {
 	.act_type                = BNXT_ULP_ACT_TYPE_SUPPORTED,
 	.proto_act_func          = ulp_tc_mangle_act_handler

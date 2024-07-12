@@ -1,6 +1,6 @@
 /* Broadcom NetXtreme-C/E network driver.
  *
- * Copyright (c) 2022 Broadcom Inc.
+ * Copyright (c) 2022-2023 Broadcom Inc.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -23,7 +23,20 @@
 #define BNXT_DFLT_MPC_TCE	BNXT_MAX_MPC
 #define BNXT_DFLT_MPC_RCE	BNXT_MAX_MPC
 
-#define BNXT_MPC_TMO_MSECS	100
+#define BNXT_MIN_MPC_TE_CFA	1
+#define BNXT_MIN_MPC_RE_CFA	1
+#define BNXT_DFLT_MPC_TE_CFA	BNXT_MAX_MPC
+#define BNXT_DFLT_MPC_RE_CFA	BNXT_MAX_MPC
+
+/* Defines the number of msgs there are in an MPC msg completion event.
+ * Used to pass an opaque value into the MPC msg xmit function. The
+ * completion processing uses this value to ring the doorbell correctly to
+ * signal "completion event processing complete" to the hardware.
+ */
+
+#define BNXT_MPC_COMP_MSG_COUNT 1
+
+#define BNXT_MPC_TMO_MSECS	1000
 
 struct bnxt_mpc_info {
 	u8			mpc_chnls_cap;
@@ -31,6 +44,15 @@ struct bnxt_mpc_info {
 	u8			mpc_ring_count[BNXT_MPC_TYPE_MAX];
 	u16			mpc_tx_start_idx;
 	struct bnxt_tx_ring_info *mpc_rings[BNXT_MPC_TYPE_MAX];
+};
+
+enum bnxt_mpc_chnl {
+	BNXT_MPC_CHNL_TCE = 0,
+	BNXT_MPC_CHNL_RCE = 1,
+	BNXT_MPC_CHNL_TE_CFA = 2,
+	BNXT_MPC_CHNL_RE_CFA = 3,
+	BNXT_MPC_CHNL_PRIMATE = 4,
+	BNXT_MPC_CHNL_MAX = 5,
 };
 
 struct bnxt_sw_mpc_tx_bd {
@@ -53,6 +75,8 @@ struct mpc_cmp {
 	#define MPC_CMP_SUBTYPE					0xf00
 	#define MPC_CMP_SUBTYPE_SFT				 8
 	 #define MPC_CMP_SUBTYPE_SOLICITED			 (0x0 << 8)
+	 #define MPC_CMP_SUBTYPE_ERR				 (0x1 << 8)
+	 #define MPC_CMP_SUBTYPE_RESYNC				 (0x2 << 8)
 	#define MPC_CMP_CLIENT					(0xf << 12)
 	 #define MPC_CMP_CLIENT_SFT				 12
 	 #define MPC_CMP_CLIENT_TCE				 (0x0 << 12)
@@ -73,7 +97,7 @@ struct mpc_cmp {
 
 #define MPC_CMP_UNSOLICIT_SUBTYPE(mpcmp)				\
 	((le32_to_cpu((mpcmp)->mpc_cmp_client_subtype_type) &		\
-	 MPC_CMP_SUBTYPE) != MPC_CMP_SUBTYPE_SOLICITED)
+	 MPC_CMP_SUBTYPE) == MPC_CMP_SUBTYPE_ERR)
 
 #define MPC_CMP_VALID(bp, mpcmp, raw_cons)				\
 	(!!((mpcmp)->mpc_cmp_v & cpu_to_le32(MPC_CMP_V)) ==		\
@@ -87,6 +111,14 @@ struct mpc_cmp {
 	 ((bp)->mpc_info->mpc_chnls_cap & BNXT_MPC_CRYPTO_CAP) ==	\
 	  BNXT_MPC_CRYPTO_CAP : false)
 
+#define BNXT_MPC_CFA_CAP	\
+	(FUNC_QCAPS_RESP_MPC_CHNLS_CAP_TE_CFA | FUNC_QCAPS_RESP_MPC_CHNLS_CAP_RE_CFA)
+
+#define BNXT_MPC_CFA_CAPABLE(bp)					\
+	((bp)->mpc_info ?						\
+	 ((bp)->mpc_info->mpc_chnls_cap & BNXT_MPC_CFA_CAP) ==		\
+	  BNXT_MPC_CFA_CAP : false)
+
 void bnxt_alloc_mpc_info(struct bnxt *bp, u8 mpc_chnls_cap);
 void bnxt_free_mpc_info(struct bnxt *bp);
 int bnxt_mpc_tx_rings_in_use(struct bnxt *bp);
@@ -96,6 +128,7 @@ void bnxt_set_mpc_cp_ring(struct bnxt *bp, int bnapi_idx,
 			  struct bnxt_cp_ring_info *cpr);
 void bnxt_trim_mpc_rings(struct bnxt *bp);
 void bnxt_set_dflt_mpc_rings(struct bnxt *bp);
+void bnxt_init_mpc_ring_struct(struct bnxt *bp);
 int bnxt_alloc_mpcs(struct bnxt *bp);
 void bnxt_free_mpcs(struct bnxt *bp);
 int bnxt_alloc_mpc_rings(struct bnxt *bp);

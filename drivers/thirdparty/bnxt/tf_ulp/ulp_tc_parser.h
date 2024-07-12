@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2019-2021 Broadcom
+ * Copyright(c) 2019-2023 Broadcom
  * All rights reserved.
  */
 
@@ -39,8 +39,7 @@
 #include "ulp_mapper.h"
 #include "bnxt_tf_common.h"
 
-#ifdef CONFIG_BNXT_FLOWER_OFFLOAD
-
+#if defined(CONFIG_BNXT_FLOWER_OFFLOAD) || defined(CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD)
 /* defines to be used in the tunnel header parsing */
 #define BNXT_ULP_ENCAP_IPV4_VER_HLEN_TOS	2
 #define BNXT_ULP_ENCAP_IPV4_ID_PROTO		6
@@ -60,6 +59,7 @@
 #define	BNXT_ULP_GET_IPV6_FLOWLABEL(vtcf)	\
 			((vtcf) & BNXT_ULP_PARSER_IPV6_FLOW_LABEL)
 #define	BNXT_ULP_PARSER_IPV6_VER_MASK		0xf0000000
+#define BNXT_ULP_IPV6_DFLT_VER			0x60000000
 #define	BNXT_ULP_PARSER_IPV6_TC			0x0ff00000
 #define	BNXT_ULP_PARSER_IPV6_FLOW_LABEL		0x000fffff
 #define BNXT_ULP_DEFAULT_TTL                    64
@@ -71,12 +71,27 @@ enum bnxt_ulp_prsr_action {
 	ULP_PRSR_ACT_SPEC_IGNORE = 4
 };
 
+void
+bnxt_ulp_init_mapper_params(struct bnxt_ulp_mapper_parms *mparms,
+			    struct ulp_tc_parser_params *params,
+			    enum bnxt_ulp_fdb_type flow_type);
+
+/* Function to handle the parsing of the RTE port id. */
+int
+ulp_tc_parser_implicit_match_port_process(struct ulp_tc_parser_params *param);
+
+/* Function to handle the implicit action port id */
+int ulp_tc_parser_implicit_act_port_process(struct bnxt *bp,
+					    struct ulp_tc_parser_params *params);
+
 /* Functions to handle the parsing of TC Flows and placing
  * the TC flow match fields into the ulp structures.
  */
+#ifdef CONFIG_BNXT_FLOWER_OFFLOAD
 int bnxt_ulp_tc_parser_hdr_parse(struct bnxt *bp,
 				 struct flow_cls_offload *tc_flow_cmd,
 				 struct ulp_tc_parser_params *params);
+#endif
 int ulp_tc_control_key_handler(struct bnxt *bp,
 			       struct ulp_tc_parser_params *params,
 			       void *match_arg);
@@ -102,12 +117,20 @@ int ulp_tc_tcp_ctrl_handler(struct bnxt *bp,
 			    struct ulp_tc_parser_params *params,
 			    void *match_arg);
 int bnxt_ulp_tc_parser_post_process(struct ulp_tc_parser_params *params);
+#ifdef CONFIG_BNXT_FLOWER_OFFLOAD
 int bnxt_ulp_tc_parser_act_parse(struct bnxt *bp,
 				 struct flow_cls_offload *tc_flow_cmd,
 				 struct ulp_tc_parser_params *params);
+#endif
 int ulp_tc_redirect_act_handler(struct bnxt *bp,
 				struct ulp_tc_parser_params *params,
 				void *action_arg);
+int ulp_tc_ingress_mirror_act_handler(struct bnxt *bp,
+				      struct ulp_tc_parser_params *params,
+				      void *action_arg);
+int ulp_tc_egress_mirror_act_handler(struct bnxt *bp,
+				     struct ulp_tc_parser_params *params,
+				     void *action_arg);
 int ulp_tc_tunnel_encap_act_handler(struct bnxt *bp,
 				    struct ulp_tc_parser_params *params,
 				    void *action_arg);
@@ -153,6 +176,30 @@ int ulp_tc_vlan_pop_act_handler(struct bnxt *bp,
 				struct ulp_tc_parser_params *params,
 				void *action_arg);
 
-#endif	/* CONFIG_BNXT_FLOWER_OFFLOAD */
+int
+ulp_tc_set_mac_src_act_handler(struct bnxt *bp,
+			       struct ulp_tc_parser_params *params);
+
+int
+ulp_tc_set_mac_dst_act_handler(struct bnxt *bp,
+			       struct ulp_tc_parser_params *params);
+
+int
+ulp_tc_meter_act_handler(struct bnxt *bp,
+			 struct ulp_tc_parser_params *params);
+
+int ulp_tc_parser_implicit_match_port_process(struct ulp_tc_parser_params *params);
+int ulp_tc_parser_implicit_act_port_process(struct bnxt *bp,
+					    struct ulp_tc_parser_params *params);
+int ulp_tc_parser_act_port_set(struct ulp_tc_parser_params *param, u32 ifindex);
+#ifdef CONFIG_BNXT_FLOWER_OFFLOAD
+int bnxt_flow_meter_profile_add(struct bnxt *bp, u32 meter_profile_id, u32 dir);
+int bnxt_flow_meter_profile_delete(struct bnxt *bp, u32 meter_profile_id, u32 dir);
+int bnxt_flow_meter_create(struct bnxt *bp, u32 meter_profile_id, u32 meter_id, u32 dir);
+int bnxt_flow_meter_destroy(struct bnxt *bp, u32 meter_id, u32 dir);
+int bnxt_tc_clear_dscp_ipv6(struct bnxt *bp, struct bnxt_ulp_context *ulp_ctx);
+#endif
+
+#endif	/* CONFIG_BNXT_FLOWER_OFFLOAD || CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD */
 
 #endif /* _ULP_TC_PARSER_H_ */

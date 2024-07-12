@@ -1,6 +1,6 @@
 /* Broadcom NetXtreme-C/E network driver.
  *
- * Copyright (c) 2021-2022 Broadcom Inc.
+ * Copyright (c) 2021-2023 Broadcom Inc.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -12,6 +12,107 @@
 #include "bnxt.h"
 #include "bnxt_hwrm.h"
 #include "bnxt_coredump.h"
+#include "bnxt_log.h"
+
+static int bnxt_dbg_hwrm_log_buffer_flush(struct bnxt *bp, u16 type, u32 flags, u32 *offset)
+{
+	struct hwrm_dbg_log_buffer_flush_output *resp;
+	struct hwrm_dbg_log_buffer_flush_input *req;
+	int rc;
+
+	rc = hwrm_req_init(bp, req, HWRM_DBG_LOG_BUFFER_FLUSH);
+	if (rc)
+		return rc;
+
+	req->flags = cpu_to_le32(flags);
+	req->type = cpu_to_le16(type);
+	resp = hwrm_req_hold(bp, req);
+	rc = hwrm_req_send(bp, req);
+	if (!rc)
+		*offset = le32_to_cpu(resp->current_buffer_offset);
+	hwrm_req_drop(bp, req);
+	return rc;
+}
+
+static void bnxt_fill_driver_segment_record(struct bnxt *bp,
+					    struct bnxt_driver_segment_record *driver_seg_record,
+					    struct bnxt_ctx_mem_type *ctxm, u16 type)
+{
+	struct bnxt_bs_trace_info *bs_trace = &bp->bs_trace[type];
+	u32 offset = 0;
+	int rc = 0;
+
+	rc = bnxt_dbg_hwrm_log_buffer_flush(bp, type, 0, &offset);
+	if (rc)
+		return;
+
+	bnxt_bs_trace_check_wrapping(bs_trace, offset);
+	driver_seg_record->max_entries = cpu_to_le32(ctxm->max_entries);
+	driver_seg_record->entry_size = cpu_to_le32(ctxm->entry_size);
+	driver_seg_record->offset = cpu_to_le32(bs_trace->last_offset);
+	driver_seg_record->wrapped = bs_trace->wrapped;
+}
+
+static void bnxt_retrieve_driver_coredump(struct bnxt *bp, u16 type, u32 *seg_len,
+					  void *buf, u32 offset)
+{
+	struct bnxt_driver_segment_record driver_seg_record = {0};
+	u32 dump_len, data_offset, record_len, record_offset;
+	struct bnxt_ctx_mem_info *ctx = bp->ctx;
+	struct bnxt_ctx_pg_info *ctx_pg;
+	struct bnxt_ring_mem_info *rmem;
+	struct bnxt_ctx_mem_type *ctxm;
+	int k, n = 1;
+
+	ctxm = &ctx->ctx_arr[type];
+
+	dump_len = 0;
+	record_len = sizeof(struct bnxt_driver_segment_record);
+	record_offset = offset;
+	data_offset = record_offset + sizeof(struct bnxt_driver_segment_record);
+	bnxt_fill_driver_segment_record(bp, &driver_seg_record, ctxm, type - BNXT_CTX_SRT_TRACE);
+
+	ctx_pg = ctxm->pg_info;
+	if (ctxm->instance_bmap)
+		n = hweight32(ctxm->instance_bmap);
+
+	for (k = 0; k < n ; k++) {
+		struct bnxt_ctx_pg_info *ctx_pg_block = &ctx_pg[k];
+		int nr_tbls, i, j;
+
+		rmem = &ctx_pg_block->ring_mem;
+		if (rmem->depth > 1) {
+			nr_tbls = DIV_ROUND_UP(ctx_pg_block->nr_pages, MAX_CTX_PAGES);
+			for (i = 0; i < nr_tbls; i++) {
+				struct bnxt_ctx_pg_info *pg_tbl;
+				struct bnxt_ring_mem_info *rmem_pde;
+
+				pg_tbl =  ctx_pg_block->ctx_pg_tbl[i];
+				rmem_pde = &pg_tbl->ring_mem;
+				if (i == (nr_tbls - 1)) {
+					int rem = ctx_pg_block->nr_pages % MAX_CTX_PAGES;
+
+					if (rem)
+						rmem_pde->nr_pages = rem;
+				}
+				for (j = 0; j < rmem_pde->nr_pages; j++) {
+					memcpy(buf + data_offset, rmem_pde->pg_arr[j],
+					       BNXT_PAGE_SIZE);
+					dump_len += BNXT_PAGE_SIZE;
+					data_offset += BNXT_PAGE_SIZE;
+				}
+			}
+		} else {
+			for (i = 0; i < ctx_pg_block->nr_pages; i++) {
+				memcpy(buf + data_offset, rmem->pg_arr[i], BNXT_PAGE_SIZE);
+				dump_len += BNXT_PAGE_SIZE;
+				data_offset += BNXT_PAGE_SIZE;
+			}
+		}
+		memcpy(buf + record_offset, &driver_seg_record, record_len);
+		*seg_len = dump_len + record_len;
+	}
+}
 
 static int bnxt_hwrm_dbg_dma_data(struct bnxt *bp, void *msg,
 				  struct bnxt_hwrm_dbg_dma_info *info)
@@ -159,11 +260,12 @@ static int bnxt_hwrm_dbg_coredump_retrieve(struct bnxt *bp, u16 component_id,
 	return rc;
 }
 
-static void
+void
 bnxt_fill_coredump_seg_hdr(struct bnxt *bp,
 			   struct bnxt_coredump_segment_hdr *seg_hdr,
 			   struct coredump_segment_record *seg_rec, u32 seg_len,
-			   int status, u32 duration, u32 instance)
+			   int status, u32 duration, u32 instance, u32 comp_id,
+			   u32 seg_id)
 {
 	memset(seg_hdr, 0, sizeof(*seg_hdr));
 	memcpy(seg_hdr->signature, "sEgM", 4);
@@ -174,11 +276,8 @@ bnxt_fill_coredump_seg_hdr(struct bnxt *bp,
 		seg_hdr->high_version = seg_rec->version_hi;
 		seg_hdr->flags = seg_rec->compress_flags;
 	} else {
-		/* For hwrm_ver_get response Component id = 2
-		 * and Segment id = 0
-		 */
-		seg_hdr->component_id = cpu_to_le32(2);
-		seg_hdr->segment_id = 0;
+		seg_hdr->component_id = cpu_to_le32(comp_id);
+		seg_hdr->segment_id = cpu_to_le32(seg_id);
 	}
 	seg_hdr->function_id = cpu_to_le16(bp->pdev->devfn);
 	seg_hdr->length = cpu_to_le32(seg_len);
@@ -188,8 +287,7 @@ bnxt_fill_coredump_seg_hdr(struct bnxt *bp,
 	seg_hdr->instance = cpu_to_le32(instance);
 }
 
-static struct bnxt_time
-bnxt_get_current_time(struct bnxt *bp)
+struct bnxt_time bnxt_get_current_time(struct bnxt *bp)
 {
 	struct bnxt_time time;
 #if defined(HAVE_TIME64)
@@ -231,7 +329,15 @@ static void bnxt_fill_cmdline(struct bnxt_coredump_record *record)
 	strscpy(record->commandline, current->comm, TASK_COMM_LEN);
 }
 
-static void
+void bnxt_fill_empty_seg(struct bnxt *bp, void *buf, u32 len)
+{
+	struct bnxt_coredump_segment_hdr seg_hdr;
+
+	bnxt_fill_coredump_seg_hdr(bp, &seg_hdr, NULL, len, 0, 0, 0, 0, 0);
+	memcpy(buf, &seg_hdr, sizeof(seg_hdr));
+}
+
+void
 bnxt_fill_coredump_record(struct bnxt *bp, struct bnxt_coredump_record *record,
 			  struct bnxt_time start, s16 start_utc, u16 total_segs,
 			  int status)
@@ -281,14 +387,19 @@ bnxt_fill_coredump_record(struct bnxt *bp, struct bnxt_coredump_record *record,
 
 static int __bnxt_get_coredump(struct bnxt *bp, void *buf, u32 *dump_len)
 {
+	u32 offset = 0, seg_hdr_len, seg_record_len = 0, buf_len = 0;
 	u32 ver_get_resp_len = sizeof(struct hwrm_ver_get_output);
-	u32 offset = 0, seg_hdr_len, seg_record_len, buf_len = 0;
 	struct coredump_segment_record *seg_record = NULL;
+	u32 driver_comp_id = DRV_COREDUMP_COMP_ID;
 	struct bnxt_coredump_segment_hdr seg_hdr;
+	struct bnxt_ctx_mem_info *ctx = bp->ctx;
 	struct bnxt_coredump coredump = {NULL};
+	int rc = 0, i, type, drv_seg_count = 0;
+	u32 driver_seg_id = DRV_SEG_SRT_TRACE;
+	struct bnxt_ctx_mem_type *ctxm;
 	struct bnxt_time start_time;
+	u32 null_seg_len;
 	s16 start_utc;
-	int rc = 0, i;
 
 	if (buf)
 		buf_len = *dump_len;
@@ -297,11 +408,13 @@ static int __bnxt_get_coredump(struct bnxt *bp, void *buf, u32 *dump_len)
 	start_utc = sys_tz.tz_minuteswest;
 	seg_hdr_len = sizeof(seg_hdr);
 
-	/* First segment should be hwrm_ver_get response */
+	/* First segment should be hwrm_ver_get response.
+	 * For hwrm_ver_get response Component id = 2 and Segment id = 0
+	 */
 	*dump_len = seg_hdr_len + ver_get_resp_len;
 	if (buf) {
 		bnxt_fill_coredump_seg_hdr(bp, &seg_hdr, NULL, ver_get_resp_len,
-					   0, 0, 0);
+					   0, 0, 0, 2, 0);
 		memcpy(buf + offset, &seg_hdr, seg_hdr_len);
 		offset += seg_hdr_len;
 		memcpy(buf + offset, &bp->ver_resp, ver_get_resp_len);
@@ -311,7 +424,7 @@ static int __bnxt_get_coredump(struct bnxt *bp, void *buf, u32 *dump_len)
 	rc = bnxt_hwrm_dbg_coredump_list(bp, &coredump);
 	if (rc) {
 		netdev_err(bp->dev, "Failed to get coredump segment list\n");
-		goto err;
+		goto fw_coredump_err;
 	}
 
 	*dump_len += seg_hdr_len * coredump.total_segs;
@@ -327,7 +440,7 @@ static int __bnxt_get_coredump(struct bnxt *bp, void *buf, u32 *dump_len)
 
 		if (buf && ((offset + seg_hdr_len) > BNXT_COREDUMP_BUF_LEN(buf_len))) {
 			rc = -ENOBUFS;
-			goto err;
+			goto fw_coredump_err;
 		}
 
 		start = jiffies;
@@ -345,7 +458,7 @@ static int __bnxt_get_coredump(struct bnxt *bp, void *buf, u32 *dump_len)
 						     &seg_len, buf, buf_len,
 						     offset + seg_hdr_len);
 		if (rc && rc == -ENOBUFS)
-			goto err;
+			goto fw_coredump_err;
 		else if (rc)
 			netdev_err(bp->dev,
 				   "Failed to retrieve coredump for seg = %d\n",
@@ -354,7 +467,7 @@ next_seg:
 		end = jiffies;
 		duration = jiffies_to_msecs(end - start);
 		bnxt_fill_coredump_seg_hdr(bp, &seg_hdr, seg_record, seg_len,
-					   rc, duration, 0);
+					   rc, duration, 0, 0, 0);
 
 		if (buf) {
 			/* Write segment header into the buffer */
@@ -368,13 +481,46 @@ next_seg:
 		seg_record_len);
 	}
 
-err:
-	if (buf)
-		bnxt_fill_coredump_record(bp, buf + offset, start_time,
-					  start_utc, coredump.total_segs + 1,
-					  rc);
+fw_coredump_err:
+	if (!ctx)
+		goto skip_drv_coredump;
+
+	for (type = BNXT_CTX_SRT_TRACE; type <= BNXT_CTX_ROCE_HWRM_TRACE;
+	     type++, driver_seg_id++) {
+		u32 duration = 0, seg_len = 0;
+		unsigned long start, end;
+		ctxm = &ctx->ctx_arr[type];
+
+		if (!buf || !(ctxm->flags & BNXT_CTX_MEM_TYPE_VALID))
+			continue;
+		*dump_len += seg_hdr_len;
+		start = jiffies;
+		bnxt_retrieve_driver_coredump(bp, type, &seg_len, buf, offset + seg_hdr_len);
+		end = jiffies;
+		duration = jiffies_to_msecs(end - start);
+		bnxt_fill_coredump_seg_hdr(bp, &seg_hdr, NULL, seg_len,
+					   rc, duration, 0, driver_comp_id, driver_seg_id);
+
+		/* Write segment header into the buffer */
+		memcpy(buf + offset, &seg_hdr, seg_hdr_len);
+		offset += seg_hdr_len + seg_len;
+
+		*dump_len += seg_len;
+		seg_record = (struct coredump_segment_record *)((u8 *)seg_record + seg_record_len);
+		drv_seg_count++;
+	}
+skip_drv_coredump:
+	null_seg_len = BNXT_COREDUMP_BUF_LEN(buf_len) - *dump_len;
+	if (buf) {
+		bnxt_fill_empty_seg(bp, buf + offset, null_seg_len);
+		/* Fix the coredump record at last 1024 bytes */
+		offset = buf_len - sizeof(struct bnxt_coredump_record);
+		bnxt_fill_coredump_record(bp, buf + offset, start_time, start_utc,
+					  coredump.total_segs + drv_seg_count + 2, rc);
+	}
+
 	kfree(coredump.data);
-	*dump_len += sizeof(struct bnxt_coredump_record);
+	*dump_len += sizeof(struct bnxt_coredump_record) + seg_hdr_len + null_seg_len;
 	if (rc == -ENOBUFS)
 		netdev_err(bp->dev, "Firmware returned large coredump buffer\n");
 	return rc;
@@ -442,6 +588,11 @@ static bool bnxt_crash_dump_avail(struct bnxt *bp)
 
 int bnxt_get_coredump(struct bnxt *bp, u16 dump_type, void *buf, u32 *dump_len)
 {
+	if (dump_type >= BNXT_DUMP_DRIVER) {
+		bnxt_start_logging_coredump(bp, buf, dump_len, dump_type);
+		return 0;
+	}
+
 	if (dump_type == BNXT_DUMP_CRASH) {
 		if (bp->fw_dbg_cap & BNXT_FW_DBG_CAP_CRASHDUMP_HOST)
 			return bnxt_copy_crash_dump(bp, buf, *dump_len);
@@ -452,7 +603,45 @@ int bnxt_get_coredump(struct bnxt *bp, u16 dump_type, void *buf, u32 *dump_len)
 		else
 			return -EOPNOTSUPP;
 	} else {
-		return __bnxt_get_coredump(bp, buf, dump_len);
+		return  __bnxt_get_coredump(bp, buf, dump_len);
+	}
+}
+
+static void bnxt_get_bs_trace_size(struct bnxt *bp, u8 *segments, u32 *seg_len)
+{
+	struct bnxt_ctx_mem_info *ctx = bp->ctx;
+	struct bnxt_ctx_pg_info *ctx_pg;
+	struct bnxt_ctx_mem_type *ctxm;
+	int k, n = 1;
+	u16 type;
+
+	if (!ctx)
+		return;
+
+	for (type = BNXT_CTX_SRT_TRACE; type <= BNXT_CTX_ROCE_HWRM_TRACE; type++) {
+		ctxm = &ctx->ctx_arr[type];
+		if (!(ctxm->flags & BNXT_CTX_MEM_TYPE_VALID))
+			continue;
+
+		ctx_pg = ctxm->pg_info;
+		if (ctxm->instance_bmap)
+			n = hweight32(ctxm->instance_bmap);
+		for (k = 0; k < n ; k++)
+			*seg_len += ctx_pg[k].nr_pages * BNXT_PAGE_SIZE;
+		*segments = *segments + 1;
+	}
+}
+
+static void bnxt_append_driver_coredump_len(struct bnxt *bp, u32 *len)
+{
+	u8 segments = 0;
+	u32 size = 0;
+	int hdr_len;
+
+	bnxt_get_bs_trace_size(bp, &segments, &size);
+	if (size) {
+		hdr_len = segments * sizeof(struct bnxt_driver_segment_record);
+		*len += size + hdr_len;
 	}
 }
 
@@ -461,6 +650,15 @@ int bnxt_hwrm_get_dump_len(struct bnxt *bp, u16 dump_type, u32 *dump_len)
 	struct hwrm_dbg_qcfg_output *resp;
 	struct hwrm_dbg_qcfg_input *req;
 	int rc, hdr_len = 0;
+
+	if (dump_type >= BNXT_DUMP_DRIVER) {
+		hdr_len = 2 * sizeof(struct bnxt_coredump_segment_hdr) +
+				sizeof(struct hwrm_ver_get_output) +
+				sizeof(struct bnxt_coredump_record);
+		*dump_len = bnxt_get_loggers_coredump_size(bp, dump_type);
+		*dump_len = *dump_len + hdr_len;
+		return 0;
+	}
 
 	if (!(bp->fw_cap & BNXT_FW_CAP_DBG_QCAPS))
 		return -EOPNOTSUPP;
@@ -493,10 +691,10 @@ int bnxt_hwrm_get_dump_len(struct bnxt *bp, u16 dump_type, u32 *dump_len)
 		else
 			*dump_len = le32_to_cpu(resp->crashdump_size);
 	} else {
-		/* Driver adds coredump header and "HWRM_VER_GET response"
-		 * segment additionally to coredump.
+		/* Driver adds coredump headers for "HWRM_VER_GET response"
+		 * and null segments additionally to coredump.
 		 */
-		hdr_len = sizeof(struct bnxt_coredump_segment_hdr) +
+		hdr_len = 2 * sizeof(struct bnxt_coredump_segment_hdr) +
 		sizeof(struct hwrm_ver_get_output) +
 		sizeof(struct bnxt_coredump_record);
 		*dump_len = le32_to_cpu(resp->coredump_size) + hdr_len;
@@ -523,9 +721,12 @@ u32 bnxt_get_coredump_length(struct bnxt *bp, u16 dump_type)
 	}
 
 	if (bnxt_hwrm_get_dump_len(bp, dump_type, &len)) {
-		if (dump_type != BNXT_DUMP_CRASH)
+		if (dump_type == BNXT_DUMP_LIVE)
 			__bnxt_get_coredump(bp, NULL, &len);
 	}
+
+	if (dump_type == BNXT_DUMP_LIVE)
+		bnxt_append_driver_coredump_len(bp, &len);
 	return len;
 }
 

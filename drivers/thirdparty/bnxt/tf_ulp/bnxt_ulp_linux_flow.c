@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-/* Copyright(c) 2019-2021 Broadcom
+/* Copyright(c) 2019-2023 Broadcom
  * All rights reserved.
  */
 
@@ -17,10 +17,9 @@
 #include "ulp_template_debug_proto.h"
 
 #ifdef CONFIG_BNXT_FLOWER_OFFLOAD
-
 static inline void bnxt_ulp_set_dir_attributes(struct bnxt *bp,
-					       struct ulp_tc_parser_params
-					       *params, u16 src_fid)
+					       struct ulp_tc_parser_params *params,
+					       u16 src_fid)
 {
 	/* Set the flow attributes.
 	 * TBD: This logic might need some port-process fixing for the
@@ -32,53 +31,192 @@ static inline void bnxt_ulp_set_dir_attributes(struct bnxt *bp,
 		params->dir_attr |= BNXT_ULP_FLOW_ATTR_EGRESS;
 }
 
-void bnxt_ulp_init_mapper_params(struct bnxt_ulp_mapper_create_parms
-				 *mapper_cparms, struct ulp_tc_parser_params
-				 *params, enum bnxt_ulp_fdb_type flow_type)
+static int
+bnxt_ulp_set_prio_attribute(struct bnxt *bp,
+			    struct ulp_tc_parser_params *params,
+			    u32 priority)
 {
-	memset(mapper_cparms, 0, sizeof(*mapper_cparms));
+	u32 max_p = bnxt_ulp_max_flow_priority_get(params->ulp_ctx);
+	u32 min_p = bnxt_ulp_min_flow_priority_get(params->ulp_ctx);
 
-	mapper_cparms->flow_type = flow_type;
-	mapper_cparms->app_priority = params->priority;
-	mapper_cparms->dir_attr = params->dir_attr;
-	mapper_cparms->class_tid = params->class_id;
-	mapper_cparms->act_tid = params->act_tmpl;
-	mapper_cparms->func_id = params->func_id;
-	mapper_cparms->hdr_bitmap = &params->hdr_bitmap;
-	mapper_cparms->enc_hdr_bitmap = &params->enc_hdr_bitmap;
-	mapper_cparms->hdr_field = params->hdr_field;
-	mapper_cparms->enc_field = params->enc_field;
-	mapper_cparms->comp_fld = params->comp_fld;
-	mapper_cparms->act = &params->act_bitmap;
-	mapper_cparms->act_prop = &params->act_prop;
-	mapper_cparms->flow_id = params->fid;
-	mapper_cparms->fld_bitmap = &params->fld_bitmap;
-	mapper_cparms->flow_pattern_id = params->flow_pattern_id;
-	mapper_cparms->act_pattern_id = params->act_pattern_id;
-	mapper_cparms->app_id = params->app_id;
-	mapper_cparms->port_id = params->port_id;
+	if (max_p < min_p) {
+		if (priority > min_p || priority < max_p) {
+			netdev_dbg(bp->dev, "invalid prio %d, not in range %u:%u\n",
+				   priority, max_p, min_p);
+			return -EINVAL;
+		}
+		params->priority = priority;
+	} else {
+		if (priority > max_p || priority < min_p) {
+			netdev_dbg(bp->dev, "invalid prio %d, not in range %u:%u\n",
+				   priority, min_p, max_p);
+			return -EINVAL;
+		}
+		params->priority = max_p - priority;
+	}
+	/* flows with priority zero is considered as highest and put in EM */
+	if (priority >=
+	    bnxt_ulp_default_app_priority_get(params->ulp_ctx) &&
+	    priority <= bnxt_ulp_max_def_priority_get(params->ulp_ctx)) {
+		ULP_BITMAP_SET(params->cf_bitmap, BNXT_ULP_CF_BIT_DEF_PRIO);
+		/* priority 2 (ipv4) and 3 (ipv6) will be passed by OVS-TC.
+		 * Consider them highest priority for EM and set to 0.
+		 */
+		params->priority = 0;
+	}
+	return 0;
+}
+
+static inline void
+bnxt_ulp_init_parser_cf_defaults(struct ulp_tc_parser_params *params,
+				 u16 port_id)
+{
+	/* Set up defaults for Comp field */
+	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_INCOMING_IF, port_id);
+	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_DEV_PORT_ID, port_id);
+	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_SVIF_FLAG,
+			    BNXT_ULP_INVALID_SVIF_VAL);
+}
+
+static void
+bnxt_ulp_init_cf_header_bitmap(struct bnxt_ulp_mapper_parms *params)
+{
+	uint64_t hdr_bits = 0;
+
+	/* Remove the internal tunnel bits */
+	hdr_bits = params->hdr_bitmap->bits;
+	ULP_BITMAP_RESET(hdr_bits, BNXT_ULP_HDR_BIT_F2);
+
+	/* Add untag bits */
+	if (!ULP_BITMAP_ISSET(hdr_bits, BNXT_ULP_HDR_BIT_OO_VLAN))
+		ULP_BITMAP_SET(hdr_bits, BNXT_ULP_HDR_BIT_OO_UNTAGGED);
+	if (!ULP_BITMAP_ISSET(hdr_bits, BNXT_ULP_HDR_BIT_OI_VLAN))
+		ULP_BITMAP_SET(hdr_bits, BNXT_ULP_HDR_BIT_OI_UNTAGGED);
+	if (!ULP_BITMAP_ISSET(hdr_bits, BNXT_ULP_HDR_BIT_IO_VLAN))
+		ULP_BITMAP_SET(hdr_bits, BNXT_ULP_HDR_BIT_IO_UNTAGGED);
+	if (!ULP_BITMAP_ISSET(hdr_bits, BNXT_ULP_HDR_BIT_II_VLAN))
+		ULP_BITMAP_SET(hdr_bits, BNXT_ULP_HDR_BIT_II_UNTAGGED);
+
+	/* Add non-tunnel bit */
+	if (!ULP_BITMAP_ISSET(params->cf_bitmap, BNXT_ULP_CF_BIT_IS_TUNNEL))
+		ULP_BITMAP_SET(hdr_bits, BNXT_ULP_HDR_BIT_NON_TUNNEL);
+
+	/* Add l2 only bit */
+	if ((!ULP_BITMAP_ISSET(params->cf_bitmap, BNXT_ULP_CF_BIT_IS_TUNNEL) &&
+	     !ULP_BITMAP_ISSET(hdr_bits, BNXT_ULP_HDR_BIT_O_IPV4) &&
+	     !ULP_BITMAP_ISSET(hdr_bits, BNXT_ULP_HDR_BIT_O_IPV6)) ||
+	    (ULP_BITMAP_ISSET(params->cf_bitmap, BNXT_ULP_CF_BIT_IS_TUNNEL) &&
+	     !ULP_BITMAP_ISSET(hdr_bits, BNXT_ULP_HDR_BIT_I_IPV4) &&
+	     !ULP_BITMAP_ISSET(hdr_bits, BNXT_ULP_HDR_BIT_I_IPV6))) {
+		ULP_BITMAP_SET(hdr_bits, BNXT_ULP_HDR_BIT_L2_ONLY);
+		ULP_BITMAP_SET(params->cf_bitmap, BNXT_ULP_CF_BIT_L2_ONLY);
+	}
+
+	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_PROFILE_BITMAP, hdr_bits);
+
+	/* Update the l4 protocol bits */
+	if ((ULP_BITMAP_ISSET(hdr_bits, BNXT_ULP_HDR_BIT_O_TCP) ||
+	     ULP_BITMAP_ISSET(hdr_bits, BNXT_ULP_HDR_BIT_O_UDP))) {
+		ULP_BITMAP_RESET(hdr_bits, BNXT_ULP_HDR_BIT_O_TCP);
+		ULP_BITMAP_RESET(hdr_bits, BNXT_ULP_HDR_BIT_O_UDP);
+		ULP_BITMAP_SET(hdr_bits, BNXT_ULP_HDR_BIT_O_L4_FLOW);
+	}
+
+	if ((ULP_BITMAP_ISSET(hdr_bits, BNXT_ULP_HDR_BIT_I_TCP) ||
+	     ULP_BITMAP_ISSET(hdr_bits, BNXT_ULP_HDR_BIT_I_UDP))) {
+		ULP_BITMAP_RESET(hdr_bits, BNXT_ULP_HDR_BIT_I_TCP);
+		ULP_BITMAP_RESET(hdr_bits, BNXT_ULP_HDR_BIT_I_UDP);
+		ULP_BITMAP_SET(hdr_bits, BNXT_ULP_HDR_BIT_I_L4_FLOW);
+	}
+
+	/*update the comp field header bits */
+	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_HDR_BITMAP, hdr_bits);
+}
+
+void bnxt_ulp_init_mapper_params(struct bnxt_ulp_mapper_parms *mparms,
+				 struct ulp_tc_parser_params *params,
+				 enum bnxt_ulp_fdb_type flow_type)
+{
+	u32 ulp_flags = 0;
+
+	mparms->flow_type = flow_type;
+	mparms->ulp_ctx = params->ulp_ctx;
+	mparms->app_priority = params->priority;
+	mparms->class_tid = params->class_id;
+	mparms->act_tid = params->act_tmpl;
+	mparms->func_id = params->func_id;
+	mparms->hdr_bitmap = &params->hdr_bitmap;
+	mparms->enc_hdr_bitmap = &params->enc_hdr_bitmap;
+	mparms->hdr_field = params->hdr_field;
+	mparms->enc_field = params->enc_field;
+	mparms->comp_fld = params->comp_fld;
+	mparms->act_bitmap = &params->act_bitmap;
+	mparms->act_prop = &params->act_prop;
+	mparms->flow_id = params->fid;
+	mparms->fld_bitmap = &params->fld_bitmap;
+	mparms->flow_pattern_id = params->flow_pattern_id;
+	mparms->act_pattern_id = params->act_pattern_id;
+	mparms->wc_field_bitmap = params->wc_field_bitmap;
+	mparms->app_id = params->app_id;
+	mparms->tun_idx = params->tun_idx;
+	mparms->cf_bitmap = params->cf_bitmap;
+	mparms->exclude_field_bitmap = params->exclude_field_bitmap;
 
 	/* update the signature fields into the computed field list */
 	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_HDR_SIG_ID,
-			    params->hdr_sig_id);
+			    params->class_info_idx);
+
+	/* update the header bitmap */
+	bnxt_ulp_init_cf_header_bitmap(mparms);
+
 	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_FLOW_SIG_ID,
 			    params->flow_sig_id);
+	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_FUNCTION_ID,
+			    params->func_id);
+
+	if (bnxt_ulp_cntxt_ptr2_ulp_flags_get(params->ulp_ctx, &ulp_flags))
+		return;
+
+	/* Update the socket direct flag */
+	if (ULP_BITMAP_ISSET(params->hdr_bitmap.bits,
+			     BNXT_ULP_HDR_BIT_SVIF_IGNORE)) {
+		uint32_t ifindex;
+		uint16_t vport;
+
+		/* Get the port db ifindex */
+		if (ulp_port_db_dev_port_to_ulp_index(params->ulp_ctx,
+						      params->port_id,
+						      &ifindex)) {
+			netdev_dbg(params->ulp_ctx->bp->dev, "Invalid port id %u\n",
+				   params->port_id);
+			return;
+		}
+		/* Update the phy port of the other interface */
+		if (ulp_port_db_vport_get(params->ulp_ctx, ifindex, &vport)) {
+			netdev_dbg(params->ulp_ctx->bp->dev, "Invalid port if index %u\n",
+				   ifindex);
+			return;
+		}
+		ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_SOCKET_DIRECT_VPORT,
+				    (vport == 1) ? 2 : 1);
+	}
 }
 
-int
-bnxt_ulp_alloc_mapper_encap_cparams(struct bnxt_ulp_mapper_create_parms **cparms_dyn,
-				    struct bnxt_ulp_mapper_create_parms *cparms)
+static int
+bnxt_ulp_alloc_mapper_encap_mparams(struct bnxt_ulp_mapper_parms **mparms_dyn,
+				    struct bnxt_ulp_mapper_parms *mparms)
 {
-	struct bnxt_ulp_mapper_create_parms *parms = NULL;
+	struct bnxt_ulp_mapper_parms *parms = NULL;
 
 	parms = vzalloc(sizeof(*parms));
 	if (!parms)
 		goto err;
-	memcpy(parms, cparms, sizeof(*parms));
+
+	memcpy(parms, mparms, sizeof(*parms));
 
 	parms->hdr_bitmap = vzalloc(sizeof(*parms->hdr_bitmap));
 	if (!parms->hdr_bitmap)
-		goto err_cparm;
+		goto err_mparm;
 
 	parms->enc_hdr_bitmap = vzalloc(sizeof(*parms->enc_hdr_bitmap));
 	if (!parms->enc_hdr_bitmap)
@@ -96,8 +234,8 @@ bnxt_ulp_alloc_mapper_encap_cparams(struct bnxt_ulp_mapper_create_parms **cparms
 	if (!parms->comp_fld)
 		goto err_enc_field;
 
-	parms->act = vzalloc(sizeof(*parms->act));
-	if (!parms->act)
+	parms->act_bitmap = vzalloc(sizeof(*parms->act_bitmap));
+	if (!parms->act_bitmap)
 		goto err_comp_fld;
 
 	parms->act_prop = vzalloc(sizeof(*parms->act_prop));
@@ -108,26 +246,26 @@ bnxt_ulp_alloc_mapper_encap_cparams(struct bnxt_ulp_mapper_create_parms **cparms
 	if (!parms->fld_bitmap)
 		goto err_act_prop;
 
-	memcpy(parms->hdr_bitmap, cparms->hdr_bitmap, sizeof(*parms->hdr_bitmap));
-	memcpy(parms->enc_hdr_bitmap, cparms->enc_hdr_bitmap,
+	memcpy(parms->hdr_bitmap, mparms->hdr_bitmap, sizeof(*parms->hdr_bitmap));
+	memcpy(parms->enc_hdr_bitmap, mparms->enc_hdr_bitmap,
 	       sizeof(*parms->enc_hdr_bitmap));
-	memcpy(parms->hdr_field, cparms->hdr_field,
+	memcpy(parms->hdr_field, mparms->hdr_field,
 	       sizeof(*parms->hdr_field) * BNXT_ULP_PROTO_HDR_MAX);
-	memcpy(parms->enc_field, cparms->enc_field,
+	memcpy(parms->enc_field, mparms->enc_field,
 	       sizeof(*parms->enc_field) * BNXT_ULP_PROTO_HDR_ENCAP_MAX);
-	memcpy(parms->comp_fld, cparms->comp_fld,
+	memcpy(parms->comp_fld, mparms->comp_fld,
 	       sizeof(*parms->comp_fld) * BNXT_ULP_CF_IDX_LAST);
-	memcpy(parms->act, cparms->act, sizeof(*parms->act));
-	memcpy(parms->act_prop, cparms->act_prop, sizeof(*parms->act_prop));
-	memcpy(parms->fld_bitmap, cparms->fld_bitmap, sizeof(*parms->fld_bitmap));
+	memcpy(parms->act_bitmap, mparms->act_bitmap, sizeof(*parms->act_bitmap));
+	memcpy(parms->act_prop, mparms->act_prop, sizeof(*parms->act_prop));
+	memcpy(parms->fld_bitmap, mparms->fld_bitmap, sizeof(*parms->fld_bitmap));
 
-	*cparms_dyn = parms;
+	*mparms_dyn = parms;
 	return 0;
 
 err_act_prop:
 	vfree(parms->act_prop);
 err_act:
-	vfree(parms->act);
+	vfree(parms->act_bitmap);
 err_comp_fld:
 	vfree(parms->comp_fld);
 err_enc_field:
@@ -138,18 +276,18 @@ err_enc_hdr_bitmap:
 	vfree(parms->enc_hdr_bitmap);
 err_hdr_bitmap:
 	vfree(parms->hdr_bitmap);
-err_cparm:
+err_mparm:
 	vfree(parms);
 err:
 	return -ENOMEM;
 }
 
-void bnxt_ulp_free_mapper_encap_cparams(void *mapper_cparms)
+void bnxt_ulp_free_mapper_encap_mparams(void *mapper_mparms)
 {
-	struct bnxt_ulp_mapper_create_parms *parms = mapper_cparms;
+	struct bnxt_ulp_mapper_parms *parms = mapper_mparms;
 
 	vfree(parms->act_prop);
-	vfree(parms->act);
+	vfree(parms->act_bitmap);
 	vfree(parms->comp_fld);
 	vfree(parms->enc_field);
 	vfree(parms->hdr_field);
@@ -163,8 +301,8 @@ int bnxt_ulp_flow_create(struct bnxt *bp, u16 src_fid,
 			 struct flow_cls_offload *tc_flow_cmd,
 			 struct bnxt_ulp_flow_info *flow_info)
 {
-	struct bnxt_ulp_mapper_create_parms *mapper_encap_cparms = NULL;
-	struct bnxt_ulp_mapper_create_parms mapper_cparms = { 0 };
+	struct bnxt_ulp_mapper_parms *encap_parms = NULL;
+	struct bnxt_ulp_mapper_parms mparms = { 0 };
 	struct ulp_tc_parser_params *params = NULL;
 	struct bnxt_ulp_context *ulp_ctx;
 	int rc, ret = BNXT_TF_RC_ERROR;
@@ -190,11 +328,10 @@ int bnxt_ulp_flow_create(struct bnxt *bp, u16 src_fid,
 	/* Set the flow attributes */
 	bnxt_ulp_set_dir_attributes(bp, params, src_fid);
 
-	/* copy the device port id and direction for further processing */
-	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_INCOMING_IF, src_fid);
-	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_DEV_PORT_ID, src_fid);
-	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_SVIF_FLAG,
-			    BNXT_ULP_INVALID_SVIF_VAL);
+	if (bnxt_ulp_set_prio_attribute(bp, params, tc_flow_cmd->common.prio))
+		goto flow_error;
+
+	bnxt_ulp_init_parser_cf_defaults(params, src_fid);
 
 	/* Get the function id */
 	if (ulp_port_db_port_func_id_get(ulp_ctx, src_fid, &func_id)) {
@@ -216,29 +353,28 @@ int bnxt_ulp_flow_create(struct bnxt *bp, u16 src_fid,
 		goto release_lock;
 	}
 
-	/* Parse the rte flow pattern */
+	/* Parse the tc flow pattern */
 	ret = bnxt_ulp_tc_parser_hdr_parse(bp, tc_flow_cmd, params);
 	if (ret != BNXT_TF_RC_SUCCESS)
 		goto free_fid;
 
-	/* Parse the rte flow action */
+	/* Parse the tc flow action */
 	ret = bnxt_ulp_tc_parser_act_parse(bp, tc_flow_cmd, params);
 	if (ret != BNXT_TF_RC_SUCCESS)
 		goto free_fid;
 
 	params->fid = fid;
 	params->func_id = func_id;
-	params->priority = tc_flow_cmd->common.prio;
+	params->port_id = src_fid;
+
 	chain_index = tc_flow_cmd->common.chain_index;
 	if (chain_index) {
-		if (chain_index > 4095) {
-			netdev_dbg(bp->dev, "%s: Invalid match chain: %u\n",
-				   __func__, chain_index);
-			return BNXT_TF_RC_ERROR;
-		}
 		ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_CHAIN_ID_METADATA,
-				    (ULP_THOR_SYM_CHAIN_META_VAL +
-				     (0xfff & chain_index)));
+				    chain_index);
+		ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_GROUP_ID,
+				    cpu_to_le32(chain_index));
+		ULP_BITMAP_SET(params->cf_bitmap, BNXT_ULP_CF_BIT_GROUP_ID);
+
 		netdev_dbg(bp->dev, "%s: Chain metadata: 0x%x chain: %u\n",
 			   __func__,
 			   (chain_index + ULP_THOR_SYM_CHAIN_META_VAL),
@@ -249,17 +385,16 @@ int bnxt_ulp_flow_create(struct bnxt *bp, u16 src_fid,
 	netdev_dbg(bp->dev, "Flow prio: %u chain: %u\n",
 		   params->priority, params->match_chain_id);
 
-	params->port_id = src_fid;
-	/* Perform the rte flow post process */
+	/* Perform the tc flow post process */
 	ret = bnxt_ulp_tc_parser_post_process(params);
 	if (ret == BNXT_TF_RC_ERROR)
 		goto free_fid;
 	else if (ret == BNXT_TF_RC_FID)
 		goto return_fid;
 
-	/* Dump the rte flow pattern */
+	/* Dump the tc flow pattern */
 	ulp_parser_hdr_info_dump(params);
-	/* Dump the rte flow action */
+	/* Dump the tc flow action */
 	ulp_parser_act_info_dump(params);
 
 	ret = ulp_matcher_pattern_match(params, &params->class_id);
@@ -270,24 +405,29 @@ int bnxt_ulp_flow_create(struct bnxt *bp, u16 src_fid,
 	if (ret != BNXT_TF_RC_SUCCESS)
 		goto free_fid;
 
-	bnxt_ulp_init_mapper_params(&mapper_cparms, params,
+	bnxt_ulp_init_mapper_params(&mparms, params,
 				    BNXT_ULP_FDB_TYPE_REGULAR);
 	/* Call the ulp mapper to create the flow in the hardware. */
-	ret = ulp_mapper_flow_create(ulp_ctx, &mapper_cparms);
+	ret = ulp_mapper_flow_create(ulp_ctx, &mparms, NULL);
 	if (ret)
 		goto free_fid;
 
 	if (params->tnl_key) {
-		ret = bnxt_ulp_alloc_mapper_encap_cparams(&mapper_encap_cparms,
-							  &mapper_cparms);
+		ret = bnxt_ulp_alloc_mapper_encap_mparams(&encap_parms,
+							  &mparms);
 		if (ret)
 			goto mapper_destroy;
+	}
+
+	if (ULP_BITMAP_ISSET(params->act_bitmap.bits, BNXT_ULP_ACT_BIT_METER)) {
+		ulp_ctx->cfg_data->dscp_remap_ref++;
+		flow_info->dscp_remap = true;
 	}
 
 return_fid:
 	flow_info->flow_id = fid;
 	if (params->tnl_key) {
-		flow_info->cparms = mapper_encap_cparms;
+		flow_info->mparms = encap_parms;
 		ether_addr_copy(flow_info->tnl_dmac, params->tnl_dmac);
 		ether_addr_copy(flow_info->tnl_smac, params->tnl_smac);
 		flow_info->tnl_ether_type = params->tnl_ether_type;
@@ -300,8 +440,8 @@ return_fid:
 	return 0;
 
 mapper_destroy:
-	ulp_mapper_flow_destroy(ulp_ctx, mapper_cparms.flow_type,
-				mapper_cparms.flow_id);
+	ulp_mapper_flow_destroy(ulp_ctx, mparms.flow_type,
+				mparms.flow_id, NULL);
 free_fid:
 	vfree(params->tnl_key);
 	vfree(params->neigh_key);
@@ -317,7 +457,8 @@ flow_error:
 }
 
 /* Function to destroy the ulp flow. */
-int bnxt_ulp_flow_destroy(struct bnxt *bp, u32 flow_id, u16 src_fid)
+int bnxt_ulp_flow_destroy(struct bnxt *bp, u32 flow_id, u16 src_fid,
+			  bool dscp_remap)
 {
 	struct bnxt_ulp_context *ulp_ctx;
 	u16 func_id;
@@ -340,7 +481,12 @@ int bnxt_ulp_flow_destroy(struct bnxt *bp, u32 flow_id, u16 src_fid)
 
 	mutex_lock(&ulp_ctx->cfg_data->flow_db_lock);
 	ret = ulp_mapper_flow_destroy(ulp_ctx, BNXT_ULP_FDB_TYPE_REGULAR,
-				      flow_id);
+				      flow_id, NULL);
+	if (dscp_remap) {
+		ulp_ctx->cfg_data->dscp_remap_ref--;
+		if (!ulp_ctx->cfg_data->dscp_remap_ref)
+			bnxt_tc_clear_dscp_ipv6(bp, ulp_ctx);
+	}
 	mutex_unlock(&ulp_ctx->cfg_data->flow_db_lock);
 
 	return ret;
@@ -350,42 +496,50 @@ void bnxt_ulp_flow_query_count(struct bnxt *bp, u32 flow_id, u64 *packets,
 			       u64 *bytes, unsigned long *lastused)
 {
 	ulp_tf_fc_mgr_query_count_get(bp->ulp_ctx, flow_id, packets, bytes,
-				      lastused);
+				      lastused, NULL);
 }
 
 int
-bnxt_ulp_update_flow_encap_record(struct bnxt *bp, u8 *tnl_dmac, void *mapper_cparms,
+bnxt_ulp_update_flow_encap_record(struct bnxt *bp, u8 *tnl_dmac, void *mparms,
 				  u32 *flow_id)
 {
-	struct bnxt_ulp_mapper_create_parms *cparms = mapper_cparms;
+	struct bnxt_ulp_mapper_parms *parms = mparms;
 	struct bnxt_ulp_context *ulp_ctx = bp->ulp_ctx;
 	struct ulp_tc_hdr_field *field;
-	int ret;
 	u32 local_flow_id;
+	u16 func_id;
+	int ret;
 
-	if (!cparms) {
-		netdev_dbg(bp->dev, "Function %s: cparms pointer is NULL\n", __func__);
+	if (!mparms) {
+		netdev_dbg(bp->dev, "Function %s: pointer is NULL\n", __func__);
 		return -EINVAL;
 	}
 
 	mutex_lock(&ulp_ctx->cfg_data->flow_db_lock);
-	ret = ulp_mapper_flow_destroy(bp->ulp_ctx, BNXT_ULP_FDB_TYPE_REGULAR,
-				      *flow_id);
+	ret = ulp_mapper_flow_destroy(bp->ulp_ctx, BNXT_ULP_FDB_TYPE_REGULAR, *flow_id, NULL);
 	if (ret)
 		goto err;
 
+	/* Get the function id */
+	if (ulp_port_db_port_func_id_get(ulp_ctx,
+					 bp->pf.port_id,
+					 &func_id)) {
+		netdev_dbg(bp->dev, "conversion of port to func id failed\n");
+		goto err;
+	}
+
 	netdev_dbg(bp->dev, "Function %s: flow destroy successful\n", __func__);
-	field = &cparms->enc_field[BNXT_ULP_ENC_FIELD_ETH_DMAC];
+	field = &parms->enc_field[BNXT_ULP_ENC_FIELD_ETH_DMAC];
 	memcpy(field->spec, tnl_dmac, ETH_ALEN);
 	ret = ulp_flow_db_fid_alloc(ulp_ctx, BNXT_ULP_FDB_TYPE_REGULAR,
-				    cparms->func_id, &local_flow_id);
+				    func_id, &local_flow_id);
 	if (ret) {
 		netdev_dbg(bp->dev, "Function %s: flow_id alloc failed\n", __func__);
 		goto invalidate_flow_id;
 	}
 	*flow_id = local_flow_id;
-	cparms->flow_id = local_flow_id;
-	ret = ulp_mapper_flow_create(bp->ulp_ctx, cparms);
+	parms->flow_id = local_flow_id;
+	ret = ulp_mapper_flow_create(bp->ulp_ctx, parms, NULL);
 	if (!ret)
 		goto done;
 	netdev_dbg(bp->dev, "Function %s flow_create failed\n", __func__);
@@ -427,7 +581,7 @@ bool bnxt_ulp_flow_chain_validate(struct bnxt *bp, u16 src_fid,
 		return true;
 
 	/* non-zero chain */
-	if (app_id != 1) {
+	if (app_id != 0 && app_id != 1) {
 		netdev_dbg(bp->dev,
 			   "%s: Flow chaining is unsupported, app:%u chain:%u\n",
 			   __func__, app_id, chain);

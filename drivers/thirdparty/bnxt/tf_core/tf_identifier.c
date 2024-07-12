@@ -49,7 +49,11 @@ int tf_ident_bind(struct tf *tfp, struct tf_ident_cfg_parms *parms)
 		db_cfg.rm_db = (void *)&ident_db->ident_db[i];
 		db_cfg.dir = i;
 		db_cfg.alloc_cnt = parms->resources->ident_cnt[i].cnt;
-		db_rc[i] = tf_rm_create_db(tfp, &db_cfg);
+		if (tf_session_is_shared_session(tfs) &&
+		    (!tf_session_is_shared_session_creator(tfs)))
+			db_rc[i] = tf_rm_create_db_no_reservation(tfp, &db_cfg);
+		else
+			db_rc[i] = tf_rm_create_db(tfp, &db_cfg);
 
 		if (db_rc[i])
 			netdev_dbg(tfp->bp->dev,

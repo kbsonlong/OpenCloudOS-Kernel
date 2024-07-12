@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-3-Clause
- * Copyright(c) 2019-2021 Broadcom
+ * Copyright(c) 2019-2023 Broadcom
  * All rights reserved.
  */
 
@@ -14,6 +14,7 @@
 #define ULP_BUFFER_ALIGN_16_BYTE	16
 #define ULP_BUFFER_ALIGN_64_BYTE	64
 #define ULP_64B_IN_BYTES		8
+#define ULP_64B_IN_BITS			64
 
 /* Macros for bitmap sets and gets
  * These macros can be used if the val are power of 2.
@@ -60,12 +61,29 @@
 /* Macro to check bits are byte aligned */
 #define ULP_BITS_IS_BYTE_NOT_ALIGNED(x)	((x) % 8)
 
+/* Macro for word conversion*/
+#define ULP_BITS_TO_4_BYTE_WORD(x) (((x) + 31) / 32)
+#define ULP_BITS_TO_32_BYTE_WORD(x) (((x) + 255) / 256)
+#define ULP_BITS_TO_4_BYTE_QWORDS(x) (((x) + 127) / 128)
+#define ULP_BITS_TO_128B_ALIGNED_BYTES(x) ((((x) + 127) / 128) * 16)
+
 /* Macros to read the computed fields */
 #define ULP_COMP_FLD_IDX_RD(params, idx) \
 	be64_to_cpu((params)->comp_fld[(idx)])
 
 #define ULP_COMP_FLD_IDX_WR(params, idx, val)	\
 	((params)->comp_fld[(idx)] = cpu_to_be64((u64)(val)))
+
+enum bnxt_ulp_resource_type {
+	BNXT_ULP_RESOURCE_TYPE_FULL_ACT,
+	BNXT_ULP_RESOURCE_TYPE_COMPACT_ACT,
+	BNXT_ULP_RESOURCE_TYPE_MCG_ACT,
+	BNXT_ULP_RESOURCE_TYPE_MODIFY,
+	BNXT_ULP_RESOURCE_TYPE_STAT,
+	BNXT_ULP_RESOURCE_TYPE_SRC_PROP,
+	BNXT_ULP_RESOURCE_TYPE_ENCAP
+};
+
 /* Making the blob statically sized to 128 bytes for now.
  * The blob must be initialized with ulp_blob_init prior to using.
  */
@@ -73,10 +91,10 @@
 #define BNXT_ULP_FLMP_BLOB_SIZE_IN_BITS	ULP_BYTE_2_BITS(BNXT_ULP_FLMP_BLOB_SIZE)
 struct ulp_blob {
 	enum bnxt_ulp_byte_order	byte_order;
-	u16			write_idx;
-	u16			bitlen;
+	u16				write_idx;
+	u16				bitlen;
 	u8				data[BNXT_ULP_FLMP_BLOB_SIZE];
-	u16			encap_swap_idx;
+	u16				encap_swap_idx;
 };
 
 /* The data can likely be only 32 bits for now.  Just size check
@@ -198,12 +216,6 @@ int
 ulp_operand_read(u8 *operand,
 		 u8 *val,
 		 u16 bitlen);
-
-void
-ulp_encap_buffer_copy(u8 *dst,
-		      const u8 *src,
-		      u16 size,
-		      u16 align);
 
 int ulp_buffer_is_empty(const u8 *buf, u32 size);
 

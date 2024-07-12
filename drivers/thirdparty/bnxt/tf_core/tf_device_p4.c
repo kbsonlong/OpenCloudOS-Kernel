@@ -287,6 +287,26 @@ static int tf_dev_p4_get_tcam_slice_info(struct tf *tfp,
 	return 0;
 }
 
+/**
+ * Device specific function that retrieves the increment
+ * required for certain table types in a shared session
+ *
+ * @tfp:	tf handle
+ * @parms:	pointer to parms structure
+ *
+ * Returns
+ *   - (0) if successful.
+ *   - (-EINVAL) on failure.
+ */
+static int
+tf_dev_p4_get_shared_tbl_increment(struct tf *tfp,
+				   struct tf_get_shared_tbl_increment_parms
+					*parms)
+{
+	parms->increment_cnt = 1;
+	return 0;
+}
+
 static int tf_dev_p4_word_align(u16 size)
 {
 	return TF_BITS2BYTES_WORD_ALIGN(size);
@@ -378,6 +398,7 @@ const struct tf_dev_ops tf_dev_ops_p4_init = {
 	.tf_dev_get_sram_tbl = NULL,
 	.tf_dev_get_bulk_tbl = NULL,
 	.tf_dev_get_bulk_sram_tbl = NULL,
+	.tf_dev_get_shared_tbl_increment = tf_dev_p4_get_shared_tbl_increment,
 	.tf_dev_get_tbl_resc_info = NULL,
 	.tf_dev_alloc_tcam = NULL,
 	.tf_dev_free_tcam = NULL,
@@ -410,6 +431,7 @@ const struct tf_dev_ops tf_dev_ops_p4 = {
 	.tf_dev_get_sram_tbl = NULL,
 	.tf_dev_get_bulk_tbl = tf_tbl_bulk_get,
 	.tf_dev_get_bulk_sram_tbl = NULL,
+	.tf_dev_get_shared_tbl_increment = tf_dev_p4_get_shared_tbl_increment,
 	.tf_dev_get_tbl_resc_info = tf_tbl_get_resc_info,
 	.tf_dev_get_tcam_resc_info = tf_tcam_get_resc_info,
 	.tf_dev_alloc_tcam = tf_tcam_alloc,

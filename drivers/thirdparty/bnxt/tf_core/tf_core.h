@@ -141,8 +141,8 @@ struct tf_session_version {
  * Session supported device types
  */
 enum tf_device_type {
-	TF_DEVICE_TYPE_WH = 0, /* Whitney+  */
-	TF_DEVICE_TYPE_THOR,   /* Thor      */
+	TF_DEVICE_TYPE_P4 = 0,
+	TF_DEVICE_TYPE_P5,
 	TF_DEVICE_TYPE_MAX     /* Maximum   */
 };
 
@@ -216,6 +216,7 @@ enum tf_tbl_type {
 	TF_TBL_TYPE_ACT_ENCAP_16B,	/* Wh+/SR/TH Action Encap 16 Bytes */
 	TF_TBL_TYPE_ACT_ENCAP_32B,	/* WH+/SR/TH Action Encap 32 Bytes */
 	TF_TBL_TYPE_ACT_ENCAP_64B,	/* Wh+/SR/TH Action Encap 64 Bytes */
+	TF_TBL_TYPE_ACT_ENCAP_128B,	/* TH Action Encap 128 Bytes */
 	TF_TBL_TYPE_ACT_SP_SMAC,	/* WH+/SR/TH Action Src Props SMAC */
 	TF_TBL_TYPE_ACT_SP_SMAC_IPV4,	/* Wh+/SR/TH Action Src Props SMAC
 					 * IPv4
@@ -263,6 +264,8 @@ enum tf_tcam_tbl_type {
 	TF_TCAM_TBL_TYPE_SP_TCAM,		/* Source Properties TCAM */
 	TF_TCAM_TBL_TYPE_CT_RULE_TCAM,    /* Connection Tracking Rule TCAM */
 	TF_TCAM_TBL_TYPE_VEB_TCAM,		/* Virtual Edge Bridge TCAM */
+	TF_TCAM_TBL_TYPE_WC_TCAM_HIGH,		/* Wildcard TCAM HI Priority */
+	TF_TCAM_TBL_TYPE_WC_TCAM_LOW,		/* Wildcard TCAM Low Priority */
 	TF_TCAM_TBL_TYPE_MAX
 };
 
@@ -395,6 +398,20 @@ struct tf_session_resources {
  * tf_open_session parameters definition.
  * @ctrl_chan_name:  String containing name of control channel interface to
  *		     be used for this session to communicate with firmware.
+ *		     ctrl_chan_name will be used as part of a name for any
+ *		     shared memory allocation. The ctrl_chan_name is usually
+ *		     in format 0000:02:00.0. The name for shared session is
+ *		     0000:02:00.0-tf_shared.
+ * @shadow_copy:     Boolean controlling the use and availability of shadow
+ *		     copy. Shadow copy will allow the TruFlow to keep track of
+ *		     resource content on the firmware side without having to
+ *		     query firmware. Additional private session core_data will
+ *		     be allocated if this boolean is set to 'true', default
+ *		     'false'.
+ *
+ *		     Size of memory depends on the NVM Resource settings for
+ *		     the control channel.
+ *
  * @session_id:      Session_id is unique per session. Session_id is
  *		     composed of domain, bus, device and fw_session_id.
  *		     The construction is done by parsing the ctrl_chan_name
@@ -417,15 +434,20 @@ struct tf_session_resources {
  *			used for HWRM message passing within the portability
  *			layer. The type is struct bnxt.
  * @wc_num_slices:	The number of slices per row for WC TCAM entry.
+ * @shared_session_creator:	Indicates whether the application created
+ *			the session if set. Otherwise the shared session
+ *			already existed. Just for information purposes.
  */
 struct tf_open_session_parms {
 	char				ctrl_chan_name[TF_SESSION_NAME_MAX];
+	bool				shadow_copy;
 	union tf_session_id		session_id;
 	union tf_session_client_id	session_client_id;
 	enum tf_device_type		device_type;
 	struct tf_session_resources	resources;
 	void				*bp;
 	enum tf_wc_num_slice		wc_num_slices;
+	int				shared_session_creator;
 };
 
 /**
@@ -449,6 +471,22 @@ struct tf_open_session_parms {
  * also stored within the tfp structure passed in to all other APIs.
  *
  * A Session or session client can be closed using tf_close_session().
+ *
+ * There are 2 types of sessions - shared and not.  For non-shared all
+ * the allocated resources are owned and managed by a single session instance.
+ * No other applications have access to the resources owned by the non-shared
+ * session. For a shared session, resources are shared between 2 applications.
+ *
+ * When the caller of tf_open_session() sets the ctrl_chan_name[] to a name
+ * like "0000:02:00.0-tf_shared", it is a request to create a new "shared"
+ * session in the firmware or access the existing shared session. There is
+ * only 1 shared session that can be created. If the shared session has
+ * already been created in the firmware, this API will return this indication
+ * by clearing the shared_session_creator flag. Only the first shared session
+ * create will have the shared_session_creator flag set.
+ *
+ * The shared session should always be the first session to be created by
+ * application and the last session closed due to RM management preference.
  *
  * Sessions remain open in the firmware until the last client of the session
  * closes the session (tf_close_session()).
@@ -536,7 +574,10 @@ struct tf_get_session_info_parms {
  * @parms:	Pointer to get parameters
  *
  * Get info about the session which has been created.  Whether it exists and
- * what resource start and stride offsets are in use.
+ * what resource start and stride offsets are in use. This API is primarily
+ * intended to be used by an application which has created a shared session
+ * This application needs to obtain the resources which have already been
+ * allocated for the shared session.
  *
  * Returns
  *   - (0) if successful.
@@ -1059,6 +1100,33 @@ struct tf_set_tbl_entry_parms {
 int tf_set_tbl_entry(struct tf *tfp, struct tf_set_tbl_entry_parms *parms);
 
 /**
+ * tf_get_shared_tbl_increment parameter definition
+ *
+ * @dir:		Receive or transmit direction
+ * @type:		Type of object to get
+ * @increment_cnt:	Value to increment by for resource type
+ */
+struct tf_get_shared_tbl_increment_parms {
+	enum tf_dir		dir;
+	enum tf_tbl_type	type;
+	u32			increment_cnt;
+};
+
+/**
+ * tf_get_shared_tbl_increment
+ *
+ * This API is currently only required for use in the shared
+ * session for Thor (p58) actions.  An increment count is returned per
+ * type to indicate how much to increment the start by for each
+ * entry (see tf_resource_info)
+ *
+ * Returns success or failure code.
+ */
+int tf_get_shared_tbl_increment(struct tf *tfp,
+				struct tf_get_shared_tbl_increment_parms
+				*parms);
+
+/**
  * tf_get_tbl_entry parameter definition
  *
  * @dir:		Receive or transmit direction
@@ -1296,6 +1364,7 @@ enum tf_global_config_type {
 	TF_COUNTER_CFG,   /* Counter Configuration (CNTRS_CTRL) */
 	TF_METER_CFG,		/* Meter Config(ACTP4_FMTCR) */
 	TF_METER_INTERVAL_CFG,	/* METER Interval Config(FMTCR_INTERVAL) */
+	TF_DSCP_RMP_CFG,	/* Remap IPv6 DSCP */
 	TF_GLOBAL_CFG_TYPE_MAX
 };
 

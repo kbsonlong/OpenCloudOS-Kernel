@@ -281,20 +281,18 @@ struct bnxt_tf_flow_node {
 	int					tc_dev_dir;
 #endif
 	u16					ulp_src_fid;
+	bool					dscp_remap;
 
 	/* The below fields are used if the there is a tunnel encap
 	 * action associated with the flow. These members are used to
 	 * manage neighbour update events on the tunnel neighbour.
 	 */
 	struct bnxt_tc_tunnel_node		*encap_node;
-
 	/* For the shared flows list maintained in tunnel encap node */
 	struct list_head			encap_flow_list_node;
-
 	/* For the shared flows list when re-add fails during neigh event */
 	struct list_head			failed_add_flow_node;
-
-	void					*cparms;
+	void					*mparms;
 
 	struct rcu_head				rcu;
 };
@@ -335,6 +333,20 @@ static inline bool bnxt_tc_flower_enabled(struct bnxt *bp)
 	return bp->tc_info && bp->tc_info->enabled;
 }
 
+static inline void bnxt_disable_tc_flower(struct bnxt *bp)
+{
+	mutex_lock(&bp->tc_info->lock);
+	bp->tc_info->enabled = false;
+	mutex_unlock(&bp->tc_info->lock);
+}
+
+static inline void bnxt_enable_tc_flower(struct bnxt *bp)
+{
+	mutex_lock(&bp->tc_info->lock);
+	bp->tc_info->enabled = true;
+	mutex_unlock(&bp->tc_info->lock);
+}
+
 #else /* CONFIG_BNXT_FLOWER_OFFLOAD */
 
 static inline int bnxt_init_tc(struct bnxt *bp)
@@ -358,6 +370,15 @@ static inline bool bnxt_tc_flower_enabled(struct bnxt *bp)
 {
 	return false;
 }
+
+static inline void bnxt_disable_tc_flower(struct bnxt *bp)
+{
+}
+
+static inline void bnxt_enable_tc_flower(struct bnxt *bp)
+{
+}
+
 #endif /* CONFIG_BNXT_FLOWER_OFFLOAD */
 
 #endif /* BNXT_TC_H */

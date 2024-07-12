@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-/* Copyright(c) 2019-2021 Broadcom
+/* Copyright(c) 2019-2023 Broadcom
  * All rights reserved.
  */
 
@@ -17,17 +17,49 @@
 #include "ulp_flow_db.h"
 #include "ulp_mapper.h"
 
-#ifdef CONFIG_BNXT_FLOWER_OFFLOAD
+#if defined(CONFIG_BNXT_FLOWER_OFFLOAD) || defined(CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD)
 struct bnxt_ulp_def_param_handler {
 	int (*vfr_func)(struct bnxt_ulp_context *ulp_ctx,
 			struct ulp_tlv_param *param,
-			struct bnxt_ulp_mapper_create_parms *mapper_params);
+			struct bnxt_ulp_mapper_parms *mapper_params);
 };
+
+static int
+ulp_set_vf_roce_en_in_comp_fld(struct bnxt_ulp_context *ulp_ctx, u32 port_id,
+			       struct bnxt_ulp_mapper_parms *mapper_params)
+{
+	u16 vf_roce;
+	int rc;
+
+	rc = ulp_port_db_vf_roce_get(ulp_ctx, port_id, &vf_roce);
+	if (rc)
+		return rc;
+
+	ULP_COMP_FLD_IDX_WR(mapper_params, BNXT_ULP_CF_IDX_VF_ROCE_EN,
+			    vf_roce);
+	return 0;
+}
+
+static int
+ulp_set_udcc_en_in_comp_fld(struct bnxt_ulp_context *ulp_ctx, u32 port_id,
+			    struct bnxt_ulp_mapper_parms *mapper_params)
+{
+	u8 udcc = 0;
+	int rc;
+
+	rc = ulp_port_db_udcc_get(ulp_ctx, port_id, &udcc);
+	if (rc)
+		return rc;
+
+	ULP_COMP_FLD_IDX_WR(mapper_params, BNXT_ULP_CF_IDX_UDCC_EN,
+			    udcc);
+	return 0;
+}
 
 static int
 ulp_set_svif_in_comp_fld(struct bnxt_ulp_context *ulp_ctx,
 			 u32  ifindex, u8 svif_type,
-			 struct bnxt_ulp_mapper_create_parms *mapper_params)
+			 struct bnxt_ulp_mapper_parms *mapper_params)
 {
 	u16 svif;
 	u8 idx;
@@ -52,7 +84,7 @@ ulp_set_svif_in_comp_fld(struct bnxt_ulp_context *ulp_ctx,
 static int
 ulp_set_spif_in_comp_fld(struct bnxt_ulp_context *ulp_ctx,
 			 u32  ifindex, u8 spif_type,
-			 struct bnxt_ulp_mapper_create_parms *mapper_params)
+			 struct bnxt_ulp_mapper_parms *mapper_params)
 {
 	u16 spif;
 	u8 idx;
@@ -77,7 +109,7 @@ ulp_set_spif_in_comp_fld(struct bnxt_ulp_context *ulp_ctx,
 static int
 ulp_set_parif_in_comp_fld(struct bnxt_ulp_context *ulp_ctx,
 			  u32  ifindex, u8 parif_type,
-			  struct bnxt_ulp_mapper_create_parms *mapper_params)
+			  struct bnxt_ulp_mapper_parms *mapper_params)
 {
 	u16 parif;
 	u8 idx;
@@ -101,7 +133,7 @@ ulp_set_parif_in_comp_fld(struct bnxt_ulp_context *ulp_ctx,
 
 static int
 ulp_set_vport_in_comp_fld(struct bnxt_ulp_context *ulp_ctx, u32 ifindex,
-			  struct bnxt_ulp_mapper_create_parms *mapper_params)
+			  struct bnxt_ulp_mapper_parms *mapper_params)
 {
 	u16 vport;
 	int rc;
@@ -118,7 +150,7 @@ ulp_set_vport_in_comp_fld(struct bnxt_ulp_context *ulp_ctx, u32 ifindex,
 static int
 ulp_set_vnic_in_comp_fld(struct bnxt_ulp_context *ulp_ctx,
 			 u32  ifindex, u8 vnic_type,
-			 struct bnxt_ulp_mapper_create_parms *mapper_params)
+			 struct bnxt_ulp_mapper_parms *mapper_params)
 {
 	u16 vnic;
 	u8 idx;
@@ -139,34 +171,34 @@ ulp_set_vnic_in_comp_fld(struct bnxt_ulp_context *ulp_ctx,
 }
 
 static int
-ulp_set_vlan_in_act_prop(struct bnxt_ulp_context *ulp_ctx, u16 fid,
-			 struct bnxt_ulp_mapper_create_parms *mapper_params)
+ulp_set_vlan_in_act_prop(struct bnxt_ulp_context *ulp_ctx, u16 port_id,
+			 struct bnxt_ulp_mapper_parms *mapper_params)
 {
 	struct ulp_tc_act_prop *act_prop = mapper_params->act_prop;
 
-	if (ULP_BITMAP_ISSET(mapper_params->act->bits,
+	if (ULP_BITMAP_ISSET(mapper_params->act_bitmap->bits,
 			     BNXT_ULP_ACT_BIT_SET_VLAN_VID)) {
 		netdev_dbg(ulp_ctx->bp->dev,
 			   "VLAN already set, multiple VLANs unsupported\n");
 		return BNXT_TF_RC_ERROR;
 	}
 
-	fid = cpu_to_be16(fid);
+	port_id = cpu_to_be16(port_id);
 
-	ULP_BITMAP_SET(mapper_params->act->bits,
+	ULP_BITMAP_SET(mapper_params->act_bitmap->bits,
 		       BNXT_ULP_ACT_BIT_SET_VLAN_VID);
 
 	memcpy(&act_prop->act_details[BNXT_ULP_ACT_PROP_IDX_ENCAP_VTAG],
-	       &fid, sizeof(fid));
+	       &port_id, sizeof(port_id));
 
 	return 0;
 }
 
 static int
-ulp_set_mark_in_act_prop(struct bnxt_ulp_context *ulp_ctx, u16 fid,
-			 struct bnxt_ulp_mapper_create_parms *mapper_params)
+ulp_set_mark_in_act_prop(struct bnxt_ulp_context *ulp_ctx, u16 port_id,
+			 struct bnxt_ulp_mapper_parms *mapper_params)
 {
-	if (ULP_BITMAP_ISSET(mapper_params->act->bits,
+	if (ULP_BITMAP_ISSET(mapper_params->act_bitmap->bits,
 			     BNXT_ULP_ACT_BIT_MARK)) {
 		netdev_dbg(ulp_ctx->bp->dev,
 			   "MARK already set, multiple MARKs unsupported\n");
@@ -174,7 +206,7 @@ ulp_set_mark_in_act_prop(struct bnxt_ulp_context *ulp_ctx, u16 fid,
 	}
 
 	ULP_COMP_FLD_IDX_WR(mapper_params, BNXT_ULP_CF_IDX_DEV_PORT_ID,
-			    fid);
+			    port_id);
 
 	return 0;
 }
@@ -182,7 +214,7 @@ ulp_set_mark_in_act_prop(struct bnxt_ulp_context *ulp_ctx, u16 fid,
 static int
 ulp_df_dev_port_handler(struct bnxt_ulp_context *ulp_ctx,
 			struct ulp_tlv_param *param,
-			struct bnxt_ulp_mapper_create_parms *mapper_params)
+			struct bnxt_ulp_mapper_parms *mapper_params)
 {
 	u16 port_id;
 	u32 ifindex;
@@ -252,14 +284,12 @@ ulp_df_dev_port_handler(struct bnxt_ulp_context *ulp_ctx,
 		return rc;
 
 	/* Set uplink VNIC */
-	rc = ulp_set_vnic_in_comp_fld(ulp_ctx, ifindex, BNXT_ULP_VF_FUNC_VNIC,
-				      mapper_params);
+	rc = ulp_set_vnic_in_comp_fld(ulp_ctx, ifindex, true, mapper_params);
 	if (rc)
 		return rc;
 
 	/* Set VF VNIC */
-	rc = ulp_set_vnic_in_comp_fld(ulp_ctx, ifindex, BNXT_ULP_DRV_FUNC_VNIC,
-				      mapper_params);
+	rc = ulp_set_vnic_in_comp_fld(ulp_ctx, ifindex, false, mapper_params);
 	if (rc)
 		return rc;
 
@@ -306,8 +336,8 @@ ulp_default_flow_create(struct bnxt *bp,
 			u16 port_id,
 			u32 *flow_id)
 {
-	struct bnxt_ulp_mapper_create_parms mapper_params = { 0 };
-	struct ulp_tc_act_bitmap act = { 0 };
+	struct bnxt_ulp_mapper_parms mapper_params = { 0 };
+	struct ulp_tc_hdr_bitmap act = { 0 };
 	struct ulp_tc_hdr_field *hdr_field;
 	struct ulp_tc_act_prop act_prop = {{ 0 }};
 	struct bnxt_ulp_context *ulp_ctx;
@@ -326,7 +356,7 @@ ulp_default_flow_create(struct bnxt *bp,
 	}
 
 	mapper_params.hdr_field = hdr_field;
-	mapper_params.act = &act;
+	mapper_params.act_bitmap = &act;
 	mapper_params.act_prop = &act_prop;
 	mapper_params.comp_fld = comp_fld;
 	mapper_params.class_tid = ulp_class_tid;
@@ -380,6 +410,16 @@ ulp_default_flow_create(struct bnxt *bp,
 	ULP_COMP_FLD_IDX_WR(&mapper_params, BNXT_ULP_CF_IDX_VF_META_FID,
 			    BNXT_ULP_META_VF_FLAG | mapper_params.func_id);
 
+	/* Set VF_ROCE */
+	rc = ulp_set_vf_roce_en_in_comp_fld(ulp_ctx, port_id, &mapper_params);
+	if (rc)
+		goto err1;
+
+	/* Set UDCC */
+	rc = ulp_set_udcc_en_in_comp_fld(ulp_ctx, port_id, &mapper_params);
+	if (rc)
+		goto err1;
+
 	netdev_dbg(bp->dev, "Creating default flow with template id: %u\n",
 		   ulp_class_tid);
 
@@ -393,7 +433,7 @@ ulp_default_flow_create(struct bnxt *bp,
 	}
 
 	mapper_params.flow_id = fid;
-	rc = ulp_mapper_flow_create(ulp_ctx, &mapper_params);
+	rc = ulp_mapper_flow_create(ulp_ctx, &mapper_params, NULL);
 	if (rc)
 		goto err3;
 
@@ -442,7 +482,7 @@ ulp_default_flow_destroy(struct bnxt *bp, u32 flow_id)
 
 	mutex_lock(&ulp_ctx->cfg_data->flow_db_lock);
 	rc = ulp_mapper_flow_destroy(ulp_ctx, BNXT_ULP_FDB_TYPE_DEFAULT,
-				     flow_id);
+				     flow_id, NULL);
 	if (rc)
 		netdev_dbg(bp->dev, "Failed to destroy flow.\n");
 	mutex_unlock(&ulp_ctx->cfg_data->flow_db_lock);
@@ -549,13 +589,19 @@ bnxt_ulp_create_df_rules(struct bnxt *bp)
 		return rc;
 	}
 
-	rc = ulp_default_flow_db_cfa_action_get(ulp_ctx,
-						info->def_port_flow_id,
-						&bp->tx_cfa_action);
+	/* If the template already set the bd_action, skip this.
+	 * This is handled differently between Thor and Thor2.
+	 */
+	if (!BNXT_CHIP_P7(bp) || !bp->tx_cfa_action) {
+		rc = ulp_default_flow_db_cfa_action_get(ulp_ctx,
+							info->def_port_flow_id,
+							&bp->tx_cfa_action);
+	}
+
 	if (rc)
 		bp->tx_cfa_action = 0;
 
-	netdev_dbg(bp->dev, "Default flow id %d Tx cfa action bp is %d\n",
+	netdev_dbg(bp->dev, "Default flow id %d Tx cfa action is 0x%x\n",
 		   info->def_port_flow_id, bp->tx_cfa_action);
 	info->valid = true;
 	return 0;
@@ -620,13 +666,22 @@ bnxt_ulp_create_vfr_default_rules(void *vf_rep)
 		netdev_dbg(bp->dev, "Failed to create VFR default rule\n");
 		goto error;
 	}
-	rc = ulp_default_flow_db_cfa_action_get(ulp_ctx,
-						info->vfr_flow_id,
-						&vfr->tx_cfa_action);
-	if (rc) {
-		netdev_dbg(bp->dev, "Failed to get the tx cfa action\n");
-		goto error;
+
+	/* If the template already set the bd action, skip this.
+	 * This is handled differently between Thor and Thor2
+	 */
+	if (!BNXT_CHIP_P7(bp) || !vfr->tx_cfa_action) {
+		rc = ulp_default_flow_db_cfa_action_get(ulp_ctx,
+							info->vfr_flow_id,
+							&vfr->tx_cfa_action);
+
+		if (rc) {
+			netdev_dbg(bp->dev, "Failed to get the tx cfa action\n");
+			goto error;
+		}
 	}
+	netdev_dbg(bp->dev, "VFR: Default flow id %d Tx cfa action is 0x%x\n",
+		   info->vfr_flow_id, vfr->tx_cfa_action);
 
 	/* Update the other details */
 	info->valid = true;

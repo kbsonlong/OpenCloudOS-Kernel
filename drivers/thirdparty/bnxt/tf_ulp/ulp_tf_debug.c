@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-/* Copyright(c) 2019-2021 Broadcom
+/* Copyright(c) 2019-2023 Broadcom
  * All rights reserved.
  */
 
@@ -15,7 +15,7 @@
 
 #include "ulp_port_db.h"
 
-#ifdef CONFIG_BNXT_FLOWER_OFFLOAD
+#if defined(CONFIG_BNXT_FLOWER_OFFLOAD) || defined(CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD)
 const char *tf_if_tbl_2_str(u32 type)
 {
 	enum tf_if_tbl_type id_type = type;
@@ -50,16 +50,17 @@ void ulp_port_db_dump(struct bnxt_ulp_context *ulp_ctx,
 	netdev_dbg(ulp_ctx->bp->dev, "*****Dump for port_id %d ******\n",
 		   port_id);
 	netdev_dbg(ulp_ctx->bp->dev,
-		   "type=0x%0x, drv_func_id=0x%0x, vf_func_id=0x%0x\n",
-		   intf->type, intf->drv_func_id, intf->vf_func_id);
+		   "type=0x%x, drv_func_id=0x%x, vf_func_id=0x%x vf_roce=%d udcc_en=%d\n",
+		   intf->type, intf->drv_func_id, intf->vf_func_id,
+		   intf->rdma_sriov_en, intf->udcc_en);
 
 	func = &port_db->ulp_func_id_tbl[intf->drv_func_id];
 	netdev_dbg(ulp_ctx->bp->dev,
 		   "drv_func_svif=0x%0x, drv_func_spif=0x%0x ",
 		   func->func_svif, func->func_spif);
 	netdev_dbg(ulp_ctx->bp->dev,
-		   "drv_func_parif=0x%0x, drv_default_vnic=0x%0x\n",
-		   func->func_parif, func->func_vnic);
+		   "drv_func_parif=0x%0x, drv_default_vnic=0x%0x drv_roce_vnic=0x%0x\n",
+		   func->func_parif, func->func_vnic, be16_to_cpu(func->func_roce_vnic));
 	netdev_dbg(ulp_ctx->bp->dev, "drv_func_parent_vnic=0x%0x\n",
 		   be16_to_cpu(func->func_parent_vnic));
 	netdev_dbg(ulp_ctx->bp->dev, "Mac=%02X:%02X:%02X:%02X:%02X:%02X\n",
@@ -77,8 +78,8 @@ void ulp_port_db_dump(struct bnxt_ulp_context *ulp_ctx,
 			   "vf_func_svif=0x%0x, vf_func_spif=0x%0x ",
 			   func->func_svif, func->func_spif);
 		netdev_dbg(ulp_ctx->bp->dev,
-			   "vf_func_parif=0x%0x,  vf_default_vnic=0x%0x\n",
-			   func->func_parif, func->func_vnic);
+			   "vf_func_parif=0x%0x,  vf_default_vnic=0x%0x vf_roce_vnic=0x0%x\n",
+			   func->func_parif, func->func_vnic, be16_to_cpu(func->func_roce_vnic));
 		netdev_dbg(ulp_ctx->bp->dev, "vf_func_parent_vnic=0x%0x ",
 			   be16_to_cpu(func->func_parent_vnic));
 		netdev_dbg(ulp_ctx->bp->dev,

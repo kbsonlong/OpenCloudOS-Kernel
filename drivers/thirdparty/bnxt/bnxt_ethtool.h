@@ -52,9 +52,17 @@ struct bnxt_led_cfg {
 extern const struct ethtool_ops bnxt_ethtool_ops;
 
 u32 bnxt_get_rxfh_indir_size(struct net_device *dev);
+#ifdef HAVE_ETHTOOL_KEEE
+void _bnxt_fw_to_linkmode(unsigned long *mode, u16 fw_speeds);
+#else
 u32 _bnxt_fw_to_ethtool_adv_spds(u16, u8);
+#endif
 u32 bnxt_fw_to_ethtool_speed(u16);
+#ifdef HAVE_ETHTOOL_KEEE
+u16 bnxt_get_fw_auto_link_speeds(const unsigned long *mode);
+#else
 u16 bnxt_get_fw_auto_link_speeds(u32);
+#endif
 int bnxt_hwrm_nvm_get_dev_info(struct bnxt *bp,
 			       struct hwrm_nvm_get_dev_info_output *nvm_dev_info);
 int bnxt_flash_package_from_fw_obj(struct net_device *dev, const struct firmware *fw,
@@ -81,5 +89,7 @@ int bnxt_flash_nvram(struct net_device *dev, u16 dir_type,
 		     size_t data_len);
 int bnxt_get_nvram_item(struct net_device *dev, u32 index, u32 offset,
 			u32 length, u8 *data);
+int bnxt_firmware_reset_chip(struct net_device *dev);
+int bnxt_firmware_reset_ap(struct net_device *dev);
 
 #endif

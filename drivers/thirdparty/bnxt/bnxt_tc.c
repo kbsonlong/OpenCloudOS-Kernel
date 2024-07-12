@@ -1,7 +1,7 @@
 /* Broadcom NetXtreme-C/E network driver.
  *
  * Copyright (c) 2017-2018 Broadcom Limited
- * Copyright (c) 2018-2022 Broadcom Inc.
+ * Copyright (c) 2018-2023 Broadcom Inc.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -33,6 +33,7 @@
 #include "bnxt_sriov.h"
 #include "bnxt_tc.h"
 #include "bnxt_vfr.h"
+#include "ulp_udcc.h"
 #include "bnxt_ulp_flow.h"
 
 #ifdef CONFIG_BNXT_FLOWER_OFFLOAD
@@ -674,10 +675,10 @@ static int bnxt_tc_parse_flow(struct bnxt *bp,
 	struct flow_dissector *dissector = rule->match.dissector;
 
 	/* KEY_CONTROL and KEY_BASIC are needed for forming a meaningful key */
-	if ((dissector->used_keys & BIT(FLOW_DISSECTOR_KEY_CONTROL)) == 0 ||
-	    (dissector->used_keys & BIT(FLOW_DISSECTOR_KEY_BASIC)) == 0) {
-		netdev_info(bp->dev, "cannot form TC key: used_keys = 0x%x\n",
-			    dissector->used_keys);
+	if ((dissector->used_keys & BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL)) == 0 ||
+	    (dissector->used_keys & BIT_ULL(FLOW_DISSECTOR_KEY_BASIC)) == 0) {
+		netdev_info(bp->dev, "cannot form TC key: used_keys = 0x%llx\n",
+			    (u64)dissector->used_keys);
 		return -EOPNOTSUPP;
 	}
 
@@ -2215,7 +2216,7 @@ bnxt_tc_del_add_encap_flows_tf(struct bnxt *bp, struct bnxt_tc_tunnel_node *enca
 		list_for_each_entry(flow_node, &encap_node->common_encap_flows,
 				    encap_flow_list_node)
 			bnxt_ulp_update_flow_encap_record(bp, bp->neigh_update.neigh->ha,
-							  flow_node->cparms,
+							  flow_node->mparms,
 							  &flow_node->flow_id);
 		memcpy(encap_node->l2_info.dmac, bp->neigh_update.neigh->ha, ETH_ALEN);
 	}
@@ -2265,7 +2266,7 @@ void bnxt_tc_update_neigh_work(struct work_struct *work)
 {
 	struct bnxt *bp = container_of(work, struct bnxt, neigh_update.work);
 	struct bnxt_tc_info *tc_info = bp->tc_info;
-	struct bnxt_tc_tunnel_node *encap_node;
+	struct bnxt_tc_tunnel_node *encap_node = NULL;
 	struct bnxt_tc_neigh_node *neigh_node;
 
 	mutex_lock(&tc_info->lock);
@@ -2389,7 +2390,7 @@ static int __bnxt_tc_del_flow_tf(struct bnxt *bp, void *flow)
 	int rc;
 
 	rc = bnxt_ulp_flow_destroy(bp, flow_node->flow_id,
-				   flow_node->ulp_src_fid);
+				   flow_node->ulp_src_fid, flow_node->dscp_remap);
 	if (rc) {
 		if (rc != -ENOENT)
 			netdev_err(bp->dev,
@@ -2416,8 +2417,8 @@ static int __bnxt_tc_del_flow_tf(struct bnxt *bp, void *flow)
 		    __func__, flow_node->key.cookie, flow_node->key.src_fid,
 		   flow_node->flow_id);
 
-	if (flow_node->cparms)
-		bnxt_ulp_free_mapper_encap_cparams(flow_node->cparms);
+	if (flow_node->mparms)
+		bnxt_ulp_free_mapper_encap_mparams(flow_node->mparms);
 
 	kfree_rcu(flow_node, rcu);
 	return rc;
@@ -2706,6 +2707,11 @@ static int bnxt_tc_add_flow_tf(struct bnxt *bp, u16 src_fid,
 
 	mutex_lock(&tc_info->lock);
 
+	if (!bnxt_tc_flower_enabled(bp)) {
+		rc = -EOPNOTSUPP;
+		goto unlock;
+	}
+
 	/* Synchronize with switchdev mode change via sriov_disable() */
 	if (!bnxt_tc_is_switchdev_mode(bp)) {
 		rc = -EOPNOTSUPP;
@@ -2734,8 +2740,9 @@ static int bnxt_tc_add_flow_tf(struct bnxt *bp, u16 src_fid,
 	if (rc)
 		goto unlock;
 
-	new_node->cparms = flow_info.cparms;
+	new_node->mparms = flow_info.mparms;
 	new_node->flow_id = flow_info.flow_id;
+	new_node->dscp_remap = flow_info.dscp_remap;
 	netdev_dbg(bp->dev,
 		   "%s: cookie:0x%lx src_fid:0x%x flow_id:0x%x\n",
 		   __func__, tc_flow_cmd->cookie, src_fid, flow_info.flow_id);
@@ -2754,7 +2761,7 @@ static int bnxt_tc_add_flow_tf(struct bnxt *bp, u16 src_fid,
 
 	mutex_unlock(&tc_info->lock);
 
-	/* flow_info.cparms will be freed during flow destroy */
+	/* flow_info.mparms will be freed during flow destroy */
 	vfree(flow_info.encap_key);
 	vfree(flow_info.neigh_key);
 	return 0;
@@ -2763,11 +2770,12 @@ put_encap:
 	if (flow_info.encap_key)
 		bnxt_tc_put_encap_node(bp, new_node);
 free_flow:
-	bnxt_ulp_flow_destroy(bp, new_node->flow_id, new_node->ulp_src_fid);
+	bnxt_ulp_flow_destroy(bp, new_node->flow_id, new_node->ulp_src_fid,
+			      new_node->dscp_remap);
 	if (flow_info.encap_key) {
 		vfree(flow_info.encap_key);
 		vfree(flow_info.neigh_key);
-		vfree(flow_info.cparms);
+		vfree(flow_info.mparms);
 	}
 unlock:
 	mutex_unlock(&tc_info->lock);
@@ -2864,6 +2872,10 @@ static int bnxt_tc_del_flow_tf(struct bnxt *bp, u16 src_fid,
 	flow_key.src_fid = src_fid;
 
 	mutex_lock(&tc_info->lock);
+	if (!bnxt_tc_flower_enabled(bp)) {
+		rc = -EOPNOTSUPP;
+		goto unlock;
+	}
 	flow_node = rhashtable_lookup_fast(&tc_info->tf_flow_table,
 					   &flow_key,
 					   tc_info->tf_flow_ht_params);
@@ -2877,8 +2889,9 @@ static int bnxt_tc_del_flow_tf(struct bnxt *bp, u16 src_fid,
 	}
 
 	rc = __bnxt_tc_del_flow(bp, flow_node);
-	mutex_unlock(&tc_info->lock);
 
+unlock:
+	mutex_unlock(&tc_info->lock);
 	return rc;
 }
 
@@ -2953,7 +2966,7 @@ static int bnxt_tc_get_flow_stats_afm(struct bnxt *bp, u16 src_fid,
 	lastused = flow->lastused;
 	spin_unlock(&flow->stats_lock);
 
-#ifdef HAVE_FLOW_OFFLOAD_H
+#if defined(HAVE_FLOW_OFFLOAD_H) && defined(HAVE_FLOW_STATS_UPDATE)
 	flow_stats_update(&tc_flow_cmd->stats, stats.bytes, stats.packets, 0,
 			  lastused, FLOW_ACTION_HW_STATS_DELAYED);
 #else
@@ -2984,6 +2997,10 @@ static int bnxt_tc_get_flow_stats_tf(struct bnxt *bp, u16 src_fid,
 	flow_key.src_fid = src_fid;
 
 	mutex_lock(&tc_info->lock);
+	if (!bnxt_tc_flower_enabled(bp)) {
+		mutex_unlock(&tc_info->lock);
+		return -1;
+	}
 	flow_node = rhashtable_lookup_fast(&tc_info->tf_flow_table,
 					   &flow_key,
 					   tc_info->tf_flow_ht_params);
@@ -2999,7 +3016,7 @@ static int bnxt_tc_get_flow_stats_tf(struct bnxt *bp, u16 src_fid,
 	bnxt_ulp_flow_query_count(bp, flow_node->flow_id, &packets,
 				  &bytes, &lastused);
 
-#ifdef HAVE_FLOW_OFFLOAD_H
+#if defined(HAVE_FLOW_OFFLOAD_H) && defined(HAVE_FLOW_STATS_UPDATE)
 	flow_stats_update(&tc_flow_cmd->stats, bytes, packets, 0,
 			  lastused, FLOW_ACTION_HW_STATS_DELAYED);
 #else
@@ -3376,7 +3393,18 @@ static bool bnxt_is_vxlan_lower_dev(struct net_device *vxlan_netdev,
 	const struct vxlan_dev *vxlan = netdev_priv(vxlan_netdev);
 	const struct vxlan_rdst *dst = &vxlan->default_dst;
 
-	return bp->dev == dst->remote_dev;
+#ifdef HAVE_VXLAN_RDST_RDEV
+	if (dst->remote_dev)
+		return bp->dev == dst->remote_dev;
+#else
+	if (dst->remote_ifindex)
+		return (bp->dev == __dev_get_by_index(dev_net(bp->dev),
+						      dst->remote_ifindex));
+#endif
+	/* If lower dev is not specified, this vxlan interface
+	 * could be a vport device. Let the offload go through.
+	 */
+	return true;
 }
 
 extern struct list_head bnxt_block_cb_list;
@@ -3662,6 +3690,13 @@ static const struct rhashtable_params bnxt_tc_neigh_ht_params = {
 	.automatic_shrinking = true
 };
 
+static const struct rhashtable_params bnxt_ulp_udcc_v6_subnet_ht_params = {
+	.head_offset = offsetof(struct bnxt_ulp_udcc_v6_subnet_node, node),
+	.key_offset = offsetof(struct bnxt_ulp_udcc_v6_subnet_node, key),
+	.key_len = sizeof(struct bnxt_ulp_udcc_v6_subnet_key),
+	.automatic_shrinking = true
+};
+
 /* convert counter width in bits to a mask */
 #define mask(width)		((u64)~0 >> (64 - (width)))
 
@@ -3770,6 +3805,18 @@ int bnxt_init_tc(struct bnxt *bp)
 	if (rc)
 		goto destroy_encap_table;
 
+	tc_info->v6_subnet_ht_params = bnxt_ulp_udcc_v6_subnet_ht_params;
+	rc = rhashtable_init(&tc_info->v6_subnet_table,
+			     &tc_info->v6_subnet_ht_params);
+	if (rc)
+		goto destroy_neigh_table;
+
+	rc = bnxt_ba_init(&tc_info->v6_subnet_pool,
+			  BNXT_ULP_MAX_V6_SUBNETS,
+			  true);
+	if (rc)
+		goto destroy_v6_subnet_table;
+
 	tc_info->enabled = true;
 	bp->dev->hw_features |= NETIF_F_HW_TC;
 	bp->dev->features |= NETIF_F_HW_TC;
@@ -3781,7 +3828,14 @@ int bnxt_init_tc(struct bnxt *bp)
 	bp->neigh_update.netevent_nb.notifier_call = bnxt_rep_netevent_cb;
 	rc = register_netevent_notifier(&bp->neigh_update.netevent_nb);
 	if (rc)
-		goto destroy_neigh_table;
+		goto destroy_v6_subnet_table;
+
+	/* This is required for tf_core to be in place so that dpdk VFs can
+	 * get the memory allocated by the PFs for table scope memory.
+	 * Nic Flow support will always enable ULP.
+	 */
+	if (BNXT_CHIP_P7(bp) && BNXT_PF(bp))
+		bnxt_tfo_init(bp);
 
 #ifndef HAVE_FLOW_INDR_BLOCK_CB
 	netdev_dbg(bp->dev, "Not registering indirect block notification\n");
@@ -3797,6 +3851,8 @@ int bnxt_init_tc(struct bnxt *bp)
 	unregister_netevent_notifier(&bp->neigh_update.netevent_nb);
 #endif
 
+destroy_v6_subnet_table:
+	rhashtable_destroy(&tc_info->v6_subnet_table);
 destroy_neigh_table:
 	rhashtable_destroy(&tc_info->neigh_table);
 destroy_encap_table:
@@ -3836,6 +3892,11 @@ void bnxt_shutdown_tc(struct bnxt *bp)
 	rhashtable_destroy(&tc_info->decap_table);
 	rhashtable_destroy(&tc_info->encap_table);
 	rhashtable_destroy(&tc_info->neigh_table);
+	rhashtable_destroy(&tc_info->v6_subnet_table);
+	bnxt_ba_deinit(&tc_info->v6_subnet_pool);
+	/* Free TFC here until Nic Flow support enabled in ULP */
+	if (BNXT_CHIP_P7(bp) && BNXT_PF(bp))
+		bnxt_tfo_deinit(bp);
 	kfree(tc_info);
 	bp->tc_info = NULL;
 }

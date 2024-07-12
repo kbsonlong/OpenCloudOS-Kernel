@@ -6,6 +6,7 @@
 #include <linux/string.h>
 #include <linux/errno.h>
 #include <linux/netdevice.h>
+#include <linux/vmalloc.h>
 #include "hcapi_cfa_defs.h"
 #include "bnxt_hsi.h"
 #include "bnxt_compat.h"

@@ -1,7 +1,7 @@
 /* Broadcom NetXtreme-C/E network driver.
  *
  * Copyright (c) 2017-2018 Broadcom Limited
- * Copyright (c) 2018-2022 Broadcom Inc.
+ * Copyright (c) 2018-2023 Broadcom Inc.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -18,6 +18,7 @@
 #include <linux/timecounter.h>
 #include <linux/timekeeping.h>
 #include <linux/ptp_classify.h>
+#include <linux/clocksource.h>
 #endif
 #include "bnxt_compat.h"
 #include "bnxt_hsi.h"
@@ -70,7 +71,7 @@ static int bnxt_ptp_settime(struct ptp_clock_info *ptp_info,
 						ptp_info);
 	u64 ns = timespec64_to_ns(ts);
 
-	if (ptp->bp->fw_cap & BNXT_FW_CAP_PTP_RTC)
+	if (BNXT_PTP_USE_RTC(ptp->bp))
 		return bnxt_ptp_cfg_settime(ptp->bp, ns);
 
 	spin_lock_bh(&ptp->ptp_lock);
@@ -104,7 +105,8 @@ static int bnxt_refclk_read(struct bnxt *bp, struct ptp_system_timestamp *sts,
 	return 0;
 }
 
-static int bnxt_hwrm_port_ts_query(struct bnxt *bp, u32 flags, u64 *ts)
+static int bnxt_hwrm_port_ts_query(struct bnxt *bp, u32 flags, u64 *ts,
+				   u32 txts_tmo, int slot)
 {
 	struct hwrm_port_ts_query_output *resp;
 	struct hwrm_port_ts_query_input *req;
@@ -116,10 +118,15 @@ static int bnxt_hwrm_port_ts_query(struct bnxt *bp, u32 flags, u64 *ts)
 
 	req->flags = cpu_to_le32(flags);
 	if (flags == PORT_TS_QUERY_REQ_FLAGS_PATH_TX) {
+		u32 tmo_us = txts_tmo * 1000;
+
 		req->enables = cpu_to_le16(BNXT_PTP_QTS_TX_ENABLES);
-		req->ptp_seq_id = cpu_to_le32(bp->ptp_cfg->tx_seqid);
-		req->ptp_hdr_offset = cpu_to_le16(bp->ptp_cfg->tx_hdr_off);
-		req->ts_req_timeout = cpu_to_le16(BNXT_PTP_QTS_TIMEOUT(bp));
+		req->ptp_seq_id = cpu_to_le32(bp->ptp_cfg->txts_req[slot].tx_seqid);
+		req->ptp_hdr_offset = cpu_to_le16(bp->ptp_cfg->txts_req[slot].tx_hdr_off);
+		if (!tmo_us)
+			tmo_us = BNXT_PTP_QTS_TIMEOUT(bp);
+		tmo_us = min_t(u32, tmo_us, BNXT_PTP_QTS_MAX_TMO_US);
+		req->ts_req_timeout = cpu_to_le16(tmo_us);
 	} else if (flags == PORT_TS_QUERY_REQ_FLAGS_PATH_RX) {
 		req->ptp_seq_id = cpu_to_le32(bp->ptp_cfg->rx_seqid);
 		req->enables = cpu_to_le16(BNXT_PTP_QTS_RX_ENABLES);
@@ -204,28 +211,29 @@ void bnxt_ptp_update_current_time(struct bnxt *bp)
 {
 	struct bnxt_ptp_cfg *ptp = bp->ptp_cfg;
 
-	bnxt_refclk_read(ptp->bp, NULL, &ptp->current_time);
+	bnxt_refclk_read(bp, NULL, &ptp->current_time);
 	WRITE_ONCE(ptp->old_time, ptp->current_time);
 }
 
 static int bnxt_ptp_adjphc(struct bnxt_ptp_cfg *ptp, s64 delta)
 {
 	struct hwrm_port_mac_cfg_input *req;
+	struct bnxt *bp = ptp->bp;
 	int rc;
 
-	rc = hwrm_req_init(ptp->bp, req, HWRM_PORT_MAC_CFG);
+	rc = hwrm_req_init(bp, req, HWRM_PORT_MAC_CFG);
 	if (rc)
 		return rc;
 
 	req->enables = cpu_to_le32(PORT_MAC_CFG_REQ_ENABLES_PTP_ADJ_PHASE);
 	req->ptp_adj_phase = delta;
 
-	rc = hwrm_req_send(ptp->bp, req);
+	rc = hwrm_req_send(bp, req);
 	if (rc) {
-		netdev_err(ptp->bp->dev, "ptp adjphc failed. rc = %x\n", rc);
+		netdev_err(bp->dev, "ptp adjphc failed. rc = %x\n", rc);
 	} else {
 		spin_lock_bh(&ptp->ptp_lock);
-		bnxt_ptp_update_current_time(ptp->bp);
+		bnxt_ptp_update_current_time(bp);
 		spin_unlock_bh(&ptp->ptp_lock);
 	}
 
@@ -237,7 +245,7 @@ static int bnxt_ptp_adjtime(struct ptp_clock_info *ptp_info, s64 delta)
 	struct bnxt_ptp_cfg *ptp = container_of(ptp_info, struct bnxt_ptp_cfg,
 						ptp_info);
 
-	if (ptp->bp->fw_cap & BNXT_FW_CAP_PTP_RTC)
+	if (BNXT_PTP_USE_RTC(ptp->bp))
 		return bnxt_ptp_adjphc(ptp, delta);
 
 	spin_lock_bh(&ptp->ptp_lock);
@@ -252,52 +260,91 @@ static int bnxt_ptp_adjphase(struct ptp_clock_info *ptp_info, s32 offset_ns)
 	struct bnxt_ptp_cfg *ptp = container_of(ptp_info, struct bnxt_ptp_cfg,
 						ptp_info);
 	struct hwrm_port_mac_cfg_input *req;
+	struct bnxt *bp = ptp->bp;
 	int rc;
 
-	if (!(ptp->bp->flags & BNXT_FLAG_CHIP_P5))
+	if (!(bp->flags & BNXT_FLAG_CHIP_P5_PLUS))
 		return -EOPNOTSUPP;
 
-	rc = hwrm_req_init(ptp->bp, req, HWRM_PORT_MAC_CFG);
+	rc = hwrm_req_init(bp, req, HWRM_PORT_MAC_CFG);
 	if (rc)
 		return rc;
 
 	req->enables = cpu_to_le32(PORT_MAC_CFG_REQ_ENABLES_PTP_ADJ_PHASE);
 	req->ptp_adj_phase = cpu_to_le32(offset_ns);
 
-	rc = hwrm_req_send(ptp->bp, req);
+	rc = hwrm_req_send(bp, req);
 	if (rc)
-		netdev_err(ptp->bp->dev, "ptp adjphase failed. rc = %x\n", rc);
+		netdev_err(bp->dev, "ptp adjphase failed. rc = %x\n", rc);
 
 	return rc;
 }
 #endif
 
+static int bnxt_ptp_adjfine_rtc(struct bnxt *bp, s32 ppb)
+{
+	struct hwrm_port_mac_cfg_input *req;
+	int rc;
+
+	rc = hwrm_req_init(bp, req, HWRM_PORT_MAC_CFG);
+	if (rc)
+		return rc;
+
+	req->ptp_freq_adj_ppb = cpu_to_le32(ppb);
+	req->enables = cpu_to_le32(PORT_MAC_CFG_REQ_ENABLES_PTP_FREQ_ADJ_PPB);
+	rc = hwrm_req_send(bp, req);
+	if (rc)
+		netdev_err(bp->dev,
+			   "ptp adjfine failed. rc = %d\n", rc);
+	return rc;
+}
+
+#ifdef HAVE_SCALED_PPM
+static int bnxt_ptp_adjfine(struct ptp_clock_info *ptp_info, long scaled_ppm)
+#else
 static int bnxt_ptp_adjfreq(struct ptp_clock_info *ptp_info, s32 ppb)
+#endif
 {
 	struct bnxt_ptp_cfg *ptp = container_of(ptp_info, struct bnxt_ptp_cfg,
 						ptp_info);
 	s32 period, period1, period2, dif, dif1, dif2;
 	s32 step, best_step = 0, best_period = 0;
 	s32 best_dif = BNXT_MAX_PHC_DRIFT;
+	struct bnxt *bp = ptp->bp;
 	u32 drift_sign = 1;
+#ifdef HAVE_SCALED_PPM
+	s32 ppb = scaled_ppm_to_ppb(scaled_ppm);
+#endif
 
-	if (ptp->bp->flags & BNXT_FLAG_CHIP_P5 ||
-	    BNXT_CHIP_NUM_5745X(ptp->bp->chip_num)) {
-		struct hwrm_port_mac_cfg_input *req;
-		int rc;
+	if (bp->flags & BNXT_FLAG_CHIP_P5_PLUS ||
+	    BNXT_CHIP_NUM_5745X(bp->chip_num)) {
+#if !defined(HAVE_SCALED_PPM)
+		int neg_adj = 0;
+		u32 diff;
+		u64 adj;
+#endif
 
-		rc = hwrm_req_init(ptp->bp, req, HWRM_PORT_MAC_CFG);
-		if (rc)
-			return rc;
+		if (!BNXT_MH(bp))
+			return bnxt_ptp_adjfine_rtc(bp, ppb);
 
-		req->ptp_freq_adj_ppb = ppb;
-		req->enables =
-			cpu_to_le32(PORT_MAC_CFG_REQ_ENABLES_PTP_FREQ_ADJ_PPB);
-		rc = hwrm_req_send(ptp->bp, req);
-		if (rc)
-			netdev_err(ptp->bp->dev,
-				   "ptp adjfreq failed. rc = %d\n", rc);
-		return rc;
+#if !defined(HAVE_SCALED_PPM)
+		if (ppb < 0) {
+			neg_adj = 1;
+			ppb = -ppb;
+		}
+		adj = ptp->cmult;
+		adj *= ppb;
+		diff = div_u64(adj, 1000000000ULL);
+#endif
+		spin_lock_bh(&ptp->ptp_lock);
+		timecounter_read(&ptp->tc);
+#ifdef HAVE_SCALED_PPM
+		ptp->cc.mult = adjust_by_scaled_ppm(ptp->cmult, scaled_ppm);
+#else
+		ptp->cc.mult = neg_adj ? ptp->cmult - diff : ptp->cmult + diff;
+#endif
+		spin_unlock_bh(&ptp->ptp_lock);
+		return 0;
 	}
 
 	/* Frequency adjustment requires programming 3 values:
@@ -344,7 +391,7 @@ static int bnxt_ptp_adjfreq(struct ptp_clock_info *ptp_info, s32 ppb)
 	writel((drift_sign << BNXT_GRCPF_REG_SYNC_TIME_ADJ_SIGN_SFT) |
 	       (best_step << BNXT_GRCPF_REG_SYNC_TIME_ADJ_VAL_SFT) |
 	       (best_period & BNXT_GRCPF_REG_SYNC_TIME_ADJ_PER_MSK),
-	       ptp->bp->bar0 + BNXT_GRCPF_REG_SYNC_TIME_ADJ);
+	       bp->bar0 + BNXT_GRCPF_REG_SYNC_TIME_ADJ);
 
 	return 0;
 }
@@ -373,10 +420,10 @@ void bnxt_ptp_pps_event(struct bnxt *bp, u32 data1, u32 data2)
 		break;
 	}
 
-	ptp_clock_event(bp->ptp_cfg->ptp_clock, &event);
+	ptp_clock_event(ptp->ptp_clock, &event);
 }
 
-static int bnxt_ptp_cfg_pin(struct bnxt *bp, u8 pin, u8 usage)
+static int bnxt_ptp_cfg_pin(struct bnxt *bp, int pin, u8 usage)
 {
 	struct hwrm_func_ptp_pin_cfg_input *req;
 	struct bnxt_ptp_cfg *ptp = bp->ptp_cfg;
@@ -386,11 +433,11 @@ static int bnxt_ptp_cfg_pin(struct bnxt *bp, u8 pin, u8 usage)
 	int rc;
 
 	if (!TSIO_PIN_VALID(pin)) {
-		netdev_err(ptp->bp->dev, "1PPS: Invalid pin. Check pin-function configuration\n");
+		netdev_err(bp->dev, "1PPS: Invalid pin. Check pin-function configuration\n");
 		return -EOPNOTSUPP;
 	}
 
-	rc = hwrm_req_init(ptp->bp, req, HWRM_FUNC_PTP_PIN_CFG);
+	rc = hwrm_req_init(bp, req, HWRM_FUNC_PTP_PIN_CFG);
 	if (rc)
 		return rc;
 
@@ -404,7 +451,7 @@ static int bnxt_ptp_cfg_pin(struct bnxt *bp, u8 pin, u8 usage)
 	*(pin_state + (pin * 2)) = state;
 	*(pin_usg + (pin * 2)) = usage;
 
-	rc = hwrm_req_send(ptp->bp, req);
+	rc = hwrm_req_send(bp, req);
 	if (rc)
 		return rc;
 
@@ -491,7 +538,7 @@ void bnxt_ptp_reapply_phc(struct bnxt *bp)
 	struct bnxt_ptp_cfg *ptp = bp->ptp_cfg;
 	u64 current_ns;
 
-	if (!ptp || (bp->flags & BNXT_FLAG_CHIP_P5))
+	if (!ptp || (bp->flags & BNXT_FLAG_CHIP_P5_PLUS))
 		return;
 
 	/* Account for the delta when stored to now */
@@ -499,8 +546,8 @@ void bnxt_ptp_reapply_phc(struct bnxt *bp)
 	ptp->current_time += ktime_get_ns() - ptp->save_ts;
 	current_ns = ptp->current_time;
 	WRITE_ONCE(ptp->old_time, current_ns);
-	writel(lower_32_bits(current_ns), ptp->bp->bar0 + ptp->refclk_mapped_regs[0]);
-	writel(upper_32_bits(current_ns), ptp->bp->bar0 + ptp->refclk_mapped_regs[1]);
+	writel(lower_32_bits(current_ns), bp->bar0 + ptp->refclk_mapped_regs[0]);
+	writel(upper_32_bits(current_ns), bp->bar0 + ptp->refclk_mapped_regs[1]);
 	spin_unlock_bh(&ptp->ptp_lock);
 }
 
@@ -572,7 +619,7 @@ static int bnxt_ptp_enable(struct ptp_clock_info *ptp_info,
 	struct bnxt_ptp_cfg *ptp = container_of(ptp_info, struct bnxt_ptp_cfg,
 						ptp_info);
 	struct bnxt *bp = ptp->bp;
-	u8 pin_id;
+	int pin_id;
 	int rc;
 
 	switch (rq->type) {
@@ -580,6 +627,8 @@ static int bnxt_ptp_enable(struct ptp_clock_info *ptp_info,
 		/* Configure an External PPS IN */
 		pin_id = ptp_find_pin(ptp->ptp_clock, PTP_PF_EXTTS,
 				      rq->extts.index);
+		if (!TSIO_PIN_VALID(pin_id))
+			return -EOPNOTSUPP;
 		if (!on)
 			break;
 		rc = bnxt_ptp_cfg_pin(bp, pin_id, BNXT_PPS_PIN_PPS_IN);
@@ -593,6 +642,8 @@ static int bnxt_ptp_enable(struct ptp_clock_info *ptp_info,
 		/* Configure a Periodic PPS OUT */
 		pin_id = ptp_find_pin(ptp->ptp_clock, PTP_PF_PEROUT,
 				      rq->perout.index);
+		if (!TSIO_PIN_VALID(pin_id))
+			return -EOPNOTSUPP;
 		if (!on)
 			break;
 
@@ -611,7 +662,7 @@ static int bnxt_ptp_enable(struct ptp_clock_info *ptp_info,
 			ptp->pps_info.pins[0].event = BNXT_PPS_EVENT_INTERNAL;
 		return rc;
 	default:
-		netdev_err(ptp->bp->dev, "Unrecognized PIN function\n");
+		netdev_err(bp->dev, "Unrecognized PIN function\n");
 		return -EOPNOTSUPP;
 	}
 
@@ -649,9 +700,8 @@ static int bnxt_hwrm_ptp_cfg(struct bnxt *bp)
 
 	if (netif_running(bp->dev)) {
 		if (ptp->rx_filter == HWTSTAMP_FILTER_ALL) {
-			rc = bnxt_close_nic(bp, false, false);
-			if (!rc)
-				rc = bnxt_open_nic(bp, false, false);
+			bnxt_close_nic(bp, false, false);
+			rc = bnxt_open_nic(bp, false, false);
 		} else {
 			bnxt_ptp_cfg_tstamp_filters(bp);
 		}
@@ -783,7 +833,7 @@ static int bnxt_map_ptp_regs(struct bnxt *bp)
 	int rc, i;
 
 	reg_arr = ptp->refclk_regs;
-	if (bp->flags & BNXT_FLAG_CHIP_P5) {
+	if (BNXT_CHIP_P5(bp)) {
 		u32 base = BNXT_PTP_GRC_WIN_BASE;
 		int win = BNXT_PTP_GRC_WIN;
 
@@ -812,7 +862,7 @@ static void bnxt_unmap_ptp_regs(struct bnxt *bp)
 {
 	writel(0, bp->bar0 + BNXT_GRCPF_REG_WINDOW_BASE_OUT +
 		  (BNXT_PTP_GRC_WIN - 1) * 4);
-	if (!(bp->flags & BNXT_FLAG_CHIP_P5))
+	if (!(bp->flags & BNXT_FLAG_CHIP_P5_PLUS))
 		writel(0, bp->bar0 + BNXT_GRCPF_REG_WINDOW_BASE_OUT + 16);
 }
 
@@ -830,9 +880,6 @@ int bnxt_get_rx_ts(struct bnxt *bp, struct bnxt_napi *bnapi,
 {
 	struct bnxt_ptp_cfg *ptp = bp->ptp_cfg;
 
-	if (!ptp)
-		return -ENODEV;
-
 	if (ptp->rx_skb) {
 		netdev_err(bp->dev, "deferring skb:one SKB is still outstanding\n");
 		return -EBUSY;
@@ -849,42 +896,47 @@ int bnxt_get_rx_ts(struct bnxt *bp, struct bnxt_napi *bnapi,
 	return 0;
 }
 
-static void bnxt_stamp_tx_skb(struct bnxt *bp, struct sk_buff *skb)
+static int bnxt_stamp_tx_skb(struct bnxt *bp, int slot)
 {
 	struct bnxt_ptp_cfg *ptp = bp->ptp_cfg;
 	struct skb_shared_hwtstamps timestamp;
+	struct bnxt_ptp_tx_req *txts_req;
+	unsigned long now = jiffies;
 	u64 ts = 0, ns = 0;
-	int rc, retry_cnt = 0;
+	u32 tmo = 0;
+	int rc;
 
-reissue:
-	rc = bnxt_hwrm_port_ts_query(bp, PORT_TS_QUERY_REQ_FLAGS_PATH_TX, &ts);
+	txts_req = &ptp->txts_req[slot];
+	/* make sure bnxt_get_tx_ts() has finished updating */
+	smp_rmb();
+	if (!time_after_eq(now, txts_req->abs_txts_tmo))
+		tmo = jiffies_to_msecs(txts_req->abs_txts_tmo - now);
+	rc = bnxt_hwrm_port_ts_query(bp, PORT_TS_QUERY_REQ_FLAGS_PATH_TX, &ts, tmo, slot);
 	if (!rc) {
-		if (!(bp->flags & BNXT_FLAG_CHIP_P5)) {
-			if (ts < ptp->skb_pre_xmit_ts && retry_cnt++ < 2) {
-				netdev_warn(bp->dev, "ts: %lld < current_time: %lld retry_cnt: %d\n",
-					    ts, ptp->current_time, retry_cnt);
-				goto reissue;
-			}
+		if (!(bp->flags & BNXT_FLAG_CHIP_P5_PLUS) &&
+		    (ts < ptp->skb_pre_xmit_ts))
+			goto retry_ts;
 
-			if (retry_cnt >= 2) {
-				netdev_err(bp->dev, "Could not get Tx TS even after retry!\n");
-				goto exit;
-			}
-		}
 		memset(&timestamp, 0, sizeof(timestamp));
 		spin_lock_bh(&ptp->ptp_lock);
 		ns = timecounter_cyc2time(&ptp->tc, ts);
 		spin_unlock_bh(&ptp->ptp_lock);
 		timestamp.hwtstamp = ns_to_ktime(ns);
-		skb_tstamp_tx(ptp->tx_skb, &timestamp);
+		skb_tstamp_tx(txts_req->tx_skb, &timestamp);
 	} else {
-		netdev_err(bp->dev, "TS query for TX timer failed rc = %x\n",
-			   rc);
+retry_ts:
+		if (!time_after_eq(jiffies, txts_req->abs_txts_tmo))
+			return -EAGAIN;
+
+		netdev_warn_once(bp->dev, "TS query for TX timer failed rc = %x\n",
+				 rc);
 	}
-exit:
-	dev_kfree_skb_any(ptp->tx_skb);
-	ptp->tx_skb = NULL;
-	atomic_inc(&ptp->tx_avail);
+
+	dev_kfree_skb_any(txts_req->tx_skb);
+	txts_req->tx_skb = NULL;
+	BNXT_PTP_INC_TX_AVAIL(ptp);
+
+	return 0;
 }
 
 static void bnxt_stamp_rx_skb(struct bnxt *bp)
@@ -898,7 +950,8 @@ static void bnxt_stamp_rx_skb(struct bnxt *bp)
 	bnxt_ptp_parse(ptp->rx_skb, &ptp->rx_seqid, NULL);
 	__skb_pull(ptp->rx_skb, ETH_HLEN);
 
-	rc = bnxt_hwrm_port_ts_query(bp, PORT_TS_QUERY_REQ_FLAGS_PATH_RX, &ts);
+	rc = bnxt_hwrm_port_ts_query(bp, PORT_TS_QUERY_REQ_FLAGS_PATH_RX, &ts,
+				     0, 0);
 
 	if (!rc) {
 		spin_lock_bh(&ptp->ptp_lock);
@@ -913,6 +966,20 @@ static void bnxt_stamp_rx_skb(struct bnxt *bp)
 	ptp->rx_skb = NULL;
 }
 
+int bnxt_ptp_get_txts_prod(struct bnxt_ptp_cfg *ptp, u16 *prod)
+{
+	spin_lock_bh(&ptp->ptp_tx_lock);
+	if (ptp->tx_avail) {
+		*prod = ptp->txts_prod;
+		ptp->txts_prod = NEXT_TXTS(*prod);
+		ptp->tx_avail--;
+		spin_unlock_bh(&ptp->ptp_tx_lock);
+		return 0;
+	}
+	spin_unlock_bh(&ptp->ptp_tx_lock);
+	return -ENOSPC;
+}
+
 #if defined HAVE_PTP_DO_AUX_WORK
 static long bnxt_ptp_ts_aux_work(struct ptp_clock_info *ptp_info)
 {
@@ -920,15 +987,27 @@ static long bnxt_ptp_ts_aux_work(struct ptp_clock_info *ptp_info)
 						ptp_info);
 	unsigned long now = jiffies;
 	struct bnxt *bp = ptp->bp;
+	u16 cons = ptp->txts_cons;
+	int rc = 0;
 
-	if (ptp->tx_skb)
-		bnxt_stamp_tx_skb(bp, ptp->tx_skb);
+	while (READ_ONCE(ptp->tx_avail) != BNXT_MAX_TX_TS) {
+		if (!ptp->txts_req[cons].tx_skb)
+			break;
+		rc = bnxt_stamp_tx_skb(bp, cons);
+		if (rc == -EAGAIN)
+			break;
+		cons = NEXT_TXTS(cons);
+	}
+	ptp->txts_cons = cons;
 
 	if (ptp->rx_skb)
 		bnxt_stamp_rx_skb(bp);
 
-	if (!time_after_eq(now, ptp->next_period))
+	if (!time_after_eq(now, ptp->next_period)) {
+		if (rc == -EAGAIN)
+			return 0;
 		return ptp->next_period - now;
+	}
 
 	bnxt_ptp_get_current_time(bp);
 	ptp->next_period = now + HZ;
@@ -938,6 +1017,8 @@ static long bnxt_ptp_ts_aux_work(struct ptp_clock_info *ptp_info)
 		spin_unlock_bh(&ptp->ptp_lock);
 		ptp->next_overflow_check = now + BNXT_PHC_OVERFLOW_PERIOD;
 	}
+	if (rc == -EAGAIN)
+		return 0;
 	return HZ;
 }
 #else
@@ -962,22 +1043,34 @@ static void bnxt_ptp_ts_task(struct work_struct *work)
 	struct bnxt_ptp_cfg *ptp = container_of(work, struct bnxt_ptp_cfg,
 						ptp_ts_task);
 	struct bnxt *bp = ptp->bp;
+	u16 cons = ptp->txts_cons;
+	int rc = 0;
 
-	if (ptp->tx_skb)
-		bnxt_stamp_tx_skb(bp, ptp->tx_skb);
+	while (READ_ONCE(ptp->tx_avail) != BNXT_MAX_TX_TS) {
+		if (!ptp->txts_req[cons].tx_skb)
+			break;
+		rc = bnxt_stamp_tx_skb(bp, cons);
+		if (rc == -EAGAIN)
+			break;
+		cons = NEXT_TXTS(cons);
+	}
+	ptp->txts_cons = cons;
 	if (ptp->rx_skb)
 		bnxt_stamp_rx_skb(bp);
+	if (rc == -EAGAIN && ptp->ptp_clock)
+		schedule_work(&ptp->ptp_ts_task);
 }
 #endif
-int bnxt_get_tx_ts(struct bnxt *bp, struct sk_buff *skb)
+int bnxt_get_tx_ts(struct bnxt *bp, struct sk_buff *skb, u16 prod)
 {
 	struct bnxt_ptp_cfg *ptp = bp->ptp_cfg;
+	struct bnxt_ptp_tx_req *txts_req;
 
-	if (ptp->tx_skb) {
-		netdev_err(bp->dev, "deferring skb:one SKB is still outstanding\n");
-		return -EBUSY;
-	}
-	ptp->tx_skb = skb;
+	txts_req = &ptp->txts_req[prod];
+	txts_req->abs_txts_tmo = jiffies + msecs_to_jiffies(ptp->txts_tmo);
+	/* make sure bnxt_stamp_tx_skb() is in sync */
+	smp_wmb();
+	txts_req->tx_skb = skb;
 #if !defined HAVE_PTP_DO_AUX_WORK
 	schedule_work(&ptp->ptp_ts_task);
 #else
@@ -991,15 +1084,45 @@ int bnxt_get_rx_ts_p5(struct bnxt *bp, u64 *ts, u32 pkt_ts)
 	struct bnxt_ptp_cfg *ptp = bp->ptp_cfg;
 	u64 time;
 
-	if (!ptp)
-		return -ENODEV;
-
 	BNXT_READ_TIME64(ptp, time, ptp->old_time);
 	*ts = (time & BNXT_HI_TIMER_MASK) | pkt_ts;
 	if (pkt_ts < (time & BNXT_LO_TIMER_MASK))
 		*ts += BNXT_LO_TIMER_MASK + 1;
 
 	return 0;
+}
+
+void bnxt_tx_ts_cmp(struct bnxt *bp, struct bnxt_napi *bnapi,
+		    struct tx_ts_cmp *tscmp)
+{
+	struct bnxt_ptp_cfg *ptp = bp->ptp_cfg;
+	struct skb_shared_hwtstamps timestamp;
+	u32 opaque = tscmp->tx_ts_cmp_opaque;
+	struct bnxt_tx_ring_info *txr;
+	struct bnxt_sw_tx_bd *tx_buf;
+	u64 ts, ns;
+	u16 cons;
+
+	txr = bnapi->tx_ring[TX_OPAQUE_RING(opaque)];
+	ts = BNXT_GET_TX_TS_48B_NS(tscmp);
+	cons = TX_OPAQUE_IDX(opaque);
+	tx_buf = &txr->tx_buf_ring[RING_TX(bp, cons)];
+	if (tx_buf->is_ts_pkt) {
+		if (BNXT_TX_TS_ERR(tscmp)) {
+			netdev_err(bp->dev,
+				   "timestamp completion error 0x%x 0x%x\n",
+				   le32_to_cpu(tscmp->tx_ts_cmp_flags_type),
+				   le32_to_cpu(tscmp->tx_ts_cmp_errors_v));
+		} else {
+			spin_lock_bh(&ptp->ptp_lock);
+			ns = timecounter_cyc2time(&ptp->tc, ts);
+			spin_unlock_bh(&ptp->ptp_lock);
+			memset(&timestamp, 0, sizeof(timestamp));
+			timestamp.hwtstamp = ns_to_ktime(ns);
+			skb_tstamp_tx(tx_buf->skb, &timestamp);
+		}
+		tx_buf->is_ts_pkt = 0;
+	}
 }
 
 #ifdef HAVE_ARTNS_TO_TSC
@@ -1054,7 +1177,11 @@ static const struct ptp_clock_info bnxt_ptp_caps = {
 	.n_per_out	= 0,
 	.n_pins		= 0,
 	.pps		= 0,
+#ifdef HAVE_SCALED_PPM
+	.adjfine	= bnxt_ptp_adjfine,
+#else
 	.adjfreq	= bnxt_ptp_adjfreq,
+#endif /* HAVE_SCALED_PPM */
 #ifdef HAVE_PTP_ADJPHASE
 	.adjphase	= bnxt_ptp_adjphase,
 #endif
@@ -1162,12 +1289,19 @@ static void bnxt_ptp_timecounter_init(struct bnxt *bp, bool init_tc)
 	if (!ptp->ptp_clock) {
 		memset(&ptp->cc, 0, sizeof(ptp->cc));
 		ptp->cc.read = bnxt_cc_read;
-		if (bp->flags & BNXT_FLAG_CHIP_P5)
+		if (bp->flags & BNXT_FLAG_CHIP_P5_PLUS)
 			ptp->cc.mask = CYCLECOUNTER_MASK(48);
 		else
 			ptp->cc.mask = CYCLECOUNTER_MASK(64);
-		ptp->cc.shift = 0;
-		ptp->cc.mult = 1;
+		if (BNXT_MH(bp)) {
+			/* Use timecounter based non-real time mode */
+			ptp->cc.shift = BNXT_CYCLES_SHIFT;
+			ptp->cc.mult = clocksource_khz2mult(BNXT_DEVCLK_FREQ, ptp->cc.shift);
+			ptp->cmult = ptp->cc.mult;
+		} else {
+			ptp->cc.shift = 0;
+			ptp->cc.mult = 1;
+		}
 		ptp->next_overflow_check = jiffies + BNXT_PHC_OVERFLOW_PERIOD;
 	}
 	if (init_tc)
@@ -1188,7 +1322,7 @@ int bnxt_ptp_init_rtc(struct bnxt *bp, bool phc_cfg)
 	u64 ns;
 	int rc;
 
-	if (!bp->ptp_cfg || !(bp->fw_cap & BNXT_FW_CAP_PTP_RTC))
+	if (!bp->ptp_cfg || !BNXT_PTP_USE_RTC(bp))
 		return -ENODEV;
 
 	if (!phc_cfg) {
@@ -1198,7 +1332,8 @@ int bnxt_ptp_init_rtc(struct bnxt *bp, bool phc_cfg)
 		if (rc)
 			return rc;
 	} else {
-		rc = bnxt_hwrm_port_ts_query(bp, PORT_TS_QUERY_REQ_FLAGS_CURRENT_TIME, &ns);
+		rc = bnxt_hwrm_port_ts_query(bp, PORT_TS_QUERY_REQ_FLAGS_CURRENT_TIME,
+					     &ns, 0, 0);
 		if (rc)
 			return rc;
 	}
@@ -1232,7 +1367,7 @@ int bnxt_ptp_init(struct bnxt *bp, bool phc_cfg)
 	rc = bnxt_map_ptp_regs(bp);
 	if (rc)
 		return rc;
-	if (!(bp->flags & BNXT_FLAG_CHIP_P5)) {
+	if (!(bp->flags & BNXT_FLAG_CHIP_P5_PLUS)) {
 		/* Initialize freq adj GRC space to 0 so that stratus
 		 * can ignore GRC and use external TS block
 		 */
@@ -1244,16 +1379,19 @@ int bnxt_ptp_init(struct bnxt *bp, bool phc_cfg)
 
 	bnxt_ptp_free(bp);
 
-	atomic_set(&ptp->tx_avail, BNXT_MAX_TX_TS);
+	WRITE_ONCE(ptp->tx_avail, BNXT_MAX_TX_TS);
 	spin_lock_init(&ptp->ptp_lock);
+	spin_lock_init(&ptp->ptp_tx_lock);
 
-	if (bp->fw_cap & BNXT_FW_CAP_PTP_RTC) {
+	if (BNXT_PTP_USE_RTC(bp)) {
 		bnxt_ptp_timecounter_init(bp, false);
 		rc = bnxt_ptp_init_rtc(bp, phc_cfg);
 		if (rc)
 			goto out;
 	} else {
 		bnxt_ptp_timecounter_init(bp, true);
+		if (BNXT_MH(bp))
+			bnxt_ptp_adjfine_rtc(bp, 0);
 	}
 
 	ptp->ptp_info = bnxt_ptp_caps;
@@ -1267,6 +1405,7 @@ int bnxt_ptp_init(struct bnxt *bp, bool phc_cfg)
 		ptp->ptp_clock = NULL;
 		goto out;
 	}
+	bnxt_hwrm_func_drv_rgtr(bp, NULL, 0, true);
 
 #if !defined HAVE_PTP_DO_AUX_WORK
 	INIT_WORK(&ptp->ptp_ts_task, bnxt_ptp_ts_task);
@@ -1278,6 +1417,7 @@ int bnxt_ptp_init(struct bnxt *bp, bool phc_cfg)
 #ifdef HAVE_PTP_DO_AUX_WORK
 	ptp_schedule_worker(ptp->ptp_clock, 0);
 #endif
+	ptp->txts_tmo = BNXT_PTP_DFLT_TX_TMO;
 	return 0;
 
 out:
@@ -1289,6 +1429,7 @@ out:
 void bnxt_ptp_clear(struct bnxt *bp)
 {
 	struct bnxt_ptp_cfg *ptp = bp->ptp_cfg;
+	int i;
 
 	if (!ptp)
 		return;
@@ -1303,9 +1444,11 @@ void bnxt_ptp_clear(struct bnxt *bp)
 	kfree(ptp->ptp_info.pin_config);
 	ptp->ptp_info.pin_config = NULL;
 
-	if (ptp->tx_skb) {
-		dev_kfree_skb_any(ptp->tx_skb);
-		ptp->tx_skb = NULL;
+	for (i = 0; i < BNXT_MAX_TX_TS; i++) {
+		if (ptp->txts_req[i].tx_skb) {
+			dev_kfree_skb_any(ptp->txts_req[i].tx_skb);
+			ptp->txts_req[i].tx_skb = NULL;
+		}
 	}
 	if (ptp->rx_skb) {
 		dev_kfree_skb_any(ptp->rx_skb);
@@ -1317,7 +1460,7 @@ void bnxt_ptp_clear(struct bnxt *bp)
 
 void bnxt_save_pre_reset_ts(struct bnxt *bp)
 {
-	if (BNXT_CHIP_P5(bp))
+	if (BNXT_CHIP_P5_PLUS(bp))
 		return;
 
 	bnxt_ptp_get_current_time(bp);
@@ -1374,4 +1517,8 @@ void bnxt_save_pre_reset_ts(struct bnxt *bp)
 {
 }
 
+void bnxt_tx_ts_cmp(struct bnxt *bp, struct bnxt_napi *bnapi,
+		    struct tx_ts_cmp *tscmp)
+{
+}
 #endif

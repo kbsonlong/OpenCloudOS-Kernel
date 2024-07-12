@@ -8,14 +8,6 @@
 #define __RAND_H__
 
 /**
- * Generates a 16 bit pseudo random number
- *
- * Returns:
- * u16 number
- */
-u16 rand16(void);
-
-/**
  * Generates a 32 bit pseudo random number
  *
  * Returns:

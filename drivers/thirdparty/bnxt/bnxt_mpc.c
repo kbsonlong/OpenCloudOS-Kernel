@@ -1,6 +1,6 @@
 /* Broadcom NetXtreme-C/E network driver.
  *
- * Copyright (c) 2022 Broadcom Inc.
+ * Copyright (c) 2022-2023 Broadcom Inc.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -17,6 +17,7 @@
 #include "bnxt.h"
 #include "bnxt_mpc.h"
 #include "bnxt_ktls.h"
+#include "bnxt_tfc.h"
 
 void bnxt_alloc_mpc_info(struct bnxt *bp, u8 mpc_chnls_cap)
 {
@@ -115,67 +116,103 @@ void bnxt_trim_mpc_rings(struct bnxt *bp)
 	mpc->mpc_cp_rings = max_cp;
 }
 
+enum bnxt_mpc_type {
+	BNXT_MPC_CRYPTO,
+	BNXT_MPC_CFA,
+};
+
+static void __bnxt_set_dflt_mpc_rings(struct bnxt *bp, enum bnxt_mpc_type type,
+				      int *avail, int avail_cp)
+{
+	struct bnxt_mpc_info *mpc = bp->mpc_info;
+	int dflt1, dflt2;
+	int idx1, idx2;
+	int min1, min2;
+	int val1, val2;
+
+	if (type == BNXT_MPC_CRYPTO) {
+		min1 = BNXT_MIN_MPC_TCE;
+		min2 = BNXT_MIN_MPC_RCE;
+		dflt1 = BNXT_DFLT_MPC_TCE;
+		dflt2 = BNXT_DFLT_MPC_RCE;
+		idx1 = BNXT_MPC_TCE_TYPE;
+		idx2 = BNXT_MPC_RCE_TYPE;
+	} else {
+		min1 = BNXT_MIN_MPC_TE_CFA;
+		min2 = BNXT_MIN_MPC_RE_CFA;
+		dflt1 = BNXT_DFLT_MPC_TE_CFA;
+		dflt2 = BNXT_DFLT_MPC_RE_CFA;
+		idx1 = BNXT_MPC_TE_CFA_TYPE;
+		idx2 = BNXT_MPC_RE_CFA_TYPE;
+	}
+	if (*avail < (min1 + min2))
+		return;
+
+	val1 = min_t(int, *avail / 2, bp->tx_nr_rings_per_tc);
+	val2 = val1;
+
+	val1 = min_t(int, val1, dflt1);
+	val2 = min_t(int, val2, dflt2);
+
+	if (avail_cp < min1 || avail_cp < min2)
+		return;
+
+	val1 = min(val1, avail_cp);
+	val2 = min(val2, avail_cp);
+
+	mpc->mpc_ring_count[idx1] = val1;
+	mpc->mpc_ring_count[idx2] = val2;
+
+	*avail = *avail - val1 - val2;
+}
+
 void bnxt_set_dflt_mpc_rings(struct bnxt *bp)
 {
 	struct bnxt_hw_resc *hw_resc = &bp->hw_resc;
 	struct bnxt_mpc_info *mpc = bp->mpc_info;
-	int mpc_tce, mpc_rce, avail, mpc_cp, i;
+	int avail, mpc_cp, i;
+	int avail_cp;
 
-	if (!BNXT_MPC_CRYPTO_CAPABLE(bp))
+	if (!mpc)
 		return;
 
-	avail = hw_resc->max_tx_rings - bp->tx_nr_rings;
-	/* don't use more than 80% */
-	avail = avail * 4 / 5;
-
-	if (avail < (BNXT_MIN_MPC_TCE + BNXT_MIN_MPC_RCE))
-		goto disable_mpc;
-
-	mpc_tce = min_t(int, avail / 2, bp->tx_nr_rings_per_tc);
-	mpc_rce = mpc_tce;
-
-	mpc_tce = min_t(int, mpc_tce, BNXT_DFLT_MPC_TCE);
-	mpc_rce = min_t(int, mpc_rce, BNXT_DFLT_MPC_RCE);
-
-	avail = hw_resc->max_cp_rings - bp->tx_nr_rings -
-		bp->rx_nr_rings;
-
-	if (avail < BNXT_MIN_MPC_TCE || avail < BNXT_MIN_MPC_RCE)
-		goto disable_mpc;
-
-	mpc_tce = min(mpc_tce, avail);
-	mpc_rce = min(mpc_rce, avail);
-
-	mpc_cp = max(mpc_tce, mpc_rce);
-
-	mpc->mpc_ring_count[BNXT_MPC_TCE_TYPE] = mpc_tce;
-	mpc->mpc_ring_count[BNXT_MPC_RCE_TYPE] = mpc_rce;
-	mpc->mpc_cp_rings = mpc_cp;
-	return;
-
-disable_mpc:
-	mpc->mpc_cp_rings = 0;
 	for (i = 0; i < BNXT_MPC_TYPE_MAX; i++)
 		mpc->mpc_ring_count[i] = 0;
+	mpc->mpc_cp_rings = 0;
+
+	avail = hw_resc->max_tx_rings - bp->tx_nr_rings;
+
+	avail_cp = hw_resc->max_cp_rings - bp->tx_nr_rings -
+		   bp->rx_nr_rings;
+
+	if (BNXT_MPC_CRYPTO_CAPABLE(bp))
+		__bnxt_set_dflt_mpc_rings(bp, BNXT_MPC_CRYPTO, &avail, avail_cp);
+
+	if (BNXT_MPC_CFA_CAPABLE(bp))
+		__bnxt_set_dflt_mpc_rings(bp, BNXT_MPC_CFA, &avail, avail_cp);
+
+	for (i = 0, mpc_cp = 0; i < BNXT_MPC_TYPE_MAX; i++) {
+		if (mpc_cp < mpc->mpc_ring_count[i])
+			mpc_cp = mpc->mpc_ring_count[i];
+	}
+	mpc->mpc_cp_rings = mpc_cp;
 }
 
-int bnxt_alloc_mpcs(struct bnxt *bp)
+void bnxt_init_mpc_ring_struct(struct bnxt *bp)
 {
 	struct bnxt_mpc_info *mpc = bp->mpc_info;
 	int i, j;
 
-	if (!BNXT_MPC_CRYPTO_CAPABLE(bp))
-		return 0;
+	if (!BNXT_MPC_CRYPTO_CAPABLE(bp) && !BNXT_MPC_CFA_CAPABLE(bp))
+		return;
 
 	for (i = 0; i < BNXT_MPC_TYPE_MAX; i++) {
 		int num = mpc->mpc_ring_count[i];
 		struct bnxt_tx_ring_info *txr;
 
-		txr = kcalloc(num, sizeof(*txr), GFP_KERNEL);
+		txr = mpc->mpc_rings[i];
 		if (!txr)
-			return -ENOMEM;
-		mpc->mpc_rings[i] = txr;
-
+			continue;
 		for (j = 0; j < num; j++) {
 			struct bnxt_ring_mem_info *rmem;
 			struct bnxt_ring_struct *ring;
@@ -197,6 +234,28 @@ int bnxt_alloc_mpcs(struct bnxt *bp)
 			rmem->vmem = (void **)&txr->tx_buf_ring;
 		}
 	}
+}
+
+int bnxt_alloc_mpcs(struct bnxt *bp)
+{
+	struct bnxt_mpc_info *mpc = bp->mpc_info;
+	int i;
+
+	if (!BNXT_MPC_CRYPTO_CAPABLE(bp) && !BNXT_MPC_CFA_CAPABLE(bp))
+		return 0;
+
+	for (i = 0; i < BNXT_MPC_TYPE_MAX; i++) {
+		int num = mpc->mpc_ring_count[i];
+		struct bnxt_tx_ring_info *txr;
+
+		if (!num)
+			continue;
+		txr = kcalloc(num, sizeof(*txr), GFP_KERNEL);
+		if (!txr)
+			return -ENOMEM;
+		mpc->mpc_rings[i] = txr;
+	}
+
 	for (i = 0; i < bp->cp_nr_rings; i++) {
 		struct bnxt_napi *bnapi = bp->bnapi[i];
 
@@ -223,6 +282,8 @@ void bnxt_free_mpcs(struct bnxt *bp)
 		kfree(mpc->mpc_rings[i]);
 		mpc->mpc_rings[i] = NULL;
 	}
+	if (!bp->bnapi)
+		return;
 	for (i = 0; i < bp->cp_nr_rings; i++) {
 		struct bnxt_napi *bnapi = bp->bnapi[i];
 
@@ -254,6 +315,7 @@ int bnxt_alloc_mpc_rings(struct bnxt *bp)
 			ring->mpc_chnl_type = i;
 			/* for stats context */
 			ring->grp_idx = txr->bnapi->index;
+			spin_lock_init(&txr->tx_lock);
 		}
 	}
 	return 0;
@@ -297,6 +359,9 @@ void bnxt_init_mpc_rings(struct bnxt *bp)
 			struct bnxt_tx_ring_info *txr = &mpc->mpc_rings[i][j];
 			struct bnxt_ring_struct *ring = &txr->tx_ring_struct;
 
+			txr->tx_prod = 0;
+			txr->tx_cons = 0;
+			txr->tx_hw_cons = 0;
 			ring->fw_ring_id = INVALID_HW_RING_ID;
 		}
 	}
@@ -368,25 +433,25 @@ int bnxt_start_xmit_mpc(struct bnxt *bp, struct bnxt_tx_ring_info *txr,
 		return -EBUSY;
 
 	prod = txr->tx_prod;
-	txbd = &txr->tx_desc_ring[TX_RING(prod)][TX_IDX(prod)];
-	tx_buf = &txr->tx_mpc_buf_ring[RING_TX(prod)];
+	txbd = &txr->tx_desc_ring[TX_RING(bp, prod)][TX_IDX(prod)];
+	tx_buf = &txr->tx_mpc_buf_ring[RING_TX(bp, prod)];
 	tx_buf->handle = handle;
 	tx_buf->inline_bds = total_bds;
 
 	txbd->tx_bd_len_flags_type =
 		cpu_to_le32((len << TX_BD_LEN_SHIFT) | TX_BD_TYPE_MPC_TX_BD |
 			    (total_bds << TX_BD_FLAGS_BD_CNT_SHIFT));
-	txbd->tx_bd_opaque = SET_TX_OPAQUE(txr, RING_TX(prod + total_bds));
+	txbd->tx_bd_opaque = SET_TX_OPAQUE(bp, txr, prod, total_bds);
 
 	prod = NEXT_TX(prod);
-	txbd = &txr->tx_desc_ring[TX_RING(prod)][TX_IDX(prod)];
+	txbd = &txr->tx_desc_ring[TX_RING(bp, prod)][TX_IDX(prod)];
 	bd_space = TX_DESC_CNT - TX_IDX(prod);
 	if (bd_space < bds) {
 		uint len0 = bd_space * sizeof(*txbd);
 
 		memcpy(txbd, data, len0);
 		prod += bd_space;
-		txbd = &txr->tx_desc_ring[TX_RING(prod)][TX_IDX(prod)];
+		txbd = &txr->tx_desc_ring[TX_RING(bp, prod)][TX_IDX(prod)];
 		bds -= bd_space;
 		len -= len0;
 		data += len0;
@@ -406,7 +471,8 @@ static bool bnxt_mpc_unsolicit(struct mpc_cmp *mpcmp)
 {
 	u32 client = MPC_CMP_CLIENT_TYPE(mpcmp);
 
-	if (client != MPC_CMP_CLIENT_TCE && client != MPC_CMP_CLIENT_RCE)
+	if (client != MPC_CMP_CLIENT_TCE && client != MPC_CMP_CLIENT_RCE &&
+	    client != MPC_CMP_CLIENT_TE_CFA && client != MPC_CMP_CLIENT_RE_CFA)
 		return false;
 	return MPC_CMP_UNSOLICIT_SUBTYPE(mpcmp);
 }
@@ -459,18 +525,19 @@ int bnxt_mpc_cmp(struct bnxt *bp, struct bnxt_cp_ring_info *cpr, u32 *raw_cons)
 		opaque = mpcmp->mpc_cmp_opaque;
 		txr = bnapi->tx_mpc_ring[client];
 		tx_cons = txr->tx_cons;
-		if (TX_OPAQUE_RING(opaque) != txr->tx_napi_idx ||
-		    TX_OPAQUE_IDX(opaque) == txr->tx_hw_cons)
+		if (TX_OPAQUE_RING(opaque) != txr->tx_napi_idx)
 			netdev_warn(bp->dev, "Wrong opaque %x, expected ring %x, idx %x\n",
 				    opaque, txr->tx_napi_idx, txr->tx_cons);
-		mpc_buf = &txr->tx_mpc_buf_ring[RING_TX(tx_cons)];
+		mpc_buf = &txr->tx_mpc_buf_ring[RING_TX(bp, tx_cons)];
 		handle = mpc_buf->handle;
 		tx_cons += mpc_buf->inline_bds;
 		txr->tx_cons = tx_cons;
-		txr->tx_hw_cons = RING_TX(tx_cons);
+		txr->tx_hw_cons = RING_TX(bp, tx_cons);
 	}
 	if (client == BNXT_MPC_TCE_TYPE || client == BNXT_MPC_RCE_TYPE)
-		bnxt_ktls_mpc_cmp(bp, handle, cmpl_entry_arr, cmpl_num);
+		bnxt_ktls_mpc_cmp(bp, client, handle, cmpl_entry_arr, cmpl_num);
+	else if (client == BNXT_MPC_TE_CFA_TYPE || client == BNXT_MPC_RE_CFA_TYPE)
+		bnxt_tfc_mpc_cmp(bp, client, handle, cmpl_entry_arr, cmpl_num);
 	*raw_cons = tmp_raw_cons;
 	return 0;
 }

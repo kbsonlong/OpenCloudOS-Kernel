@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-/* Copyright(c) 2019-2021 Broadcom
+/* Copyright(c) 2019-2023 Broadcom
  * All rights reserved.
  */
 
@@ -8,11 +8,12 @@
 #include "bnxt_hsi.h"
 #include "bnxt.h"
 #include "bnxt_vfr.h"
+#include "bnxt_udcc.h"
 #include "bnxt_tf_common.h"
 #include "ulp_port_db.h"
 #include "ulp_tf_debug.h"
 
-#ifdef CONFIG_BNXT_FLOWER_OFFLOAD
+#if defined(CONFIG_BNXT_FLOWER_OFFLOAD) || defined(CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD)
 /* Truflow definitions */
 void
 bnxt_get_parent_mac_addr(struct bnxt *bp, u8 *mac)
@@ -153,8 +154,8 @@ int	ulp_port_db_init(struct bnxt_ulp_context *ulp_ctxt, u8 port_cnt)
 		return rc;
 	}
 
-	/* index 0 is not being used hence add 1 to size */
-	port_db->ulp_intf_list_size = BNXT_PORT_DB_MAX_INTF_LIST + 1;
+	/* 256 VFs + PFs etc. so making it 512*/
+	port_db->ulp_intf_list_size = BNXT_PORT_DB_MAX_INTF_LIST * 2;
 	/* Allocate the port tables */
 	port_db->ulp_intf_list = vzalloc(port_db->ulp_intf_list_size *
 					 sizeof(struct ulp_interface_info));
@@ -211,7 +212,7 @@ int	ulp_port_db_deinit(struct bnxt_ulp_context *ulp_ctxt)
  *
  * Returns 0 on success or negative number on failure.
  */
-#ifdef CONFIG_VF_REPS
+#if defined(CONFIG_VF_REPS) || defined(CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD)
 
 static u32
 ulp_port_db_allocate_ifindex(struct bnxt_ulp_context *ulp_ctx,
@@ -240,12 +241,17 @@ int ulp_port_db_dev_port_intf_update(struct bnxt_ulp_context *ulp_ctxt,
 	struct ulp_func_if_info *func;
 	u32 ifindex;
 	u32 port_id;
+	uint8_t tsid;
 	int rc;
 
+#if defined(CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD)
+	port_id = bp->pf.fw_fid;
+#else
 	if (!vfr)
 		port_id = bp->pf.fw_fid;
 	else
 		port_id = bp->pf.vf[vfr->vf_idx].fw_fid;
+#endif
 
 	port_db = bnxt_ulp_cntxt_ptr2_port_db_get(ulp_ctxt);
 	if (!port_db) {
@@ -273,6 +279,10 @@ int ulp_port_db_dev_port_intf_update(struct bnxt_ulp_context *ulp_ctxt,
 		intf->type = BNXT_ULP_INTF_TYPE_VF_REP;
 	intf->drv_func_id = bnxt_get_fw_func_id(bp,
 						BNXT_ULP_INTF_TYPE_INVALID);
+	intf->rdma_sriov_en = BNXT_RDMA_SRIOV_EN(bp) ? 1 : 0;
+
+	/* Update if UDCC is enabled on the PF */
+	intf->udcc_en = bnxt_udcc_get_mode(bp);
 
 	func = &port_db->ulp_func_id_tbl[intf->drv_func_id];
 	if (!func->func_valid) {
@@ -280,11 +290,24 @@ int ulp_port_db_dev_port_intf_update(struct bnxt_ulp_context *ulp_ctxt,
 						BNXT_ULP_INTF_TYPE_INVALID);
 		func->func_spif = bnxt_get_phy_port_id(bp);
 		func->func_parif = bnxt_get_parif(bp);
+		/* Temporary fix, more concrete fix is needed in the future.
+		 * sriov_disable/set_channels threads might have freed bp->vnic_info.
+		 */
+		if (!bp->vnic_info) {
+			netdev_dbg(bp->dev, "VNIC information is not initialized\n");
+			return -EINVAL;
+		}
 		func->func_vnic =
 			bnxt_get_vnic_id(bp, BNXT_ULP_INTF_TYPE_INVALID);
+		bnxt_hwrm_get_dflt_roce_vnic(bp, -1,
+					     &func->func_roce_vnic);
+		func->func_roce_vnic = cpu_to_be16(func->func_roce_vnic);
 		func->phy_port_id = bnxt_get_phy_port_id(bp);
 		func->func_valid = true;
 		func->ifindex = ifindex;
+		/* Table scope is defined for all devices, ignore failures. */
+		if (!bnxt_ulp_cntxt_tsid_get(ulp_ctxt, &tsid))
+			func->table_scope = tsid;
 	}
 
 	if (intf->type == BNXT_ULP_INTF_TYPE_VF_REP) {
@@ -294,6 +317,9 @@ int ulp_port_db_dev_port_intf_update(struct bnxt_ulp_context *ulp_ctxt,
 		bnxt_hwrm_get_dflt_vnic_svif(bp, intf->vf_func_id,
 					     &func->func_vnic,
 					     &func->func_svif);
+		bnxt_hwrm_get_dflt_roce_vnic(bp, intf->vf_func_id,
+					     &func->func_roce_vnic);
+		func->func_roce_vnic = cpu_to_be16(func->func_roce_vnic);
 		func->func_spif = bnxt_get_phy_port_id(bp);
 		func->func_parif = bnxt_get_parif(bp);
 		func->phy_port_id = bnxt_get_phy_port_id(bp);
@@ -301,6 +327,8 @@ int ulp_port_db_dev_port_intf_update(struct bnxt_ulp_context *ulp_ctxt,
 		func->func_valid = true;
 		func->vf_meta_data = cpu_to_be16(BNXT_ULP_META_VF_FLAG |
 						 intf->vf_func_id);
+		if (!bnxt_ulp_cntxt_tsid_get(ulp_ctxt, &tsid))
+			func->table_scope = tsid;
 	}
 
 	/* When there is no match, the default action is to send the packet to
@@ -356,8 +384,11 @@ ulp_port_db_dev_port_to_ulp_index(struct bnxt_ulp_context *ulp_ctxt,
 		netdev_dbg(ulp_ctxt->bp->dev, "Invalid Arguments\n");
 		return -EINVAL;
 	}
-	if (!port_db->dev_port_list[port_id])
+	if (!port_db->dev_port_list[port_id]) {
+		netdev_dbg(ulp_ctxt->bp->dev,
+			   "Port: %d not present in port_db\n", port_id);
 		return -ENOENT;
+	}
 
 	*ifindex = port_db->dev_port_list[port_id];
 	return 0;
@@ -390,6 +421,68 @@ ulp_port_db_function_id_get(struct bnxt_ulp_context *ulp_ctxt,
 		*func_id =  port_db->ulp_intf_list[ifindex].drv_func_id;
 	else
 		*func_id =  port_db->ulp_intf_list[ifindex].vf_func_id;
+
+	return 0;
+}
+
+/**
+ * Api to get the VF RoCE support for a given ulp ifindex.
+ *
+ * @ulp_ctxt: Ptr to ulp context
+ * @ifindex: ulp ifindex
+ * @func_id: the function id of the given ifindex.
+ *
+ * Returns 0 on success or negative number on failure.
+ */
+int
+ulp_port_db_vf_roce_get(struct bnxt_ulp_context *ulp_ctxt,
+			u32 port_id,
+			u16 *vf_roce)
+{
+	struct bnxt_ulp_port_db *port_db;
+	u32 ifindex;
+
+	port_db = bnxt_ulp_cntxt_ptr2_port_db_get(ulp_ctxt);
+	if (!port_db || port_id >= TC_MAX_ETHPORTS) {
+		netdev_dbg(ulp_ctxt->bp->dev, "Invalid Arguments\n");
+		return -EINVAL;
+	}
+	ifindex = port_db->dev_port_list[port_id];
+	if (!ifindex)
+		return -ENOENT;
+
+	*vf_roce =  port_db->ulp_intf_list[ifindex].rdma_sriov_en;
+
+	return 0;
+}
+
+/**
+ * Api to get the UDCC support for a given ulp ifindex.
+ *
+ * @ulp_ctxt: Ptr to ulp context
+ * @ifindex: ulp ifindex
+ * @func_id: the function id of the given ifindex.
+ *
+ * Returns 0 on success or negative number on failure.
+ */
+int
+ulp_port_db_udcc_get(struct bnxt_ulp_context *ulp_ctxt,
+		     u32 port_id,
+		     u8 *udcc)
+{
+	struct bnxt_ulp_port_db *port_db;
+	u32 ifindex;
+
+	port_db = bnxt_ulp_cntxt_ptr2_port_db_get(ulp_ctxt);
+	if (!port_db || port_id >= TC_MAX_ETHPORTS) {
+		netdev_dbg(ulp_ctxt->bp->dev, "Invalid Arguments\n");
+		return -EINVAL;
+	}
+	ifindex = port_db->dev_port_list[port_id];
+	if (!ifindex)
+		return -ENOENT;
+
+	*udcc =  port_db->ulp_intf_list[ifindex].udcc_en;
 
 	return 0;
 }
@@ -881,4 +974,74 @@ ulp_port_db_port_meta_data_get(struct bnxt_ulp_context *ulp_ctxt,
 	}
 	return -EINVAL;
 }
+
+/** Api to get the function id for a given port id
+ *
+ * @ulp_ctxt: Ptr to ulp context
+ * @port_id: dpdk port id
+ * @fid_data: the function id of the given port
+ *
+ * Returns 0 on success or negative number on failure.
+ */
+int
+ulp_port_db_port_vf_fid_get(struct bnxt_ulp_context *ulp_ctxt,
+			    u16 port_id, u8 **fid_data)
+{
+	struct bnxt_ulp_port_db *port_db;
+	u32 ifindex;
+
+	port_db = bnxt_ulp_cntxt_ptr2_port_db_get(ulp_ctxt);
+	if (!port_db || port_id >= TC_MAX_ETHPORTS) {
+		netdev_dbg(ulp_ctxt->bp->dev, "Invalid Arguments\n");
+		return -EINVAL;
+	}
+	ifindex = port_db->dev_port_list[port_id];
+	if (!ifindex)
+		return -ENOENT;
+
+	if (port_db->ulp_intf_list[ifindex].type != BNXT_ULP_INTF_TYPE_VF &&
+	    port_db->ulp_intf_list[ifindex].type != BNXT_ULP_INTF_TYPE_VF_REP)
+		return -EINVAL;
+
+	*fid_data = (uint8_t *)&port_db->ulp_intf_list[ifindex].vf_func_id;
+	return 0;
+}
+
+int
+ulp_port_db_port_table_scope_get(struct bnxt_ulp_context *ulp_ctxt,
+				 u16 port_id, u8 **tsid)
+{
+	struct ulp_func_if_info *info;
+
+	info = ulp_port_db_func_if_info_get(ulp_ctxt, port_id);
+	if (info) {
+		*tsid = &info->table_scope;
+		return 0;
+	}
+	return -EINVAL;
+}
+
+/**
+ * Api to get the RoCE vnic for a given port id.
+ *
+ * @ulp_ctxt:  Ptr to ulp context
+ * @port_id:   device port id
+ * @roce_vnic: RoCE vnic
+ *
+ * Returns 0 on success or negative number on failure.
+ */
+int
+ulp_port_db_drv_roce_vnic_get(struct bnxt_ulp_context *ulp_ctxt,
+			      u32 port_id, u8 **roce_vnic)
+{
+	struct ulp_func_if_info *info;
+
+	info = ulp_port_db_func_if_info_get(ulp_ctxt, port_id);
+	if (info) {
+		*roce_vnic = (uint8_t *)&info->func_roce_vnic;
+		return 0;
+	}
+	return -EINVAL;
+}
+
 #endif /* CONFIG_BNXT_FLOWER_OFFLOAD */

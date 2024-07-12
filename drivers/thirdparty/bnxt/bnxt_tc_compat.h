@@ -1,6 +1,6 @@
 /* Broadcom NetXtreme-C/E network driver.
  *
- * Copyright (c) 2020-2022 Broadcom Inc.
+ * Copyright (c) 2020-2023 Broadcom Inc.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -12,12 +12,14 @@
 #ifdef CONFIG_BNXT_FLOWER_OFFLOAD
 
 #ifdef HAVE_FLOW_OFFLOAD_H
+#ifdef HAVE_FLOW_STATS_UPDATE
 #if !defined(HAVE_FLOW_STATS_DROPS) && defined(HAVE_FLOW_ACTION_BASIC_HW_STATS_CHECK)
 #define flow_stats_update(flow_stats, bytes, pkts, drops, last_used, used_hw_stats) \
 	flow_stats_update(flow_stats, bytes, pkts, last_used, used_hw_stats)
 #elif !defined(HAVE_FLOW_ACTION_BASIC_HW_STATS_CHECK)
 #define flow_stats_update(flow_stats, bytes, pkts, drops, last_used, used_hw_stats) \
 	flow_stats_update(flow_stats, bytes, pkts, last_used)
+#endif
 #endif
 
 #ifndef HAVE_FLOW_ACTION_BASIC_HW_STATS_CHECK

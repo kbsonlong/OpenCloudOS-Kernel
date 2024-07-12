@@ -1,3 +1,2552 @@
+commit 1eb4ef12591348c440ac9d6efcf7521e73cf2b10
+Author: Somnath Kotur <somnath.kotur@broadcom.com>
+Date:   Wed Jun 7 00:54:09 2023 -0700
+
+    bnxt_en: Implement .set_port / .unset_port UDP tunnel callbacks
+    
+    As per the new udp tunnel framework, drivers which need to know the
+    details of a port entry (i.e. port type) when it gets deleted should
+    use the .set_port / .unset_port callbacks.
+    
+    Implementing the current .udp_tunnel_sync callback would mean that the
+    deleted tunnel port entry would be all zeros.  This used to work on
+    older firmware because it would not check the input when deleting a
+    tunnel port.  With newer firmware, the delete will now fail and
+    subsequent tunnel port allocation will fail as a result.
+    
+    Fixes: 442a35a5a7aa ("bnxt: convert to new udp_tunnel_nic infra")
+    Reviewed-by: Kalesh Anakkur Purayil <kalesh-anakkur.purayil@broadcom.com>
+    Signed-off-by: Somnath Kotur <somnath.kotur@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+
+commit 319a7827df9784048abe072afe6b4fb4501d8de4
+Author: Pavan Chebbi <pavan.chebbi@broadcom.com>
+Date:   Wed Jun 7 00:54:08 2023 -0700
+
+    bnxt_en: Prevent kernel panic when receiving unexpected PHC_UPDATE event
+    
+    The firmware can send PHC_RTC_UPDATE async event on a PF that may not
+    have PTP registered. In such a case, there will be a null pointer
+    deference for bp->ptp_cfg when we try to handle the event.
+    
+    Fix it by not registering for this event with the firmware if !bp->ptp_cfg.
+    Also, check that bp->ptp_cfg is valid before proceeding when we receive
+    the event.
+    
+    Fixes: 8bcf6f04d4a5 ("bnxt_en: Handle async event when the PHC is updated in RTC mode")
+    Signed-off-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+
+commit 83474a9b252ab23e6003865c2775024344cb9c09
+Author: Vikas Gupta <vikas.gupta@broadcom.com>
+Date:   Wed Jun 7 00:54:07 2023 -0700
+
+    bnxt_en: Skip firmware fatal error recovery if chip is not accessible
+    
+    Driver starts firmware fatal error recovery by detecting
+    heartbeat failure or fw reset count register changing.  But
+    these checks are not reliable if the device is not accessible.
+    This can happen while DPC (Downstream Port containment) is in
+    progress.  Skip firmware fatal recovery if pci_device_is_present()
+    returns false.
+    
+    Fixes: acfb50e4e773 ("bnxt_en: Add FW fatal devlink_health_reporter.")
+    Reviewed-by: Somnath Kotur <somnath.kotur@broadcom.com>
+    Reviewed-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Signed-off-by: Vikas Gupta <vikas.gupta@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+
+commit 1a9e4f501bc6ff1b6ecb60df54fbf2b54db43bfe
+Author: Somnath Kotur <somnath.kotur@broadcom.com>
+Date:   Wed Jun 7 00:54:06 2023 -0700
+
+    bnxt_en: Query default VLAN before VNIC setup on a VF
+    
+    We need to call bnxt_hwrm_func_qcfg() on a VF to query the default
+    VLAN that may be setup by the PF.  If a default VLAN is enabled,
+    the VF cannot support VLAN acceleration on the receive side and
+    the VNIC must be setup to strip out the default VLAN tag.  If a
+    default VLAN is not enabled, the VF can support VLAN acceleration
+    on the receive side.  The VNIC should be set up to strip or not
+    strip the VLAN based on the RX VLAN acceleration setting.
+    
+    Without this call to determine the default VLAN before calling
+    bnxt_setup_vnic(), the VNIC may not be set up correctly.  For
+    example, bnxt_setup_vnic() may set up to strip the VLAN tag based
+    on stale default VLAN information.  If RX VLAN acceleration is
+    not enabled, the VLAN tag will be incorrectly stripped and the
+    RX data path will not work correctly.
+    
+    Fixes: cf6645f8ebc6 ("bnxt_en: Add function for VF driver to query default VLAN.")
+    Reviewed-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Signed-off-by: Somnath Kotur <somnath.kotur@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+
+commit 1d997801c7cc6a7f542e46d5a6bf16f893ad3fe9
+Author: Sreekanth Reddy <sreekanth.reddy@broadcom.com>
+Date:   Wed Jun 7 00:54:05 2023 -0700
+
+    bnxt_en: Don't issue AP reset during ethtool's reset operation
+    
+    Only older NIC controller's firmware uses the PROC AP reset type.
+    Firmware on 5731X/5741X and newer chips does not support this reset
+    type.  When bnxt_reset() issues a series of resets, this PROC AP
+    reset may actually fail on these newer chips because the firmware
+    is not ready to accept this unsupported command yet.  Avoid this
+    unnecessary error by skipping this reset type on chips that don't
+    support it.
+    
+    Fixes: 7a13240e3718 ("bnxt_en: fix ethtool_reset_flags ABI violations")
+    Reviewed-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Signed-off-by: Sreekanth Reddy <sreekanth.reddy@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+
+commit 095d5dc0c1d9f3284e3c575ccf4c0e8b04b548f8
+Author: Pavan Chebbi <pavan.chebbi@broadcom.com>
+Date:   Wed Jun 7 00:54:04 2023 -0700
+
+    bnxt_en: Fix bnxt_hwrm_update_rss_hash_cfg()
+    
+    We must specify the vnic id of the vnic in the input structure of this
+    firmware message.  Otherwise we will get an error from the firmware.
+    
+    Fixes: 98a4322b70e8 ("bnxt_en: update RSS config using difference algorithm")
+    Reviewed-by: Kalesh Anakkur Purayil <kalesh-anakkur.purayil@broadcom.com>
+    Reviewed-by: Somnath Kotur <somnath.kotur@broadcom.com>
+    Signed-off-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+
+commit 649c3fed36730a53447d8f479c14e431363563b6
+Author: Jakub Kicinski <kuba@kernel.org>
+Date:   Tue Jun 6 18:08:25 2023 -0700
+
+    eth: bnxt: fix the wake condition
+    
+    The down condition should be the negation of the wake condition,
+    IOW when I moved it from:
+    
+     if (cond && wake())
+    to
+     if (__netif_txq_completed_wake(cond))
+    
+    Cond should have been negated. Flip it now.
+    
+    This bug leads to occasional crashes with netconsole.
+    It may also lead to queue never waking up in case BQL is not enabled.
+    
+    Reported-by: David Wei <davidhwei@meta.com>
+    Fixes: 08a096780d92 ("bnxt: use new queue try_stop/try_wake macros")
+    Reviewed-by: Michael Chan <michael.chan@broadcom.com>
+    Link: https://lore.kernel.org/r/20230607010826.960226-1-kuba@kernel.org
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 278fda0d52f67244044384abd7dd5b3a5b3a5604
+Author: Yunsheng Lin <linyunsheng@huawei.com>
+Date:   Thu May 11 09:12:13 2023 +0800
+
+    net: remove __skb_frag_set_page()
+    
+    The remaining users calling __skb_frag_set_page() with
+    page being NULL seems to be doing defensive programming,
+    as shinfo->nr_frags is already decremented, so remove
+    them.
+    
+    Signed-off-by: Yunsheng Lin <linyunsheng@huawei.com>
+    Reviewed-by: Leon Romanovsky <leonro@nvidia.com>
+    Reviewed-by: Michael Chan <michael.chan@broadcom.com>
+    Reviewed-by: Jesse Brandeburg <jesse.brandeburg@intel.com>
+    Reviewed-by: Simon Horman <simon.horman@corigine.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit b51f4113ebb02011f0ca86abc3134b28d2071b6a
+Author: Yunsheng Lin <linyunsheng@huawei.com>
+Date:   Thu May 11 09:12:12 2023 +0800
+
+    net: introduce and use skb_frag_fill_page_desc()
+    
+    Most users use __skb_frag_set_page()/skb_frag_off_set()/
+    skb_frag_size_set() to fill the page desc for a skb frag.
+    
+    Introduce skb_frag_fill_page_desc() to do that.
+    
+    net/bpf/test_run.c does not call skb_frag_off_set() to
+    set the offset, "copy_from_user(page_address(page), ...)"
+    and 'shinfo' being part of the 'data' kzalloced in
+    bpf_test_init() suggest that it is assuming offset to be
+    initialized as zero, so call skb_frag_fill_page_desc()
+    with offset being zero for this case.
+    
+    Also, skb_frag_set_page() is not used anymore, so remove
+    it.
+    
+    Signed-off-by: Yunsheng Lin <linyunsheng@huawei.com>
+    Reviewed-by: Leon Romanovsky <leonro@nvidia.com>
+    Reviewed-by: Simon Horman <simon.horman@corigine.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 8c154d272c3e03b100baaf1df473f22a78fa403e
+Author: Vadim Fedorenko <vadim.fedorenko@linux.dev>
+Date:   Tue Apr 18 13:25:11 2023 -0700
+
+    bnxt_en: fix free-runnig PHC mode
+    
+    The patch in fixes changed the way real-time mode is chosen for PHC on
+    the NIC. Apparently there is one more use case of the check outside of
+    ptp part of the driver which was not converted to the new macro and is
+    making a lot of noise in free-running mode.
+    
+    Fixes: 131db4991622 ("bnxt_en: reset PHC frequency in free-running mode")
+    Signed-off-by: Vadim Fedorenko <vadfed@meta.com>
+    Reviewed-by: Michael Chan <michael.chan@broadcom.com>
+    Reviewed-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Link: https://lore.kernel.org/r/20230418202511.1544735-1-vadfed@meta.com
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 4f4e54b1041e60694117893cd986831153a3e719
+Author: Kalesh AP <kalesh-anakkur.purayil@broadcom.com>
+Date:   Sun Apr 16 23:58:19 2023 -0700
+
+    bnxt_en: Fix a possible NULL pointer dereference in unload path
+    
+    In the driver unload path, the driver currently checks the valid
+    BNXT_FLAG_ROCE_CAP flag in bnxt_rdma_aux_device_uninit() before
+    proceeding.  This is flawed because the flag may not be set initially
+    during driver load.  It may be set later after the NVRAM setting is
+    changed followed by a firmware reset.  Relying on the
+    BNXT_FLAG_ROCE_CAP flag may crash in bnxt_rdma_aux_device_uninit() if
+    the aux device was never initialized:
+    
+    BUG: unable to handle kernel NULL pointer dereference at 0000000000000000
+    PGD 8ae6aa067 P4D 0
+    Oops: 0000 [#1] SMP NOPTI
+    CPU: 39 PID: 42558 Comm: rmmod Kdump: loaded Tainted: G           OE    --------- -  - 4.18.0-348.el8.x86_64 #1
+    Hardware name: Dell Inc. PowerEdge R750/0WT8Y6, BIOS 1.5.4 12/17/2021
+    RIP: 0010:device_del+0x1b/0x410
+    Code: 89 a5 50 03 00 00 4c 89 a5 58 03 00 00 eb 89 0f 1f 44 00 00 41 56 41 55 41 54 4c 8d a7 80 00 00 00 55 53 48 89 fb 48 83 ec 18 <48> 8b 2f 4c 89 e7 65 48 8b 04 25 28 00 00 00 48 89 44 24 10 31 c0
+    RSP: 0018:ff7f82bf469a7dc8 EFLAGS: 00010292
+    RAX: 0000000000000000 RBX: 0000000000000000 RCX: 0000000000000000
+    RDX: 0000000000000000 RSI: 0000000000000206 RDI: 0000000000000000
+    RBP: ff31b7cd114b0ac0 R08: 0000000000000000 R09: ffffffff935c3400
+    R10: ff31b7cd45bc3440 R11: 0000000000000001 R12: 0000000000000080
+    R13: ffffffffc1069f40 R14: 0000000000000000 R15: 0000000000000000
+    FS:  00007fc9903ce740(0000) GS:ff31b7d4ffac0000(0000) knlGS:0000000000000000
+    CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+    CR2: 0000000000000000 CR3: 0000000992fee004 CR4: 0000000000773ee0
+    DR0: 0000000000000000 DR1: 0000000000000000 DR2: 0000000000000000
+    DR3: 0000000000000000 DR6: 00000000fffe0ff0 DR7: 0000000000000400
+    PKRU: 55555554
+    Call Trace:
+     bnxt_rdma_aux_device_uninit+0x1f/0x30 [bnxt_en]
+     bnxt_remove_one+0x2f/0x1f0 [bnxt_en]
+     pci_device_remove+0x3b/0xc0
+     device_release_driver_internal+0x103/0x1f0
+     driver_detach+0x54/0x88
+     bus_remove_driver+0x77/0xc9
+     pci_unregister_driver+0x2d/0xb0
+     bnxt_exit+0x16/0x2c [bnxt_en]
+     __x64_sys_delete_module+0x139/0x280
+     do_syscall_64+0x5b/0x1a0
+     entry_SYSCALL_64_after_hwframe+0x65/0xca
+    RIP: 0033:0x7fc98f3af71b
+    
+    Fix this by modifying the check inside bnxt_rdma_aux_device_uninit()
+    to check for bp->aux_priv instead.  We also need to make some changes
+    in bnxt_rdma_aux_device_init() to make sure that bp->aux_priv is set
+    only when the aux device is fully initialized.
+    
+    Fixes: d80d88b0dfff ("bnxt_en: Add auxiliary driver support")
+    Reviewed-by: Ajit Khaparde <ajit.khaparde@broadcom.com>
+    Signed-off-by: Kalesh AP <kalesh-anakkur.purayil@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+
+commit 294e39e0d03449f32b0723d3fd99ab5c23881c05
+Author: Jakub Kicinski <kuba@kernel.org>
+Date:   Wed Apr 12 21:26:05 2023 -0700
+
+    bnxt: hook NAPIs to page pools
+    
+    bnxt has 1:1 mapping of page pools and NAPIs, so it's safe
+    to hoook them up together.
+    
+    Reviewed-by: Tariq Toukan <tariqt@nvidia.com>
+    Tested-by: Dragos Tatulea <dtatulea@nvidia.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 36647b206c014a0bf3ab17bc88f2c840eefd796c
+Author: Jakub Kicinski <kuba@kernel.org>
+Date:   Tue Apr 11 18:50:37 2023 -0700
+
+    bnxt: use READ_ONCE/WRITE_ONCE for ring indexes
+    
+    Eric points out that we should make sure that ring index updates
+    are wrapped in the appropriate READ_ONCE/WRITE_ONCE macros.
+    
+    Suggested-by: Eric Dumazet <edumazet@google.com>
+    Reviewed-by: Eric Dumazet <edumazet@google.com>
+    Reviewed-by: Jesse Brandeburg <jesse.brandeburg@intel.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+    Reviewed-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+
+commit f032d8a9c8b353806366cb3786512b80f478efab
+Author: Ivan Vecera <ivecera@redhat.com>
+Date:   Tue Apr 11 14:04:42 2023 +0200
+
+    bnxt_en: Allow to set switchdev mode without existing VFs
+    
+    Remove an inability of bnxt_en driver to set eswitch to switchdev
+    mode without existing VFs by:
+    
+    1. Allow to set switchdev mode in bnxt_dl_eswitch_mode_set() so
+       representors are created only when num_vfs > 0 otherwise just
+       set bp->eswitch_mode
+    2. Do not automatically change bp->eswitch_mode during
+       bnxt_vf_reps_create() and bnxt_vf_reps_destroy() calls so
+       the eswitch mode is managed only by an user by devlink.
+       Just set temporarily bp->eswitch_mode to legacy to avoid
+       re-opening of representors during destroy.
+    3. Create representors in bnxt_sriov_enable() if current eswitch
+       mode is switchdev one
+    
+    Tested by this sequence:
+    1. Set PF interface up
+    2. Set PF's eswitch mode to switchdev
+    3. Created N VFs
+    4. Checked that N representors were created
+    5. Set eswitch mode to legacy
+    6. Checked that representors were deleted
+    7. Set eswitch mode back to switchdev
+    8. Checked that representors exist again for VFs
+    9. Deleted all VFs
+    10. Checked that all representors were deleted as well
+    11. Checked that current eswitch mode is still switchdev
+    
+    Signed-off-by: Ivan Vecera <ivecera@redhat.com>
+    Acked-by: Venkat Duvvuru <venkatkumar.duvvuru@broadcom.com>
+    Link: https://lore.kernel.org/r/20230411120443.126055-1-ivecera@redhat.com
+    Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+
+commit 301f227fc860624d37ba5dae9da57dcf371268db
+Author: Jakub Kicinski <kuba@kernel.org>
+Date:   Thu Apr 6 18:25:36 2023 -0700
+
+    net: piggy back on the memory barrier in bql when waking queues
+    
+    Drivers call netdev_tx_completed_queue() right before
+    netif_txq_maybe_wake(). If BQL is enabled netdev_tx_completed_queue()
+    should issue a memory barrier, so we can depend on that separating
+    the stop check from the consumer index update, instead of adding
+    another barrier in netif_txq_maybe_wake().
+    
+    This matters more than the barriers on the xmit path, because
+    the wake condition is almost always true. So we issue the
+    consumer side barrier often.
+    
+    Wrap netdev_tx_completed_queue() in a local helper to issue
+    the barrier even if BQL is disabled. Keep the same semantics
+    as netdev_tx_completed_queue() (barrier only if bytes != 0)
+    to make it clear that the barrier is conditional.
+    
+    Plus since macro gets pkt/byte counts as arguments now -
+    we can skip waking if there were no packets completed.
+    
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 08a096780d9239e69909c48f4b1fcd99c860b2ef
+Author: Jakub Kicinski <kuba@kernel.org>
+Date:   Thu Apr 6 18:25:35 2023 -0700
+
+    bnxt: use new queue try_stop/try_wake macros
+    
+    Convert bnxt to use new macros rather than open code the logic.
+    Two differences:
+    (1) bnxt_tx_int() will now only issue a memory barrier if it sees
+        enough space on the ring to wake the queue. This should be fine,
+        the mb() is between the writes to the ring pointers and checking
+        queue state.
+    (2) we'll start the queue instead of waking on race, this should
+        be safe inside the xmit handler.
+    
+    Reviewed-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit a9a457f338e7711af391f618b60d8a4b15ba8050
+Author: Selvin Xavier <selvin.xavier@broadcom.com>
+Date:   Thu Mar 30 02:45:34 2023 -0700
+
+    RDMA/bnxt_re: Update HW interface headers
+    
+    Updating the HW structures to the latest version.
+    This is copied from the code maintained internally. No functionality
+    changes in this patch. Code is re-organized to match the file maintained
+    in the internal tree. Also, New HW interface structures are added, which
+    will be used by the drivers in future.
+    
+    CC: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Selvin Xavier <selvin.xavier@broadcom.com>
+    Link: https://lore.kernel.org/r/1680169540-10029-2-git-send-email-selvin.xavier@broadcom.com
+    Signed-off-by: Leon Romanovsky <leon@kernel.org>
+
+commit 581bce7bcb7e7f100908728e7b292e266c76895b
+Author: Michael Chan <michael.chan@broadcom.com>
+Date:   Tue Mar 28 18:30:21 2023 -0700
+
+    bnxt_en: Add missing 200G link speed reporting
+    
+    bnxt_fw_to_ethtool_speed() is missing the case statement for 200G
+    link speed reported by firmware.  As a result, ethtool will report
+    unknown speed when the firmware reports 200G link speed.
+    
+    Fixes: 532262ba3b84 ("bnxt_en: ethtool: support PAM4 link speeds up to 200G")
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Reviewed-by: Simon Horman <simon.horman@corigine.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 62aad36ed31abc80f35db11e187e690448a79f7d
+Author: Kalesh AP <kalesh-anakkur.purayil@broadcom.com>
+Date:   Tue Mar 28 18:30:20 2023 -0700
+
+    bnxt_en: Fix typo in PCI id to device description string mapping
+    
+    Fix 57502 and 57508 NPAR description string entries.  The typos
+    caused these devices to not match up with lspci output.
+    
+    Fixes: 49c98421e6ab ("bnxt_en: Add PCI IDs for 57500 series NPAR devices.")
+    Reviewed-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Signed-off-by: Kalesh AP <kalesh-anakkur.purayil@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Reviewed-by: Simon Horman <simon.horman@corigine.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 83714dc3db0e4a088673601bc8099b079bc1a077
+Author: Kalesh AP <kalesh-anakkur.purayil@broadcom.com>
+Date:   Tue Mar 28 18:30:19 2023 -0700
+
+    bnxt_en: Fix reporting of test result in ethtool selftest
+    
+    When the selftest command fails, driver is not reporting the failure
+    by updating the "test->flags" when bnxt_close_nic() fails.
+    
+    Fixes: eb51365846bc ("bnxt_en: Add basic ethtool -t selftest support.")
+    Reviewed-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Reviewed-by: Somnath Kotur <somnath.kotur@broadcom.com>
+    Signed-off-by: Kalesh AP <kalesh-anakkur.purayil@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Reviewed-by: Simon Horman <simon.horman@corigine.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit a02c33130709736f5a770a55e5bfeda871a8c1cc
+Author: Pavan Chebbi <pavan.chebbi@broadcom.com>
+Date:   Tue Mar 21 07:44:49 2023 -0700
+
+    bnxt: Enforce PTP software freq adjustments only when in non-RTC mode
+    
+    Currently driver performs software based frequency adjustments
+    when RTC capability is not discovered or when in shared PHC mode.
+    But there may be some old firmware versions that still support
+    hardware freq adjustments without RTC capability being exposed.
+    In this situation driver will use non-realtime mode even on single
+    host NICs.
+    
+    Hence enforce software frequency adjustments only when running in
+    shared PHC mode. Make suitable changes for cyclecounter for the
+    same.
+    
+    Signed-off-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Reviewed-by: Michael Chan <michael.chan@broadcom.com>
+    Acked-by: Vadim Fedorenko <vadim.fedorenko@linux.dev>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit edc5287315489ccc6d049efe46227cedc9ede673
+Author: Pavan Chebbi <pavan.chebbi@broadcom.com>
+Date:   Tue Mar 21 07:44:48 2023 -0700
+
+    bnxt: Defer PTP initialization to after querying function caps
+    
+    Driver uses the flag BNXT_FLAG_MULTI_HOST to determine whether
+    to use non-realtime mode PHC when running on a multi host NIC.
+    However when ptp initializes on a NIC with shared PHC, we still
+    don't have this flag set yet because HWRM_FUNC_QCFG is issued
+    much later.
+    
+    Move the ptp initialization code after we have issued func_qcfg.
+    The next patch will use the BNXT_FLAG_MULTI_HOST flag during PTP
+    initialization.
+    
+    Signed-off-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Reviewed-by: Michael Chan <michael.chan@broadcom.com>
+    Acked-by: Vadim Fedorenko <vadim.fedorenko@linux.dev>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit a3a4e300439bde3517edd61d982d747000a9f212
+Author: Pavan Chebbi <pavan.chebbi@broadcom.com>
+Date:   Tue Mar 21 07:44:47 2023 -0700
+
+    bnxt: Change fw_cap to u64 to accommodate more capability bits
+    
+    The current fw_cap field (u32) has run out of bits to save any
+    new capability.
+    
+    Change the field to u64.
+    
+    Signed-off-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Reviewed-by: Edwin Peer <edwin.peer@broadcom.com>
+    Reviewed-by: Michael Chan <michael.chan@broadcom.com>
+    Acked-by: Vadim Fedorenko <vadim.fedorenko@linux.dev>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 7c6dddc239abe660598c49ec95ea0ed6399a4b2a
+Author: Maxim Korotkov <korotkov.maxim.s@gmail.com>
+Date:   Thu Mar 9 20:43:47 2023 +0300
+
+    bnxt: avoid overflow in bnxt_get_nvram_directory()
+    
+    The value of an arithmetic expression is subject
+    of possible overflow due to a failure to cast operands to a larger data
+    type before performing arithmetic. Used macro for multiplication instead
+    operator for avoiding overflow.
+    
+    Found by Security Code and Linux Verification
+    Center (linuxtesting.org) with SVACE.
+    
+    Signed-off-by: Maxim Korotkov <korotkov.maxim.s@gmail.com>
+    Reviewed-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Link: https://lore.kernel.org/r/20230309174347.3515-1-korotkov.maxim.s@gmail.com
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 131db499162274858bdbd7b5323a639da4aab86c
+Author: Vadim Fedorenko <vadim.fedorenko@linux.dev>
+Date:   Fri Mar 10 07:13:56 2023 -0800
+
+    bnxt_en: reset PHC frequency in free-running mode
+    
+    When using a PHC in shared between multiple hosts, the previous
+    frequency value may not be reset and could lead to host being unable to
+    compensate the offset with timecounter adjustments. To avoid such state
+    reset the hardware frequency of PHC to zero on init. Some refactoring is
+    needed to make code readable.
+    
+    Fixes: 85036aee1938 ("bnxt_en: Add a non-real time mode to access NIC clock")
+    Signed-off-by: Vadim Fedorenko <vadfed@meta.com>
+    Reviewed-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Link: https://lore.kernel.org/r/20230310151356.678059-1-vadfed@meta.com
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 5f29b73d4eba2926ab99d7bf5f2028810af3c66c
+Author: Bjorn Helgaas <bhelgaas@google.com>
+Date:   Tue Mar 7 12:19:16 2023 -0600
+
+    bnxt: Drop redundant pci_enable_pcie_error_reporting()
+    
+    pci_enable_pcie_error_reporting() enables the device to send ERR_*
+    Messages.  Since f26e58bf6f54 ("PCI/AER: Enable error reporting when AER is
+    native"), the PCI core does this for all devices during enumeration.
+    
+    Remove the redundant pci_enable_pcie_error_reporting() call from the
+    driver.  Also remove the corresponding pci_disable_pcie_error_reporting()
+    from the driver .remove() path.
+    
+    Note that this only controls ERR_* Messages from the device.  An ERR_*
+    Message may cause the Root Port to generate an interrupt, depending on the
+    AER Root Error Command register managed by the AER service driver.
+    
+    Signed-off-by: Bjorn Helgaas <bhelgaas@google.com>
+    Reviewed-by: Michael Chan <michael.chan@broadcom.com>
+    Acked-by: Jesse Brandeburg <jesse.brandeburg@intel.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 89b59a84cb166f1ab5b6de9830e61324937c661e
+Author: Selvin Xavier <selvin.xavier@broadcom.com>
+Date:   Fri Mar 3 18:43:58 2023 -0800
+
+    bnxt_en: Fix the double free during device removal
+    
+    Following warning reported by KASAN during driver unload
+    
+    ==================================================================
+    BUG: KASAN: double-free in bnxt_remove_one+0x103/0x200 [bnxt_en]
+    Free of addr ffff88814e8dd4c0 by task rmmod/17469
+    CPU: 47 PID: 17469 Comm: rmmod Kdump: loaded Tainted: G S                 6.2.0-rc7+ #2
+    Hardware name: Dell Inc. PowerEdge R740/01YM03, BIOS 2.3.10 08/15/2019
+    Call Trace:
+     <TASK>
+     dump_stack_lvl+0x33/0x46
+     print_report+0x17b/0x4b3
+     ? __call_rcu_common.constprop.79+0x27e/0x8c0
+     ? __pfx_free_object_rcu+0x10/0x10
+     ? __virt_addr_valid+0xe3/0x160
+     ? bnxt_remove_one+0x103/0x200 [bnxt_en]
+     kasan_report_invalid_free+0x64/0xd0
+     ? bnxt_remove_one+0x103/0x200 [bnxt_en]
+     ? bnxt_remove_one+0x103/0x200 [bnxt_en]
+     __kasan_slab_free+0x179/0x1c0
+     ? bnxt_remove_one+0x103/0x200 [bnxt_en]
+     __kmem_cache_free+0x194/0x350
+     bnxt_remove_one+0x103/0x200 [bnxt_en]
+     pci_device_remove+0x62/0x110
+     device_release_driver_internal+0xf6/0x1c0
+     driver_detach+0x76/0xe0
+     bus_remove_driver+0x89/0x160
+     pci_unregister_driver+0x26/0x110
+     ? strncpy_from_user+0x188/0x1c0
+     bnxt_exit+0xc/0x24 [bnxt_en]
+     __x64_sys_delete_module+0x21f/0x390
+     ? __pfx___x64_sys_delete_module+0x10/0x10
+     ? __pfx_mem_cgroup_handle_over_high+0x10/0x10
+     ? _raw_spin_lock+0x87/0xe0
+     ? __pfx__raw_spin_lock+0x10/0x10
+     ? __audit_syscall_entry+0x185/0x210
+     ? ktime_get_coarse_real_ts64+0x51/0x80
+     ? syscall_trace_enter.isra.18+0x126/0x1a0
+     do_syscall_64+0x37/0x90
+     entry_SYSCALL_64_after_hwframe+0x72/0xdc
+    RIP: 0033:0x7effcb6fd71b
+    Code: 73 01 c3 48 8b 0d 6d 17 2c 00 f7 d8 64 89 01 48 83 c8 ff c3 66 2e 0f 1f 84 00 00 00 00 00 90 f3 0f 1e fa b8 b0 00 00 00 0f 05 <48> 3d 01 f0 ff ff 73 01 c3 48 8b 0d 3d 17 2c 00 f7 d8 64 89 01 48
+    RSP: 002b:00007ffeada270b8 EFLAGS: 00000206 ORIG_RAX: 00000000000000b0
+    RAX: ffffffffffffffda RBX: 00005623660e0750 RCX: 00007effcb6fd71b
+    RDX: 000000000000000a RSI: 0000000000000800 RDI: 00005623660e07b8
+    RBP: 0000000000000000 R08: 00007ffeada26031 R09: 0000000000000000
+    R10: 00007effcb771280 R11: 0000000000000206 R12: 00007ffeada272e0
+    R13: 00007ffeada28bc4 R14: 00005623660e02a0 R15: 00005623660e0750
+     </TASK>
+    
+    Auxiliary device structures are freed in bnxt_aux_dev_release. So avoid
+    calling kfree from bnxt_remove_one.
+    
+    Also, set bp->edev to NULL before freeing the auxilary private structure.
+    
+    Fixes: d80d88b0dfff ("bnxt_en: Add auxiliary driver support")
+    Reviewed-by: Ajit Khaparde <ajit.khaparde@broadcom.com>
+    Reviewed-by: Andy Gospodarek <andrew.gospodarek@broadcom.com>
+    Signed-off-by: Selvin Xavier <selvin.xavier@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit accd7e23693aaaa9aa0d3e9eca0ae77d1be80ab3
+Author: Michael Chan <michael.chan@broadcom.com>
+Date:   Fri Mar 3 18:43:57 2023 -0800
+
+    bnxt_en: Avoid order-5 memory allocation for TPA data
+    
+    The driver needs to keep track of all the possible concurrent TPA (GRO/LRO)
+    completions on the aggregation ring.  On P5 chips, the maximum number
+    of concurrent TPA is 256 and the amount of memory we allocate is order-5
+    on systems using 4K pages.  Memory allocation failure has been reported:
+    
+    NetworkManager: page allocation failure: order:5, mode:0x40dc0(GFP_KERNEL|__GFP_COMP|__GFP_ZERO), nodemask=(null),cpuset=/,mems_allowed=0-1
+    CPU: 15 PID: 2995 Comm: NetworkManager Kdump: loaded Not tainted 5.10.156 #1
+    Hardware name: Dell Inc. PowerEdge R660/0M1CC5, BIOS 0.2.25 08/12/2022
+    Call Trace:
+     dump_stack+0x57/0x6e
+     warn_alloc.cold.120+0x7b/0xdd
+     ? _cond_resched+0x15/0x30
+     ? __alloc_pages_direct_compact+0x15f/0x170
+     __alloc_pages_slowpath.constprop.108+0xc58/0xc70
+     __alloc_pages_nodemask+0x2d0/0x300
+     kmalloc_order+0x24/0xe0
+     kmalloc_order_trace+0x19/0x80
+     bnxt_alloc_mem+0x1150/0x15c0 [bnxt_en]
+     ? bnxt_get_func_stat_ctxs+0x13/0x60 [bnxt_en]
+     __bnxt_open_nic+0x12e/0x780 [bnxt_en]
+     bnxt_open+0x10b/0x240 [bnxt_en]
+     __dev_open+0xe9/0x180
+     __dev_change_flags+0x1af/0x220
+     dev_change_flags+0x21/0x60
+     do_setlink+0x35c/0x1100
+    
+    Instead of allocating this big chunk of memory and dividing it up for the
+    concurrent TPA instances, allocate each small chunk separately for each
+    TPA instance.  This will reduce it to order-0 allocations.
+    
+    Fixes: 79632e9ba386 ("bnxt_en: Expand bnxt_tpa_info struct to support 57500 chips.")
+    Reviewed-by: Somnath Kotur <somnath.kotur@broadcom.com>
+    Reviewed-by: Damodharam Ammepalli <damodharam.ammepalli@broadcom.com>
+    Reviewed-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 2038cc592811209de20c4e094ca08bfb1e6fbc6c
+Author: Michael Chan <michael.chan@broadcom.com>
+Date:   Fri Feb 10 12:31:55 2023 -0500
+
+    bnxt_en: Fix mqprio and XDP ring checking logic
+    
+    In bnxt_reserve_rings(), there is logic to check that the number of TX
+    rings reserved is enough to cover all the mqprio TCs, but it fails to
+    account for the TX XDP rings.  So the check will always fail if there
+    are mqprio TCs and TX XDP rings.  As a result, the driver always fails
+    to initialize after the XDP program is attached and the device will be
+    brought down.  A subsequent ifconfig up will also fail because the
+    number of TX rings is set to an inconsistent number.  Fix the check to
+    properly account for TX XDP rings.  If the check fails, set the number
+    of TX rings back to a consistent number after calling netdev_reset_tc().
+    
+    Fixes: 674f50a5b026 ("bnxt_en: Implement new method to reserve rings.")
+    Reviewed-by: Hongguang Gao <hongguang.gao@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 66c0e13ad236c74ea88c7c1518f3cef7f372e3da
+Author: Marek Majtyka <alardam@gmail.com>
+Date:   Wed Feb 1 11:24:18 2023 +0100
+
+    drivers: net (bnxt_en): turn on XDP features
+    
+    A summary of the flags being set for various drivers is given below.
+    Note that XDP_F_REDIRECT_TARGET and XDP_F_FRAG_TARGET are features
+    that can be turned off and on at runtime. This means that these flags
+    may be set and unset under RTNL lock protection by the driver. Hence,
+    READ_ONCE must be used by code loading the flag value.
+    
+    Also, these flags are not used for synchronization against the availability
+    of XDP resources on a device. It is merely a hint, and hence the read
+    may race with the actual teardown of XDP resources on the device. This
+    may change in the future, e.g. operations taking a reference on the XDP
+    resources of the driver, and in turn inhibiting turning off this flag.
+    However, for now, it can only be used as a hint to check whether device
+    supports becoming a redirection target.
+    
+    Turn 'hw-offload' feature flag on for:
+     - netronome (nfp)
+     - netdevsim.
+    
+    Turn 'native' and 'zerocopy' features flags on for:
+     - intel (i40e, ice, ixgbe, igc)
+     - mellanox (mlx5).
+     - stmmac
+     - netronome (nfp)
+    
+    Turn 'native' features flags on for:
+     - amazon (ena)
+     - broadcom (bnxt)
+    ...
+
+    Reviewed-by: Gerhard Engleder <gerhard@engleder-embedded.com>
+    Reviewed-by: Simon Horman <simon.horman@corigine.com>
+    Acked-by: Stanislav Fomichev <sdf@google.com>
+    Acked-by: Jakub Kicinski <kuba@kernel.org>
+    Co-developed-by: Kumar Kartikeya Dwivedi <memxor@gmail.com>
+    Signed-off-by: Kumar Kartikeya Dwivedi <memxor@gmail.com>
+    Co-developed-by: Lorenzo Bianconi <lorenzo@kernel.org>
+    Signed-off-by: Lorenzo Bianconi <lorenzo@kernel.org>
+    Signed-off-by: Marek Majtyka <alardam@gmail.com>
+    Link: https://lore.kernel.org/r/3eca9fafb308462f7edb1f58e451d59209aa07eb.1675245258.git.lorenzo@kernel.org
+    Signed-off-by: Alexei Starovoitov <ast@kernel.org>
+
+commit 30343221132430c24b468493c861f71e2bad131f
+Author: Ajit Khaparde <ajit.khaparde@broadcom.com>
+Date:   Mon Dec 12 10:36:29 2022 -0800
+
+    bnxt_en: Remove runtime interrupt vector allocation
+    
+    Modified the bnxt_en code to create and pre-configure RDMA devices
+    with the right MSI-X vector count for the ROCE driver to use.
+    This is to align the ROCE driver to the auxiliary device model which
+    will simply bind the driver without getting into PCI-related handling.
+    All PCI-related logic will now be in the bnxt_en driver.
+    
+    Suggested-by: Leon Romanovsky <leonro@nvidia.com>
+    Signed-off-by: Ajit Khaparde <ajit.khaparde@broadcom.com>
+    Reviewed-by: Leon Romanovsky <leonro@nvidia.com>
+
+commit a43c26fa2e6ca724360927856c326ebd3247b843
+Author: Ajit Khaparde <ajit.khaparde@broadcom.com>
+Date:   Tue Dec 6 13:29:46 2022 -0800
+
+    RDMA/bnxt_re: Remove the sriov config callback
+    
+    Remove the SRIOV config callback which the bnxt_en was calling
+    to reconfigure the chip resources for a PF device when VFs are
+    created. The code is now modified to provision the VF resources
+    based on the total VF count instead of the actual VF count.
+    This allows the SRIOV config callback to be removed from the
+    list of ulp_ops.
+    
+    Suggested-by: Leon Romanovsky <leonro@nvidia.com>
+    Signed-off-by: Ajit Khaparde <ajit.khaparde@broadcom.com>
+    Reviewed-by: Leon Romanovsky <leonro@nvidia.com>
+
+commit 848dc857c8dee61972abdb05ce81f12f0d0e05e4
+Author: Hongguang Gao <hongguang.gao@broadcom.com>
+Date:   Fri Oct 14 16:31:31 2022 -0700
+
+    bnxt_en: Remove struct bnxt access from RoCE driver
+    
+    Decouple RoCE driver from directly accessing L2's private bnxt
+    structure. Move the fields needed by RoCE driver into bnxt_en_dev.
+    They'll be passed to RoCE driver by bnxt_rdma_aux_device_add()
+    function.
+    
+    Signed-off-by: Hongguang Gao <hongguang.gao@broadcom.com>
+    Signed-off-by: Ajit Khaparde <ajit.khaparde@broadcom.com>
+    Reviewed-by: Andy Gospodarek <andrew.gospodarek@broadcom.com>
+    Reviewed-by: Selvin Xavier <selvin.xavier@broadcom.com>
+    Reviewed-by: Leon Romanovsky <leonro@nvidia.com>
+
+commit 3b65e9456c29217429158203bfdce4361f45e0be
+Author: Ajit Khaparde <ajit.khaparde@broadcom.com>
+Date:   Wed Sep 7 13:22:42 2022 -0700
+
+    bnxt_en: Use auxiliary bus calls over proprietary calls
+    
+    Wherever possible use the function ops provided by auxiliary bus
+    instead of using proprietary ops.
+    
+    Defined bnxt_re_suspend and bnxt_re_resume calls which can be
+    invoked by the bnxt_en driver instead of the ULP stop/start calls.
+    
+    Signed-off-by: Ajit Khaparde <ajit.khaparde@broadcom.com>
+    Reviewed-by: Andy Gospodarek <andrew.gospodarek@broadcom.com>
+    Reviewed-by: Selvin Xavier <selvin.xavier@broadcom.com>
+    Reviewed-by: Leon Romanovsky <leonro@nvidia.com>
+
+commit 63669ab384eadebefd1e2a60a15a5431ee874fab
+Author: Ajit Khaparde <ajit.khaparde@broadcom.com>
+Date:   Mon Sep 5 17:16:51 2022 -0700
+
+    bnxt_en: Use direct API instead of indirection
+    
+    For a single ULP user there is no need for complicating function
+    indirection calls. Remove all this complexity in favour of direct
+    function calls exported by the bnxt_en driver. This allows to
+    simplify the code greatly. Also remove unused ulp_async_notifier.
+    
+    Suggested-by: Leon Romanovsky <leonro@nvidia.com>
+    Signed-off-by: Ajit Khaparde <ajit.khaparde@broadcom.com>
+    Reviewed-by: Andy Gospodarek <andrew.gospodarek@broadcom.com>
+    Reviewed-by: Selvin Xavier <selvin.xavier@broadcom.com>
+    Reviewed-by: Leon Romanovsky <leonro@nvidia.com>
+
+commit dafcdf5e2bd0bba594a51fe335694d4b44d8b8da
+Author: Ajit Khaparde <ajit.khaparde@broadcom.com>
+Date:   Thu Sep 1 16:43:46 2022 -0700
+
+    bnxt_en: Remove usage of ulp_id
+    
+    Since the driver continues to use the single ULP model,
+    the extra complexity and indirection is unnecessary.
+    Remove the usage of ulp_id from the code.
+    
+    Suggested-by: Leon Romanovsky <leonro@nvidia.com>
+    Signed-off-by: Ajit Khaparde <ajit.khaparde@broadcom.com>
+    Reviewed-by: Andy Gospodarek <andrew.gospodarek@broadcom.com>
+    Reviewed-by: Selvin Xavier <selvin.xavier@broadcom.com>
+    Reviewed-by: Leon Romanovsky <leonro@nvidia.com>
+
+commit 6d758147c7b80a46465f72e9e6294d244ee98a21
+Author: Ajit Khaparde <ajit.khaparde@broadcom.com>
+Date:   Fri Oct 14 14:18:04 2022 -0700
+
+    RDMA/bnxt_re: Use auxiliary driver interface
+    
+    Use auxiliary driver interface for driver load, unload ROCE driver.
+    The driver does not need to register the interface using the netdev
+    notifier anymore. Removed the bnxt_re_dev_list which is not needed.
+    Currently probe, remove and shutdown ops have been implemented for
+    the auxiliary device.
+    Also remove exccessve validation checks for rdev.
+    
+    Signed-off-by: Ajit Khaparde <ajit.khaparde@broadcom.com>
+    Reviewed-by: Andy Gospodarek <andrew.gospodarek@broadcom.com>
+    Reviewed-by: Selvin Xavier <selvin.xavier@broadcom.com>
+    Reviewed-by: Leon Romanovsky <leonro@nvidia.com>
+
+commit d80d88b0dfff5829ab31030692672ba6fe9cde48
+Author: Ajit Khaparde <ajit.khaparde@broadcom.com>
+Date:   Sun Mar 6 20:01:30 2022 -0800
+
+    bnxt_en: Add auxiliary driver support
+    
+    Add auxiliary driver support.
+    An auxiliary device will be created if the hardware indicates
+    support for RDMA.
+    The bnxt_ulp_probe() function has been removed and a new
+    bnxt_rdma_aux_device_add() function has been added.
+    The bnxt_free_msix_vecs() and bnxt_req_msix_vecs() will now hold
+    the RTNL lock when they call the bnxt_close_nic()and bnxt_open_nic()
+    since the device close and open need to be protected under RTNL lock.
+    The operations between the bnxt_en and bnxt_re will be protected
+    using the en_ops_lock.
+    This will be used by the bnxt_re driver in a follow-on patch
+    to create ROCE interfaces.
+    
+    Signed-off-by: Ajit Khaparde <ajit.khaparde@broadcom.com>
+    Reviewed-by: Andy Gospodarek <andrew.gospodarek@broadcom.com>
+    Reviewed-by: Selvin Xavier <selvin.xavier@broadcom.com>
+    Reviewed-by: Leon Romanovsky <leonro@nvidia.com>
+
+commit fb8421a94c5613fee86e192bab0892ecb1d56e4c
+Author: Jiri Pirko <jiri@resnulli.us>
+Date:   Fri Jan 27 16:50:42 2023 +0100
+
+    devlink: remove devlink features
+    
+    Devlink features were introduced to disallow devlink reload calls of
+    userspace before the devlink was fully initialized. The reason for this
+    workaround was the fact that devlink reload was originally called
+    without devlink instance lock held.
+    
+    However, with recent changes that converted devlink reload to be
+    performed under devlink instance lock, this is redundant so remove
+    devlink features entirely.
+    
+    Note that mlx5 used this to enable devlink reload conditionally only
+    when device didn't act as multi port slave. Move the multi port check
+    into mlx5_devlink_reload_down() callback alongside with the other
+    checks preventing the device from reload in certain states.
+    
+    Signed-off-by: Jiri Pirko <jiri@nvidia.com>
+    Reviewed-by: Jacob Keller <jacob.e.keller@intel.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit d3e599c090fc6977331150c5f0a69ab8ce87da21
+Author: Kees Cook <keescook@chromium.org>
+Date:   Wed Jan 18 12:35:01 2023 -0800
+
+    bnxt: Do not read past the end of test names
+    
+    Test names were being concatenated based on a offset beyond the end of
+    the first name, which tripped the buffer overflow detection logic:
+    
+     detected buffer overflow in strnlen
+     [...]
+     Call Trace:
+     bnxt_ethtool_init.cold+0x18/0x18
+    
+    Refactor struct hwrm_selftest_qlist_output to use an actual array,
+    and adjust the concatenation to use snprintf() rather than a series of
+    strncat() calls.
+    
+    Reported-by: Niklas Cassel <Niklas.Cassel@wdc.com>
+    Link: https://lore.kernel.org/lkml/Y8F%2F1w1AZTvLglFX@x1-carbon/
+    Tested-by: Niklas Cassel <Niklas.Cassel@wdc.com>
+    Fixes: eb51365846bc ("bnxt_en: Add basic ethtool -t selftest support.")
+    Cc: Michael Chan <michael.chan@broadcom.com>
+    Cc: "David S. Miller" <davem@davemloft.net>
+    Cc: Eric Dumazet <edumazet@google.com>
+    Cc: Jakub Kicinski <kuba@kernel.org>
+    Cc: Paolo Abeni <pabeni@redhat.com>
+    Cc: netdev@vger.kernel.org
+    Signed-off-by: Kees Cook <keescook@chromium.org>
+    Reviewed-by: Michael Chan <michael.chan@broadcom.com>
+    Reviewed-by: Niklas Cassel <niklas.cassel@wdc.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 97f5e03a4a27d27ee4fed0cdb1658c81cf2784db
+Author: Jakub Kicinski <kuba@kernel.org>
+Date:   Tue Jan 10 20:25:47 2023 -0800
+
+    bnxt: make sure we return pages to the pool
+    
+    Before the commit under Fixes the page would have been released
+    from the pool before the napi_alloc_skb() call, so normal page
+    freeing was fine (released page == no longer in the pool).
+    
+    After the change we just mark the page for recycling so it's still
+    in the pool if the skb alloc fails, we need to recycle.
+    
+    Same commit added the same bug in the new bnxt_rx_multi_page_skb().
+    
+    Fixes: 1dc4c557bfed ("bnxt: adding bnxt_xdp_build_skb to build skb from multibuffer xdp_buff")
+    Reviewed-by: Andy Gospodarek <gospo@broadcom.com>
+    Link: https://lore.kernel.org/r/20230111042547.987749-1-kuba@kernel.org
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit a056ebcc30e2f78451d66f615d2f6bdada3e6438
+Author: Michael Chan <michael.chan@broadcom.com>
+Date:   Mon Dec 26 22:19:40 2022 -0500
+
+    bnxt_en: Fix HDS and jumbo thresholds for RX packets
+    
+    The recent XDP multi-buffer feature has introduced regressions in the
+    setting of HDS and jumbo thresholds.  HDS was accidentally disabled in
+    the nornmal mode without XDP.  This patch restores jumbo HDS placement
+    when not in XDP mode.  In XDP multi-buffer mode, HDS should be disabled
+    and the jumbo threshold should be set to the usable page size in the
+    first page buffer.
+    
+    Fixes: 32861236190b ("bnxt: change receive ring space parameters")
+    Reviewed-by: Mohammad Shuab Siddique <mohammad-shuab.siddique@broadcom.com>
+    Reviewed-by: Ajit Khaparde <ajit.khaparde@broadcom.com>
+    Reviewed-by: Andy Gospodarek <andrew.gospodarek@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 1abeacc1979fa4a756695f5030791d8f0fa934b9
+Author: Michael Chan <michael.chan@broadcom.com>
+Date:   Mon Dec 26 22:19:39 2022 -0500
+
+    bnxt_en: Fix first buffer size calculations for XDP multi-buffer
+    
+    The size of the first buffer is always page size, and the useable
+    space is the page size minus the offset and the skb_shared_info size.
+    Make sure SKB and XDP buf sizes match so that the skb_shared_info
+    is at the same offset seen from the SKB and XDP_BUF.
+    
+    build_skb() should be passed PAGE_SIZE.  xdp_init_buff() should
+    be passed PAGE_SIZE as well.  xdp_get_shared_info_from_buff() will
+    automatically deduct the skb_shared_info size if the XDP buffer
+    has frags.  There is no need to keep bp->xdp_has_frags.
+    
+    Change BNXT_PAGE_MODE_BUF_SIZE to BNXT_MAX_PAGE_MODE_MTU_SBUF
+    since this constant is really the MTU with ethernet header size
+    subtracted.
+    
+    Also fix the BNXT_MAX_PAGE_MODE_MTU macro with proper parentheses.
+    
+    Fixes: 32861236190b ("bnxt: change receive ring space parameters")
+    Reviewed-by: Somnath Kotur <somnath.kotur@broadcom.com>
+    Reviewed-by: Andy Gospodarek <andrew.gospodarek@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 9b3e607871ea5ee90f10f5be3965fc07f2aa3ef7
+Author: Michael Chan <michael.chan@broadcom.com>
+Date:   Mon Dec 26 22:19:38 2022 -0500
+
+    bnxt_en: Fix XDP RX path
+    
+    The XDP program can change the starting address of the RX data buffer and
+    this information needs to be passed back from bnxt_rx_xdp() to
+    bnxt_rx_pkt() for the XDP_PASS case so that the SKB can point correctly
+    to the modified buffer address.  Add back the data_ptr parameter to
+    bnxt_rx_xdp() to make this work.
+    
+    Fixes: b231c3f3414c ("bnxt: refactor bnxt_rx_xdp to separate xdp_init_buff/xdp_prepare_buff")
+    Reviewed-by: Andy Gospodarek <andrew.gospodarek@broadcom.com>
+    Reviewed-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit bbfc17e50ba2ed18dfef46b1c433d50a58566bf1
+Author: Michael Chan <michael.chan@broadcom.com>
+Date:   Mon Dec 26 22:19:37 2022 -0500
+
+    bnxt_en: Simplify bnxt_xdp_buff_init()
+    
+    bnxt_xdp_buff_init() does not modify the data_ptr or the len parameters,
+    so no need to pass in the addresses of these parameters.
+    
+    Fixes: b231c3f3414c ("bnxt: refactor bnxt_rx_xdp to separate xdp_init_buff/xdp_prepare_buff")
+    Reviewed-by: Andy Gospodarek <andrew.gospodarek@broadcom.com>
+    Reviewed-by: Somnath Kotur <somnath.kotur@broadcom.com>
+    Reviewed-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 0020ae2a4aa81becd182231bf48acd66c86c86dd
+Author: Vikas Gupta <vikas.gupta@broadcom.com>
+Date:   Mon Dec 26 22:19:36 2022 -0500
+
+    bnxt_en: fix devlink port registration to netdev
+    
+    We don't register a devlink port in case of a VF so
+    avoid setting the devlink pointer to netdev.
+    Also, SET_NETDEV_DEVLINK_PORT has to be moved
+    so that we determine whether the device is PF/VF first.
+    
+    This fixes the NULL pointer dereference of devlink_port->devlink
+    when creating VFs:
+    
+    BUG: kernel NULL pointer dereference, address: 0000000000000160
+    PGD 0
+    Oops: 0000 [#1] PREEMPT SMP NOPTI
+    CPU: 14 PID: 388 Comm: kworker/14:1 Kdump: loaded Not tainted 6.1.0-rc8 #5
+    Hardware name: Dell Inc. PowerEdge R750/06V45N, BIOS 1.3.8 08/31/2021
+    Workqueue: events work_for_cpu_fn
+    RIP: 0010:devlink_nl_port_handle_size+0xb/0x50
+    Code: 83 c4 10 5b 5d c3 cc cc cc cc b8 a6 ff ff ff eb de e8 c9 59 21 00 66 0f 1f 84 00 00 00 00 00 0f 1f 44 00 00 55 53 48 8b 47 20 <48> 8b a8 60 01 00 00 48 8b 45 60 48 8b 38 e8 92 90 1a 00 48 8b 7d
+    RSP: 0018:ff4fe5394846fcd8 EFLAGS: 00010286
+    RAX: 0000000000000000 RBX: 0000000000000794 RCX: 0000000000000000
+    RDX: ff1f129683a30a40 RSI: 0000000000000008 RDI: ff1f1296bb496188
+    RBP: 0000000000000334 R08: 0000000000000cc0 R09: 0000000000000000
+    R10: ff1f1296bb494298 R11: ffffffffffffffc0 R12: 0000000000000000
+    R13: 0000000000000000 R14: ff1f1296bb494000 R15: 0000000000000000
+    FS:  0000000000000000(0000) GS:ff1f129e5fa00000(0000) knlGS:0000000000000000
+    CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+    CR2: 0000000000000160 CR3: 000000131f610006 CR4: 0000000000771ee0
+    DR0: 0000000000000000 DR1: 0000000000000000 DR2: 0000000000000000
+    DR3: 0000000000000000 DR6: 00000000fffe0ff0 DR7: 0000000000000400
+    PKRU: 55555554
+    Call Trace:
+     <TASK>
+     if_nlmsg_size+0x14a/0x220
+     rtmsg_ifinfo_build_skb+0x3c/0x100
+     rtmsg_ifinfo+0x9c/0xc0
+     register_netdevice+0x59d/0x670
+     register_netdev+0x1c/0x40
+     bnxt_init_one+0x674/0xa60 [bnxt_en]
+     local_pci_probe+0x42/0x80
+     work_for_cpu_fn+0x13/0x20
+     process_one_work+0x1e2/0x3b0
+     ? rescuer_thread+0x390/0x390
+     worker_thread+0x1c4/0x3a0
+     ? rescuer_thread+0x390/0x390
+     kthread+0xd6/0x100
+     ? kthread_complete_and_exit+0x20/0x20
+    
+    Fixes: ac73d4bf2cda ("net: make drivers to use SET_NETDEV_DEVLINK_PORT to set devlink_port")
+    Cc: Jiri Pirko <jiri@nvidia.com>
+    Signed-off-by: Vikas Gupta <vikas.gupta@broadcom.com>
+    Reviewed-by: Andy Gospodarek <andrew.gospodarek@broadcom.com>
+    Reviewed-by: Kalesh Anakkur Purayil <kalesh-anakkur.purayil@broadcom.com>
+    Reviewed-by: Damodharam Ammepalli <damodharam.ammepalli@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit b6488b161ab2972a0b4f45490ea3aecef2b23256
+Author: Coco Li <lixiaoyan@google.com>
+Date:   Sat Dec 10 04:16:46 2022 +0000
+
+    bnxt: Use generic HBH removal helper in tx path
+    
+    Eric Dumazet implemented Big TCP that allowed bigger TSO/GRO packet sizes
+    for IPv6 traffic. See patch series:
+    'commit 89527be8d8d6 ("net: add IFLA_TSO_{MAX_SIZE|SEGS} attributes")'
+    
+    This reduces the number of packets traversing the networking stack and
+    should usually improves performance. However, it also inserts a
+    temporary Hop-by-hop IPv6 extension header.
+    
+    Using the HBH header removal method in the previous patch, the extra header
+    be removed in bnxt drivers to allow it to send big TCP packets (bigger
+    TSO packets) as well.
+    
+    Tested:
+    Compiled locally
+    
+    To further test functional correctness, update the GSO/GRO limit on the
+    physical NIC:
+    
+    ip link set eth0 gso_max_size 181000
+    ip link set eth0 gro_max_size 181000
+    
+    Note that if there are bonding or ipvan devices on top of the physical
+    NIC, their GSO sizes need to be updated as well.
+    
+    Then, IPv6/TCP packets with sizes larger than 64k can be observed.
+    
+    Signed-off-by: Coco Li <lixiaoyan@google.com>
+    Reviewed-by: Michael Chan <michael.chan@broadcom.com>
+    Tested-by: Michael Chan <michael.chan@broadcom.com>
+    Link: https://lore.kernel.org/r/20221210041646.3587757-2-lixiaoyan@google.com
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit a802073d1c9ca2ffd757ab8df5afa9d73ba7e6b1
+Author: Jakub Kicinski <kuba@kernel.org>
+Date:   Tue Nov 29 17:31:08 2022 -0800
+
+    bnxt: report FEC block stats via standard interface
+    
+    I must have missed that these stats are only exposed
+    via the unstructured ethtool -S when they got merged.
+    Plumb in the structured form.
+    
+    Reviewed-by: Michael Chan <michael.chan@broadcom.com>
+    Link: https://lore.kernel.org/r/20221130013108.90062-1-kuba@kernel.org
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 226bf980550627c88549b112ac6c8fb40873afb4
+Author: Vincent Mailhol <mailhol.vincent@wanadoo.fr>
+Date:   Tue Nov 29 18:51:38 2022 +0900
+
+    net: devlink: let the core report the driver name instead of the drivers
+    
+    The driver name is available in device_driver::name. Right now,
+    drivers still have to report this piece of information themselves in
+    their devlink_ops::info_get callback function.
+    
+    In order to factorize code, make devlink_nl_info_fill() add the driver
+    name attribute.
+    
+    Now that the core sets the driver name attribute, drivers are not
+    supposed to call devlink_info_driver_name_put() anymore. Remove
+    devlink_info_driver_name_put() and clean-up all the drivers using this
+    function in their callback.
+    
+    Signed-off-by: Vincent Mailhol <mailhol.vincent@wanadoo.fr>
+    Tested-by: Ido Schimmel <idosch@nvidia.com> # mlxsw
+    Reviewed-by: Jacob Keller  <jacob.e.keller@intel.com>
+    Reviewed-by: Jiri Pirko <jiri@nvidia.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 991aef4ee4f6eb999924f429b943441a32835c8f
+Author: Gaosheng Cui <cuigaosheng1@huawei.com>
+Date:   Fri Nov 11 15:04:33 2022 +0800
+
+    bnxt_en: Remove debugfs when pci_register_driver failed
+    
+    When pci_register_driver failed, we need to remove debugfs,
+    which will caused a resource leak, fix it.
+    
+    Resource leak logs as follows:
+    [   52.184456] debugfs: Directory 'bnxt_en' with parent '/' already present!
+    
+    Fixes: cabfb09d87bd ("bnxt_en: add debugfs support for DIM")
+    Signed-off-by: Gaosheng Cui <cuigaosheng1@huawei.com>
+    Reviewed-by: Leon Romanovsky <leonro@nvidia.com>
+    Reviewed-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit a29c132f92ed5af6e7116966b7e9899d4c22783c
+Author: Jacob Keller <jacob.e.keller@intel.com>
+Date:   Wed Nov 9 15:09:43 2022 -0800
+
+    ptp: bnxt: convert .adjfreq to .adjfine
+    
+    When the BNXT_FW_CAP_PTP_RTC flag is not set, the bnxt driver implements
+    .adjfreq on a cyclecounter in terms of the straightforward "base * ppb / 1
+    billion" calculation. When BNXT_FW_CAP_PTP_RTC is set, the driver forwards
+    the ppb value to firmware for configuration.
+    
+    Convert the driver to the newer .adjfine interface, updating the
+    cyclecounter calculation to use adjust_by_scaled_ppm to perform the
+    calculation. Use scaled_ppm_to_ppb when forwarding the correction to
+    firmware.
+    
+    Signed-off-by: Jacob Keller <jacob.e.keller@intel.com>
+    Cc: Michael Chan <michael.chan@broadcom.com>
+    Cc: Richard Cochran <richardcochran@gmail.com>
+    Reviewed-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 85036aee1938d65da4be6ae1bc7e5e7e30b567b9
+Author: Pavan Chebbi <pavan.chebbi@broadcom.com>
+Date:   Sun Nov 6 19:16:32 2022 -0500
+
+    bnxt_en: Add a non-real time mode to access NIC clock
+    
+    When using a PHC that is shared between multiple hosts,
+    in order to achieve consistent timestamps across all hosts,
+    we need to isolate the PHC from any host making frequency
+    adjustments.
+    
+    This patch adds a non-real time mode for this purpose.
+    The implementation is based on a free running NIC hardware timer
+    which is used as the timestamper time-base. Each host implements
+    individual adjustments to a local timecounter based on the NIC free
+    running timer.
+    
+    Cc: Richard Cochran <richardcochran@gmail.com>
+    Signed-off-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Reviewed-by: Andy Gospodarek <andrew.gospodarek@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Reviewed-by: Leon Romanovsky <leonro@nvidia.com>
+    Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+commit 98a4322b70e817f0663adb61b8272f7b995ed41a
+Author: Edwin Peer <edwin.peer@broadcom.com>
+Date:   Sun Nov 6 19:16:31 2022 -0500
+
+    bnxt_en: update RSS config using difference algorithm
+    
+    Hardware is unable to realize all legal firmware interface state values
+    for hash_type.  For example, if 4-tuple TCP_IPV4 hash is enabled,
+    4-tuple UDP_IPV4 hash must also be enabled.  By providing the bits the
+    user intended to change instead of the possible illegal intermediate
+    states, the firmware is able to make better compromises when deciding
+    which bits to ignore.
+    
+    With this new mechansim, we can now report the actual configured hash
+    back to the user.  Add bnxt_hwrm_update_rss_hash_cfg() to report the
+    actual hash after user configuration.
+    
+    Signed-off-by: Edwin Peer <edwin.peer@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Reviewed-by: Leon Romanovsky <leonro@nvidia.com>
+    Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+
+commit 41d2dd42bfa17035c3b0429b6b0e46305607fcc7
+Author: Edwin Peer <edwin.peer@broadcom.com>
+Date:   Sun Nov 6 19:16:30 2022 -0500
+
+    bnxt_en: refactor VNIC RSS update functions
+    
+    Extract common code into a new function. This will avoid duplication
+    in the next patch, which changes the update algorithm for both the P5
+    and legacy code paths.
+    
+    No functional changes.
+    
+    Signed-off-by: Edwin Peer <edwin.peer@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Reviewed-by: Leon Romanovsky <leonro@nvidia.com>
+    Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+
+commit 9a0f830f80265bd1ef816e1541ac24bee80e9a3c
+Author: Jakub Kicinski <kuba@kernel.org>
+Date:   Fri Nov 4 12:01:25 2022 -0700
+
+    ethtool: linkstate: add a statistic for PHY down events
+    
+    The previous attempt to augment carrier_down (see Link)
+    was not met with much enthusiasm so let's do the simple
+    thing of exposing what some devices already maintain.
+    Add a common ethtool statistic for link going down.
+    Currently users have to maintain per-driver mapping
+    to extract the right stat from the vendor-specific ethtool -S
+    stats. carrier_down does not fit the bill because it counts
+    a lot of software related false positives.
+    
+    Add the statistic to the extended link state API to steer
+    vendors towards implementing all of it.
+    
+    Implement for bnxt and all Linux-controlled PHYs. mlx5 and (possibly)
+    enic also have a counter for this but I leave the implementation
+    to their maintainers.
+    
+    Link: https://lore.kernel.org/r/20220520004500.2250674-1-kuba@kernel.org
+    Reviewed-by: Florian Fainelli <f.fainelli@gmail.com>
+    Reviewed-by: Michael Chan <michael.chan@broadcom.com>
+    Reviewed-by: Andrew Lunn <andrew@lunn.ch>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+    Link: https://lore.kernel.org/r/20221104190125.684910-1-kuba@kernel.org
+    Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+
+commit 02597d39145bb0aa81d04bf39b6a913ce9a9d465
+Author: Alex Barba <alex.barba@broadcom.com>
+Date:   Thu Nov 3 19:33:27 2022 -0400
+
+    bnxt_en: fix potentially incorrect return value for ndo_rx_flow_steer
+    
+    In the bnxt_en driver ndo_rx_flow_steer returns '0' whenever an entry
+    that we are attempting to steer is already found.  This is not the
+    correct behavior.  The return code should be the value/index that
+    corresponds to the entry.  Returning zero all the time causes the
+    RFS records to be incorrect unless entry '0' is the correct one.  As
+    flows migrate to different cores this can create entries that are not
+    correct.
+    
+    Fixes: c0c050c58d84 ("bnxt_en: New Broadcom ethernet driver.")
+    Reported-by: Akshay Navgire <anavgire@purestorage.com>
+    Signed-off-by: Alex Barba <alex.barba@broadcom.com>
+    Signed-off-by: Andy Gospodarek <gospo@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 6d81ea3765dfa6c8a20822613c81edad1c4a16a0
+Author: Michael Chan <michael.chan@broadcom.com>
+Date:   Thu Nov 3 19:33:26 2022 -0400
+
+    bnxt_en: Fix possible crash in bnxt_hwrm_set_coal()
+    
+    During the error recovery sequence, the rtnl_lock is not held for the
+    entire duration and some datastructures may be freed during the sequence.
+    Check for the BNXT_STATE_OPEN flag instead of netif_running() to ensure
+    that the device is fully operational before proceeding to reconfigure
+    the coalescing settings.
+    
+    This will fix a possible crash like this:
+    
+    BUG: unable to handle kernel NULL pointer dereference at 0000000000000000
+    PGD 0 P4D 0
+    Oops: 0000 [#1] SMP NOPTI
+    CPU: 10 PID: 181276 Comm: ethtool Kdump: loaded Tainted: G          IOE    --------- -  - 4.18.0-348.el8.x86_64 #1
+    Hardware name: Dell Inc. PowerEdge R740/0F9N89, BIOS 2.3.10 08/15/2019
+    RIP: 0010:bnxt_hwrm_set_coal+0x1fb/0x2a0 [bnxt_en]
+    Code: c2 66 83 4e 22 08 66 89 46 1c e8 10 cb 00 00 41 83 c6 01 44 39 b3 68 01 00 00 0f 8e a3 00 00 00 48 8b 93 c8 00 00 00 49 63 c6 <48> 8b 2c c2 48 8b 85 b8 02 00 00 48 85 c0 74 2e 48 8b 74 24 08 f6
+    RSP: 0018:ffffb11c8dcaba50 EFLAGS: 00010246
+    RAX: 0000000000000000 RBX: ffff8d168a8b0ac0 RCX: 00000000000000c5
+    RDX: 0000000000000000 RSI: ffff8d162f72c000 RDI: ffff8d168a8b0b28
+    RBP: 0000000000000000 R08: b6e1f68a12e9a7eb R09: 0000000000000000
+    R10: 0000000000000001 R11: 0000000000000037 R12: ffff8d168a8b109c
+    R13: ffff8d168a8b10aa R14: 0000000000000000 R15: ffffffffc01ac4e0
+    FS:  00007f3852e4c740(0000) GS:ffff8d24c0080000(0000) knlGS:0000000000000000
+    CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+    CR2: 0000000000000000 CR3: 000000041b3ee003 CR4: 00000000007706e0
+    DR0: 0000000000000000 DR1: 0000000000000000 DR2: 0000000000000000
+    DR3: 0000000000000000 DR6: 00000000fffe0ff0 DR7: 0000000000000400
+    PKRU: 55555554
+    Call Trace:
+     ethnl_set_coalesce+0x3ce/0x4c0
+     genl_family_rcv_msg_doit.isra.15+0x10f/0x150
+     genl_family_rcv_msg+0xb3/0x160
+     ? coalesce_fill_reply+0x480/0x480
+     genl_rcv_msg+0x47/0x90
+     ? genl_family_rcv_msg+0x160/0x160
+     netlink_rcv_skb+0x4c/0x120
+     genl_rcv+0x24/0x40
+     netlink_unicast+0x196/0x230
+     netlink_sendmsg+0x204/0x3d0
+     sock_sendmsg+0x4c/0x50
+     __sys_sendto+0xee/0x160
+     ? syscall_trace_enter+0x1d3/0x2c0
+     ? __audit_syscall_exit+0x249/0x2a0
+     __x64_sys_sendto+0x24/0x30
+     do_syscall_64+0x5b/0x1a0
+     entry_SYSCALL_64_after_hwframe+0x65/0xca
+    RIP: 0033:0x7f38524163bb
+    
+    Fixes: 2151fe0830fd ("bnxt_en: Handle RESET_NOTIFY async event from firmware.")
+    Reviewed-by: Somnath Kotur <somnath.kotur@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 0cf736a18a1e804037839bd8df9e36f0efdb8745
+Author: Vikas Gupta <vikas.gupta@broadcom.com>
+Date:   Thu Nov 3 19:33:25 2022 -0400
+
+    bnxt_en: fix the handling of PCIE-AER
+    
+    Fix the sequence required for PCIE-AER. While slot reset occurs, firmware
+    might not be ready and the driver needs to check for its recovery.  We
+    also need to remap the health registers for some chips and clear the
+    resource reservations.  The resources will be allocated again during
+    bnxt_io_resume().
+    
+    Fixes: fb1e6e562b37 ("bnxt_en: Fix AER recovery.")
+    Signed-off-by: Vikas Gupta <vikas.gupta@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit b4c66425771ddb910316c7b4cd7fa0614098ec45
+Author: Vikas Gupta <vikas.gupta@broadcom.com>
+Date:   Thu Nov 3 19:33:24 2022 -0400
+
+    bnxt_en: refactor bnxt_cancel_reservations()
+    
+    Introduce bnxt_clear_reservations() to clear the reserved attributes only.
+    This will be used in the next patch to fix PCI AER handling.
+    
+    Signed-off-by: Vikas Gupta <vikas.gupta@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 77df1db80da384c565106321f5934967690da7dd
+Author: Jiri Pirko <jiri@nvidia.com>
+Date:   Wed Nov 2 17:02:10 2022 +0100
+
+    net: remove unused ndo_get_devlink_port
+    
+    Remove ndo_get_devlink_port which is no longer used alongside with the
+    implementations in drivers.
+    
+    Signed-off-by: Jiri Pirko <jiri@nvidia.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit ac73d4bf2cdaf2cb8a43df8ee4a5c066d2c5d7b4
+Author: Jiri Pirko <jiri@nvidia.com>
+Date:   Wed Nov 2 17:02:04 2022 +0100
+
+    net: make drivers to use SET_NETDEV_DEVLINK_PORT to set devlink_port
+    
+    Benefit from the previously implemented tracking of netdev events in
+    devlink code and instead of calling  devlink_port_type_eth_set() and
+    devlink_port_type_clear() to set devlink port type and link to related
+    netdev, use SET_NETDEV_DEVLINK_PORT() macro to assign devlink_port
+    pointer to netdevice which is about to be registered.
+    
+    Signed-off-by: Jiri Pirko <jiri@nvidia.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 45034224623a5634e4ccc57b497ac825c260170f
+Author: Vikas Gupta <vikas.gupta@broadcom.com>
+Date:   Fri Oct 21 02:37:23 2022 -0400
+
+    bnxt_en: check and resize NVRAM UPDATE entry before flashing
+    
+    Resize of the UPDATE entry is required if the image to
+    be flashed is larger than the available space. Add this step,
+    otherwise flashing larger firmware images by ethtool or devlink
+    may fail.
+    
+    Reviewed-by: Andy Gospodarek <andrew.gospodarek@broadcom.com>
+    Signed-off-by: Vikas Gupta <vikas.gupta@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 7ef3d3901b99d9715840c9860082bec124beed83
+Author: Vikas Gupta <vikas.gupta@broadcom.com>
+Date:   Fri Oct 21 02:37:22 2022 -0400
+
+    bnxt_en: add .get_module_eeprom_by_page() support
+    
+    Add support for .get_module_eeprom_by_page() callback which
+    implements generic solution for module`s eeprom access.
+    
+    v3: Add bnxt_get_module_status() to get a more specific extack error
+        string.
+        Return -EINVAL from bnxt_get_module_eeprom_by_page() when we
+        don't want to fallback to old method.
+    v2: Simplification suggested by Ido Schimmel
+    
+    Link: https://lore.kernel.org/netdev/YzVJ%2FvKJugoz15yV@shredder/
+    Signed-off-by: Vikas Gupta <vikas.gupta@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Reviewed-by: Ido Schimmel <idosch@nvidia.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 84a911db83055e2d4c9d0171f116a47711014374
+Author: Michael Chan <michael.chan@broadcom.com>
+Date:   Fri Oct 21 02:37:21 2022 -0400
+
+    bnxt_en: Update firmware interface to 1.10.2.118
+    
+    The main changes are PTM timestamp support, CMIS EEPROM support, and
+    asymmetric CoS queues support.
+    
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit ba077d683d45190afc993c1ce45bcdbfda741a40
+Author: Vikas Gupta <vikas.gupta@broadcom.com>
+Date:   Mon Oct 17 11:32:22 2022 -0400
+
+    bnxt_en: fix memory leak in bnxt_nvm_test()
+    
+    Free the kzalloc'ed buffer before returning in the success path.
+    
+    Fixes: 5b6ff128fdf6 ("bnxt_en: implement callbacks for devlink selftests")
+    Signed-off-by: Vikas Gupta <vikas.gupta@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Link: https://lore.kernel.org/r/1666020742-25834-1-git-send-email-michael.chan@broadcom.com
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 197173db990cad244221ba73c43b1df6170ae278
+Author: Jason A. Donenfeld <Jason@zx2c4.com>
+Date:   Wed Oct 5 17:49:46 2022 +0200
+
+    treewide: use get_random_bytes() when possible
+    
+    The prandom_bytes() function has been a deprecated inline wrapper around
+    get_random_bytes() for several releases now, and compiles down to the
+    exact same code. Replace the deprecated wrapper with a direct call to
+    the real function. This was done as a basic find and replace.
+    
+    Reviewed-by: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+    Reviewed-by: Kees Cook <keescook@chromium.org>
+    Reviewed-by: Yury Norov <yury.norov@gmail.com>
+    Reviewed-by: Christophe Leroy <christophe.leroy@csgroup.eu> # powerpc
+    Acked-by: Jakub Kicinski <kuba@kernel.org>
+    Signed-off-by: Jason A. Donenfeld <Jason@zx2c4.com>
+
+commit b48b89f9c189d24eb5e2b4a0ac067da5a24ee86d
+Author: Jakub Kicinski <kuba@kernel.org>
+Date:   Tue Sep 27 06:27:53 2022 -0700
+
+    net: drop the weight argument from netif_napi_add
+    
+    We tell driver developers to always pass NAPI_POLL_WEIGHT
+    as the weight to netif_napi_add(). This may be confusing
+    to newcomers, drop the weight argument, those who really
+    need to tweak the weight can use netif_napi_add_weight().
+    
+    Acked-by: Marc Kleine-Budde <mkl@pengutronix.de> # for CAN
+    Link: https://lore.kernel.org/r/20220927132753.750069-1-kuba@kernel.org
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 8db3d514e96715c897fe793c4d5fc0fd86aca517
+Author: Vadim Fedorenko <vfedorenko@novek.ru>
+Date:   Thu Sep 22 22:10:38 2022 +0300
+
+    bnxt_en: replace reset with config timestamps
+    
+    Any change to the hardware timestamps configuration triggers nic restart,
+    which breaks transmition and reception of network packets for a while.
+    But there is no need to fully restart the device because while configuring
+    hardware timestamps. The code for changing configuration runs after all
+    of the initialisation, when the NIC is actually up and running. This patch
+    changes the code that ioctl will only update configuration registers and
+    will not trigger carrier status change, but in case of timestamps for
+    all rx packetes it fallbacks to close()/open() sequnce because of
+    synchronization issues in the hardware. Tested on BCM57504.
+    
+    Cc: Richard Cochran <richardcochran@gmail.com>
+    Signed-off-by: Vadim Fedorenko <vfedorenko@novek.ru>
+    Reviewed-by: Michael Chan <michael.chan@broadcom.com>
+    Link: https://lore.kernel.org/r/20220922191038.29921-1-vfedorenko@novek.ru
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit c31f26c8f69f776759cbbdfb38e40ea91aa0dd65
+Author: Jakub Kicinski <kuba@kernel.org>
+Date:   Wed Sep 21 13:10:05 2022 -0700
+
+    bnxt: prevent skb UAF after handing over to PTP worker
+    
+    When reading the timestamp is required bnxt_tx_int() hands
+    over the ownership of the completed skb to the PTP worker.
+    The skb should not be used afterwards, as the worker may
+    run before the rest of our code and free the skb, leading
+    to a use-after-free.
+    
+    Since dev_kfree_skb_any() accepts NULL make the loss of
+    ownership more obvious and set skb to NULL.
+    
+    Fixes: 83bb623c968e ("bnxt_en: Transmit and retrieve packet timestamps")
+    Reviewed-by: Andy Gospodarek <gospo@broadcom.com>
+    Reviewed-by: Michael Chan <michael.chan@broadcom.com>
+    Link: https://lore.kernel.org/r/20220921201005.335390-1-kuba@kernel.org
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit ae8ffba8baad651af706538e8c47d0a049d406c6
+Author: Vadim Fedorenko <vfedorenko@novek.ru>
+Date:   Fri Sep 16 02:49:32 2022 +0300
+
+    bnxt_en: fix flags to check for supported fw version
+    
+    The warning message of unsupported FW appears every time RX timestamps
+    are disabled on the interface. The patch fixes the flags to correct set
+    for the check.
+    
+    Fixes: 66ed81dcedc6 ("bnxt_en: Enable packet timestamping for all RX packets")
+    Cc: Richard Cochran <richardcochran@gmail.com>
+    Signed-off-by: Vadim Fedorenko <vfedorenko@novek.ru>
+    Reviewed-by: Andy Gospodarek <gospo@broadcom.com>
+    Reviewed-by: Michael Chan <michael.chan@broadcom.com>
+    Link: https://lore.kernel.org/r/20220915234932.25497-1-vfedorenko@novek.ru
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 366c304741729e64d778c80555d9eb422cf5cc89
+Author: Vikas Gupta <vikas.gupta@broadcom.com>
+Date:   Mon Aug 22 11:06:54 2022 -0400
+
+    bnxt_en: fix LRO/GRO_HW features in ndo_fix_features callback
+    
+    LRO/GRO_HW should be disabled if there is an attached XDP program.
+    BNXT_FLAG_TPA is the current setting of the LRO/GRO_HW.  Using
+    BNXT_FLAG_TPA to disable LRO/GRO_HW will cause these features to be
+    permanently disabled once they are disabled.
+    
+    Fixes: 1dc4c557bfed ("bnxt: adding bnxt_xdp_build_skb to build skb from multibuffer xdp_buff")
+    Signed-off-by: Vikas Gupta <vikas.gupta@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 09a89cc59ad67794a11e1d3dd13c5b3172adcc51
+Author: Vikas Gupta <vikas.gupta@broadcom.com>
+Date:   Mon Aug 22 11:06:53 2022 -0400
+
+    bnxt_en: fix NQ resource accounting during vf creation on 57500 chips
+    
+    There are 2 issues:
+    
+    1. We should decrement hw_resc->max_nqs instead of hw_resc->max_irqs
+       with the number of NQs assigned to the VFs.  The IRQs are fixed
+       on each function and cannot be re-assigned.  Only the NQs are being
+       assigned to the VFs.
+    
+    2. vf_msix is the total number of NQs to be assigned to the VFs.  So
+       we should decrement vf_msix from hw_resc->max_nqs.
+    
+    Fixes: b16b68918674 ("bnxt_en: Add SR-IOV support for 57500 chips.")
+    Signed-off-by: Vikas Gupta <vikas.gupta@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 574b2bb9692fd3d45ed631ac447176d4679f3010
+Author: Vikas Gupta <vikas.gupta@broadcom.com>
+Date:   Mon Aug 22 11:06:52 2022 -0400
+
+    bnxt_en: set missing reload flag in devlink features
+    
+    Add missing devlink_set_features() API for callbacks reload_down
+    and reload_up to function.
+    
+    Fixes: 228ea8c187d8 ("bnxt_en: implement devlink dev reload driver_reinit")
+    Reviewed-by: Somnath Kotur <somnath.kotur@broadcom.com>
+    Signed-off-by: Vikas Gupta <vikas.gupta@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 7dd3de7cb1d657a918c6b2bc673c71e318aa0c05
+Author: Pavan Chebbi <pavan.chebbi@broadcom.com>
+Date:   Mon Aug 22 11:06:51 2022 -0400
+
+    bnxt_en: Use PAGE_SIZE to init buffer when multi buffer XDP is not in use
+    
+    Using BNXT_PAGE_MODE_BUF_SIZE + offset as buffer length value is not
+    sufficient when running single buffer XDP programs doing redirect
+    operations. The stack will complain on missing skb tail room. Fix it
+    by using PAGE_SIZE when calling xdp_init_buff() for single buffer
+    programs.
+    
+    Fixes: b231c3f3414c ("bnxt: refactor bnxt_rx_xdp to separate xdp_init_buff/xdp_prepare_buff")
+    Reviewed-by: Somnath Kotur <somnath.kotur@broadcom.com>
+    Signed-off-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit ddde5412fdaa5048bbca31529d46cb8da882870c
+Author: Pavan Chebbi <pavan.chebbi@broadcom.com>
+Date:   Mon Jul 11 22:26:18 2022 -0400
+
+    bnxt_en: Fix bnxt_refclk_read()
+    
+    The upper 32-bit PHC register is not latched when reading the lower
+    32-bit PHC register.  Current code leaves a small window where we may
+    not read correct higher order bits if the lower order bits are just about
+    to wrap around.
+    
+    This patch fixes this by reading higher order bits twice and makes
+    sure that final value is correctly paired with its lower 32 bits.
+    
+    Fixes: 30e96f487f64 ("bnxt_en: Do not read the PTP PHC during chip reset")
+    Cc: Richard Cochran <richardcochran@gmail.com>
+    Signed-off-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 53f8c2d37efb5b03b9527ad04332df3bb889f0fa
+Author: Michael Chan <michael.chan@broadcom.com>
+Date:   Mon Jul 11 22:26:17 2022 -0400
+
+    bnxt_en: Fix and simplify XDP transmit path
+    
+    Fix the missing length hint in the TX BD for the XDP transmit path.  The
+    length hint is required on legacy chips.
+    
+    Also, simplify the code by eliminating the first_buf local variable.
+    tx_buf contains the same value.  The opaque value only needs to be set
+    on the first BD.  Fix this also for correctness.
+    
+    Fixes: a7559bc8c17c ("bnxt: support transmit and free of aggregation buffers")
+    Reviewed-by: Andy Gospodarek <andrew.gospodarek@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 619b9b1622c283cc5ca86f4c487db266a8f55dab
+Author: Vikas Gupta <vikas.gupta@broadcom.com>
+Date:   Mon Jul 11 22:26:16 2022 -0400
+
+    bnxt_en: fix livepatch query
+    
+    In the livepatch query fw_target BNXT_FW_SRT_PATCH is
+    applicable for P5 chips only.
+    
+    Fixes: 3c4153394e2c ("bnxt_en: implement firmware live patching")
+    Reviewed-by: Saravanan Vajravel <saravanan.vajravel@broadcom.com>
+    Reviewed-by: Somnath Kotur <somnath.kotur@broadcom.com>
+    Signed-off-by: Vikas Gupta <vikas.gupta@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 4279414bff8af9898e8c53ae6c5bc17f68ad67b7
+Author: Michael Chan <michael.chan@broadcom.com>
+Date:   Mon Jul 11 22:26:15 2022 -0400
+
+    bnxt_en: Fix bnxt_reinit_after_abort() code path
+    
+    bnxt_reinit_after_abort() is called during ifup when a previous
+    FW reset sequence has aborted or a previous ifup has failed after
+    detecting FW reset.  In all cases, it is safe to assume that a
+    previous FW reset has completed and the driver may not have fully
+    reinitialized.
+    
+    Prior to this patch, it is assumed that the
+    FUNC_DRV_IF_CHANGE_RESP_FLAGS_HOT_FW_RESET_DONE flag will always be
+    set by the firmware in bnxt_hwrm_if_change().  This may not be true if
+    the driver has already attempted to register with the firmware.  The
+    firmware may not set the RESET_DONE flag again after the driver has
+    registered, assuming that the driver has seen the flag already.
+    
+    Fix it to always go through the FW reset initialization path if
+    the BNXT_STATE_FW_RESET_DET flag is set.  This flag is always set
+    by the driver after successfully going through bnxt_reinit_after_abort().
+    
+    Fixes: 6882c36cf82e ("bnxt_en: attempt to reinitialize after aborted reset")
+    Reviewed-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit c5b744d38c36a407a41e918602eec4d89730787b
+Author: Kashyap Desai <kashyap.desai@broadcom.com>
+Date:   Mon Jul 11 22:26:14 2022 -0400
+
+    bnxt_en: reclaim max resources if sriov enable fails
+    
+    If bnxt_sriov_enable() fails after some resources have been reserved
+    for the VFs, the current code is not unwinding properly and the
+    reserved resources become unavailable afterwards.  Fix it by
+    properly unwinding with a call to bnxt_hwrm_func_qcaps() to
+    reset all maximum resources.
+    
+    Also, add the missing bnxt_ulp_sriov_cfg() call to let the RDMA
+    driver know to abort.
+    
+    Fixes: c0c050c58d84 ("bnxt_en: New Broadcom ethernet driver.")
+    Signed-off-by: Kashyap Desai <kashyap.desai@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 45262522d0027269dbece119f1cb89e25f5de965
+Author: Christophe JAILLET <christophe.jaillet@wanadoo.fr>
+Date:   Tue Jul 5 22:22:59 2022 +0200
+
+    bnxt: Use the bitmap API to allocate bitmaps
+    
+    Use bitmap_zalloc()/bitmap_free() instead of hand-writing them.
+    
+    It is less verbose and it improves the semantic.
+    
+    Signed-off-by: Christophe JAILLET <christophe.jaillet@wanadoo.fr>
+    Link: https://lore.kernel.org/r/d508f3adf7e2804f4d3793271b82b196a2ccb940.1657052562.git.christophe.jaillet@wanadoo.fr
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 504148fedb854299972d164b001357b888a9193e
+Author: Eric Dumazet <edumazet@google.com>
+Date:   Thu Jun 30 15:07:50 2022 +0000
+
+    net: add skb_[inner_]tcp_all_headers helpers
+    
+    Most drivers use "skb_transport_offset(skb) + tcp_hdrlen(skb)"
+    to compute headers length for a TCP packet, but others
+    use more convoluted (but equivalent) ways.
+    
+    Add skb_tcp_all_headers() and skb_inner_tcp_all_headers()
+    helpers to harmonize this a bit.
+    
+    Signed-off-by: Eric Dumazet <edumazet@google.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit c909e7ca494f397f51648048252d00d3dd61cefd
+Author: Jiang Jian <jiangjian@cdjrlc.com>
+Date:   Wed Jun 22 22:45:26 2022 +0800
+
+    bnxt: Fix typo in comments
+    
+    Remove the repeated word 'and' from comments
+    
+    Signed-off-by: Jiang Jian <jiangjian@cdjrlc.com>
+    Link: https://lore.kernel.org/r/20220622144526.20659-1-jiangjian@cdjrlc.com
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit dbb2f362c7835660a4e39eadd7481563e2e176b7
+Author: Jakub Kicinski <kuba@kernel.org>
+Date:   Thu May 19 23:19:55 2022 -0700
+
+    eth: bnxt: make ulp_id unsigned to make GCC 12 happy
+    
+    GCC array bounds checking complains that ulp_id is validated
+    only against upper bound. Make it unsigned.
+    
+    Reviewed-by: Michael Chan <michael.chan@broadcom.com>
+    Link: https://lore.kernel.org/r/20220520061955.2312968-1-kuba@kernel.org
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit ab0bed4bf6fae8a42cf3b08b38e1fffb1a79193a
+Author: Kalesh AP <kalesh-anakkur.purayil@broadcom.com>
+Date:   Thu May 12 22:40:24 2022 -0400
+
+    bnxt_en: parse and report result field when NVRAM package install fails
+    
+    Instead of always returning -ENOPKG, decode the firmware error
+    code further when the HWRM_NVM_INSTALL_UPDATE firmware call fails.
+    Return a more suitable error code to userspace and log an error
+    in dmesg.
+    
+    This is version 2 of the earlier patch that was reverted:
+    
+    02acd399533e ("bnxt_en: parse result field when NVRAM package install fails")
+    
+    In this new version, if the call is made through devlink instead of
+    ethtool, we'll also set the error message in extack.
+    
+    Link: https://lore.kernel.org/netdev/20220307141358.4d52462e@kicinski-fedora-pc1c0hjn.dhcp.thefacebook.com/
+    Reviewed-by: Somnath Kotur <somnath.kotur@broadcom.com>
+    Reviewed-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Signed-off-by: Kalesh AP <kalesh-anakkur.purayil@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 66ed81dcedc665bf8c7dfc3867d425f50eba219e
+Author: Pavan Chebbi <pavan.chebbi@broadcom.com>
+Date:   Thu May 12 22:40:23 2022 -0400
+
+    bnxt_en: Enable packet timestamping for all RX packets
+    
+    Add driver support to enable timestamping on all RX packets
+    that are received by the NIC. This capability can be requested
+    by the applications using SIOCSHWTSTAMP ioctl with filter type
+    HWTSTAMP_FILTER_ALL.
+    
+    Cc: Richard Cochran <richardcochran@gmail.com>
+    Signed-off-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 11862689e8f117e4702f55000790d7bce6859e84
+Author: Pavan Chebbi <pavan.chebbi@broadcom.com>
+Date:   Thu May 12 22:40:22 2022 -0400
+
+    bnxt_en: Configure ptp filters during bnxt open
+    
+    For correctness, we need to configure the packet filters for timestamping
+    during bnxt_open.  This way they are always configured after firmware
+    reset or chip reset.  We should not assume that the filters will always
+    be retained across resets.
+    
+    This patch modifies the ioctl handler and always configures the PTP
+    filters in the bnxt_open() path.
+    
+    Cc: Richard Cochran <richardcochran@gmail.com>
+    Signed-off-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit ad04cc058d644acc6c903d8da4b8d59aa2b6335e
+Author: Michael Chan <michael.chan@broadcom.com>
+Date:   Thu May 12 22:40:21 2022 -0400
+
+    bnxt_en: Update firmware interface to 1.10.2.95
+    
+    The main changes are timestamp support for all RX packets and new PCIe
+    statistics.
+    
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 195af57914d15229186658ed26dab24b9ada4122
+Author: Michael Chan <michael.chan@broadcom.com>
+Date:   Mon May 2 21:13:12 2022 -0400
+
+    bnxt_en: Fix unnecessary dropping of RX packets
+    
+    In bnxt_poll_p5(), we first check cpr->has_more_work.  If it is true,
+    we are in NAPI polling mode and we will call __bnxt_poll_cqs() to
+    continue polling.  It is possible to exhanust the budget again when
+    __bnxt_poll_cqs() returns.
+    
+    We then enter the main while loop to check for new entries in the NQ.
+    If we had previously exhausted the NAPI budget, we may call
+    __bnxt_poll_work() to process an RX entry with zero budget.  This will
+    cause packets to be dropped unnecessarily, thinking that we are in the
+    netpoll path.  Fix it by breaking out of the while loop if we need
+    to process an RX NQ entry with no budget left.  We will then exit
+    NAPI and stay in polling mode.
+    
+    Fixes: 389a877a3b20 ("bnxt_en: Process the NQ under NAPI continuous polling.")
+    Reviewed-by: Andy Gospodarek <andrew.gospodarek@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 2b156fb57d8f0d28f2207edc646751f4717cf20d
+Author: Michael Chan <michael.chan@broadcom.com>
+Date:   Mon May 2 21:13:11 2022 -0400
+
+    bnxt_en: Initiallize bp->ptp_lock first before using it
+    
+    bnxt_ptp_init() calls bnxt_ptp_init_rtc() which will acquire the ptp_lock
+    spinlock.  The spinlock is not initialized until later.  Move the
+    bnxt_ptp_init_rtc() call after the spinlock is initialized.
+    
+    Fixes: 24ac1ecd5240 ("bnxt_en: Add driver support to use Real Time Counter for PTP")
+    Reviewed-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Reviewed-by: Saravanan Vajravel <saravanan.vajravel@broadcom.com>
+    Reviewed-by: Andy Gospodarek <andrew.gospodarek@broadcom.com>
+    Reviewed-by: Somnath Kotur <somnath.kotur@broadcom.com>
+    Reviewed-by: Damodharam Ammepalli <damodharam.ammepalli@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 13ba794397e45e52893cfc21d7a69cb5f341b407
+Author: Somnath Kotur <somnath.kotur@broadcom.com>
+Date:   Mon May 2 21:13:10 2022 -0400
+
+    bnxt_en: Fix possible bnxt_open() failure caused by wrong RFS flag
+    
+    bnxt_open() can fail in this code path, especially on a VF when
+    it fails to reserve default rings:
+    
+    bnxt_open()
+      __bnxt_open_nic()
+        bnxt_clear_int_mode()
+        bnxt_init_dflt_ring_mode()
+    
+    RX rings would be set to 0 when we hit this error path.
+    
+    It is possible for a subsequent bnxt_open() call to potentially succeed
+    with a code path like this:
+    
+    bnxt_open()
+      bnxt_hwrm_if_change()
+        bnxt_fw_init_one()
+          bnxt_fw_init_one_p3()
+            bnxt_set_dflt_rfs()
+              bnxt_rfs_capable()
+                bnxt_hwrm_reserve_rings()
+    
+    On older chips, RFS is capable if we can reserve the number of vnics that
+    is equal to RX rings + 1.  But since RX rings is still set to 0 in this
+    code path, we may mistakenly think that RFS is supported for 0 RX rings.
+    
+    Later, when the default RX rings are reserved and we try to enable
+    RFS, it would fail and cause bnxt_open() to fail unnecessarily.
+    
+    We fix this in 2 places.  bnxt_rfs_capable() will always return false if
+    RX rings is not yet set.  bnxt_init_dflt_ring_mode() will call
+    bnxt_set_dflt_rfs() which will always clear the RFS flags if RFS is not
+    supported.
+    
+    Fixes: 20d7d1c5c9b1 ("bnxt_en: reliably allocate IRQ table on reset to avoid crash")
+    Signed-off-by: Somnath Kotur <somnath.kotur@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 9f4b28301ce6a594a692a0abc2002d0bb912f2b7
+Author: Andy Gospodarek <gospo@broadcom.com>
+Date:   Fri Apr 8 03:59:06 2022 -0400
+
+    bnxt: XDP multibuffer enablement
+    
+    Allow aggregation buffers to be in place in the receive path and
+    allow XDP programs to be attached when using a larger than 4k MTU.
+    
+    v3: Add a check to sure XDP program supports multipage packets.
+    
+    Signed-off-by: Andy Gospodarek <gospo@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit a7559bc8c17c3f9a91dcbeefe8642ba757fd09e8
+Author: Andy Gospodarek <gospo@broadcom.com>
+Date:   Fri Apr 8 03:59:05 2022 -0400
+
+    bnxt: support transmit and free of aggregation buffers
+    
+    This patch adds the following features:
+    - Support for XDP_TX and XDP_DROP action when using xdp_buff
+      with frags
+    - Support for freeing all frags attached to an xdp_buff
+    - Cleanup of TX ring buffers after transmits complete
+    - Slight change in definition of bnxt_sw_tx_bd since nr_frags
+      and RX producer may both need to be used
+    - Clear out skb_shared_info at the end of the buffer
+    
+    v2: Fix uninitialized variable warning in bnxt_xdp_buff_frags_free().
+    
+    Signed-off-by: Andy Gospodarek <gospo@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 1dc4c557bfedfcdf7fc0c46795857773b7ad66e7
+Author: Andy Gospodarek <gospo@broadcom.com>
+Date:   Fri Apr 8 03:59:04 2022 -0400
+
+    bnxt: adding bnxt_xdp_build_skb to build skb from multibuffer xdp_buff
+    
+    Since we have an xdp_buff with frags there needs to be a way to
+    convert that into a valid sk_buff in the event that XDP_PASS is
+    the resulting operation.  This adds a new rx_skb_func when the
+    netdev has an MTU that prevents the packets from sitting in a
+    single page.
+    
+    This also make sure that GRO/LRO stay disabled even when using
+    the aggregation ring for large buffers.
+    
+    v3: Use BNXT_PAGE_MODE_BUF_SIZE for build_skb
+    
+    Signed-off-by: Andy Gospodarek <gospo@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 9a6aa3504885331a2fbf843c8cb7fa6be49a3d40
+Author: Andy Gospodarek <gospo@broadcom.com>
+Date:   Fri Apr 8 03:59:03 2022 -0400
+
+    bnxt: add page_pool support for aggregation ring when using xdp
+    
+    If we are using aggregation rings with XDP enabled, allocate page
+    buffers for the aggregation rings from the page_pool.
+    
+    Signed-off-by: Andy Gospodarek <gospo@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 32861236190bf1247d18e245cee0814603d2c29f
+Author: Andy Gospodarek <gospo@broadcom.com>
+Date:   Fri Apr 8 03:59:02 2022 -0400
+
+    bnxt: change receive ring space parameters
+    
+    Modify ring header data split and jumbo parameters to account
+    for the fact that the design for XDP multibuffer puts close to
+    the first 4k of data in a page and the remaining portions of
+    the packet go in the aggregation ring.
+    
+    v3: Simplified code around initial buffer size calculation
+    
+    Signed-off-by: Andy Gospodarek <gospo@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 31b9998bf225eca51f0d9f8d694d807495bf80a8
+Author: Andy Gospodarek <gospo@broadcom.com>
+Date:   Fri Apr 8 03:59:01 2022 -0400
+
+    bnxt: set xdp_buff pfmemalloc flag if needed
+    
+    Set the pfmemaloc flag in the xdp buff so that this can be
+    copied to the skb if needed for an XDP_PASS action.
+    
+    Signed-off-by: Andy Gospodarek <gospo@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 4c6c123c9af9c94be4726134ca72ba5a0be0ebd0
+Author: Andy Gospodarek <gospo@broadcom.com>
+Date:   Fri Apr 8 03:59:00 2022 -0400
+
+    bnxt: adding bnxt_rx_agg_pages_xdp for aggregated xdp
+    
+    This patch adds a new function that will read pages from the
+    aggregation ring and create an xdp_buff with frags based on
+    the entries in the aggregation ring.
+    
+    Signed-off-by: Andy Gospodarek <gospo@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 23e4c0469ad03f695993cceccb50cbddf9ef8963
+Author: Andy Gospodarek <gospo@broadcom.com>
+Date:   Fri Apr 8 03:58:59 2022 -0400
+
+    bnxt: rename bnxt_rx_pages to bnxt_rx_agg_pages_skb
+    
+    Clarify that this is reading buffers from the aggregation ring.
+    
+    Signed-off-by: Andy Gospodarek <gospo@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit ca1df2dd8e2f2c18a90d21e59ad56d43c2e9322e
+Author: Andy Gospodarek <gospo@broadcom.com>
+Date:   Fri Apr 8 03:58:58 2022 -0400
+
+    bnxt: refactor bnxt_rx_pages operate on skb_shared_info
+    
+    Rather than operating on an sk_buff, add frags from the aggregation
+    ring into the frags of an skb_shared_info.  This will allow the
+    caller to use either an sk_buff or xdp_buff.
+    
+    Signed-off-by: Andy Gospodarek <gospo@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit ee536dcbdce4966009b4ea15f03cba045161249a
+Author: Andy Gospodarek <gospo@broadcom.com>
+Date:   Fri Apr 8 03:58:57 2022 -0400
+
+    bnxt: add flag to denote that an xdp program is currently attached
+    
+    This will be used to determine if bnxt_rx_xdp should be called
+    rather than calling it every time.
+    
+    Signed-off-by: Andy Gospodarek <gospo@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit b231c3f3414cfc7bf8fb1e246ed5a3d523616520
+Author: Andy Gospodarek <gospo@broadcom.com>
+Date:   Fri Apr 8 03:58:56 2022 -0400
+
+    bnxt: refactor bnxt_rx_xdp to separate xdp_init_buff/xdp_prepare_buff
+    
+    Move initialization of xdp_buff outside of bnxt_rx_xdp to prepare
+    for allowing bnxt_rx_xdp to operate on multibuffer xdp_buffs.
+    
+    v2: Fix uninitalized variables warning in bnxt_xdp.c.
+    v3: Add new define BNXT_PAGE_MODE_BUF_SIZE
+    
+    Signed-off-by: Andy Gospodarek <gospo@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 27d4073f8d9af0340362554414f4961643a4f4de
+Author: Ray Jui <ray.jui@broadcom.com>
+Date:   Fri Apr 1 20:21:12 2022 -0400
+
+    bnxt_en: Prevent XDP redirect from running when stopping TX queue
+    
+    Add checks in the XDP redirect callback to prevent XDP from running when
+    the TX ring is undergoing shutdown.
+    
+    Also remove redundant checks in the XDP redirect callback to validate the
+    txr and the flag that indicates the ring supports XDP. The modulo
+    arithmetic on 'tx_nr_rings_xdp' already guarantees the derived TX
+    ring is an XDP ring.  txr is also guaranteed to be valid after checking
+    BNXT_STATE_OPEN and within RCU grace period.
+    
+    Fixes: f18c2b77b2e4 ("bnxt_en: optimized XDP_REDIRECT support")
+    Reviewed-by: Vladimir Olovyannikov <vladimir.olovyannikov@broadcom.com>
+    Signed-off-by: Ray Jui <ray.jui@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit facc173cf700e55b2ad249ecbd3a7537f7315691
+Author: Andy Gospodarek <gospo@broadcom.com>
+Date:   Fri Apr 1 20:21:11 2022 -0400
+
+    bnxt_en: reserve space inside receive page for skb_shared_info
+    
+    Insufficient space was being reserved in the page used for packet
+    reception, so the interface MTU could be set too large to still have
+    room for the contents of the packet when doing XDP redirect.  This
+    resulted in the following message when redirecting a packet between
+    3520 and 3822 bytes with an MTU of 3822:
+    
+    [311815.561880] XDP_WARN: xdp_update_frame_from_buff(line:200): Driver BUG: missing reserved tailroom
+    
+    Fixes: f18c2b77b2e4 ("bnxt_en: optimized XDP_REDIRECT support")
+    Reviewed-by: Somnath Kotur <somnath.kotur@broadcom.com>
+    Reviewed-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Signed-off-by: Andy Gospodarek <gospo@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 4f81def272de17dc4bbd89ac38f49b2676c9b3d2
+Author: Pavan Chebbi <pavan.chebbi@broadcom.com>
+Date:   Fri Apr 1 20:21:10 2022 -0400
+
+    bnxt_en: Synchronize tx when xdp redirects happen on same ring
+    
+    If there are more CPUs than the number of TX XDP rings, multiple XDP
+    redirects can select the same TX ring based on the CPU on which
+    XDP redirect is called.  Add locking when needed and use static
+    key to decide whether to take the lock.
+    
+    Fixes: f18c2b77b2e4 ("bnxt_en: optimized XDP_REDIRECT support")
+    Signed-off-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit dcf500065fabe27676dfe7b4ba521a4f1e0fc8ac
+Author: Damien Le Moal <damien.lemoal@opensource.wdc.com>
+Date:   Mon Mar 28 15:27:08 2022 +0900
+
+    net: bnxt_ptp: fix compilation error
+    
+    The Broadcom bnxt_ptp driver does not compile with GCC 11.2.2 when
+    CONFIG_WERROR is enabled. The following error is generated:
+    
+    drivers/net/ethernet/broadcom/bnxt/bnxt_ptp.c: In function ‘bnxt_ptp_enable’:
+    drivers/net/ethernet/broadcom/bnxt/bnxt_ptp.c:400:43: error: array
+    subscript 255 is above array bounds of ‘struct pps_pin[4]’
+    [-Werror=array-bounds]
+      400 |  ptp->pps_info.pins[pin_id].event = BNXT_PPS_EVENT_EXTERNAL;
+          |  ~~~~~~~~~~~~~~~~~~^~~~~~~~
+    In file included from drivers/net/ethernet/broadcom/bnxt/bnxt_ptp.c:20:
+    drivers/net/ethernet/broadcom/bnxt/bnxt_ptp.h:75:24: note: while
+    referencing ‘pins’
+       75 |         struct pps_pin pins[BNXT_MAX_TSIO_PINS];
+          |                        ^~~~
+    cc1: all warnings being treated as errors
+    
+    This is due to the function ptp_find_pin() returning a pin ID of -1 when
+    a valid pin is not found and this error never being checked.
+    Change the TSIO_PIN_VALID() function to also check that a pin ID is not
+    negative and use this macro in bnxt_ptp_enable() to check the result of
+    the calls to ptp_find_pin() to return an error early for invalid pins.
+    This fixes the compilation error.
+    
+    Cc: <stable@vger.kernel.org>
+    Fixes: 9e518f25802c ("bnxt_en: 1PPS functions to configure TSIO pins")
+    Signed-off-by: Damien Le Moal <damien.lemoal@opensource.wdc.com>
+    Reviewed-by: Michael Chan <michael.chan@broadcom.com>
+    Link: https://lore.kernel.org/r/20220328062708.207079-1-damien.lemoal@opensource.wdc.com
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit 625788b5844511cf4c30cffa7fa0bc3a69cebc82
+Author: Eric Dumazet <edumazet@google.com>
+Date:   Thu Mar 10 21:14:20 2022 -0800
+
+    net: add per-cpu storage and net->core_stats
+    
+    Before adding yet another possibly contended atomic_long_t,
+    it is time to add per-cpu storage for existing ones:
+     dev->tx_dropped, dev->rx_dropped, and dev->rx_nohandler
+    
+    Because many devices do not have to increment such counters,
+    allocate the per-cpu storage on demand, so that dev_get_stats()
+    does not have to spend considerable time folding zero counters.
+    
+    Note that some drivers have abused these counters which
+    were supposed to be only used by core networking stack.
+    
+    v4: should use per_cpu_ptr() in dev_get_stats() (Jakub)
+    v3: added a READ_ONCE() in netdev_core_stats_alloc() (Paolo)
+    v2: add a missing include (reported by kernel test robot <lkp@intel.com>)
+        Change in netdev_core_stats_alloc() (Jakub)
+    
+    Signed-off-by: Eric Dumazet <edumazet@google.com>
+    Cc: jeffreyji <jeffreyji@google.com>
+    Reviewed-by: Brian Vazquez <brianvv@google.com>
+    Reviewed-by: Jakub Kicinski <kuba@kernel.org>
+    Acked-by: Paolo Abeni <pabeni@redhat.com>
+    Link: https://lore.kernel.org/r/20220311051420.2608812-1-eric.dumazet@gmail.com
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+
+commit f16a9169286691d23906a1bb1c8e07e53113586c
+Author: Edwin Peer <edwin.peer@broadcom.com>
+Date:   Sat Mar 5 03:54:40 2022 -0500
+
+    bnxt_en: Do not destroy health reporters during reset
+    
+    Health reporter state should be maintained over resets. Previously
+    reporters were destroyed if the device capabilities changed, but
+    since none of the reporters depend on capabilities anymore, this
+    logic should be removed.
+    
+    Signed-off-by: Edwin Peer <edwin.peer@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 7c492a2530c1f05441da541307c2534230dfd59b
+Author: Michael Chan <michael.chan@broadcom.com>
+Date:   Sat Mar 5 03:54:39 2022 -0500
+
+    bnxt_en: Eliminate unintended link toggle during FW reset
+    
+    If the flow control settings have been changed, a subsequent FW reset
+    may cause the ethernet link to toggle unnecessarily.  This link toggle
+    will increase the down time by a few seconds.
+    
+    The problem is caused by bnxt_update_phy_setting() detecting a false
+    mismatch in the flow control settings between the stored software
+    settings and the current FW settings after the FW reset.  This mismatch
+    is caused by the AUTONEG bit added to link_info->req_flow_ctrl in an
+    inconsistent way in bnxt_set_pauseparam() in autoneg mode.  The AUTONEG
+    bit should not be added to link_info->req_flow_ctrl.
+    
+    Reviewed-by: Colin Winegarden <colin.winegarden@broadcom.com>
+    Reviewed-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 9a3bc77ec65efa3d58e4da0d0e64cefdd9c1692e
+Author: Michael Chan <michael.chan@broadcom.com>
+Date:   Sat Mar 5 03:54:38 2022 -0500
+
+    bnxt_en: Properly report no pause support on some cards
+    
+    Some cards are configured to never support link pause or PFC.  Discover
+    these cards and properly report no pause support to ethtool.  Disable
+    PFC settings from DCBNL if PFC is unsupported.
+    
+    Reviewed-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 0f5a4841f2ec504fba753c86f824a23ed8d0df1f
+Author: Edwin Peer <edwin.peer@broadcom.com>
+Date:   Sat Mar 5 03:54:37 2022 -0500
+
+    bnxt_en: introduce initial link state of unknown
+    
+    This will force link state to always be logged for initial NIC open.
+    
+    Signed-off-by: Edwin Peer <edwin.peer@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 54ff1e3e8fc3aad09d5dfc426bb462e261c37a1b
+Author: Kalesh AP <kalesh-anakkur.purayil@broadcom.com>
+Date:   Sat Mar 5 03:54:35 2022 -0500
+
+    bnxt_en: add more error checks to HWRM_NVM_INSTALL_UPDATE
+    
+    FW returns error code "NVM_INSTALL_UPDATE_CMD_ERR_CODE_ANTI_ROLLBACK"
+    in the response to indicate that HWRM_NVM_INSTALL_UPDATE command has
+    failed due to Anti-rollback feature. Parse the error and return an
+    appropriate error code to the user.
+    
+    Reviewed-by: Somnath Kotur <somnath.kotur@broadcom.com>
+    Reviewed-by: Edwin Peer <edwin.peer@broadcom.com>
+    Signed-off-by: Kalesh AP <kalesh-anakkur.purayil@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 8e42aef0b7307c024bedf8716628392977f27f55
+Author: Kalesh AP <kalesh-anakkur.purayil@broadcom.com>
+Date:   Sat Mar 5 03:54:34 2022 -0500
+
+    bnxt_en: refactor error handling of HWRM_NVM_INSTALL_UPDATE
+    
+    This is in anticipation of handling more "cmd_err" from FW in the next
+    patch.
+    
+    Reviewed-by: Somnath Kotur <somnath.kotur@broadcom.com>
+    Reviewed-by: Edwin Peer <edwin.peer@broadcom.com>
+    Signed-off-by: Kalesh AP <kalesh-anakkur.purayil@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 1278d17a1fb860e7eab4bc3ff4b026a87cbf5105
+Author: Kalesh AP <kalesh-anakkur.purayil@broadcom.com>
+Date:   Sun Feb 20 04:05:53 2022 -0500
+
+    bnxt_en: Fix devlink fw_activate
+    
+    To install a livepatch, first flash the package to NVM, and then
+    activate the patch through the "HWRM_FW_LIVEPATCH" fw command.
+    To uninstall a patch from NVM, flash the removal package and then
+    activate it through the "HWRM_FW_LIVEPATCH" fw command.
+    
+    The "HWRM_FW_LIVEPATCH" fw command has to consider following scenarios:
+    
+    1. no patch in NVM and no patch active. Do nothing.
+    2. patch in NVM, but not active. Activate the patch currently in NVM.
+    3. patch is not in NVM, but active. Deactivate the patch.
+    4. patch in NVM and the patch active. Do nothing.
+    
+    Fix the code to handle these scenarios during devlink "fw_activate".
+    
+    To install and activate a live patch:
+    devlink dev flash pci/0000:c1:00.0 file thor_patch.pkg
+    devlink -f dev reload pci/0000:c1:00.0 action fw_activate limit no_reset
+    
+    To remove and deactivate a live patch:
+    devlink dev flash pci/0000:c1:00.0 file thor_patch_rem.pkg
+    devlink -f dev reload pci/0000:c1:00.0 action fw_activate limit no_reset
+    
+    Fixes: 3c4153394e2c ("bnxt_en: implement firmware live patching")
+    Reviewed-by: Vikas Gupta <vikas.gupta@broadcom.com>
+    Reviewed-by: Somnath Kotur <somnath.kotur@broadcom.com>
+    Signed-off-by: Kalesh AP <kalesh-anakkur.purayil@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit b891106da52b2c12dbaf73400f6d225b06a38d80
+Author: Michael Chan <michael.chan@broadcom.com>
+Date:   Sun Feb 20 04:05:52 2022 -0500
+
+    bnxt_en: Increase firmware message response DMA wait time
+    
+    When polling for the firmware message response, we first poll for the
+    response message header.  Once the valid length is detected in the
+    header, we poll for the valid bit at the end of the message which
+    signals DMA completion.  Normally, this poll time for DMA completion
+    is extremely short (0 to a few usec).  But on some devices under some
+    rare conditions, it can be up to about 20 msec.
+    
+    Increase this delay to 50 msec and use udelay() for the first 10 usec
+    for the common case, and usleep_range() beyond that.
+    
+    Also, change the error message to include the above delay time when
+    printing the timeout value.
+    
+    Fixes: 3c8c20db769c ("bnxt_en: move HWRM API implementation into separate file")
+    Reviewed-by: Vladimir Olovyannikov <vladimir.olovyannikov@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 0e0e3c5358470cbad10bd7ca29f84a44d179d286
+Author: Kalesh AP <kalesh-anakkur.purayil@broadcom.com>
+Date:   Sun Feb 20 04:05:51 2022 -0500
+
+    bnxt_en: Restore the resets_reliable flag in bnxt_open()
+    
+    During ifdown, we call bnxt_inv_fw_health_reg() which will clear
+    both the status_reliable and resets_reliable flags if these
+    registers are mapped.  This is correct because a FW reset during
+    ifdown will clear these register mappings.  If we detect that FW
+    has gone through reset during the next ifup, we will remap these
+    registers.
+    
+    But during normal ifup with no FW reset, we need to restore the
+    resets_reliable flag otherwise we will not show the reset counter
+    during devlink diagnose.
+    
+    Fixes: 8cc95ceb7087 ("bnxt_en: improve fw diagnose devlink health messages")
+    Reviewed-by: Vikas Gupta <vikas.gupta@broadcom.com>
+    Reviewed-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Reviewed-by: Somnath Kotur <somnath.kotur@broadcom.com>
+    Signed-off-by: Kalesh AP <kalesh-anakkur.purayil@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 8cdb15924252e27af16c4a8fe0fc606ce5fd04dc
+Author: Pavan Chebbi <pavan.chebbi@broadcom.com>
+Date:   Sun Feb 20 04:05:50 2022 -0500
+
+    bnxt_en: Fix incorrect multicast rx mask setting when not requested
+    
+    We should setup multicast only when net_device flags explicitly
+    has IFF_MULTICAST set. Otherwise we will incorrectly turn it on
+    even when not asked.  Fix it by only passing the multicast table
+    to the firmware if IFF_MULTICAST is set.
+    
+    Fixes: 7d2837dd7a32 ("bnxt_en: Setup multicast properly after resetting device.")
+    Signed-off-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit cfcab3b3b61584a02bb523ffa99564eafa761dfe
+Author: Michael Chan <michael.chan@broadcom.com>
+Date:   Sun Feb 20 04:05:49 2022 -0500
+
+    bnxt_en: Fix occasional ethtool -t loopback test failures
+    
+    In the current code, we setup the port to PHY or MAC loopback mode
+    and then transmit a test broadcast packet for the loopback test.  This
+    scheme fails sometime if the port is shared with management firmware
+    that can also send packets.  The driver may receive the management
+    firmware's packet and the test will fail when the contents don't
+    match the test packet.
+    
+    Change the test packet to use it's own MAC address as the destination
+    and setup the port to only receive it's own MAC address.  This should
+    filter out other packets sent by management firmware.
+    
+    Fixes: 91725d89b97a ("bnxt_en: Add PHY loopback to ethtool self-test.")
+    Reviewed-by: Pavan Chebbi <pavan.chebbi@broadcom.com>
+    Reviewed-by: Edwin Peer <edwin.peer@broadcom.com>
+    Reviewed-by: Andy Gospodarek <gospo@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 6758f937669dba14c6aac7ca004edda42ec1b18d
+Author: Michael Chan <michael.chan@broadcom.com>
+Date:   Sun Feb 20 04:05:48 2022 -0500
+
+    bnxt_en: Fix offline ethtool selftest with RDMA enabled
+    
+    For offline (destructive) self tests, we need to stop the RDMA driver
+    first.  Otherwise, the RDMA driver will run into unrecoverable errors
+    when destructive firmware tests are being performed.
+    
+    The irq_re_init parameter used in the half close and half open
+    sequence when preparing the NIC for offline tests should be set to
+    true because the RDMA driver will free all IRQs before the offline
+    tests begin.
+    
+    Fixes: 55fd0cf320c3 ("bnxt_en: Add external loopback test to ethtool selftest.")
+    Reviewed-by: Edwin Peer <edwin.peer@broadcom.com>
+    Reviewed-by: Ben Li <ben.li@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit 84d3c83e6ea7d46cf3de3a54578af73eb24a64f2
+Author: Somnath Kotur <somnath.kotur@broadcom.com>
+Date:   Sun Feb 20 04:05:47 2022 -0500
+
+    bnxt_en: Fix active FEC reporting to ethtool
+    
+    ethtool --show-fec <interface> does not show anything when the Active
+    FEC setting in the chip is set to None.  Fix it to properly return
+    ETHTOOL_FEC_OFF in that case.
+    
+    Fixes: 8b2775890ad8 ("bnxt_en: Report FEC settings to ethtool.")
+    Signed-off-by: Somnath Kotur <somnath.kotur@broadcom.com>
+    Signed-off-by: Michael Chan <michael.chan@broadcom.com>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
+commit b370517e5233c42925911d1ac805e512c47dbc01
+Author: Jakub Kicinski <kuba@kernel.org>
+Date:   Thu Jan 27 10:43:00 2022 -0800
+
+    bnxt: report header-data split state
+
+    Aggregation rings imply header-data split.
+
+    Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+    Signed-off-by: David S. Miller <davem@davemloft.net>
+
 commit 8bcf6f04d4a531d2efd9b51f13d903aa03985ac6
 Author: Pavan Chebbi <pavan.chebbi@broadcom.com>
 Date:   Tue Jan 25 23:40:13 2022 -0500

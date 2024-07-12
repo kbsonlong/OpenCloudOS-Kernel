@@ -32,8 +32,8 @@ int tf_open_session(struct tf *tfp, struct tf_open_session_parms *parms)
 	 * side. It is assumed that the Firmware will be supported if
 	 * firmware open session succeeds.
 	 */
-	if (parms->device_type != TF_DEVICE_TYPE_WH &&
-	    parms->device_type != TF_DEVICE_TYPE_THOR) {
+	if (parms->device_type != TF_DEVICE_TYPE_P4 &&
+	    parms->device_type != TF_DEVICE_TYPE_P5) {
 		netdev_dbg(bp->dev, "Unsupported device type %d\n",
 			   parms->device_type);
 		return -EOPNOTSUPP;
@@ -83,16 +83,19 @@ int tf_attach_session(struct tf *tfp, struct tf_attach_session_parms *parms)
 {
 	struct tf_session_attach_session_parms aparms;
 	unsigned int domain, bus, slot, device;
+	struct bnxt *bp;
 	int rc;
 
 	if (!tfp || !parms)
 		return -EINVAL;
 
+	bp = tfp->bp;
+
 	/* Verify control channel */
 	rc = sscanf(parms->ctrl_chan_name, "%x:%x:%x.%u", &domain, &bus, &slot,
 		    &device);
 	if (rc != 4) {
-		netdev_dbg(NULL, "Failed to scan device ctrl_chan_name\n");
+		netdev_dbg(bp->dev, "Failed to scan device ctrl_chan_name\n");
 		return -EINVAL;
 	}
 
@@ -100,7 +103,7 @@ int tf_attach_session(struct tf *tfp, struct tf_attach_session_parms *parms)
 	rc = sscanf(parms->attach_chan_name, "%x:%x:%x.%u", &domain, &bus,
 		    &slot, &device);
 	if (rc != 4) {
-		netdev_dbg(NULL, "Failed to scan device attach_chan_name\n");
+		netdev_dbg(bp->dev, "Failed to scan device attach_chan_name\n");
 		return -EINVAL;
 	}
 
@@ -117,7 +120,7 @@ int tf_attach_session(struct tf *tfp, struct tf_attach_session_parms *parms)
 	if (rc)
 		return rc;
 
-	netdev_dbg(NULL,
+	netdev_dbg(bp->dev,
 		   "%s: sid:%d domain:%d, bus:%d, device:%d, fw_sid:%d\n",
 		   __func__, parms->session_id.id,
 		   parms->session_id.internal.domain,
@@ -1046,6 +1049,185 @@ int tf_bulk_get_tbl_entry(struct tf *tfp,
 	return rc;
 }
 
+int tf_get_shared_tbl_increment(struct tf *tfp,
+				struct tf_get_shared_tbl_increment_parms
+				*parms)
+{
+	struct tf_session *tfs;
+	struct tf_dev_info *dev;
+	struct bnxt *bp;
+	int rc = 0;
+
+	if (!tfp || !parms)
+		return -EINVAL;
+
+	bp = tfp->bp;
+
+	/* Retrieve the session information */
+	rc = tf_session_get_session(tfp, &tfs);
+	if (rc) {
+		netdev_dbg(bp->dev, "%s: Failed to lookup session, rc:%d\n",
+			   tf_dir_2_str(parms->dir), rc);
+		return rc;
+	}
+
+	/* Retrieve the device information */
+	rc = tf_session_get_device(tfs, &dev);
+	if (rc) {
+		netdev_dbg(bp->dev, "%s: Failed to lookup device, rc:%d\n",
+			   tf_dir_2_str(parms->dir), rc);
+		return rc;
+	}
+
+	/* Internal table type processing */
+
+	if (!dev->ops->tf_dev_get_shared_tbl_increment) {
+		rc = -EOPNOTSUPP;
+		netdev_dbg(bp->dev, "%s: Operation not supported, rc:%d\n",
+			   tf_dir_2_str(parms->dir), -rc);
+		return rc;
+	}
+
+	rc = dev->ops->tf_dev_get_shared_tbl_increment(tfp, parms);
+	if (rc) {
+		netdev_dbg(bp->dev,
+			   "%s: Get table increment not supported, rc:%d\n",
+			   tf_dir_2_str(parms->dir), rc);
+		return rc;
+	}
+
+	return rc;
+}
+
+int
+tf_alloc_tbl_scope(struct tf *tfp,
+		   struct tf_alloc_tbl_scope_parms *parms)
+{
+	struct tf_dev_info *dev;
+	struct tf_session *tfs;
+	struct bnxt *bp;
+	int rc;
+
+	if (!tfp || !parms)
+		return -EINVAL;
+
+	bp = tfp->bp;
+
+	/* Retrieve the session information */
+	rc = tf_session_get_session(tfp, &tfs);
+	if (rc) {
+		netdev_dbg(bp->dev,
+			   "Failed to lookup session, rc:%d\n",
+			   rc);
+		return rc;
+	}
+
+	/* Retrieve the device information */
+	rc = tf_session_get_device(tfs, &dev);
+	if (rc) {
+		netdev_dbg(bp->dev,
+			   "Failed to lookup device, rc:%d\n",
+			   rc);
+		return rc;
+	}
+
+	if (dev->ops->tf_dev_alloc_tbl_scope) {
+		rc = dev->ops->tf_dev_alloc_tbl_scope(tfp, parms);
+	} else {
+		netdev_dbg(bp->dev,
+			   "Alloc table scope not supported by device\n");
+		return -EINVAL;
+	}
+
+	return rc;
+}
+
+int
+tf_map_tbl_scope(struct tf *tfp,
+		 struct tf_map_tbl_scope_parms *parms)
+{
+	struct tf_dev_info *dev;
+	struct tf_session *tfs;
+	struct bnxt *bp;
+	int rc;
+
+	if (!tfp || !parms)
+		return -EINVAL;
+
+	bp = tfp->bp;
+
+	/* Retrieve the session information */
+	rc = tf_session_get_session(tfp, &tfs);
+	if (rc) {
+		netdev_dbg(bp->dev,
+			   "Failed to lookup session, rc:%d\n",
+			   rc);
+		return rc;
+	}
+
+	/* Retrieve the device information */
+	rc = tf_session_get_device(tfs, &dev);
+	if (rc) {
+		netdev_dbg(bp->dev,
+			   "Failed to lookup device, rc:%d\n",
+			   rc);
+		return rc;
+	}
+
+	if (dev->ops->tf_dev_map_tbl_scope) {
+		rc = dev->ops->tf_dev_map_tbl_scope(tfp, parms);
+	} else {
+		netdev_dbg(bp->dev,
+			   "Map table scope not supported by device\n");
+		return -EINVAL;
+	}
+
+	return rc;
+}
+
+int
+tf_free_tbl_scope(struct tf *tfp,
+		  struct tf_free_tbl_scope_parms *parms)
+{
+	struct tf_dev_info *dev;
+	struct tf_session *tfs;
+	struct bnxt *bp;
+	int rc;
+
+	if (!tfp || !parms)
+		return -EINVAL;
+
+	bp = tfp->bp;
+
+	/* Retrieve the session information */
+	rc = tf_session_get_session(tfp, &tfs);
+	if (rc) {
+		netdev_dbg(bp->dev,
+			   "Failed to lookup session, rc:%d\n",
+			   rc);
+		return rc;
+	}
+
+	/* Retrieve the device information */
+	rc = tf_session_get_device(tfs, &dev);
+	if (rc) {
+		netdev_dbg(bp->dev,
+			   "Failed to lookup device, rc:%d\n",
+			   rc);
+		return rc;
+	}
+
+	if (dev->ops->tf_dev_free_tbl_scope) {
+		rc = dev->ops->tf_dev_free_tbl_scope(tfp, parms);
+	} else {
+		netdev_dbg(bp->dev,
+			   "Free table scope not supported by device\n");
+		return -EINVAL;
+	}
+
+	return rc;
+}
+
 int tf_set_if_tbl_entry(struct tf *tfp,
 			struct tf_set_if_tbl_entry_parms *parms)
 {
@@ -1242,6 +1424,38 @@ int tf_get_session_info(struct tf *tfp,
 	return 0;
 }
 
+int tf_get_version(struct tf *tfp,
+		   struct tf_get_version_parms *parms)
+{
+	struct tf_dev_info dev;
+	struct bnxt *bp;
+	int rc;
+
+	if (!tfp || !parms)
+		return -EINVAL;
+
+	bp = tfp->bp;
+
+	/* This function can be called before open session, filter
+	 * out any non-supported device types on the Core side.
+	 */
+	if (parms->device_type != TF_DEVICE_TYPE_P4 &&
+	    parms->device_type != TF_DEVICE_TYPE_P5) {
+		netdev_dbg(bp->dev,
+			   "Unsupported device type %d\n",
+			   parms->device_type);
+		return -EOPNOTSUPP;
+	}
+
+	tf_dev_bind_ops(parms->device_type, &dev);
+
+	rc = tf_msg_get_version(parms->bp, &dev, parms);
+	if (rc)
+		return rc;
+
+	return 0;
+}
+
 int tf_query_sram_resources(struct tf *tfp,
 			    struct tf_query_sram_resources_parms *parms)
 {
@@ -1260,7 +1474,7 @@ int tf_query_sram_resources(struct tf *tfp,
 	/* This function can be called before open session, filter
 	 * out any non-supported device types on the Core side.
 	 */
-	if (parms->device_type != TF_DEVICE_TYPE_THOR) {
+	if (parms->device_type != TF_DEVICE_TYPE_P5) {
 		netdev_dbg(bp->dev, "Unsupported device type %d\n",
 			   parms->device_type);
 		return -EINVAL;
@@ -1323,7 +1537,7 @@ int tf_set_sram_policy(struct tf *tfp, struct tf_set_sram_policy_parms *parms)
 	/* This function can be called before open session, filter
 	 * out any non-supported device types on the Core side.
 	 */
-	if (parms->device_type != TF_DEVICE_TYPE_THOR) {
+	if (parms->device_type != TF_DEVICE_TYPE_P5) {
 		netdev_dbg(bp->dev, "%s: Unsupported device type %d\n",
 			   __func__, parms->device_type);
 		return -EINVAL;
@@ -1361,7 +1575,7 @@ int tf_get_sram_policy(struct tf *tfp, struct tf_get_sram_policy_parms *parms)
 	/* This function can be called before open session, filter
 	 * out any non-supported device types on the Core side.
 	 */
-	if (parms->device_type != TF_DEVICE_TYPE_THOR) {
+	if (parms->device_type != TF_DEVICE_TYPE_P5) {
 		netdev_dbg(bp->dev, "%s: Unsupported device type %d\n",
 			   __func__, parms->device_type);
 		return -EINVAL;

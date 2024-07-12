@@ -1,7 +1,7 @@
 /* Broadcom NetXtreme-C/E network driver.
  *
  * Copyright (c) 2017-2018 Broadcom Limited
- * Copyright (c) 2018-2021 Broadcom Inc.
+ * Copyright (c) 2018-2023 Broadcom Inc.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -19,12 +19,10 @@
 #include <linux/uaccess.h>
 #include <linux/interrupt.h>
 #include <linux/rtnetlink.h>
-#include <linux/dma-buf.h>
 
 #include "bnxt_compat.h"
 #include "bnxt_hsi.h"
 #include "bnxt.h"
-#include "bnxt_eem.h"
 #include "bnxt_hwrm.h"
 #include "bnxt_ulp.h"
 #include "bnxt_lfc.h"
@@ -36,17 +34,16 @@
 MODULE_IMPORT_NS(DMA_BUF);
 #endif
 
-#define MAX_LFC_OPEN_ULP_DEVICES 32
+#define MAX_LFC_CACHED_NET_DEVICES 32
 #define PRIME_1 29
 #define PRIME_2 31
 
 static struct bnxt_gloabl_dev blfc_global_dev;
-static struct bnxt_lfc_dev_array blfc_array[MAX_LFC_OPEN_ULP_DEVICES];
+static struct bnxt_lfc_dev_array blfc_array[MAX_LFC_CACHED_NET_DEVICES];
 
 static bool bnxt_lfc_inited;
 static bool is_domain_available;
 static int domain_no;
-static void bnxt_lfc_unreg(struct bnxt_lfc_dev *blfc_dev);
 
 static int lfc_device_event(struct notifier_block *unused,
 			    unsigned long event, void *ptr)
@@ -57,10 +54,9 @@ static int lfc_device_event(struct notifier_block *unused,
 
 	switch (event) {
 	case NETDEV_UNREGISTER:
-		for (i = 0; i < MAX_LFC_OPEN_ULP_DEVICES; i++) {
+		for (i = 0; i < MAX_LFC_CACHED_NET_DEVICES; i++) {
 			blfc_dev = blfc_array[i].bnxt_lfc_dev;
 			if (blfc_dev && blfc_dev->ndev == dev) {
-				bnxt_lfc_unreg(blfc_dev);
 				dev_put(blfc_dev->ndev);
 				kfree(blfc_dev);
 				blfc_array[i].bnxt_lfc_dev = NULL;
@@ -82,60 +78,39 @@ struct notifier_block lfc_device_notifier = {
 
 static u32 bnxt_lfc_get_hash_key(u32 bus, u32 devfn)
 {
-	return ((bus * PRIME_1 + devfn) * PRIME_2) % MAX_LFC_OPEN_ULP_DEVICES;
+	return ((bus * PRIME_1 + devfn) * PRIME_2) % MAX_LFC_CACHED_NET_DEVICES;
 }
 
-static int32_t bnxt_lfc_probe_and_reg(struct bnxt_lfc_dev *blfc_dev)
+static int bnxt_lfc_send_hwrm(struct bnxt *bp, struct bnxt_fw_msg *fw_msg)
 {
-	int32_t rc;
-	struct pci_dev *pdev = blfc_dev->pdev;
+	struct output *resp;
+	struct input *req;
+	u32 resp_len;
+	int rc;
 
-	blfc_dev->bp = netdev_priv(blfc_dev->ndev);
-	if (!blfc_dev->bp->ulp_probe) {
-		BNXT_LFC_ERR(&pdev->dev,
-			     "Probe routine not valid\n");
-		return -EINVAL;
-	}
+	if (bp->fw_reset_state)
+		return -EBUSY;
 
-	blfc_dev->en_dev = blfc_dev->bp->ulp_probe(blfc_dev->ndev);
-	if (IS_ERR(blfc_dev->en_dev)) {
-		BNXT_LFC_ERR(&pdev->dev,
-			     "Device probing failed\n");
-		return -EINVAL;
-	}
-
-	rtnl_lock();
-	rc = blfc_dev->en_dev->en_ops->bnxt_register_device(blfc_dev->en_dev,
-						BNXT_OTHER_ULP,
-						&blfc_dev->uops,
-						blfc_dev);
-	if (rc) {
-		BNXT_LFC_ERR(&pdev->dev,
-			     "Device registration failed\n");
-		rtnl_unlock();
-		return rc;
-	}
-	rtnl_unlock();
-	return 0;
-}
-
-static void bnxt_lfc_unreg(struct bnxt_lfc_dev *blfc_dev)
-{
-	struct bnxt *bp = blfc_dev->bp;
-	int32_t rc;
-
-	if (!bp->edev) {
-		BNXT_LFC_DEBUG(&blfc_dev->pdev->dev, "bp->edev is freed already!\n");
-		return;
-	}
-
-	rc = blfc_dev->en_dev->en_ops->bnxt_unregister_device(
-					blfc_dev->en_dev,
-					BNXT_OTHER_ULP);
+	rc = hwrm_req_init(bp, req, 0 /* don't care */);
 	if (rc)
-		BNXT_LFC_ERR(&blfc_dev->pdev->dev,
-			     "netdev %p unregister failed!",
-			     blfc_dev->ndev);
+		return rc;
+
+	rc = hwrm_req_replace(bp, req, fw_msg->msg, fw_msg->msg_len);
+	if (rc)
+		return rc;
+
+	hwrm_req_timeout(bp, req, fw_msg->timeout);
+	resp = hwrm_req_hold(bp, req);
+	rc = hwrm_req_send(bp, req);
+	resp_len = le16_to_cpu(resp->resp_len);
+	if (resp_len) {
+		if (fw_msg->resp_max_len < resp_len)
+			resp_len = fw_msg->resp_max_len;
+
+		memcpy(fw_msg->resp, resp, resp_len);
+	}
+	hwrm_req_drop(bp, req);
+	return rc;
 }
 
 static bool bnxt_lfc_is_valid_pdev(struct pci_dev *pdev)
@@ -150,6 +125,14 @@ static bool bnxt_lfc_is_valid_pdev(struct pci_dev *pdev)
 	if (pdev->vendor != PCI_VENDOR_ID_BROADCOM) {
 		pci_dev_put(pdev);
 		BNXT_LFC_ERR(NULL, "Not a Broadcom PCI device\n");
+		return false;
+	}
+
+	if (strncmp(dev_driver_string(&pdev->dev), "bnxt_en", 7)) {
+		BNXT_LFC_DEBUG(&pdev->dev,
+			       "This device is not owned by bnxt_en, instead owned by %s\n",
+			       dev_driver_string(&pdev->dev));
+		pci_dev_put(pdev);
 		return false;
 	}
 
@@ -186,8 +169,8 @@ static void bnxt_lfc_prep_fw_msg(struct bnxt_fw_msg *fw_msg, void *msg,
 
 static int32_t bnxt_lfc_process_nvm_flush(struct bnxt_lfc_dev *blfc_dev)
 {
+	struct bnxt *bp = blfc_dev->bp;
 	int32_t rc = 0;
-	struct bnxt_en_dev *en_dev = blfc_dev->en_dev;
 
 	struct hwrm_nvm_flush_input req = {0};
 	struct hwrm_nvm_flush_output resp = {0};
@@ -197,7 +180,7 @@ static int32_t bnxt_lfc_process_nvm_flush(struct bnxt_lfc_dev *blfc_dev)
 			      HWRM_NVM_FLUSH, -1, -1);
 	bnxt_lfc_prep_fw_msg(&fw_msg, (void *)&req, sizeof(req), (void *)&resp,
 			     sizeof(resp), BNXT_NVM_FLUSH_TIMEOUT);
-	rc = en_dev->en_ops->bnxt_send_fw_msg(en_dev, BNXT_OTHER_ULP, &fw_msg);
+	rc = bnxt_lfc_send_hwrm(bp, &fw_msg);
 	if (rc)
 		BNXT_LFC_ERR(&blfc_dev->pdev->dev,
 			     "Failed to send NVM_FLUSH FW msg, rc = 0x%x", rc);
@@ -211,7 +194,7 @@ static int32_t bnxt_lfc_process_nvm_get_var_req(struct bnxt_lfc_dev *blfc_dev,
 	int32_t rc;
 	uint16_t len_in_bytes;
 	struct pci_dev *pdev = blfc_dev->pdev;
-	struct bnxt_en_dev *en_dev = blfc_dev->en_dev;
+	struct bnxt *bp = blfc_dev->bp;
 
 	struct hwrm_nvm_get_variable_input req = {0};
 	struct hwrm_nvm_get_variable_output resp = {0};
@@ -250,7 +233,7 @@ static int32_t bnxt_lfc_process_nvm_get_var_req(struct bnxt_lfc_dev *blfc_dev,
 	bnxt_lfc_prep_fw_msg(&fw_msg, (void *)&req, sizeof(req), (void *)&resp,
 			     sizeof(resp), DFLT_HWRM_CMD_TIMEOUT);
 
-	rc = en_dev->en_ops->bnxt_send_fw_msg(en_dev, BNXT_OTHER_ULP, &fw_msg);
+	rc = bnxt_lfc_send_hwrm(bp, &fw_msg);
 	if (rc) {
 		BNXT_LFC_ERR(&blfc_dev->pdev->dev,
 			     "Failed to send NVM_GET_VARIABLE FW msg, rc = 0x%x",
@@ -279,7 +262,7 @@ static int32_t bnxt_lfc_process_nvm_set_var_req(struct bnxt_lfc_dev *blfc_dev,
 	int32_t rc;
 	uint16_t len_in_bytes;
 	struct pci_dev *pdev = blfc_dev->pdev;
-	struct bnxt_en_dev *en_dev = blfc_dev->en_dev;
+	struct bnxt *bp = blfc_dev->bp;
 
 	struct hwrm_nvm_set_variable_input req = {0};
 	struct hwrm_nvm_set_variable_output resp = {0};
@@ -329,7 +312,7 @@ static int32_t bnxt_lfc_process_nvm_set_var_req(struct bnxt_lfc_dev *blfc_dev,
 	bnxt_lfc_prep_fw_msg(&fw_msg, (void *)&req, sizeof(req), (void *)&resp,
 			     sizeof(resp), DFLT_HWRM_CMD_TIMEOUT);
 
-	rc = en_dev->en_ops->bnxt_send_fw_msg(en_dev, BNXT_OTHER_ULP, &fw_msg);
+	rc = bnxt_lfc_send_hwrm(bp, &fw_msg);
 	if (rc)
 		BNXT_LFC_ERR(&blfc_dev->pdev->dev,
 			     "Failed to send NVM_SET_VARIABLE FW msg, rc = 0x%x", rc);
@@ -431,7 +414,7 @@ static int32_t bnxt_lfc_process_hwrm(struct bnxt_lfc_dev *blfc_dev,
 			struct bnxt_lfc_req *lfc_req)
 {
 	int32_t rc = 0, i, hwrm_err = 0;
-	struct bnxt_en_dev *en_dev = blfc_dev->en_dev;
+	struct bnxt *bp = blfc_dev->bp;
 	struct pci_dev *pdev = blfc_dev->pdev;
 	struct bnxt_fw_msg fw_msg;
 	struct blfc_fw_msg msg, *msg2 = NULL;
@@ -443,7 +426,7 @@ static int32_t bnxt_lfc_process_hwrm(struct bnxt_lfc_dev *blfc_dev,
 		return -EFAULT;
 	}
 
-	if (msg.len_req > BNXT_LFC_MAX_HWRM_REQ_LENGTH ||
+	if (msg.len_req > blfc_dev->bp->hwrm_max_ext_req_len ||
 	    msg.len_resp > BNXT_LFC_MAX_HWRM_RESP_LENGTH) {
 		BNXT_LFC_ERR(&pdev->dev,
 			     "Invalid length\n");
@@ -506,8 +489,7 @@ static int32_t bnxt_lfc_process_hwrm(struct bnxt_lfc_dev *blfc_dev,
 		}
 	}
 
-	hwrm_err = en_dev->en_ops->bnxt_send_fw_msg(en_dev,
-						    BNXT_OTHER_ULP, &fw_msg);
+	hwrm_err = bnxt_lfc_send_hwrm(bp, &fw_msg);
 	if (hwrm_err) {
 		struct input *req = fw_msg.msg;
 
@@ -556,428 +538,6 @@ err1:
 	return rc;
 }
 
-#ifdef CONFIG_DMA_SHARED_BUFFER
-static void bnxt_eem_dmabuf_release(struct bnxt *bp,
-				    struct bnxt_eem_dmabuf_info *dmabuf_priv)
-{
-	struct bnxt_eem_dmabuf_info *priv;
-	int tbl_type;
-	int dir;
-
-	for (dir = BNXT_EEM_DIR_TX; dir < BNXT_EEM_NUM_DIR; dir++) {
-		for (tbl_type = 0; tbl_type < MAX_TABLE; tbl_type++) {
-			if (tbl_type == EFC_TABLE)
-				continue;
-
-			priv = dmabuf_priv + (dir * MAX_TABLE + tbl_type);
-			netdev_dbg(bp->dev,
-				   "Dir:%d, tbl_type:%d, priv->fd %d\n",
-				   dir, priv->type, priv->fd);
-
-			if (priv->type != MAX_TABLE) {
-				if (priv->buf)
-					dma_buf_put(priv->buf);
-
-				if (priv->pages) {
-					sg_free_table(&priv->sg);
-					kfree(priv->pages);
-				}
-
-				priv->buf = NULL;
-				priv->fd = 0;
-				priv->pages = NULL;
-				priv->type = MAX_TABLE;
-			}
-		}
-		dmabuf_priv->dir &= ~(1 << dir);
-	}
-}
-
-static int bnxt_eem_dmabuf_close(struct bnxt *bp)
-{
-	struct bnxt_eem_dmabuf_info *dmabuf_priv;
-
-	if (!bp->dmabuf_data)
-		return 0;
-
-	dmabuf_priv = bp->dmabuf_data;
-	bnxt_eem_dmabuf_release(bp, dmabuf_priv);
-
-	if (!dmabuf_priv->dir) {
-		kfree(dmabuf_priv);
-		bp->dmabuf_data = NULL;
-		netdev_dbg(bp->dev, "release dmabuf data\n");
-	}
-
-	return 0;
-}
-
-static int32_t bnxt_lfc_process_dmabuf_close(struct bnxt_lfc_dev *blfc_dev)
-{
-	struct bnxt *bp = blfc_dev->bp;
-
-	return bnxt_eem_dmabuf_close(bp);
-}
-
-static int bnxt_eem_dmabuf_reg(struct bnxt *bp)
-{
-	struct bnxt_eem_dmabuf_info *priv;
-	int i;
-
-	if (bp->dmabuf_data) {
-		bnxt_eem_dmabuf_close(bp);
-		netdev_warn(bp->dev, "clear existed dmabuf\n");
-	}
-
-	priv = kzalloc(sizeof(*priv) * BNXT_EEM_NUM_DIR * MAX_TABLE,
-		       GFP_KERNEL);
-	if (!priv)
-		return -ENOMEM;
-
-	bp->dmabuf_data = priv;
-	for (i = 0; i < BNXT_EEM_NUM_DIR * MAX_TABLE; i++) {
-		priv[i].dev = &bp->pdev->dev;
-		priv[i].type = MAX_TABLE;
-	}
-
-	return 0;
-}
-
-#ifdef HAVE_DMABUF_ATTACH_DEV
-static int bnxt_dmabuf_attach(struct dma_buf *buf, struct device *dev,
-			      struct dma_buf_attachment *attach)
-#else
-static int bnxt_dmabuf_attach(struct dma_buf *buf,
-			      struct dma_buf_attachment *attach)
-#endif
-{
-	return 0;
-}
-
-static void bnxt_dmabuf_detach(struct dma_buf *buf,
-			       struct dma_buf_attachment *attach)
-{
-}
-
-static
-struct sg_table *bnxt_dmabuf_map_dma_buf(struct dma_buf_attachment *attach,
-					 enum dma_data_direction dir)
-{
-	return NULL;
-}
-
-static void bnxt_dmabuf_unmap_dma_buf(struct dma_buf_attachment *attach,
-				      struct sg_table *sgt,
-				      enum dma_data_direction dir)
-{
-}
-
-static void bnxt_dmabuf_release(struct dma_buf *buf)
-{
-}
-
-#if defined(HAVE_DMABUF_KMAP_ATOMIC) || defined(HAVE_DMABUF_KMAP) || \
-    defined(HAVE_DMABUF_MAP_ATOMIC) || defined(HAVE_DMABUF_MAP)
-static void *bnxt_dmabuf_kmap(struct dma_buf *buf, unsigned long page)
-{
-	return NULL;
-}
-
-static void bnxt_dmabuf_kunmap(struct dma_buf *buf, unsigned long page,
-			       void *vaddr)
-{
-}
-#endif
-
-static void bnxt_dmabuf_vm_open(struct vm_area_struct *vma)
-{
-}
-
-static void bnxt_dmabuf_vm_close(struct vm_area_struct *vma)
-{
-}
-
-static const struct vm_operations_struct dmabuf_vm_ops = {
-	.open = bnxt_dmabuf_vm_open,
-	.close = bnxt_dmabuf_vm_close,
-};
-
-static int bnxt_dmabuf_mmap(struct dma_buf *buf, struct vm_area_struct *vma)
-{
-	pgprot_t prot = vm_get_page_prot(vma->vm_flags);
-	struct bnxt_eem_dmabuf_info *priv = buf->priv;
-	int page_block = vma->vm_pgoff / MAX_CTX_PAGES;
-	int page_no = vma->vm_pgoff % MAX_CTX_PAGES;
-	struct bnxt_ctx_pg_info *ctx_pg;
-	dma_addr_t pg_phys;
-
-	vma->vm_flags |= VM_IO | VM_PFNMAP | VM_DONTEXPAND;
-	vma->vm_ops = &dmabuf_vm_ops;
-	vma->vm_private_data = priv;
-	vma->vm_page_prot = pgprot_writecombine(prot);
-
-	ctx_pg = priv->tbl->ctx_pg_tbl[page_block];
-	pg_phys = ctx_pg->ctx_dma_arr[page_no];
-	return remap_pfn_range(vma, vma->vm_start, pg_phys >> PAGE_SHIFT,
-			       vma->vm_end - vma->vm_start, vma->vm_page_prot);
-}
-
-#ifdef HAVE_DMABUF_NEW_VMAP
-static int bnxt_dmabuf_vmap(struct dma_buf *buf, struct dma_buf_map *map)
-{
-	return 0;
-}
-#elif defined(HAVE_IOSYS_VMAP)
-static int bnxt_dmabuf_vmap(struct dma_buf *dmabuf, struct iosys_map *map)
-{
-	return 0;
-}
-#else
-static void *bnxt_dmabuf_vmap(struct dma_buf *buf)
-{
-	return NULL;
-}
-#endif
-
-#ifdef HAVE_DMABUF_NEW_VMAP
-static void bnxt_dmabuf_vunmap(struct dma_buf *buf, struct dma_buf_map *map)
-#elif defined(HAVE_IOSYS_VMAP)
-static void bnxt_dmabuf_vunmap(struct dma_buf *dmabuf, struct iosys_map *map)
-#else
-static void bnxt_dmabuf_vunmap(struct dma_buf *buf, void *vaddr)
-#endif
-{
-}
-
-static const struct dma_buf_ops bnxt_dmabuf_ops = {
-	.attach = bnxt_dmabuf_attach,
-	.detach = bnxt_dmabuf_detach,
-	.map_dma_buf = bnxt_dmabuf_map_dma_buf,
-	.unmap_dma_buf = bnxt_dmabuf_unmap_dma_buf,
-	.release = bnxt_dmabuf_release,
-#ifdef HAVE_DMABUF_KMAP_ATOMIC
-	.kmap_atomic = bnxt_dmabuf_kmap,
-	.kunmap_atomic = bnxt_dmabuf_kunmap,
-#endif
-#ifdef HAVE_DMABUF_KMAP
-	.kmap = bnxt_dmabuf_kmap,
-	.kunmap = bnxt_dmabuf_kunmap,
-#endif
-#ifdef HAVE_DMABUF_MAP_ATOMIC
-	.map_atomic = bnxt_dmabuf_kmap,
-	.unmap_atomic = bnxt_dmabuf_kunmap,
-#endif
-#ifdef HAVE_DMABUF_MAP
-	.map = bnxt_dmabuf_kmap,
-	.unmap = bnxt_dmabuf_kunmap,
-#endif
-	.mmap = bnxt_dmabuf_mmap,
-	.vmap = bnxt_dmabuf_vmap,
-	.vunmap = bnxt_dmabuf_vunmap,
-};
-
-static int bnxt_dmabuf_page_map(struct bnxt *bp, int dir, int tbl_type,
-				struct bnxt_eem_dmabuf_info *priv)
-{
-	struct bnxt_ctx_pg_info *pg_tbl = NULL;
-	struct bnxt_ctx_pg_info *ctx_pg;
-	int page_no = 0;
-	int ctx_block;
-	int i, j;
-
-	priv->tbl = &bp->eem_info->eem_ctx_info[dir].eem_tables[tbl_type];
-	ctx_pg = &bp->eem_info->eem_ctx_info[dir].eem_tables[tbl_type];
-
-	if (!ctx_pg->nr_pages)
-		return -EINVAL;
-
-	priv->pg_count = ctx_pg->nr_pages;
-	priv->pages = kcalloc(priv->pg_count, sizeof(*priv->pages), GFP_KERNEL);
-	if (!priv->pages)
-		return -ENOMEM;
-
-	ctx_block = priv->pg_count / MAX_CTX_PAGES;
-	for (i = 0; i < ctx_block; i++) {
-		pg_tbl = ctx_pg->ctx_pg_tbl[i];
-		if (pg_tbl) {
-			for (j = 0; j < MAX_CTX_PAGES; j++) {
-				priv->pages[page_no] =
-					virt_to_page(pg_tbl->ctx_pg_arr[j]);
-				page_no++;
-				if (page_no == priv->pg_count)
-					break;
-			}
-		}
-	}
-
-	if (sg_alloc_table_from_pages(&priv->sg, priv->pages, priv->pg_count,
-				      0, (priv->pg_count << PAGE_SHIFT),
-				      GFP_KERNEL)) {
-		kfree(priv->pages);
-		return -ENOMEM;
-	}
-
-	if (!dma_map_sg(priv->dev, priv->sg.sgl,
-			priv->sg.nents, DMA_BIDIRECTIONAL)) {
-		sg_free_table(&priv->sg);
-		kfree(priv->pages);
-		return -ENOMEM;
-	}
-
-	return 0;
-}
-
-static int bnxt_dmabuf_export(struct bnxt_eem_dmabuf_info *priv)
-{
-	int rc = 0;
-
-	priv->buf = dma_buf_export_attr(priv, priv->pg_count, &bnxt_dmabuf_ops);
-	if (!priv->buf)
-		rc = -EBUSY;
-
-	if (IS_ERR(priv->buf))
-		rc = PTR_ERR(priv->buf);
-
-	return rc;
-}
-
-static int bnxt_eem_dmabuf_export(struct bnxt *bp, u32 flags)
-{
-	struct bnxt_eem_dmabuf_info *dmabuf_priv;
-	struct bnxt_eem_dmabuf_info *priv;
-	int tbl_type;
-	int dir;
-	int rc;
-
-	dmabuf_priv = bp->dmabuf_data;
-	for (dir = BNXT_EEM_DIR_TX; dir < BNXT_EEM_NUM_DIR; dir++) {
-		for (tbl_type = KEY0_TABLE; tbl_type < MAX_TABLE; tbl_type++) {
-			if (tbl_type == EFC_TABLE)
-				continue;
-
-			priv = dmabuf_priv + (dir * MAX_TABLE + tbl_type);
-			netdev_dbg(bp->dev,
-				   "export: dir %d, tbl:%d\n", dir, tbl_type);
-
-			if (priv->type != MAX_TABLE && priv->fd) {
-				rc = -EIO;
-				return rc;
-			}
-
-			rc = bnxt_dmabuf_page_map(bp, dir, tbl_type, priv);
-			if (rc)
-				return rc;
-
-			rc = bnxt_dmabuf_export(priv);
-			if (rc)
-				return rc;
-
-			priv->type = tbl_type;
-		}
-		dmabuf_priv->dir |= (1 << dir);
-	}
-	return 0;
-}
-
-static int bnxt_eem_dmabuf_fd(struct bnxt *bp)
-{
-	struct bnxt_eem_dmabuf_info *priv;
-	int fd;
-	int i;
-
-	if (!bp->dmabuf_data) {
-		netdev_err(bp->dev, "Failed to export dmabuf file");
-		return -EINVAL;
-	}
-
-	for (priv = bp->dmabuf_data, i = 0;
-	     i < BNXT_EEM_NUM_DIR * MAX_TABLE; i++, priv++) {
-		if (!priv->buf) {
-			priv->fd = 0;
-			continue;
-		}
-
-		get_dma_buf(priv->buf);
-		fd = dma_buf_fd(priv->buf, O_ACCMODE);
-		if (fd < 0) {
-			dma_buf_put(priv->buf);
-			return -EINVAL;
-		}
-		priv->fd = fd;
-	}
-
-	return 0;
-}
-
-int bnxt_eem_dmabuf_export_fd(struct bnxt *bp)
-{
-	int rc;
-
-	rc = bnxt_eem_dmabuf_reg(bp);
-	if (rc) {
-		netdev_err(bp->dev, "dmabuf private data initial failed\n");
-		return rc;
-	}
-
-	rc = bnxt_eem_dmabuf_export(bp, O_ACCMODE);
-	if (rc) {
-		netdev_err(bp->dev, "prepare dmabuf fail.\n");
-		goto clean;
-	}
-
-	rc = bnxt_eem_dmabuf_fd(bp);
-	if (rc) {
-		netdev_err(bp->dev, "dmabuf fd fail.\n");
-		goto clean;
-	}
-
-	return rc;
-clean:
-	bnxt_eem_dmabuf_close(bp);
-	return rc;
-}
-
-static
-int32_t bnxt_lfc_process_dmabuf_export(struct bnxt_lfc_dev *blfc_dev,
-				       struct bnxt_lfc_req *lfc_req)
-{
-	struct bnxt_lfc_dmabuf_fd dmabuf_fd;
-	struct bnxt_eem_dmabuf_info *priv;
-	struct bnxt *bp = blfc_dev->bp;
-	int32_t rc;
-	int i;
-
-	rc = bnxt_eem_dmabuf_export_fd(bp);
-	if (rc)
-		return rc;
-
-	for (priv = bp->dmabuf_data, i = 0;
-	     i < BNXT_LFC_EEM_MAX_TABLE; i++, priv++)
-		dmabuf_fd.fd[i] = priv->fd;
-
-	rc = copy_to_user(lfc_req->req.eem_dmabuf_export_fd_req.dma_fd,
-			  &dmabuf_fd, sizeof(dmabuf_fd));
-	if (rc)
-		rc = -EFAULT;
-
-	return rc;
-}
-
-#else
-
-static int32_t bnxt_lfc_process_dmabuf_close(struct bnxt_lfc_dev *blfc_dev)
-{
-	return -EOPNOTSUPP;
-}
-
-static
-int32_t bnxt_lfc_process_dmabuf_export(struct bnxt_lfc_dev *blfc_dev,
-				       struct bnxt_lfc_req *lfc_req)
-{
-	return -EOPNOTSUPP;
-}
-#endif /* CONFIG_DMA_SHARED_BUFFER */
-
 static int32_t bnxt_lfc_process_req(struct bnxt_lfc_dev *blfc_dev,
 			struct bnxt_lfc_req *lfc_req)
 {
@@ -997,12 +557,6 @@ static int32_t bnxt_lfc_process_req(struct bnxt_lfc_dev *blfc_dev,
 		break;
 	case BNXT_LFC_GENERIC_HWRM_REQ:
 		rc = bnxt_lfc_process_hwrm(blfc_dev, lfc_req);
-		break;
-	case BNXT_LFC_DMABUF_CLOSE_REQ:
-		rc = bnxt_lfc_process_dmabuf_close(blfc_dev);
-		break;
-	case BNXT_LFC_EEM_DMABUF_EXPORT_FD_REQ:
-		rc = bnxt_lfc_process_dmabuf_export(blfc_dev, lfc_req);
 		break;
 	default:
 		BNXT_LFC_DEBUG(&blfc_dev->pdev->dev,
@@ -1083,7 +637,6 @@ static long bnxt_lfc_ioctl(struct file *flip, unsigned int cmd,
 				/* we have a false hit. Free the older blfc device
 				   store the new one */
 				rtnl_lock();
-				bnxt_lfc_unreg(blfc_array[index].bnxt_lfc_dev);
 				dev_put(blfc_array[index].bnxt_lfc_dev->ndev);
 				kfree(blfc_array[index].bnxt_lfc_dev);
 				blfc_array[index].bnxt_lfc_dev = NULL;
@@ -1126,7 +679,9 @@ not_taken:
 			dev_hold(blfc_dev->ndev);
 			rtnl_unlock();
 			if (try_module_get(blfc_dev->pdev->driver->driver.owner)) {
-				rc = bnxt_lfc_probe_and_reg(blfc_dev);
+				blfc_dev->bp = netdev_priv(blfc_dev->ndev);
+				if (!blfc_dev->bp)
+					rc = -EINVAL;
 				module_put(blfc_dev->pdev->driver->driver.owner);
 			} else {
 				rc = -EINVAL;
@@ -1213,7 +768,7 @@ int32_t __init bnxt_lfc_init(void)
 	bnxt_lfc_inited = true;
 
 	memset(blfc_array, 0, sizeof(struct bnxt_lfc_dev_array)
-	       * MAX_LFC_OPEN_ULP_DEVICES);
+	       * MAX_LFC_CACHED_NET_DEVICES);
 
 	rc = bnxt_en_register_netdevice_notifier(&lfc_device_notifier);
 	if (rc) {
@@ -1223,7 +778,7 @@ int32_t __init bnxt_lfc_init(void)
 	return 0;
 }
 
-void __exit bnxt_lfc_exit(void)
+void bnxt_lfc_exit(void)
 {
 	struct bnxt_lfc_dev *blfc_dev;
 	u32 i;
@@ -1231,10 +786,9 @@ void __exit bnxt_lfc_exit(void)
 		return;
 
 	rtnl_lock();
-	for (i = 0; i < MAX_LFC_OPEN_ULP_DEVICES; i++) {
+	for (i = 0; i < MAX_LFC_CACHED_NET_DEVICES; i++) {
 		blfc_dev = blfc_array[i].bnxt_lfc_dev;
 		if (blfc_dev) {
-			bnxt_lfc_unreg(blfc_dev);
 			blfc_array[i].bnxt_lfc_dev = NULL;
 			blfc_array[i].taken = 0;
 			dev_put(blfc_dev->ndev);

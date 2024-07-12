@@ -66,7 +66,7 @@
  */
 #define TF_MSG_SET_GLOBAL_CFG_DATA_SIZE  8
 #define TF_MSG_EM_INSERT_KEY_SIZE        64
-#define TF_MSG_EM_INSERT_RECORD_SIZE     80
+#define TF_MSG_EM_INSERT_RECORD_SIZE     96
 #define TF_MSG_TBL_TYPE_SET_DATA_SIZE    88
 
 /* Compile check - Catch any msg changes that we depend on, like the
@@ -87,7 +87,7 @@
 #define TF_PCI_BUF_SIZE_MAX 88
 
 /* This is the length of shared session name "tf_share" */
-#define TF_SHARED_SESSION_NAME_LEN 8
+#define TF_SHARED_SESSION_NAME_LEN 9
 
 /* Max uint8_t value */
 #define UINT8_MAX 0xff
@@ -99,17 +99,25 @@ struct tf_msg_dma_buf {
 };
 
 int tf_msg_session_open(struct bnxt *bp, char *ctrl_chan_name,
-			u8 *fw_session_id, u8 *fw_session_client_id)
+			u8 *fw_session_id, u8 *fw_session_client_id,
+			bool *shared_session_creator)
 {
 	struct hwrm_tf_session_open_output *resp;
 	struct hwrm_tf_session_open_input *req;
+	char *session_name;
 	int rc;
 
 	rc = hwrm_req_init(bp, req, HWRM_TF_SESSION_OPEN);
 	if (rc)
 		return rc;
 
-	memcpy(&req->session_name, ctrl_chan_name, TF_SESSION_NAME_MAX);
+	session_name = strstr(ctrl_chan_name, "tf_shared");
+	if (session_name)
+		memcpy(&req->session_name, session_name,
+		       TF_SHARED_SESSION_NAME_LEN);
+	else
+		memcpy(&req->session_name, ctrl_chan_name,
+		       TF_SESSION_NAME_MAX);
 
 	resp = hwrm_req_hold(bp, req);
 	rc = hwrm_req_send(bp, req);
@@ -126,6 +134,9 @@ int tf_msg_session_open(struct bnxt *bp, char *ctrl_chan_name,
 	*fw_session_id = (u8)le32_to_cpu(resp->fw_session_id);
 	*fw_session_client_id =
 		(u8)le32_to_cpu(resp->fw_session_client_id);
+	*shared_session_creator =
+		(bool)le32_to_cpu(resp->flags &
+				  TF_SESSION_OPEN_RESP_FLAGS_SHARED_SESSION_CREATOR);
 
 	netdev_dbg(bp->dev,
 		   "fw_session_id: 0x%x, fw_session_client_id: 0x%x\n",
@@ -141,6 +152,7 @@ int tf_msg_session_client_register(struct tf *tfp, char *ctrl_channel_name,
 	struct hwrm_tf_session_register_output *resp;
 	struct hwrm_tf_session_register_input *req;
 	struct bnxt *bp = tfp->bp;
+	char *session_name;
 	int rc;
 
 	rc = hwrm_req_init(bp, req, HWRM_TF_SESSION_REGISTER);
@@ -149,8 +161,14 @@ int tf_msg_session_client_register(struct tf *tfp, char *ctrl_channel_name,
 
 	/* Populate the request */
 	req->fw_session_id = cpu_to_le32(fw_session_id);
-	memcpy(&req->session_client_name, ctrl_channel_name,
-	       TF_SESSION_NAME_MAX);
+
+	session_name = strstr(ctrl_channel_name, "tf_shared");
+	if (session_name)
+		memcpy(&req->session_client_name, session_name,
+		       TF_SHARED_SESSION_NAME_LEN);
+	else
+		memcpy(&req->session_client_name, ctrl_channel_name,
+		       TF_SESSION_NAME_MAX);
 
 	resp = hwrm_req_hold(bp, req);
 	rc = hwrm_req_send(bp, req);
@@ -280,7 +298,7 @@ int tf_msg_session_resc_qcaps(struct tf *tfp, enum tf_dir dir, u16 size,
 
 	/* Post process the response */
 	data = (struct tf_rm_resc_req_entry *)qcaps_buf.va_addr;
-	for (i = 0; i < resp->size; i++) {
+	for (i = 0; i < size; i++) {
 		query[i].type = le32_to_cpu(data[i].type);
 		query[i].min = le16_to_cpu(data[i].min);
 		query[i].max = le16_to_cpu(data[i].max);
@@ -643,7 +661,7 @@ int tf_msg_hash_insert_em_internal_entry(struct tf *tfp,
 
 	if (msg_record_size > TF_MSG_EM_INSERT_RECORD_SIZE) {
 		rc = -EINVAL;
-		netdev_dbg(bp->dev, "%s: Record size to large, rc:%d\n",
+		netdev_dbg(bp->dev, "%s: Record size too large, rc:%d\n",
 			   tf_dir_2_str(em_parms->dir), rc);
 		goto cleanup;
 	}
@@ -752,6 +770,12 @@ int tf_msg_tcam_entry_set(struct tf *tfp, struct tf_tcam_set_parms *parms,
 	int data_size = 0;
 	u8 *data = NULL;
 	int rc;
+
+	if (!bp)
+		return 0;
+
+	if (bp && test_bit(BNXT_STATE_IN_FW_RESET, &bp->state))
+		return 0;
 
 	rc = hwrm_req_init(bp, req, HWRM_TF_TCAM_SET);
 	if (rc)
@@ -1010,9 +1034,14 @@ int tf_msg_set_global_cfg(struct tf *tfp, struct tf_global_cfg_parms *params,
 			  u8 fw_session_id)
 {
 	struct hwrm_tf_global_cfg_set_input *req = NULL;
+	struct tf_msg_dma_buf buf = { 0 };
 	struct bnxt *bp = tfp->bp;
-	u32 flags = 0;
-	int rc = 0;
+	int data_size;
+	u32 flags;
+	u8 *data;
+	u8 *mask;
+	int rc;
+	int i;
 
 	BUILD_BUG_ON_MSG(sizeof(struct hwrm_tf_global_cfg_set_input) !=
 			 TF_MSG_SIZE_HWRM_TF_GLOBAL_CFG_SET,
@@ -1025,34 +1054,55 @@ int tf_msg_set_global_cfg(struct tf *tfp, struct tf_global_cfg_parms *params,
 	flags = (params->dir == TF_DIR_TX ?
 		 HWRM_TF_GLOBAL_CFG_SET_INPUT_FLAGS_DIR_TX :
 		 HWRM_TF_GLOBAL_CFG_SET_INPUT_FLAGS_DIR_RX);
+	hwrm_req_hold(bp, req);
+
+	data_size = 2 * params->config_sz_in_bytes;	/* data + mask */
+	if (data_size <= TF_PCI_BUF_SIZE_MAX) {
+		/* use pci buffer */
+		data = &req->data[0];
+		mask = &req->mask[0];
+	} else {
+		/* use dma buffer */
+		netdev_dbg(bp->dev, "%s: Using dma data\n", __func__);
+		flags |= TF_GLOBAL_CFG_SET_REQ_FLAGS_DMA;
+		buf.va_addr = dma_alloc_coherent(&bp->pdev->dev, data_size,
+						 &buf.pa_addr, GFP_KERNEL);
+		if (!buf.va_addr) {
+			rc = -ENOMEM;
+			goto cleanup;
+		}
+		data = buf.va_addr;
+		mask = data + params->config_sz_in_bytes;
+
+		/* set dma address in the request */
+		memcpy(&req->data[0], &buf.pa_addr, sizeof(buf.pa_addr));
+	}
+
+	/* copy data and mask to req */
+	memcpy(data, params->config, params->config_sz_in_bytes);
+	if (!params->config_mask) {
+		for (i = 0; i < params->config_sz_in_bytes; i++)
+			mask[i] = 0xff;
+	} else {
+		memcpy(mask, params->config_mask, params->config_sz_in_bytes);
+	}
+	netdev_dbg(bp->dev, "HWRM_TF_GLOBAL_CFG_SET: data: %*ph\n",
+		   params->config_sz_in_bytes, (void *)data);
 
 	/* Populate the request */
 	req->fw_session_id = cpu_to_le32(fw_session_id);
 	req->flags = cpu_to_le32(flags);
 	req->type = cpu_to_le32(params->type);
 	req->offset = cpu_to_le32(params->offset);
-
-	/* Check for data size conformity */
-	if (params->config_sz_in_bytes > TF_MSG_SET_GLOBAL_CFG_DATA_SIZE) {
-		rc = -EINVAL;
-		netdev_dbg(bp->dev,
-			   "%s: Invalid parameters for msg type, rc:%d\n",
-			   tf_dir_2_str(params->dir), rc);
-		return rc;
-	}
-
-	memcpy(req->data, params->config, params->config_sz_in_bytes);
-
-	/* Only set mask if pointer is provided
-	 */
-	if (params->config_mask) {
-		memcpy(req->mask, params->config_mask,
-		       params->config_sz_in_bytes);
-	}
-
 	req->size = cpu_to_le32(params->config_sz_in_bytes);
 
 	rc = hwrm_req_send(bp, req);
+
+cleanup:
+	if (buf.va_addr)
+		dma_free_coherent(&bp->pdev->dev, data_size, buf.va_addr,
+				  buf.pa_addr);
+	hwrm_req_drop(bp, req);
 	return rc;
 }
 
@@ -1128,5 +1178,41 @@ int tf_msg_set_if_tbl_entry(struct tf *tfp,
 	memcpy(&req->data[0], params->data, params->data_sz_in_bytes);
 
 	rc = hwrm_req_send(bp, req);
+	return rc;
+}
+
+int
+tf_msg_get_version(struct bnxt *bp,
+		   struct tf_dev_info *dev,
+		   struct tf_get_version_parms *params)
+
+{
+	struct hwrm_tf_version_get_output *resp;
+	struct hwrm_tf_version_get_input *req;
+	int rc;
+
+	rc = hwrm_req_init(bp, req, HWRM_TF_VERSION_GET);
+	if (rc)
+		return rc;
+
+	resp = hwrm_req_hold(bp, req);
+
+	rc = hwrm_req_send(bp, req);
+	if (rc)
+		goto cleanup;
+
+	params->major = resp->major;
+	params->minor = resp->minor;
+	params->update = resp->update;
+
+	dev->ops->tf_dev_map_hcapi_caps(resp->dev_caps_cfg,
+					&params->dev_ident_caps,
+					&params->dev_tcam_caps,
+					&params->dev_tbl_caps,
+					&params->dev_em_caps);
+
+cleanup:
+	hwrm_req_drop(bp, req);
+
 	return rc;
 }

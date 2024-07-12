@@ -29,13 +29,14 @@ struct tf;
  *                 on firmware side (output)
  * @fw_session_client_id: Pointer to the fw_session_client_id that
  *                        is allocated on firmware side (output)
- * @dev: Pointer to the associated device
+ * @shared_session_creator: Pointer to the shared_session_creator
  *
  * Returns:
  *   0 on Success else internal Truflow error
  */
 int tf_msg_session_open(struct bnxt *bp, char *ctrl_chan_name,
-			u8 *fw_session_id, u8 *fw_session_client_id);
+			u8 *fw_session_id, u8 *fw_session_client_id,
+			bool *shared_session_creator);
 
 /**
  * tf_msg_session_client_register: Sends session client register request

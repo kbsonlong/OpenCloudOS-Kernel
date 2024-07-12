@@ -85,14 +85,12 @@ else
   DISTRO_CFLAG =
 endif
 
-ifneq ($(shell grep -o "msix_cap" $(LINUXSRC)/include/linux/pci.h),)
-  ifeq ($(shell grep -o "pci_dev_rh1" $(LINUXSRC)/include/linux/pci.h),)
-    DISTRO_CFLAG += -DHAVE_MSIX_CAP
-  endif
-endif
-
 ifneq ($(shell grep -so "GENL_ID_GENERATE" $(LINUXSRC)/include/uapi/linux/genetlink.h),)
   DISTRO_CFLAG += -DHAVE_GENL_ID_GENERATE
+endif
+
+ifneq ($(shell grep -w "inet_pernet_hashinfo_alloc" $(LINUXSRC)/include/net/inet_hashtables.h),)
+  DISTRO_CFLAG += -DHAVE_PERNET_HASH
 endif
 
 ifneq ($(shell grep "genl_register_family_with_ops" $(LINUXSRC)/include/net/genetlink.h),)
@@ -122,6 +120,9 @@ ifneq ($(shell grep -o "build_skb" $(LINUXSRC)/include/linux/skbuff.h),)
   ifneq ($(shell grep -o "skb_free_frag" $(LINUXSRC)/include/linux/skbuff.h),)
     DISTRO_CFLAG += -DHAVE_SKB_FREE_FRAG
   endif
+  ifneq ($(shell grep -o "^struct sk_buff \*napi_build_skb" $(LINUXSRC)/include/linux/skbuff.h),)
+    DISTRO_CFLAG += -DHAVE_NAPI_BUILD_SKB
+  endif
 endif
 
 ifneq ($(shell grep -o "inner_network_offset" $(LINUXSRC)/include/linux/skbuff.h),)
@@ -133,10 +134,6 @@ endif
 
 ifeq ($(shell grep -o "skb_frag_size" $(LINUXSRC)/include/linux/skbuff.h),)
   DISTRO_CFLAG += -DNO_SKB_FRAG_SIZE
-endif
-
-ifneq ($(shell grep -so "skb_frag_off_set" $(LINUXSRC)/include/linux/skbuff.h),)
-  DISTRO_CFLAG += -DHAVE_SKB_FRAG_OFF_SET
 endif
 
 ifneq ($(shell grep -so "flow_keys" $(LINUXSRC)/include/net/flow_keys.h),)
@@ -159,6 +156,10 @@ ifneq ($(shell grep -so "define NAPI_GRO_CB" $(LINUXSRC)/include/net/gro.h),)
   DISTRO_CFLAG += -DHAVE_GRO_H
 endif
 
+ifneq ($(shell grep -so "define _LINUX_NET_QUEUES_H" $(LINUXSRC)/include/net/netdev_queues.h),)
+  DISTRO_CFLAG += -DHAVE_NETDEV_QUEUES_H
+endif
+
 ifneq ($(shell grep -o "skb_frag_page" $(LINUXSRC)/include/linux/skbuff.h),)
   DISTRO_CFLAG += -DHAVE_SKB_FRAG_PAGE
 endif
@@ -167,12 +168,26 @@ ifneq ($(shell grep -o "skb_frag_off_add" $(LINUXSRC)/include/linux/skbuff.h),)
   DISTRO_CFLAG += -DHAVE_SKB_FRAG_ACCESSORS
 endif
 
+ifneq ($(shell grep -o "typedef struct bio_vec skb_frag_t" $(LINUXSRC)/include/linux/skbuff.h),)
+  DISTRO_CFLAG += -DSKB_FRAG_USES_BIO
+  ifneq ($(shell grep -o "skb_frag_fill_page_desc" $(LINUXSRC)/include/linux/skbuff.h),)
+    DISTRO_CFLAG += -DHAVE_SKB_FRAG_FILL_PAGE_DESC
+  endif
+endif
+
 ifneq ($(shell grep "skb_checksum_none_assert" $(LINUXSRC)/include/linux/skbuff.h > /dev/null 2>&1 && echo skb_cs_none_assert),)
   DISTRO_CFLAG += -DHAVE_SKB_CHECKSUM_NONE_ASSERT
 endif
 
 ifneq ($(shell grep -o "xmit_more" $(LINUXSRC)/include/linux/skbuff.h),)
   DISTRO_CFLAG += -DHAVE_SKB_XMIT_MORE
+endif
+
+ifneq ($(shell grep -so "skb_mark_for_recycle" $(LINUXSRC)/include/linux/skbuff.h),)
+    DISTRO_CFLAG += -DHAVE_SKB_MARK_RECYCLE
+  ifneq ($(shell grep "skb_mark_for_recycle" $(LINUXSRC)/include/linux/skbuff.h | grep "struct page"),)
+    DISTRO_CFLAG += -DHAVE_OLD_SKB_MARK_RECYCLE
+  endif
 endif
 
 ifneq ($(shell grep -so "min_tx_rate" $(LINUXSRC)/include/$(UAPI)/linux/if_link.h),)
@@ -191,44 +206,12 @@ ifneq ($(shell grep -o "dma_set_coherent_mask" $(LINUXSRC)/include/linux/dma-map
   DISTRO_CFLAG += -DHAVE_SET_COHERENT_MASK
 endif
 
-ifneq ($(shell grep "dma_buf_export" $(LINUXSRC)/include/linux/dma-buf.h | grep "exp_info"),)
-  DISTRO_CFLAG += -DHAVE_DMA_EXPORT
-endif
-
-ifneq ($(shell grep -w "dma_buf_export" $(LINUXSRC)/include/linux/dma-buf.h | grep "define"),)
-  ifneq ($(shell grep "dma_buf_export" $(LINUXSRC)/include/linux/dma-buf.h | grep "resv"),)
-    DISTRO_CFLAG += -DHAVE_DMA_EXPORT_FLAG_RESV
-  else
-    DISTRO_CFLAG += -DHAVE_DMA_EXPORT_FLAG
-  endif
-endif
-
-ifneq ($(shell grep -w "(\*kmap_atomic)" $(LINUXSRC)/include/linux/dma-buf.h),)
-  DISTRO_CFLAG += -DHAVE_DMABUF_KMAP_ATOMIC
-endif
-
-ifneq ($(shell grep -w "(\*kmap)" $(LINUXSRC)/include/linux/dma-buf.h),)
-  DISTRO_CFLAG += -DHAVE_DMABUF_KMAP
-endif
-
-ifneq ($(shell grep -w "(\*map_atomic)" $(LINUXSRC)/include/linux/dma-buf.h),)
-  DISTRO_CFLAG += -DHAVE_DMABUF_MAP_ATOMIC
-endif
-
-ifneq ($(shell grep -w "(\*map)" $(LINUXSRC)/include/linux/dma-buf.h),)
-  DISTRO_CFLAG += -DHAVE_DMABUF_MAP
-endif
-
 ifneq ($(shell grep -w "vmap" $(LINUXSRC)/include/linux/dma-buf.h | grep "struct dma_buf_map"),)
   DISTRO_CFLAG += -DHAVE_DMABUF_NEW_VMAP
 endif
 
 ifneq ($(shell grep -w "vmap" $(LINUXSRC)/include/linux/dma-buf.h | grep "struct iosys_map"),)
   DISTRO_CFLAG += -DHAVE_IOSYS_VMAP
-endif
-
-ifneq ($(shell grep -w "attach" $(LINUXSRC)/include/linux/dma-buf.h | grep "struct device"),)
-  DISTRO_CFLAG += -DHAVE_DMABUF_ATTACH_DEV
 endif
 
 ifneq ($(shell ls $(LINUXSRC)/include/linux/dma-attrs.h > /dev/null 2>&1 && echo dma_attrs),)
@@ -263,6 +246,10 @@ endif
 
 ifneq ($(shell grep -o "struct dev_addr_list" $(LINUXSRC)/include/linux/netdevice.h),)
   DISTRO_CFLAG += -DHAVE_DEV_ADDR_LIST
+endif
+
+ifneq ($(shell grep -o "ipv6_hopopt_jumbo_remove" $(LINUXSRC)/include/net/ipv6.h),)
+  DISTRO_CFLAG += -DHAVE_IPV6_HOPOPT_JUMBO_REMOVE
 endif
 
 ifneq ($(shell grep "netif_set_real_num_tx" $(LINUXSRC)/include/linux/netdevice.h > /dev/null 2>&1 && echo real_tx),)
@@ -308,6 +295,9 @@ ifneq ($(shell ls $(LINUXSRC)/include/net/flow_offload.h > /dev/null 2>&1 && ech
     ifneq ($(shell grep -A 5 "flow_indr_block_cb_alloc" $(LINUXSRC)/include/net/flow_offload.h | grep -o "Qdisc \*sch"),)
       DISTRO_CFLAG += -DHAVE_FLOW_INDR_BLOCK_CB_QDISC
     endif
+    ifneq ($(shell grep -A 6 "struct vxlan_rdst {" $(LINUXSRC)/include/net/vxlan.h | grep -o "\*remote_dev"),)
+      DISTRO_CFLAG += -DHAVE_VXLAN_RDST_RDEV
+    endif
   endif
   ifneq ($(shell grep -o "FLOW_ACTION_POLICE" $(LINUXSRC)/include/net/flow_offload.h),)
     DISTRO_CFLAG += -DHAVE_FLOW_ACTION_POLICE
@@ -327,7 +317,12 @@ ifneq ($(shell ls $(LINUXSRC)/include/net/flow_offload.h > /dev/null 2>&1 && ech
   ifneq ($(shell grep -o "cb_list_head" $(LINUXSRC)/include/net/flow_offload.h),)
     DISTRO_CFLAG += -DHAVE_FLOW_INDIR_BLK_PROTECTION
   endif
-
+  ifneq ($(shell grep -o "FLOW_ACTION_MIRRED_INGRESS" $(LINUXSRC)/include/net/flow_offload.h),)
+    DISTRO_CFLAG += -DHAVE_FLOW_ACTION_MIRRED_INGRESS
+  endif
+  ifneq ($(shell grep -o "flow_stats_update" $(LINUXSRC)/include/net/flow_offload.h),)
+    DISTRO_CFLAG += -DHAVE_FLOW_STATS_UPDATE
+  endif
 endif
 
 ifneq ($(shell grep -o "bitmap_zalloc" $(LINUXSRC)/include/linux/bitmap.h),)
@@ -366,8 +361,11 @@ ifneq ($(shell grep -o "eth_hw_addr_set" $(LINUXSRC)/include/linux/etherdevice.h
   DISTRO_CFLAG += -DHAVE_ETH_HW_ADDR_SET
 endif
 
-ifneq ($(shell grep -A 2 "get_ringparam" $(LINUXSRC)/include/linux/ethtool.h | grep -o "struct kernel_ethtool_ringparam"),)
+ifneq ($(shell grep -A 2 "get_ringparam" $(LINUXSRC)/include/linux/ethtool.h | sed '/UEK_KABI_USE/,+2 d' | grep -o "struct kernel_ethtool_ringparam"),)
   DISTRO_CFLAG += -DHAVE_ETHTOOL_GET_RING_EXT
+  ifneq ($(shell grep -so "ETHTOOL_TCP_DATA_SPLIT_ENABLED" $(LINUXSRC)/include/uapi/linux/ethtool_netlink.h),)
+    DISTRO_CFLAG += -DHAVE_ETHTOOL_TCP_DATA_SPLIT
+  endif
 endif
 
 ifneq ($(shell grep -o "get_rxnfc" $(LINUXSRC)/include/linux/ethtool.h),)
@@ -570,6 +568,11 @@ endif
 
 ifneq ($(shell grep -o "ndo_setup_tc" $(LINUXSRC)/include/linux/netdevice.h),)
   DISTRO_CFLAG += -DHAVE_SETUP_TC
+  ifneq ($(shell grep -o "struct tc_etf_qopt_offload" $(LINUXSRC)/include/net/pkt_sched.h),)
+    ifneq ($(shell grep -o "skb_txtime_consumed" $(LINUXSRC)/include/net/pkt_sched.h),)
+      DISTRO_CFLAG += -DHAVE_ETF_QOPT_OFFLOAD
+    endif
+  endif
   ifneq ($(shell grep -o "struct tc_to_netdev" $(LINUXSRC)/include/linux/netdevice.h),)
     DISTRO_CFLAG += -DHAVE_TC_TO_NETDEV
     ifneq ($(shell grep -o "struct tc_mqprio_qopt" $(LINUXSRC)/include/linux/netdevice.h),)
@@ -644,6 +647,14 @@ ifneq ($(shell grep -o "netdev_get_num_tc" $(LINUXSRC)/include/linux/netdevice.h
   DISTRO_CFLAG += -DHAVE_GET_NUM_TC
 endif
 
+ifneq ($(shell grep -so "__netif_txq_completed_wake" $(LINUXSRC)/include/net/netdev_queues.h),)
+  DISTRO_CFLAG += -DHAVE_NEW_QUEUE_STOPWAKE
+endif
+
+ifneq ($(shell grep -so "__netif_txq_maybe_wake" $(LINUXSRC)/include/net/netdev_queues.h),)
+  DISTRO_CFLAG += -DHAVE_TXQ_MAYBE_WAKE
+endif
+
 ifneq ($(shell grep -so "netdev_features_t" $(LINUXSRC)/include/linux/netdev_features.h ||	\
 	 grep -o "netdev_features_t" $(LINUXSRC)/include/linux/netdevice.h),)
   DISTRO_CFLAG += -DHAVE_NETDEV_FEATURES_T
@@ -705,6 +716,9 @@ endif
 ifneq ($(shell grep -so "struct xdp_frame" $(LINUXSRC)/include/net/xdp.h),)
   DISTRO_CFLAG += -DHAVE_XDP_FRAME
 endif
+ifneq ($(shell grep -so "xdp_features_set_redirect_target" $(LINUXSRC)/include/net/xdp.h),)
+  DISTRO_CFLAG += -DHAVE_XDP_SET_REDIR_TARGET
+endif
 ifneq ($(shell grep -so "enum xdp_mem_type" $(LINUXSRC)/include/net/xdp.h),)
   DISTRO_CFLAG += -DHAVE_XDP_MEM_TYPE
 endif
@@ -731,8 +745,26 @@ ifneq ($(shell grep -so "xdp_data_hard_end" $(LINUXSRC)/include/net/xdp.h),)
   DISTRO_CFLAG += -DHAVE_XDP_FRAME_SZ
 endif
 
-ifneq ($(shell grep -so "page_pool_release_page" $(LINUXSRC)/include/net/page_pool.h),)
-  DISTRO_CFLAG += -DHAVE_PAGE_POOL_RELEASE_PAGE
+ifeq ($(shell ls  $(LINUXSRC)/include/net/page_pool/helpers.h > /dev/null 2>&1 && echo 1),1)
+  DISTRO_CFLAG += -DHAVE_PAGE_POOL_HELPERS_H
+  DISTRO_CFLAG += -DHAVE_PAGE_POOL_PAGE_FRAG
+  DISTRO_CFLAG += -DHAVE_PAGE_POOL_GET_DMA_ADDR
+  ifneq ($(shell grep -s "PP_FLAG_PAGE_FRAG" $(LINUXSRC)/include/net/page_pool/types.h),)
+	DISTRO_CFLAG += -DHAVE_PAGE_POOL_PP_FRAG_BIT
+  endif
+endif
+
+ifeq ($(shell ls  $(LINUXSRC)/include/net/page_pool.h > /dev/null 2>&1 && echo 1),1)
+  ifneq ($(shell grep -so "page_pool_release_page" $(LINUXSRC)/include/net/page_pool.h),)
+    DISTRO_CFLAG += -DHAVE_PAGE_POOL_RELEASE_PAGE
+  endif
+  ifneq ($(shell grep -so "page_pool_dev_alloc_frag" $(LINUXSRC)/include/net/page_pool.h),)
+    DISTRO_CFLAG += -DHAVE_PAGE_POOL_PAGE_FRAG
+    DISTRO_CFLAG += -DHAVE_PAGE_POOL_PP_FRAG_BIT
+  endif
+  ifneq ($(shell grep -so "page_pool_get_dma_addr" $(LINUXSRC)/include/net/page_pool.h),)
+    DISTRO_CFLAG += -DHAVE_PAGE_POOL_GET_DMA_ADDR
+  endif
 endif
 
 ifneq ($(shell grep -o "netdev_name" $(LINUXSRC)/include/linux/netdevice.h),)
@@ -775,6 +807,14 @@ ifneq ($(shell grep "tx_dropped" $(LINUXSRC)/include/linux/netdevice.h | grep -o
   DISTRO_CFLAG += -DHAVE_NETDEV_TX_DROPPED
 endif
 
+ifneq ($(shell grep "rh_tx_dropped" $(LINUXSRC)/include/linux/netdevice.h | grep -o atomic_long_t),)
+  DISTRO_CFLAG += -DHAVE_NETDEV_RH_TX_DROPPED
+endif
+
+ifneq ($(shell grep "tx_dropped" $(LINUXSRC)/include/linux/netdevice.h | grep -o local_t),)
+  DISTRO_CFLAG += -DHAVE_NETDEV_TX_DROPPED -DHAVE_NETDEV_TX_DROPPED_CORE_STATS
+endif
+
 ifneq ($(shell grep -A 1 "ndo_tx_timeout" $(LINUXSRC)/include/linux/netdevice.h | grep -o txqueue),)
   DISTRO_CFLAG += -DHAVE_NDO_TX_TIMEOUT_QUEUE
 endif
@@ -810,6 +850,10 @@ endif
 
 ifneq ($(shell grep -o "tcp_v6_check" $(LINUXSRC)/include/net/ip6_checksum.h),)
   DISTRO_CFLAG += -DHAVE_TCP_V6_CHECK
+endif
+
+ifneq ($(shell grep -o "skb_tcp_all_headers" $(LINUXSRC)/include/linux/tcp.h),)
+  DISTRO_CFLAG += -DHAVE_SKB_TCP_ALL_HEADERS
 endif
 
 ifneq ($(shell grep -o "usleep_range" $(LINUXSRC)/include/linux/delay.h),)
@@ -905,6 +949,10 @@ ifneq ($(shell grep -so "ptp_parse_header" $(LINUXSRC)/include/linux/ptp_classif
   DISTRO_CFLAG += -DHAVE_PTP_PARSE_HEADER
 endif
 
+ifneq ($(shell grep -so "ptp_system_timestamp" $(LINUXSRC)/include/linux/ptp_clock_kernel.h),)
+  DISTRO_CFLAG += -DHAVE_PTP_SYS_TIMESTAMP
+endif
+
 ifneq ($(shell grep -so "adjphase" $(LINUXSRC)/include/linux/ptp_clock_kernel.h),)
   DISTRO_CFLAG += -DHAVE_PTP_ADJPHASE
 endif
@@ -913,7 +961,11 @@ ifneq ($(shell grep -so "do_aux_work" $(LINUXSRC)/include/linux/ptp_clock_kernel
   DISTRO_CFLAG += -DHAVE_PTP_DO_AUX_WORK
 endif
 
-ifneq ($(shell grep -so "gettimex64" $(LINUXSRC)/include/linux/ptp_clock_kernel.h),)
+ifneq ($(shell grep -so "adjust_by_scaled_ppm" $(LINUXSRC)/include/linux/ptp_clock_kernel.h),)
+  DISTRO_CFLAG += -DHAVE_SCALED_PPM
+endif
+
+ifneq ($(shell grep -so "*gettimex64" $(LINUXSRC)/include/linux/ptp_clock_kernel.h),)
   DISTRO_CFLAG += -DHAVE_PTP_GETTIMEX64
 else
   ifneq ($(shell grep -so "timespec64" $(LINUXSRC)/include/linux/time64.h),)
@@ -959,7 +1011,7 @@ ifneq ($(shell grep -s -A 1 "devlink_port_attrs_set" $(LINUXSRC)/include/net/dev
   DISTRO_CFLAG += -DHAVE_DEVLINK_PORT_ATTRS_SET_NEW
 endif
 
-ifneq ($(shell grep -s "ndo_get_devlink_port" $(LINUXSRC)/include/linux/netdevice.h),)
+ifneq ($(shell grep -w "ndo_get_devlink_port" $(LINUXSRC)/include/linux/netdevice.h),)
   DISTRO_CFLAG += -DHAVE_NDO_DEVLINK_PORT
 endif
 
@@ -1041,6 +1093,14 @@ ifneq ($(shell grep -so "DEVLINK_PARAM_GENERIC_ID_ENABLE_REMOTE_DEV_RESET" $(LIN
   DISTRO_CFLAG += -DHAVE_REMOTE_DEV_RESET
 endif
 
+ifneq ($(shell grep -so "devlink_info_driver_name_put" $(LINUXSRC)/include/net/devlink.h),)
+  DISTRO_CFLAG += -DHAVE_DEVLINK_INFO_DRIVER_NAME
+endif
+
+ifneq ($(shell grep -A 1 "devlink_fmsg_string_pair_put" $(LINUXSRC)/include/net/devlink.h | grep -o "void"),)
+  DISTRO_CFLAG += -DHAVE_DEVLINK_FMSG_STRING_PAIR_PUT_VOID
+endif
+
 # Check if the file exists or not
 ifneq ($(shell grep -s "switchdev_ops" $(LINUXSRC)/include/net/switchdev.h),)
   DISTRO_CFLAG += -DHAVE_SWITCHDEV
@@ -1070,6 +1130,14 @@ ifeq ($(shell grep -so "ETH_RESET_AP" $(LINUXSRC)/include/$(UAPI)/linux/ethtool.
   DISTRO_CFLAG += -DNO_ETH_RESET_AP
 endif
 
+ifneq ($(shell grep -o "get_pause_stats" $(LINUXSRC)/include/linux/ethtool.h),)
+  DISTRO_CFLAG += -DHAVE_GET_PAUSE_STATS
+endif
+
+ifneq ($(shell grep -so "ETH_TEST_FL_EXTERNAL_LB" $(LINUXSRC)/include/$(UAPI)/linux/ethtool.h),)
+  DISTRO_CFLAG += -DHAVE_ETH_TEST_FL_EXTERNAL_LB
+endif
+
 ifneq ($(shell ls $(LINUXSRC)/include/linux/dim.h > /dev/null 2>&1 && echo dim),)
   DISTRO_CFLAG += -DHAVE_DIM
 endif
@@ -1078,7 +1146,7 @@ ifneq ($(shell grep -o simple_open $(LINUXSRC)/include/linux/fs.h),)
   DISTRO_CFLAG += -DHAVE_SIMPLE_OPEN
 endif
 
-ifneq ($(shell grep -o hwmon_device_register_with_groups $(LINUXSRC)/include/linux/hwmon.h),)
+ifneq ($(shell grep -o hwmon_device_register_with_info $(LINUXSRC)/include/linux/hwmon.h),)
   DISTRO_CFLAG += -DHAVE_NEW_HWMON_API
 endif
 
@@ -1093,6 +1161,15 @@ endif
 ifneq ($(shell grep -o "get_module_eeprom_by_page" $(LINUXSRC)/include/linux/ethtool.h),)
   DISTRO_CFLAG += -DHAVE_MODULE_EEPROM_BY_PAGE
 endif
+
+ifneq ($(shell grep -o "struct ethtool_rxfh_param" $(LINUXSRC)/include/linux/ethtool.h),)
+  DISTRO_CFLAG += -DHAVE_ETHTOOL_RXFH_PARAM
+endif
+
+ifneq ($(shell grep -o "\*get_rxfh_context" $(LINUXSRC)/include/linux/ethtool.h),)
+  DISTRO_CFLAG += -DHAVE_ETH_RXFH_CONTEXT_ALLOC
+endif
+
 
 ifneq ($(shell grep -o "strscpy" $(LINUXSRC)/include/linux/string.h),)
   DISTRO_CFLAG += -DHAVE_STRSCPY
@@ -1128,6 +1205,22 @@ ifneq ($(shell grep -o ethtool_params_from_link_mode $(LINUXSRC)/include/linux/e
   DISTRO_CFLAG += -DHAVE_ETHTOOL_PARAMS_FROM_LINK_MODE
 endif
 
+ifneq ($(shell grep -o "^struct ethtool_keee" $(LINUXSRC)/include/linux/ethtool.h),)
+  DISTRO_CFLAG += -DHAVE_ETHTOOL_KEEE
+endif
+
+ifneq ($(shell grep -so ETHTOOL_A_LINKSTATE_EXT_DOWN_CNT $(LINUXSRC)/include/uapi/linux/ethtool_netlink.h),)
+  DISTRO_CFLAG += -DHAVE_ETHTOOL_A_LINKSTATE_EXT_DOWN_CNT
+endif
+
+ifneq ($(shell grep -so ETHTOOL_A_LINKMODES_LANES $(LINUXSRC)/include/uapi/linux/ethtool_netlink.h),)
+  DISTRO_CFLAG += -DHAVE_ETHTOOL_A_LINKMODES_LANES
+endif
+
+ifneq ($(shell grep -o .get_per_queue_coalesce $(LINUXSRC)/include/linux/ethtool.h),)
+  DISTRO_CFLAG += -DHAVE_ETHTOOL_GET_PER_QUEUE_COAL
+endif
+
 ifneq ($(shell grep -so synchronize_rcu_bh $(LINUXSRC)/include/linux/rcutree.h),)
   DISTRO_CFLAG += -DHAVE_LEGACY_RCU_BH
 endif
@@ -1154,43 +1247,116 @@ ifneq ($(shell grep -o "struct auxiliary_device_id" $(LINUXSRC)/include/linux/mo
   DISTRO_CFLAG += -DHAVE_AUX_DEVICE_ID
 endif
 
-ifneq ($(shell grep -so "auxiliary_set_drvdata" $(LINUXSRC)/include/linux/auxiliary_bus.h),)
-  DISTRO_CFLAG += -DHAVE_AUX_SET_DRVDATA
-endif
-
 ifneq ($(shell grep -so "auxiliary_get_drvdata" $(LINUXSRC)/include/linux/auxiliary_bus.h),)
   DISTRO_CFLAG += -DHAVE_AUX_GET_DRVDATA
 endif
 
 ifneq ($(shell grep -so "tls_driver_ctx" $(LINUXSRC)/include/net/tls.h),)
-  DISTRO_CFLAG += -DHAVE_KTLS
+  ifneq ($(shell grep -so "tls_is_sk_rx_device_offloaded" $(LINUXSRC)/include/net/tls.h),)
+    ifneq ($(shell grep -so "TLS_DRIVER_STATE_SIZE_RX" $(LINUXSRC)/include/net/tls.h),)
+      DISTRO_CFLAG += -DHAVE_KTLS
+    endif
+  endif
+endif
+
+ifneq ($(shell grep -so "hwmon_notify_event" $(LINUXSRC)/include/linux/hwmon.h),)
+  DISTRO_CFLAG += -DHAVE_HWMON_NOTIFY_EVENT
+endif
+
+ifneq ($(shell grep -so "vm_flags_set" $(LINUXSRC)/include/linux/mm.h),)
+  DISTRO_CFLAG += -DHAVE_VM_FLAGS_SET
+endif
+
+ifneq ($(shell grep -so "sysfs_emit" $(LINUXSRC)/include/linux/sysfs.h),)
+  DISTRO_CFLAG += -DHAVE_SYSFS_EMIT
+endif
+
+ifneq ($(shell grep -so "default_groups" $(LINUXSRC)/include/linux/kobject.h),)
+  DISTRO_CFLAG += -DHAVE_KOBJ_DEFAULT_GROUPS
+endif
+
+ifneq ($(shell grep "unsigned long long" $(LINUXSRC)/include/net/flow_dissector.h | grep used_keys),)
+  DISTRO_CFLAG += -DHAVE_FLOW_USED_KEY_SIZE_LONG_LONG
+endif
+
+ifneq ($(shell grep -so "pci_enable_pcie_error_reporting" $(LINUXSRC)/include/linux/aer.h),)
+  DISTRO_CFLAG += -DHAVE_PCIE_ERROR_REPORTING
+endif
+
+ifneq ($(shell grep -so "tls_is_skb_tx_device_offloaded" $(LINUXSRC)/include/net/tls.h),)
+  DISTRO_CFLAG += -DHAVE_TLS_IS_SKB_TX_DEVICE_OFFLOADED
+endif
+
+ifneq ($(shell grep -so "*napi" $(LINUXSRC)/include/net/page_pool.h),)
+  DISTRO_CFLAG += -DHAVE_PAGE_POOL_NAPI_MAPPING
+endif
+
+ifdef CONFIG_XDP_SOCKETS
+ifneq ($(shell grep -so "xsk_pool_dma_map" $(LINUXSRC)/include/net/xdp_sock_drv.h),)
+  DISTRO_CFLAG += -DHAVE_XSK_SUPPORT
+endif
 endif
 
 # Valid values for wc_slices: 1, 2, 4
 DISTRO_CFLAG += -DTF_TCAM_WC_SLICES=2
 
 ifeq ($(BNXT_INC),)
-  BNXT_INC=$(BNXT_SRC)/
+  BNXT_INC:=$(shell pwd)/
   export BNXT_INC
 endif
 
 ifeq ($(TFCORE_INC),)
-  TFCORE_INC=$(BNXT_SRC)/tf_core
+  TFCORE_INC:=$(shell pwd)/tf_core
   export TFCORE_INC
 endif
 
+ifeq ($(TFC_V3_INC),)
+  TFC_V3_INC:=$(shell pwd)/tfc_v3
+  export TFC_V3_INC
+endif
+
 ifeq ($(HCAPI_INC),)
-  HCAPI_INC=$(BNXT_SRC)/hcapi/cfa
+  HCAPI_INC:=$(shell pwd)/hcapi
   export HCAPI_INC
 endif
 
+ifeq ($(HCAPI_CFA_INC),)
+  HCAPI_CFA_INC:=$(shell pwd)/hcapi/cfa
+  export HCAPI_CFA_INC
+endif
+
+ifeq ($(CFA_V3_INC),)
+  CFA_V3_INC:=$(shell pwd)/hcapi/cfa_v3/include
+  export CFA_V3_INC
+endif
+
+ifeq ($(CFA_V3_BLD_INC),)
+  CFA_V3_BLD_INC:=$(shell pwd)/hcapi/cfa_v3/mpc/include
+  export CFA_V3_MPC_INC
+endif
+
+ifeq ($(CFA_V3_MM_INC),)
+  CFA_V3_MM_INC:=$(shell pwd)/hcapi/cfa_v3/mm/include
+  export CFA_V3_MM_INC
+endif
+
+ifeq ($(CFA_V3_TIM_INC),)
+  CFA_V3_TIM_INC:=$(shell pwd)/hcapi/cfa_v3/tim/include
+  export CFA_V3_TIM_INC
+endif
+
+ifeq ($(CFA_V3_TPM_INC),)
+  CFA_V3_TPM_INC:=$(shell pwd)/hcapi/cfa_v3/tpm/include
+  export CFA_V3_TPM_INC
+endif
+
 ifeq ($(GENERIC_TEMPLATES_INC),)
-  GENERIC_TEMPLATES_INC=$(BNXT_SRC)/tf_ulp/generic_templates
+  GENERIC_TEMPLATES_INC:=$(shell pwd)/tf_ulp/generic_templates
   export GENERIC_TEMPLATES_INC
 endif
 
 ifeq ($(TFULP_INC),)
-  TFULP_INC=$(BNXT_SRC)/tf_ulp
+  TFULP_INC:=$(shell pwd)/tf_ulp
   export TFULP_INC
 endif
 
@@ -1200,7 +1366,11 @@ ifneq ($(shell grep -so synchronize_rcu_bh $(LINUXSRC)/include/linux/rcutree.h),
   DISTRO_CFLAG += -DHAVE_LEGACY_RCU_BH
 endif
 
-override EXTRA_CFLAGS += ${DISTRO_CFLAG} -g -Werror -Wno-error=unused-variable -Wno-error=unused-function -DCHIMP_FW -D__LINUX -DCONFIG_BNXT_SRIOV -DCONFIG_BNXT_DCB -DHSI_DBG_DISABLE -DCONFIG_BNXT_LFC -DSUPPORT_CFA_HW_ALL=1 -I$(TFCORE_INC) -I$(BNXT_INC) -I$(HCAPI_INC) -I$(GENERIC_TEMPLATES_INC) -I$(TFULP_INC)
+ifeq ($(custom_flow_offload),1)
+  DISTRO_CFLAG += -DCONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD
+endif
+
+override EXTRA_CFLAGS += ${DISTRO_CFLAG} -g -Werror -Wno-error=unused-variable -Wno-error=unused-function -DCHIMP_FW -D__LINUX -DCONFIG_BNXT_SRIOV -DCONFIG_BNXT_DCB -DHSI_DBG_DISABLE -DCONFIG_BNXT_LFC -DSUPPORT_CFA_HW_ALL=1 -DSUPPORT_CFA_EM_FOR_TC=0 -I$(TFCORE_INC)  -I$(TFC_V3_INC) -I$(BNXT_INC) -I$(CFA_V3_INC) -I$(CFA_V3_MPC_INC) -I$(CFA_V3_MM_INC) -I$(CFA_V3_TPM_INC) -I$(CFA_V3_TIM_INC) -I$(HCAPI_INC) -I$(HCAPI_CFA_INC) -I$(GENERIC_TEMPLATES_INC) -I$(TFULP_INC)
 
 define cols
 	$$(awk '{ if (m < NF) m=NF; } END { print m; }' $1 2>/dev/null || echo 0)
@@ -1247,9 +1417,21 @@ define bnxt_ver
 endef
 
 cflags-y += $(EXTRA_CFLAGS)
+src=$(BNXT_SRC)
 ccflags-y := -I$(src)/
 ccflags-y += -I$(src)/tf_core/
+ccflags-y += -I$(src)/tfc_v3/
+ccflags-y += -I$(src)/hcapi/
 ccflags-y += -I$(src)/hcapi/cfa/
+ccflags-y += -I$(src)/hcapi/cfa_v3/include
+ccflags-y += -I$(src)/hcapi/cfa_v3/mm
+ccflags-y += -I$(src)/hcapi/cfa_v3/mm/include
+ccflags-y += -I$(src)/hcapi/cfa_v3/mpc
+ccflags-y += -I$(src)/hcapi/cfa_v3/mpc/include/
+ccflags-y += -I$(src)/hcapi/cfa_v3/tim
+ccflags-y += -I$(src)/hcapi/cfa_v3/tim/include
+ccflags-y += -I$(src)/hcapi/cfa_v3/tpm
+ccflags-y += -I$(src)/hcapi/cfa_v3/tpm/include
 ccflags-y += -I$(src)/tf_ulp/
 ccflags-y += -I$(src)/tf_ulp/generic_templates/
 
@@ -1266,13 +1448,25 @@ else
         BNXT_DBGFS_OBJ = bnxt_debugfs_cpt.o
 endif
 
-TF_CORE_OBJ = tf_core/tf_msg.o tf_core/tf_util.o tf_core/tf_session.o tf_core/bitalloc.o tf_core/tf_rm.o tf_core/tf_tcam.o tf_core/tf_tbl.o tf_core/tf_identifier.o tf_core/dpool.o tf_core/tf_em_internal.o tf_core/tf_em_hash_internal.o tf_core/tf_if_tbl.o tf_core/tf_global_cfg.o tf_core/tf_sram_mgr.o tf_core/tf_tbl_sram.o tf_core/rand.o hcapi/cfa/hcapi_cfa_p4.o hcapi/cfa/hcapi_cfa_p58.o tf_core/tf_device_p4.o tf_core/tf_device_p58.o tf_core/tf_device.o tf_core/tf_core.o tf_core/tf_tcam_mgr_msg.o tf_core/cfa_tcam_mgr_hwop_msg.o tf_core/cfa_tcam_mgr.o tf_core/cfa_tcam_mgr_p4.o tf_core/cfa_tcam_mgr_p58.o
+TF_CORE_OBJ = tf_core/tf_msg.o tf_core/tf_util.o tf_core/tf_session.o tf_core/tf_rm.o tf_core/tf_tcam.o tf_core/tf_tbl.o tf_core/tf_identifier.o tf_core/dpool.o tf_core/tf_em_internal.o tf_core/tf_em_hash_internal.o tf_core/tf_if_tbl.o tf_core/tf_global_cfg.o tf_core/tf_sram_mgr.o tf_core/tf_tbl_sram.o tf_core/rand.o hcapi/cfa/hcapi_cfa_p4.o hcapi/cfa/hcapi_cfa_p58.o tf_core/tf_device_p4.o tf_core/tf_device_p58.o tf_core/tf_device.o tf_core/tf_core.o tf_core/tf_tcam_mgr_msg.o tf_core/cfa_tcam_mgr_hwop_msg.o tf_core/cfa_tcam_mgr.o tf_core/cfa_tcam_mgr_p4.o tf_core/cfa_tcam_mgr_p58.o
 
-TF_ULP_OBJ = tf_ulp/ulp_utils.o tf_ulp/ulp_template_debug.o tf_ulp/ulp_tf_debug.o tf_ulp/bnxt_tf_ulp.o tf_ulp/ulp_fc_mgr.o tf_ulp/ulp_flow_db.o tf_ulp/ulp_gen_tbl.o tf_ulp/ulp_mapper.o tf_ulp/ulp_mark_mgr.o tf_ulp/ulp_port_db.o tf_ulp/ulp_matcher.o tf_ulp/ulp_def_rules.o tf_ulp/bnxt_ulp_linux_flow.o tf_ulp/ulp_tc_parser.o tf_ulp/ulp_tc_handler_tbl.o
+HCAPI_OBJ = hcapi/bitalloc.o
 
-GENERIC_TEMPLATES_OBJ = tf_ulp/generic_templates/ulp_template_db_wh_plus_class.o tf_ulp/generic_templates/ulp_template_db_wh_plus_act.o tf_ulp/generic_templates/ulp_template_db_thor_class.o tf_ulp/generic_templates/ulp_template_db_thor_act.o tf_ulp/generic_templates/ulp_template_db_tbl.o tf_ulp/generic_templates/ulp_template_db_class.o tf_ulp/generic_templates/ulp_template_db_act.o
+TFC_V3_OBJ = tfc_v3/tfc_act.o tfc_v3/tfc_cpm.o tfc_v3/tfc_em.o tfc_v3/tfc_global_id.o tfc_v3/tfc_ident.o tfc_v3/tfc_idx_tbl.o tfc_v3/tfc_init.o tfc_v3/tfc_msg.o tfc_v3/tfc_priv.o tfc_v3/tfc_session.o tfc_v3/tfc_tbl_scope.o tfc_v3/tfc_tcam.o tfc_v3/tfc_util.o tfc_v3/tfo.o tfc_v3/tfc_vf2pf_msg.o tfc_v3/tfc_if_tbl.o tfc_v3/tfc_mpc_table.o
+
+CFA_V3_OBJ = hcapi/cfa_v3/mm/cfa_mm.o hcapi/cfa_v3/mpc/cfa_bld_p70_mpc.o hcapi/cfa_v3/mpc/cfa_bld_mpc.o hcapi/cfa_v3/mpc/cfa_bld_p70_mpcops.o hcapi/cfa_v3/mpc/cfa_bld_p70_host_mpc_wrapper.o hcapi/cfa_v3/tpm/cfa_tpm.o hcapi/cfa_v3/tim/cfa_tim.o
+ifeq ($(custom_flow_offload),1)
+  TF_ULP_OBJ = tf_ulp/ulp_utils.o tf_ulp/ulp_template_debug.o tf_ulp/ulp_tf_debug.o tf_ulp/bnxt_tf_ulp.o tf_ulp/bnxt_tf_ulp_p5.o tf_ulp/bnxt_tf_ulp_p7.o tf_ulp/ulp_fc_mgr.o tf_ulp/ulp_fc_mgr_p5.o tf_ulp/ulp_fc_mgr_p7.o tf_ulp/ulp_flow_db.o tf_ulp/ulp_gen_tbl.o tf_ulp/ulp_mapper.o tf_ulp/ulp_mapper_p5.o tf_ulp/ulp_mapper_p7.o tf_ulp/ulp_mark_mgr.o tf_ulp/ulp_port_db.o tf_ulp/ulp_matcher.o tf_ulp/ulp_def_rules.o tf_ulp/bnxt_ulp_linux_flow.o tf_ulp/ulp_tc_parser.o tf_ulp/ulp_tc_handler_tbl.o tf_ulp/ulp_tc_custom_offload.o tf_ulp/bnxt_tf_tc_shim.o tf_ulp/ulp_tc_rte_flow_gen.o tf_ulp/ulp_alloc_tbl.o
+  TF_ULP_OBJ += tf_ulp/ulp_udcc.o tf_ulp/ulp_nic_flow.o tf_ulp/ulp_generic_flow_offload.o tf_ulp/bnxt_tf_tc_shim.o tf_ulp/bnxt_ulp_meter.o
+else
+  TF_ULP_OBJ = tf_ulp/ulp_utils.o tf_ulp/ulp_template_debug.o tf_ulp/ulp_tf_debug.o tf_ulp/bnxt_tf_ulp.o tf_ulp/bnxt_tf_ulp_p5.o tf_ulp/bnxt_tf_ulp_p7.o tf_ulp/ulp_fc_mgr.o tf_ulp/ulp_fc_mgr_p5.o tf_ulp/ulp_fc_mgr_p7.o tf_ulp/ulp_flow_db.o tf_ulp/ulp_gen_tbl.o tf_ulp/ulp_mapper.o tf_ulp/ulp_mapper_p5.o tf_ulp/ulp_mapper_p7.o tf_ulp/ulp_mark_mgr.o tf_ulp/ulp_port_db.o tf_ulp/ulp_matcher.o tf_ulp/ulp_def_rules.o tf_ulp/bnxt_ulp_linux_flow.o tf_ulp/ulp_tc_parser.o tf_ulp/ulp_tc_handler_tbl.o tf_ulp/ulp_alloc_tbl.o
+  TF_ULP_OBJ += tf_ulp/ulp_udcc.o tf_ulp/ulp_nic_flow.o tf_ulp/ulp_generic_flow_offload.o tf_ulp/bnxt_tf_tc_shim.o tf_ulp/bnxt_ulp_meter.o
+endif
+
+GENERIC_TEMPLATES_OBJ = tf_ulp/generic_templates/ulp_template_db_wh_plus_class.o tf_ulp/generic_templates/ulp_template_db_wh_plus_act.o tf_ulp/generic_templates/ulp_template_db_thor_class.o tf_ulp/generic_templates/ulp_template_db_thor_act.o tf_ulp/generic_templates/ulp_template_db_thor2_class.o tf_ulp/generic_templates/ulp_template_db_thor2_act.o tf_ulp/generic_templates/ulp_template_db_tbl.o tf_ulp/generic_templates/ulp_template_db_class.o tf_ulp/generic_templates/ulp_template_db_act.o
 obj-m += bnxt_en.o
-bnxt_en-y := bnxt.o bnxt_hwrm.o bnxt_ethtool_compat.o bnxt_sriov.o bnxt_dcb.o bnxt_ulp.o bnxt_xdp.o bnxt_ptp.o bnxt_vfr.o bnxt_tc.o bnxt_devlink.o bnxt_lfc.o bnxt_netlink.o bnxt_dim.o bnxt_eem.o bnxt_coredump.o bnxt_auxbus_compat.o bnxt_mpc.o bnxt_ktls.o $(BNXT_DBGFS_OBJ) $(TF_CORE_OBJ) $(TF_ULP_OBJ) $(GENERIC_TEMPLATES_OBJ)#decode_hsi.o
+
+bnxt_en-y := bnxt.o bnxt_hwrm.o bnxt_ethtool_compat.o bnxt_sriov.o bnxt_dcb.o bnxt_ulp.o bnxt_xdp.o bnxt_ptp.o bnxt_vfr.o bnxt_nic_flow.o bnxt_tc.o bnxt_devlink.o bnxt_lfc.o bnxt_dim.o bnxt_coredump.o bnxt_auxbus_compat.o bnxt_mpc.o bnxt_ktls.o bnxt_hdbr.o bnxt_hwmon.o bnxt_sriov_sysfs.o bnxt_tfc.o bnxt_udcc.o bnxt_log.o bnxt_log_data.o bnxt_xsk.o $(BNXT_DBGFS_OBJ) $(TF_CORE_OBJ) $(TFC_V3_OBJ) $(CFA_V3_OBJ) $(TF_ULP_OBJ) $(HCAPI_OBJ) $(GENERIC_TEMPLATES_OBJ)#decode_hsi.o
 
 else
 
@@ -1341,13 +1535,23 @@ src_pkg: MANIFEST bnxt.h bnxt_extra_ver.h
 
 
 clean:
-	-rm -f bnxt_en-*.tar.gz bnxt.o bnxt.mod.c bnxt.mod.o .bnxt.*.cmd *.cmd *.markers *.order *.symvers decode_hsi.o .decode_*
+	-rm -f bnxt_en-*.tar.gz bnxt.o bnxt.mod.c bnxt.mod.o .bnxt*.cmd *.cmd *.markers *.order *.symvers decode_hsi.o .decode_*
 	-rm -rf .tmp_versions
-	-rm -rf bnxt_en.o bnxt_en.ko bnxt_en.mod.o bnxt_en.mod.c .bnxt_en.* bnxt_sriov.o .bnxt_sriov.* bnxt_ethtool_compat.o .bnxt_ethtool_compat.* bnxt_dcb.o .bnxt_dcb.* bnxt_ulp.o .bnxt_ulp.* bnxt_ptp.o .bnxt_ptp.* bnxt_xdp.o .bnxt_xdp.* bnxt_lfc.o .bnxt_lfc.* bnxt_hwrm.o .bnxt_hwrm.*
-	-rm -rf bnxt_vfr.o .bnxt_vfr.* bnxt_tc.o .bnxt_tc.* bnxt_devlink.o .bnxt_devlink.* bnxt_netlink.o .bnxt_netlink.*
-	-rm -rf bnxt_dim.o .bnxt_dim.* bnxt_debugfs*.o .bnxt_debugfs* bnxt_eem.o .bnxt_eem* bnxt_coredump.o .bnxt_coredump.* bnxt_auxbus_compat.o .bnxt_auxbus_compat.* bnxt_mpc.o .bnxt_mpc.* bnxt_ktls.o .bnxt_ktls.*
-	-rm -f Module.markers Module.symvers modules.order
-	-rm -f tf_core/tf_msg_linux.o tf_core/tf_util.o tf_core/tf_session.o tf_core/bitalloc.o tf_core/tf_rm.o tf_core/tf_tcam.o tf_core/tf_tbl.o tf_core/tf_identifier.o tf_core/dpool.o tf_core/tf_em_internal.o tf_core/tf_em_hash_internal.o tf_core/tf_if_tbl.o tf_core/tf_global_cfg.o tf_core/tf_sram_mgr.o tf_core/tf_tbl_sram.o tf_core/rand.o hcapi/cfa/hcapi_cfa_p4.o hcapi/cfa/hcapi_cfa_p58.o tf_core/tf_device_p4.o tf_core/tf_device_p58.o tf_core/tf_device.o tf_core/tf_core.o tf_core/tf_tcam_mgr_msg.o tf_core/cfa_tcam_mgr_hwop_msg.o tf_core/cfa_tcam_mgr.o tf_core/cfa_tcam_mgr_p4.o tf_core/cfa_tcam_mgr_p58.o
+	-rm -rf bnxt_en.o bnxt_en.ko bnxt_en.mod.o bnxt_en.mod.c .bnxt_en.* bnxt_sriov.o .bnxt_sriov.* bnxt_ethtool_compat.o .bnxt_ethtool_compat.* bnxt_dcb.o .bnxt_dcb.* bnxt_ulp.o .bnxt_ulp.* bnxt_ptp.o .bnxt_ptp.* bnxt_xdp.o .bnxt_xdp.* bnxt_lfc.o .bnxt_lfc.* bnxt_hwrm.o .bnxt_hwrm.* bnxt_sriov_sysfs.o .bnxt_sriov_sysfs.* bnxt_udcc.o .bnxt_udcc.*
+	-rm -rf bnxt_vfr.o .bnxt_vfr.* bnxt_nic_flow.o .bnxt_nic_flow.* bnxt_tc.o .bnxt_tc.* bnxt_devlink.o .bnxt_devlink.*
+
+	-rm -rf bnxt_dim.o .bnxt_dim.* bnxt_debugfs*.o .bnxt_debugfs* bnxt_coredump.o .bnxt_coredump.* bnxt_auxbus_compat.o .bnxt_auxbus_compat.* bnxt_mpc.o .bnxt_mpc.* bnxt_ktls.o .bnxt_ktls.* bnxt_hdbr.o .bnxt_hdbr.* bnxt_tfc.o .bnxt_tfc.* bnxt_hwmon.o .bnxt_hwmon.*  bnxt_log.o .bnxt_log.* bnxt_log_data.o .bnxt_log_data.* bnxt_xsk.o .bnxt_xsk.*
+	-rm -f Module.markers Module.symvers modules.order .Module.symvers.cmd .modules.order.cmd
+
+	-rm -f tf_core/tf_msg.o tf_core/tf_util.o tf_core/tf_session.o tf_core/tf_rm.o tf_core/tf_tcam.o tf_core/tf_tbl.o tf_core/tf_identifier.o tf_core/dpool.o tf_core/tf_em_internal.o tf_core/tf_em_hash_internal.o tf_core/tf_if_tbl.o tf_core/tf_global_cfg.o tf_core/tf_sram_mgr.o tf_core/tf_tbl_sram.o tf_core/rand.o hcapi/cfa/hcapi_cfa_p4.o hcapi/cfa/hcapi_cfa_p58.o tf_core/tf_device_p4.o tf_core/tf_device_p58.o tf_core/tf_device.o tf_core/tf_core.o tf_core/tf_tcam_mgr_msg.o tf_core/cfa_tcam_mgr_hwop_msg.o tf_core/cfa_tcam_mgr.o tf_core/cfa_tcam_mgr_p4.o tf_core/cfa_tcam_mgr_p58.o
 	-rm -f tf_core/.*.cmd hcapi/cfa/.*.cmd
-	-rm -f tf_ulp/ulp_utils.o tf_ulp/.ulp_utils.o.cmd tf_ulp/ulp_template_debug.o tf_ulp/ulp_tf_debug.o tf_ulp/.ulp_template_debug.o.cmd tf_ulp/.ulp_tf_debug.o.cmd tf_ulp/bnxt_tf_ulp.o tf_ulp/ulp_fc_mgr.o tf_ulp/ulp_flow_db.o tf_ulp/ulp_gen_tbl.o tf_ulp/ulp_mapper.o tf_ulp/ulp_mark_mgr.o tf_ulp/ulp_port_db.o tf_ulp/ulp_matcher.o tf_ulp/ulp_def_rules.o tf_ulp/bnxt_ulp_linux_flow.o tf_ulp/ulp_tc_parser.o tf_ulp/ulp_tc_handler_tbl.o tf_ulp/.bnxt_tf_ulp.o.cmd tf_ulp/.ulp_fc_mgr.o.cmd tf_ulp/.ulp_flow_db.o.cmd tf_ulp/.ulp_gen_tbl.o.cmd tf_ulp/.ulp_mapper.o.cmd tf_ulp/.ulp_mark_mgr.o.cmd tf_ulp/.ulp_port_db.o.cmd tf_ulp/.ulp_matcher.o.cmd tf_ulp/.ulp_def_rules.o.cmd tf_ulp/.bnxt_ulp_linux_flow.o.cmd tf_ulp/.ulp_tc_parser.o.cmd tf_ulp/.ulp_tc_handler_tbl.o.cmd
-	-rm -f tf_ulp/generic_templates/ulp_template_db_wh_plus_class.o tf_ulp/generic_templates/ulp_template_db_wh_plus_act.o tf_ulp/generic_templates/ulp_template_db_thor_class.o tf_ulp/generic_templates/ulp_template_db_thor_act.o tf_ulp/generic_templates/ulp_template_db_tbl.o tf_ulp/generic_templates/ulp_template_db_class.o tf_ulp/generic_templates/ulp_template_db_act.o tf_ulp/generic_templates/.*.cmd
+	-rm -f hcapi/bitalloc.o hcapi/.bitalloc.o.cmd
+
+	-rm -f hcapi/cfa_v3/mm/cfa_mm.o hcapi/cfa_v3/mpc/cfa_bld_p70_mpc.o hcapi/cfa_v3/mpc/cfa_bld_mpc.o hcapi/cfa_v3/mpc/cfa_bld_p70_mpcops.o hcapi/cfa_v3/mpc/cfa_bld_p70_host_mpc_wrapper.o hcapi/cfa_v3/tim/cfa_tim.o hcapi/cfa_v3/tpm/cfa_tpm.o
+	-rm -f tfc_v3/tfc_act.o tfc_v3/tfc_cpm.o tfc_v3/tfc_em.o tfc_v3/tfc_global_id.o tfc_v3/tfc_ident.o tfc_v3/tfc_idx_tbl.o tfc_v3/tfc_init.o tfc_v3/tfc_msg.o tfc_v3/tfc_priv.o tfc_v3/tfc_session.o tfc_v3/tfc_tbl_scope.o tfc_v3/tfc_tcam.o tfc_v3/tfc_util.o tfc_v3/tfo.o tfc_v3/tfc_vf2pf_msg.o tfc_v3/tfc_if_tbl.o tfc_v3/tfc_mpc_table.o
+	-rm -f tfc_v3/.*.cmd hcapi/cfa_v3/.*.cmd hcapi/cfa_v3/mpc/.*.cmd hcapi/cfa_v3/mm/.*.cmd hcapi/cfa_v3/tim/.*.cmd hcapi/cfa_v3/tpm/.*.cmd
+
+	-rm -f tf_ulp/ulp_utils.o tf_ulp/.ulp_utils.o.cmd tf_ulp/ulp_template_debug.o tf_ulp/ulp_tf_debug.o tf_ulp/.ulp_template_debug.o.cmd tf_ulp/.ulp_tf_debug.o.cmd tf_ulp/bnxt_tf_ulp.o tf_ulp/ulp_fc_mgr.o tf_ulp/ulp_flow_db.o tf_ulp/ulp_gen_tbl.o tf_ulp/ulp_mapper.o tf_ulp/ulp_mark_mgr.o tf_ulp/ulp_port_db.o tf_ulp/ulp_matcher.o tf_ulp/ulp_def_rules.o tf_ulp/bnxt_ulp_linux_flow.o tf_ulp/ulp_tc_parser.o tf_ulp/ulp_tc_handler_tbl.o tf_ulp/.bnxt_tf_ulp.o.cmd tf_ulp/.ulp_fc_mgr.o.cmd tf_ulp/.ulp_flow_db.o.cmd tf_ulp/.ulp_gen_tbl.o.cmd tf_ulp/.ulp_mapper.o.cmd tf_ulp/.ulp_mark_mgr.o.cmd tf_ulp/.ulp_port_db.o.cmd tf_ulp/.ulp_matcher.o.cmd tf_ulp/.ulp_def_rules.o.cmd tf_ulp/.bnxt_ulp_linux_flow.o.cmd tf_ulp/.ulp_tc_parser.o.cmd tf_ulp/.ulp_tc_handler_tbl.o.cmd tf_ulp/ulp_tc_custom_offload.o tf_ulp/.ulp_tc_custom_offload.o.cmd tf_ulp/ulp_udcc.o tf_ulp/ulp_udcc.o.cmd tf_ulp/ulp_nic_flow.o tf_ulp/.ulp_nic_flow.o.cmd tf_ulp/ulp_generic_flow_offload.o tf_ulp/.ulp_generic_flow_offload.o.cmd tf_ulp/bnxt_tf_tc_shim.o tf_ulp/.bnxt_tf_tc_shim.o.cmd tf_ulp/ulp_tc_rte_flow_gen.o tf_ulp/.ulp_tc_rte_flow_gen.o.cmd tf_ulp/ulp_alloc_tbl.o tf_ulp/.ulp_alloc_tbl.o.cmd
+	-rm -f tf_ulp/*.o tf_ulp/.*.o.cmd
+	-rm -f tf_ulp/generic_templates/ulp_template_db_wh_plus_class.o tf_ulp/generic_templates/ulp_template_db_wh_plus_act.o tf_ulp/generic_templates/ulp_template_db_thor_class.o tf_ulp/generic_templates/ulp_template_db_thor_act.o tf_ulp/generic_templates/ulp_template_db_tbl.o tf_ulp/generic_templates/ulp_template_db_thor2_class.o  tf_ulp/generic_templates/ulp_template_db_thor2_act.o tf_ulp/generic_templates/ulp_template_db_class.o  tf_ulp/generic_templates/ulp_template_db_act.o tf_ulp/generic_templates/.*.cmd
+

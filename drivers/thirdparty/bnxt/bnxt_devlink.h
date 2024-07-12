@@ -1,7 +1,7 @@
 /* Broadcom NetXtreme-C/E network driver.
  *
  * Copyright (c) 2017-2018 Broadcom Limited
- * Copyright (c) 2018-2021 Broadcom Inc.
+ * Copyright (c) 2018-2022 Broadcom Inc.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -10,6 +10,10 @@
 
 #ifndef BNXT_DEVLINK_H
 #define BNXT_DEVLINK_H
+
+#if defined(HAVE_DEVLINK_PARAM)
+#include <net/devlink.h>
+#endif
 
 #if defined(CONFIG_VF_REPS) || defined(HAVE_DEVLINK_PARAM)
 /* Struct to hold housekeeping info needed by devlink interface */
@@ -124,4 +128,6 @@ static inline void bnxt_dl_remote_reload(struct bnxt *bp)
 
 int bnxt_hwrm_nvm_get_var(struct bnxt *bp, dma_addr_t data_dma_addr,
 			  u16 offset, u16 dim, u16 index, u16 num_bits);
+char *bnxt_health_severity_str(enum bnxt_health_severity severity);
+char *bnxt_health_remedy_str(enum bnxt_health_remedy remedy);
 #endif /* BNXT_DEVLINK_H */

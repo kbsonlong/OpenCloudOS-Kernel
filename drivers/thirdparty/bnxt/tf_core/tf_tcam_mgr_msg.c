@@ -122,7 +122,7 @@ int tf_tcam_mgr_alloc_msg(struct tf *tfp, struct tf_dev_info *dev,
 	mgr_parms.type	     = tcam_types[parms->type];
 	mgr_parms.hcapi_type = hcapi_type[parms->type];
 	mgr_parms.key_size   = parms->key_size;
-	if (parms->priority > TF_TCAM_PRIORITY_MAX)
+	if (parms->priority >= TF_TCAM_PRIORITY_MAX)
 		mgr_parms.priority = 0;
 	else
 		mgr_parms.priority = TF_TCAM_PRIORITY_MAX - parms->priority - 1;

@@ -1,7 +1,7 @@
 /* Broadcom NetXtreme-C/E network driver.
  *
  * Copyright (c) 2016-2018 Broadcom Limited
- * Copyright (c) 2018-2021 Broadcom Inc.
+ * Copyright (c) 2018-2023 Broadcom Inc.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -25,11 +25,184 @@
 #include "bnxt_devlink.h"
 #include "bnxt_tc.h"
 #include "bnxt_ulp_flow.h"
+#include "bnxt_tf_common.h"
+#include "tfc.h"
+#include "tfc_debug.h"
 
 /* Synchronize TF ULP port operations.
  * TBD: Revisit this global lock and consider making this a per-adapter lock.
  */
 DEFINE_MUTEX(tf_port_lock);
+
+#if defined(CONFIG_VF_REPS) || defined(CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD)
+/* This function removes a FID from the AFM session and designates whether
+ * it is an endpoint or representor to the firmware based on the type field
+ * passed into the HWRM message.
+ */
+int bnxt_hwrm_release_afm_func(struct bnxt *bp, u16 fid, u16 rfid,
+			       u8 type, u32 flags)
+{
+	struct hwrm_cfa_release_afm_func_input *req;
+	int rc;
+
+	rc = hwrm_req_init(bp, req, HWRM_CFA_RELEASE_AFM_FUNC);
+
+	req->fid = cpu_to_le16(fid);
+	req->rfid = cpu_to_le16(rfid);
+	req->flags = cpu_to_le16(flags);
+	req->type = type;
+
+	rc = hwrm_req_send(bp, req);
+	return rc;
+}
+
+/* This function initializes Truflow feature which enables host based
+ * flow offloads. The flag argument provides information about the TF
+ * consumer and a reference to the consumer is set in bp->tf_flags.
+ * The initialization is done only once when the first consumer calls
+ * this function.
+ */
+int bnxt_tf_port_init(struct bnxt *bp, u16 flag)
+{
+	int rc;
+
+	mutex_lock(&tf_port_lock);
+	if (bp->tf_flags & BNXT_TF_FLAG_INITIALIZED) {
+		/* TF already initialized; just set the in-use flag
+		 * for the specific consumer and return success.
+		 */
+		rc = 0;
+		goto exit;
+	}
+
+	if (!BNXT_TF_RX_NIC_FLOW_CAP(bp) && !BNXT_UDCC_CAP(bp) && BNXT_CHIP_P7(bp)) {
+		/* Need to release the Fid from AFM control if TF application */
+		rc = bnxt_hwrm_release_afm_func(bp, bp->pf.fw_fid,
+						bp->pf.fw_fid,
+						CFA_RELEASE_AFM_FUNC_REQ_TYPE_RFID,
+						0);
+		if (rc) {
+			netdev_dbg(bp->dev, "Failed in hwrm release afm func:%u rc=%d\n",
+				   bp->pf.fw_fid, rc);
+			goto exit;
+		}
+		netdev_dbg(bp->dev, "Released RFID:%d\n", bp->pf.fw_fid);
+	}
+	rc = bnxt_ulp_port_init(bp);
+exit:
+	if (!rc) {
+		bp->tf_flags |= flag;
+		if (!(bp->tf_flags & BNXT_TF_FLAG_INITIALIZED))
+			bp->tf_flags |= BNXT_TF_FLAG_INITIALIZED;
+
+	} else {
+		netdev_err(bp->dev, "Failed to initialize Truflow feature\n");
+	}
+	mutex_unlock(&tf_port_lock);
+	return rc;
+}
+
+/* This function allocates Truflow tfo structure */
+int bnxt_tfo_init(struct bnxt *bp)
+{
+	int rc;
+
+	mutex_lock(&tf_port_lock);
+	rc = bnxt_ulp_tfo_init(bp);
+	if (rc)
+		netdev_err(bp->dev, "Failed to allocate Truflow structure\n");
+	mutex_unlock(&tf_port_lock);
+	return rc;
+}
+
+void bnxt_tfo_deinit(struct bnxt *bp)
+{
+	mutex_lock(&tf_port_lock);
+	bnxt_ulp_tfo_deinit(bp);
+	mutex_unlock(&tf_port_lock);
+}
+
+static bool bnxt_is_tf_busy(struct bnxt *bp)
+{
+	return (bp->tf_flags &
+		(BNXT_TF_FLAG_NICFLOW |
+		 BNXT_TF_FLAG_SWITCHDEV |
+		 BNXT_TF_FLAG_DEVLINK));
+}
+
+/* Uninitialize TF. The flag argument represents the TF consumer
+ * so that the reference held in bp->tf_flags earlier can be
+ * released. TF is uninitialized when there are no more active
+ * consumers. The flag value of NONE(0) overrides this logic and
+ * uninits regardless of any active consumers (e.g during rmmod).
+ */
+void bnxt_tf_port_deinit(struct bnxt *bp, u16 flag)
+{
+	mutex_lock(&tf_port_lock);
+
+	/* Not initialized; nothing to do */
+	if (!(bp->flags & BNXT_TF_FLAG_INITIALIZED))
+		goto done;
+
+	/* Clear in-use flag for the specific consumer */
+	if (flag)
+		bp->tf_flags &= ~flag;
+
+	/* Are there other TF consumers? */
+	if (bnxt_is_tf_busy(bp) && flag)
+		goto done;
+
+	/* Ok to deinit */
+	bnxt_ulp_port_deinit(bp);
+	bp->tf_flags &= ~BNXT_TF_FLAG_INITIALIZED;
+
+done:
+	mutex_unlock(&tf_port_lock);
+}
+
+void bnxt_custom_tf_port_init(struct bnxt *bp)
+{
+#ifdef CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD
+	if (bnxt_tc_is_switchdev_mode(bp))
+		return;
+	if (BNXT_PF(bp) && BNXT_TRUFLOW_EN(bp))
+		bnxt_tf_port_init(bp, BNXT_TF_FLAG_NONE);
+#endif
+	return;
+}
+
+void bnxt_custom_tf_port_deinit(struct bnxt *bp)
+{
+#ifdef CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD
+	if (bnxt_tc_is_switchdev_mode(bp))
+		return;
+	if (BNXT_PF(bp) && BNXT_TRUFLOW_EN(bp))
+		bnxt_tf_port_deinit(bp, BNXT_TF_FLAG_NONE);
+#endif
+	return;
+}
+
+int bnxt_devlink_tf_port_init(struct bnxt *bp)
+{
+	if (bp->dl_param_truflow)
+		return 0;
+
+	if (BNXT_PF(bp) && BNXT_TRUFLOW_EN(bp))
+		return bnxt_tf_port_init(bp, BNXT_TF_FLAG_DEVLINK);
+
+	return -EOPNOTSUPP;
+}
+
+void bnxt_devlink_tf_port_deinit(struct bnxt *bp)
+{
+	if (!bp->dl_param_truflow)
+		return;
+
+	if (BNXT_PF(bp) && BNXT_TRUFLOW_EN(bp))
+		bnxt_tf_port_deinit(bp, BNXT_TF_FLAG_DEVLINK);
+}
+
+#endif
 
 #ifdef CONFIG_VF_REPS
 
@@ -37,7 +210,7 @@ DEFINE_MUTEX(tf_port_lock);
 #define VF_IDX_INVALID			0xffff
 
 static int hwrm_cfa_vfr_alloc(struct bnxt *bp, u16 vf_idx,
-			      u16 *tx_cfa_action, u16 *rx_cfa_code)
+			      u32 *tx_cfa_action, u16 *rx_cfa_code)
 {
 	struct hwrm_cfa_vfr_alloc_output *resp;
 	struct hwrm_cfa_vfr_alloc_input *req;
@@ -78,8 +251,8 @@ static int hwrm_cfa_vfr_free(struct bnxt *bp, u16 vf_idx)
 	return rc;
 }
 
-int bnxt_hwrm_vfr_qcfg(struct bnxt *bp, struct bnxt_vf_rep *vf_rep,
-		       u16 *max_mtu)
+static int bnxt_hwrm_vfr_qcfg(struct bnxt *bp, struct bnxt_vf_rep *vf_rep,
+			      u16 *max_mtu)
 {
 	struct hwrm_func_qcfg_output *resp;
 	struct hwrm_func_qcfg_input *req;
@@ -93,8 +266,10 @@ int bnxt_hwrm_vfr_qcfg(struct bnxt *bp, struct bnxt_vf_rep *vf_rep,
 
 	rcu_read_lock();
 	vf = rcu_dereference(bp->pf.vf);
-	if (!vf)
+	if (!vf) {
+		rcu_read_unlock();
 		return -EINVAL;
+	}
 	req->fid = vf[vf_rep->vf_idx].fw_fid;
 	rcu_read_unlock();
 	resp = hwrm_req_hold(bp, req);
@@ -151,9 +326,8 @@ static netdev_tx_t bnxt_vf_rep_xmit(struct sk_buff *skb,
 	return rc;
 }
 
-static void
-bnxt_vf_rep_get_stats64(struct net_device *dev,
-			struct rtnl_link_stats64 *stats)
+static void bnxt_vf_rep_get_stats64(struct net_device *dev,
+				    struct rtnl_link_stats64 *stats)
 {
 	struct bnxt_vf_rep *vf_rep = netdev_priv(dev);
 
@@ -164,9 +338,6 @@ bnxt_vf_rep_get_stats64(struct net_device *dev,
 	stats->rx_bytes = vf_rep->rx_stats.bytes;
 	stats->tx_packets = vf_rep->tx_stats.packets;
 	stats->tx_bytes = vf_rep->tx_stats.bytes;
-
-	/* add VF stats to the VF-Rep stats */
-	bnxt_get_vf_stats(vf_rep->bp, vf_rep->vf_idx, stats);
 }
 
 #ifdef CONFIG_BNXT_FLOWER_OFFLOAD
@@ -341,8 +512,12 @@ struct net_device *bnxt_tf_get_vf_rep(struct bnxt *bp,
 	int rc;
 
 	if (bp->cfa_code_map && BNXT_PF(bp)) {
-		rc = bnxt_ulp_get_mark_from_cfacode(bp, rxcmp1, tpa_info,
-						    &mark_id);
+		if (BNXT_CHIP_P7(bp))
+			rc = bnxt_ulp_get_mark_from_cfacode_p7(bp, rxcmp1, tpa_info,
+							       &mark_id);
+		else
+			rc = bnxt_ulp_get_mark_from_cfacode(bp, rxcmp1, tpa_info,
+							    &mark_id);
 		if (rc)
 			return NULL;
 		/* mark_id is endpoint vf's fw fid */
@@ -350,6 +525,7 @@ struct net_device *bnxt_tf_get_vf_rep(struct bnxt *bp,
 		if (vf_idx != VF_IDX_INVALID)
 			return bp->vf_reps[vf_idx]->dev;
 	}
+
 	return NULL;
 }
 
@@ -383,8 +559,8 @@ static int bnxt_vf_rep_get_phys_port_name(struct net_device *dev, char *buf,
 static void bnxt_vf_rep_get_drvinfo(struct net_device *dev,
 				    struct ethtool_drvinfo *info)
 {
-	strlcpy(info->driver, DRV_MODULE_NAME, sizeof(info->driver));
-	strlcpy(info->version, DRV_MODULE_VERSION, sizeof(info->version));
+	strscpy(info->driver, DRV_MODULE_NAME, sizeof(info->driver));
+	strscpy(info->version, DRV_MODULE_VERSION, sizeof(info->version));
 }
 
 #ifdef HAVE_NDO_GET_PORT_PARENT_ID
@@ -417,8 +593,87 @@ static const struct switchdev_ops bnxt_vf_rep_switchdev_ops = {
 };
 #endif
 
+static const char *const bnxt_vf_rep_stats_str[] = {
+	"vport_rx_packets",
+	"vport_rx_bytes",
+	"vport_tx_packets",
+	"vport_tx_bytes",
+	"vport_rx_errors",
+	"vport_rx_discards",
+	"vport_tx_discards",
+	"vport_rx_tpa_pkt",
+	"vport_rx_tpa_bytes",
+	"vport_rx_tpa_errors"
+};
+
+#define	BNXT_VF_REP_NUM_COUNTERS	ARRAY_SIZE(bnxt_vf_rep_stats_str)
+static int bnxt_get_vf_rep_sset_count(struct net_device *dev, int sset)
+{
+	switch (sset) {
+	case ETH_SS_STATS:
+		return BNXT_VF_REP_NUM_COUNTERS;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static void bnxt_get_vf_rep_strings(struct net_device *dev, u32 stringset, u8 *buf)
+{
+	u32 i;
+
+	switch (stringset) {
+	case ETH_SS_STATS:
+		for (i = 0; i < BNXT_VF_REP_NUM_COUNTERS; i++) {
+			sprintf(buf, "%s", bnxt_vf_rep_stats_str[i]);
+			buf += ETH_GSTRING_LEN;
+		}
+		break;
+	default:
+		netdev_err(dev, "%s invalid request %x\n", __func__, stringset);
+		break;
+	}
+}
+
+static void bnxt_get_vf_rep_ethtool_stats(struct net_device *dev,
+					  struct ethtool_stats *stats, u64 *buf)
+{
+	int buf_size = BNXT_VF_REP_NUM_COUNTERS * sizeof(u64);
+	struct bnxt_vf_rep *vf_rep = netdev_priv(dev);
+	struct bnxt_vf_info *vf;
+	u64 *sw;
+
+	if (!vf_rep || !vf_rep->bp)
+		return;
+
+	memset(buf, 0, buf_size);
+
+	rcu_read_lock();
+	vf = rcu_dereference(vf_rep->bp->pf.vf);
+	if (!vf) {
+		rcu_read_unlock();
+		return;
+	}
+	sw = vf[vf_rep->vf_idx].stats.sw_stats;
+
+	buf[0] = bnxt_add_ring_rx_pkts(sw);
+	buf[1] = bnxt_add_ring_rx_bytes(sw);
+	buf[2] = bnxt_add_ring_tx_pkts(sw);
+	buf[3] = bnxt_add_ring_tx_bytes(sw);
+	buf[4] = BNXT_GET_RING_STATS64(sw, rx_error_pkts);
+	buf[5] = BNXT_GET_RING_STATS64(sw, rx_discard_pkts);
+	buf[6] = BNXT_GET_RING_STATS64(sw, tx_error_pkts) +
+			BNXT_GET_RING_STATS64(sw, tx_discard_pkts);
+	buf[7] = BNXT_GET_RING_STATS64(sw, tpa_pkts);
+	buf[8] = BNXT_GET_RING_STATS64(sw, tpa_bytes);
+	buf[9] = BNXT_GET_RING_STATS64(sw, tpa_aborts);
+	rcu_read_unlock();
+}
+
 static const struct ethtool_ops bnxt_vf_rep_ethtool_ops = {
-	.get_drvinfo		= bnxt_vf_rep_get_drvinfo
+	.get_drvinfo		= bnxt_vf_rep_get_drvinfo,
+	.get_ethtool_stats      = bnxt_get_vf_rep_ethtool_stats,
+	.get_strings            = bnxt_get_vf_rep_strings,
+	.get_sset_count         = bnxt_get_vf_rep_sset_count,
 };
 
 static const struct net_device_ops bnxt_vf_rep_netdev_ops = {
@@ -519,27 +774,29 @@ int bnxt_hwrm_cfa_pair_free(struct bnxt *bp, void *vfr)
 	if (rc)
 		return rc;
 
-	netdev_info(bp->dev, "VFR %d freed\n", rep_bp->vf_idx);
+	netdev_dbg(bp->dev, "VFR %d freed\n", rep_bp->vf_idx);
 	return 0;
 }
 
 static void __bnxt_tf_free_one_vf_rep(struct bnxt *bp,
 				      struct bnxt_vf_rep *vf_rep)
 {
-	bnxt_ulp_free_vf_rep(bp, vf_rep);
+	if (BNXT_CHIP_P7(bp))
+		bnxt_ulp_free_vf_rep_p7(bp, vf_rep);
+	else
+		bnxt_ulp_free_vf_rep(bp, vf_rep);
 }
 
-/* Called when the parent PF interface is closed:
- * As the mode transition from SWITCHDEV to LEGACY
- * happens under the rtnl_lock() this routine is safe
- * under the rtnl_lock()
- */
+/* Called when the parent PF interface is closed. */
 void bnxt_vf_reps_close(struct bnxt *bp)
 {
 	struct bnxt_vf_rep *vf_rep;
 	u16 num_vfs, i;
 
 	if (!bnxt_tc_is_switchdev_mode(bp))
+		return;
+
+	if (!bp->cfa_code_map)
 		return;
 
 	num_vfs = pci_num_vf(bp->pdev);
@@ -550,16 +807,15 @@ void bnxt_vf_reps_close(struct bnxt *bp)
 	}
 }
 
-/* Called when the parent PF interface is opened (re-opened):
- * As the mode transition from SWITCHDEV to LEGACY
- * happen under the rtnl_lock() this routine is safe
- * under the rtnl_lock()
- */
+/* Called when the parent PF interface is opened (re-opened) */
 void bnxt_vf_reps_open(struct bnxt *bp)
 {
 	int i;
 
 	if (!bnxt_tc_is_switchdev_mode(bp))
+		return;
+
+	if (!bp->cfa_code_map)
 		return;
 
 	for (i = 0; i < pci_num_vf(bp->pdev); i++) {
@@ -619,13 +875,6 @@ static void __bnxt_vf_reps_destroy(struct bnxt *bp)
 	bp->vf_reps = NULL;
 }
 
-void bnxt_tf_port_deinit(struct bnxt *bp)
-{
-	mutex_lock(&tf_port_lock);
-	bnxt_ulp_port_deinit(bp);
-	mutex_unlock(&tf_port_lock);
-}
-
 void bnxt_vf_reps_destroy(struct bnxt *bp)
 {
 	bool closed = false;
@@ -647,25 +896,26 @@ void bnxt_vf_reps_destroy(struct bnxt *bp)
 	/* un-publish cfa_code_map so that RX path can't see it anymore */
 	kfree(bp->cfa_code_map);
 	bp->cfa_code_map = NULL;
-	bp->eswitch_mode = DEVLINK_ESWITCH_MODE_LEGACY;
 
-	if (closed)
+	if (closed) {
+		/* Temporarily set legacy mode to avoid re-opening
+		 * representors and restore switchdev mode after that.
+		 */
+		bp->eswitch_mode = DEVLINK_ESWITCH_MODE_LEGACY;
 		bnxt_open_nic(bp, false, false);
+		bp->eswitch_mode = DEVLINK_ESWITCH_MODE_SWITCHDEV;
+	}
 	rtnl_unlock();
 
 	/* Need to call vf_reps_destroy() outside of rntl_lock
 	 * as unregister_netdev takes rtnl_lock
 	 */
 	__bnxt_vf_reps_destroy(bp);
-
-	if (BNXT_TRUFLOW_EN(bp))
-		bnxt_tf_port_deinit(bp);
 }
 
 /* Free the VF-Reps in firmware, during firmware hot-reset processing.
  * Note that the VF-Rep netdevs are still active (not unregistered) during
- * this process. As the mode transition from SWITCHDEV to LEGACY happens
- * under the rtnl_lock() this routine is safe under the rtnl_lock().
+ * this process.
  */
 void bnxt_vf_reps_free(struct bnxt *bp)
 {
@@ -721,15 +971,40 @@ static int bnxt_alloc_tf_vf_rep(struct bnxt *bp, struct bnxt_vf_rep *vf_rep,
 	struct bnxt_vf_info *vf;
 	int rc;
 
-	rc = bnxt_ulp_alloc_vf_rep(bp, vf_rep);
-	if (rc)
-		return rc;
+	if (!BNXT_CHIP_P7(bp)) {
+		rc = bnxt_ulp_alloc_vf_rep(bp, vf_rep);
+		if (rc)
+			return rc;
+	}
 
 	rcu_read_lock();
 	vf = rcu_dereference(bp->pf.vf);
 	if (vf)
 		cfa_code_map[vf[vf_rep->vf_idx].fw_fid] = vf_rep->vf_idx;
 	rcu_read_unlock();
+
+	/* ulp_mapper_bd_act_set requires cfa_code_map to be set up
+	 * so it can locate the vfr. So the allocation for vf reps for
+	 * P7 is called after the vf idx is set up in the code map.
+	 */
+	if (BNXT_CHIP_P7(bp)) {
+		rc = bnxt_ulp_alloc_vf_rep_p7(bp, vf_rep);
+		if (rc)
+			return rc;
+	}
+
+	return 0;
+}
+
+static int bnxt_vfrep_cfact_update(struct bnxt *bp, struct bnxt_vf_rep *vf_rep)
+{
+	vf_rep->dst = metadata_dst_alloc(0, METADATA_HW_PORT_MUX, GFP_KERNEL);
+	if (!vf_rep->dst)
+		return -ENOMEM;
+
+	/* only cfa_action is needed to mux a packet while TXing */
+	vf_rep->dst->u.port_info.port_id = vf_rep->tx_cfa_action;
+	vf_rep->dst->u.port_info.lower_dev = bp->dev;
 
 	return 0;
 }
@@ -751,21 +1026,15 @@ static int bnxt_alloc_vf_rep(struct bnxt *bp, struct bnxt_vf_rep *vf_rep,
 			return rc;
 	}
 
-	vf_rep->dst = metadata_dst_alloc(0, METADATA_HW_PORT_MUX, GFP_KERNEL);
-	if (!vf_rep->dst)
-		return -ENOMEM;
-
-	/* only cfa_action is needed to mux a packet while TXing */
-	vf_rep->dst->u.port_info.port_id = vf_rep->tx_cfa_action;
-	vf_rep->dst->u.port_info.lower_dev = bp->dev;
+	if (!BNXT_CHIP_P7(bp))
+		return bnxt_vfrep_cfact_update(bp, vf_rep);
 
 	return 0;
 }
 
 /* Allocate the VF-Reps in firmware, during firmware hot-reset processing.
  * Note that the VF-Rep netdevs are still active (not unregistered) during
- * this process. As the mode transition from SWITCHDEV to LEGACY happens
- * under the rtnl_lock() this routine is safe under the rtnl_lock().
+ * this process.
  */
 int bnxt_vf_reps_alloc(struct bnxt *bp)
 {
@@ -847,22 +1116,7 @@ static void bnxt_vf_rep_netdev_init(struct bnxt *bp, struct bnxt_vf_rep *vf_rep,
 #endif
 }
 
-/* This function initializes Truflow feature which enables host based
- * flow offloads.
- */
-int bnxt_tf_port_init(struct bnxt *bp)
-{
-	int rc;
-
-	mutex_lock(&tf_port_lock);
-	rc = bnxt_ulp_port_init(bp);
-	if (rc)
-		netdev_err(bp->dev, "Failed to initialize Truflow feature\n");
-	mutex_unlock(&tf_port_lock);
-	return rc;
-}
-
-static int bnxt_vf_reps_create(struct bnxt *bp)
+int bnxt_vf_reps_create(struct bnxt *bp)
 {
 	u16 *cfa_code_map = NULL, num_vfs = pci_num_vf(bp->pdev);
 	struct bnxt_vf_rep *vf_rep;
@@ -886,10 +1140,12 @@ static int bnxt_vf_reps_create(struct bnxt *bp)
 	for (i = 0; i < MAX_CFA_CODE; i++)
 		cfa_code_map[i] = VF_IDX_INVALID;
 
-	if (BNXT_TRUFLOW_EN(bp)) {
-		rc = bnxt_tf_port_init(bp);
-		if (rc)
-			goto tf_init_err;
+	if (BNXT_CHIP_P7(bp)) {
+		/* ONLY for THOR2, publish cfa_code_map before all VFs are
+		 * initialized, so default rules can run and use it when required.
+		 * Note: code maps are inited to "invalid" by default.
+		 */
+		bp->cfa_code_map = cfa_code_map;
 	}
 
 	for (i = 0; i < num_vfs; i++) {
@@ -933,15 +1189,11 @@ static int bnxt_vf_reps_create(struct bnxt *bp)
 
 	/* publish cfa_code_map only after all VF-reps have been initialized */
 	bp->cfa_code_map = cfa_code_map;
-	bp->eswitch_mode = DEVLINK_ESWITCH_MODE_SWITCHDEV;
 	netif_keep_dst(bp->dev);
 	return 0;
 
-tf_init_err:
-	if (BNXT_TRUFLOW_EN(bp))
-		mutex_unlock(&tf_port_lock);
 err:
-	netdev_err(bp->dev, "Failed to initialize SWITCHDEV mode\n");
+	netdev_err(bp->dev, "Failed to initialize SWITCHDEV mode, rc[%d]\n", rc);
 	kfree(cfa_code_map);
 	__bnxt_vf_reps_destroy(bp);
 	return rc;
@@ -966,9 +1218,16 @@ int bnxt_dl_eswitch_mode_set(struct devlink *devlink, u16 mode)
 	struct bnxt *bp = bnxt_get_bp_from_dl(devlink);
 	int rc = 0;
 
-	/* If we are going to enable switchdev mode,
-	 * allocate memory for VF stats before that.
-	 */
+	if (BNXT_TF_RX_NIC_FLOW_CAP(bp) && (mode == DEVLINK_ESWITCH_MODE_SWITCHDEV)) {
+		/*
+		 * Switchdev mode unsupported if NIC flow capable.  Currently NIC flow
+		 * is only available on Thor2 with special UDCC build
+		 */
+		netdev_dbg(bp->dev,
+			   "Switchdev mode not supported when NIC flows are enabled\n");
+		return -EOPNOTSUPP;
+	}
+
 	if (mode == DEVLINK_ESWITCH_MODE_SWITCHDEV) {
 		rtnl_lock();
 		if (!netif_running(bp->dev)) {
@@ -977,8 +1236,13 @@ int bnxt_dl_eswitch_mode_set(struct devlink *devlink, u16 mode)
 			rtnl_unlock();
 			return -EINVAL;
 		}
+		if (bp->sriov_cfg) {
+			netdev_info(bp->dev,
+				    "SRIOV is being configured, cannot set switchdev mode\n");
+			rtnl_unlock();
+			return -EBUSY;
+		}
 		rtnl_unlock();
-		bnxt_alloc_vf_stats_mem(bp);
 	}
 
 	mutex_lock(&bp->vf_rep_lock);
@@ -993,6 +1257,8 @@ int bnxt_dl_eswitch_mode_set(struct devlink *devlink, u16 mode)
 	switch (mode) {
 	case DEVLINK_ESWITCH_MODE_LEGACY:
 		bnxt_vf_reps_destroy(bp);
+		if (BNXT_TRUFLOW_EN(bp))
+			bnxt_tf_port_deinit(bp, BNXT_TF_FLAG_SWITCHDEV);
 		break;
 
 	case DEVLINK_ESWITCH_MODE_SWITCHDEV:
@@ -1001,13 +1267,21 @@ int bnxt_dl_eswitch_mode_set(struct devlink *devlink, u16 mode)
 			rc = -ENOTSUPP;
 			goto done;
 		}
-
-		if (pci_num_vf(bp->pdev) == 0) {
-			netdev_info(bp->dev, "Enable VFs before setting switchdev mode\n");
-			rc = -EPERM;
+		if (bp->eswitch_disabled) {	/* PCI remove in progress */
+			netdev_warn(bp->dev, "SWITCHDEV mode transition is disabled\n");
+			rc = -EOPNOTSUPP;
 			goto done;
 		}
-		rc = bnxt_vf_reps_create(bp);
+
+		if (BNXT_TRUFLOW_EN(bp)) {
+			rc = bnxt_tf_port_init(bp, BNXT_TF_FLAG_SWITCHDEV);
+			if (rc)
+				goto done;
+		}
+
+		/* Create representors for existing VFs */
+		if (pci_num_vf(bp->pdev) > 0)
+			rc = bnxt_vf_reps_create(bp);
 		break;
 
 	default:
@@ -1015,13 +1289,15 @@ int bnxt_dl_eswitch_mode_set(struct devlink *devlink, u16 mode)
 		goto done;
 	}
 done:
+	if (!rc)
+		bp->eswitch_mode = mode;
 	mutex_unlock(&bp->vf_rep_lock);
-	/* If we switched back to legacy mode, free VF stats memory. */
-	if (bp->eswitch_mode == DEVLINK_ESWITCH_MODE_LEGACY)
-		bnxt_free_vf_stats_mem(bp);
 	return rc;
 }
 
+#endif /* CONFIG_VF_REPS */
+
+#if defined(CONFIG_VF_REPS) || defined(CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD)
 int bnxt_hwrm_get_dflt_vnic_svif(struct bnxt *bp, u16 fid,
 				 u16 *vnic_id, u16 *svif)
 {
@@ -1063,5 +1339,56 @@ err:
 	hwrm_req_drop(bp, req);
 	return rc;
 }
+#endif /* CONFIG_VF_REPS || CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD */
 
-#endif /* CONFIG_VF_REPS */
+#ifdef CONFIG_DEBUG_FS
+static char *dir_str[] = {"rx", "tx"};
+
+static int bs_show(struct seq_file *m, void *unused)
+{
+	struct bnxt *bp = dev_get_drvdata(m->private);
+	char dir_str_req[32];
+	int tsid;
+	int dir;
+	int rc;
+
+	rc = sscanf(m->file->f_path.dentry->d_name.name,
+		    "%d-%s", &tsid, dir_str_req);
+	if (rc < 0) {
+		seq_puts(m, "Failed to scan file name\n");
+		return 0;
+	}
+
+	if (strcmp(dir_str[0], dir_str_req) == 0)
+		dir = CFA_DIR_RX;
+	else
+		dir = CFA_DIR_TX;
+
+	seq_printf(m, "ts:%d(%d) dir:%d(%d)\n",
+		   tsid, bp->bs_data[dir].tsid,
+		   dir,
+		   bp->bs_data[dir].dir);
+	tfc_em_show(m, bp->tfp, tsid, dir);
+	return 0;
+}
+
+void bnxt_tf_debugfs_create_files(struct bnxt *bp, u8 tsid, struct dentry *port_dir)
+{
+	char name[32];
+	int dir;
+
+	for (dir = 0; dir < CFA_DIR_MAX; dir++) {
+		/* Format is: tablescope-dir */
+		sprintf(name, "%d-%s",
+			tsid, dir_str[dir]);
+		bp->bs_data[dir].tsid = tsid;
+		bp->bs_data[dir].dir  = dir;
+		dev_set_drvdata(&bp->dev->dev, bp);
+		if (!debugfs_lookup(name, port_dir))
+			debugfs_create_devm_seqfile(&bp->dev->dev,
+						    name,
+						    port_dir,
+						    bs_show);
+	}
+}
+#endif /* CONFIG_DEBUG_FS */

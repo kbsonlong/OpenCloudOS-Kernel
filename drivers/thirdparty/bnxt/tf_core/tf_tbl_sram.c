@@ -16,6 +16,10 @@
 #include "tf_device.h"
 #include "cfa_resource_types.h"
 
+#define TF_TBL_PTR_TO_RM(new_idx, idx, base, shift) {		\
+		*(new_idx) = (((idx) >> (shift)) - (base));	\
+}
+
 /**
  * tf_sram_tbl_get_info_parms parameter definition
  *
@@ -307,13 +311,16 @@ int tf_tbl_sram_set(struct tf *tfp, struct tf_tbl_set_parms *parms)
 {
 	struct tf_sram_mgr_is_allocated_parms aparms = { 0 };
 	struct tf_tbl_sram_get_info_parms iparms = { 0 };
+	struct tf_rm_is_allocated_parms raparms = { 0 };
 	struct tf_rm_get_hcapi_parms hparms = { 0 };
 	struct tbl_rm_db *tbl_db;
 	void *sram_handle = NULL;
+	u16 base = 0, shift = 0;
 	struct tf_dev_info *dev;
 	void *tbl_db_ptr = NULL;
 	struct tf_session *tfs;
 	bool allocated = 0;
+	int rallocated = 0;
 	u8 fw_session_id;
 	u16 hcapi_type;
 	int rc;
@@ -359,19 +366,55 @@ int tf_tbl_sram_set(struct tf *tfp, struct tf_tbl_set_parms *parms)
 		return rc;
 	}
 
-	aparms.sram_offset = parms->idx;
-	aparms.slice_size = iparms.slice_size;
-	aparms.bank_id = iparms.bank_id;
-	aparms.dir = parms->dir;
-	aparms.is_allocated = &allocated;
-	rc = tf_sram_mgr_is_allocated(sram_handle, &aparms);
-	if (rc || !allocated) {
-		netdev_dbg(tfp->bp->dev,
-			   "%s: Entry not allocated:%s idx(%d):(%d)\n",
-			   tf_dir_2_str(parms->dir),
-			   tf_tbl_type_2_str(parms->type), parms->idx, rc);
-		rc = -ENOMEM;
-		return rc;
+	if (tf_session_is_shared_session(tfs)) {
+		/* Only get table info if required for the device */
+		if (dev->ops->tf_dev_get_tbl_info) {
+			rc = dev->ops->tf_dev_get_tbl_info(tfp,
+							   tbl_db->tbl_db[parms->dir],
+							   parms->type,
+							   &base,
+							   &shift);
+			if (rc) {
+				netdev_dbg(tfp->bp->dev,
+					   "%s: Failed to get table info:%d\n",
+					   tf_dir_2_str(parms->dir),
+					   parms->type);
+				return rc;
+			}
+		}
+		TF_TBL_PTR_TO_RM(&raparms.index, parms->idx, base, shift);
+
+		raparms.rm_db = tbl_db->tbl_db[parms->dir];
+		raparms.subtype = parms->type;
+		raparms.allocated = &rallocated;
+		rc = tf_rm_is_allocated(&raparms);
+		if (rc)
+			return rc;
+
+		if (rallocated != TF_RM_ALLOCATED_ENTRY_IN_USE) {
+			netdev_dbg(tfp->bp->dev,
+				   "%s, Invalid index, type:%s, idx:%d\n",
+				   tf_dir_2_str(parms->dir),
+				   tf_tbl_type_2_str(parms->type),
+				   parms->idx);
+			return -EINVAL;
+		}
+	} else {
+		aparms.sram_offset = parms->idx;
+		aparms.slice_size = iparms.slice_size;
+		aparms.bank_id = iparms.bank_id;
+		aparms.dir = parms->dir;
+		aparms.is_allocated = &allocated;
+		rc = tf_sram_mgr_is_allocated(sram_handle, &aparms);
+		if (rc || !allocated) {
+			netdev_dbg(tfp->bp->dev,
+				   "%s: Entry not allocated:%s idx(%d):(%d)\n",
+				   tf_dir_2_str(parms->dir),
+				   tf_tbl_type_2_str(parms->type),
+				   parms->idx, rc);
+			rc = -ENOMEM;
+			return rc;
+		}
 	}
 
 	/* Set the entry */
@@ -484,9 +527,6 @@ int tf_tbl_sram_get(struct tf *tfp, struct tf_tbl_get_parms *parms)
 			   tf_tbl_type_2_str(parms->type), rc);
 		return rc;
 	}
-
-	if (parms->type == TF_TBL_TYPE_ACT_STATS_64)
-		clear_on_read = true;
 
 	/* Get the entry */
 	rc = tf_msg_get_tbl_entry(tfp, parms->dir, hcapi_type,

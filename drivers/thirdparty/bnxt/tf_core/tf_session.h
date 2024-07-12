@@ -43,6 +43,16 @@
  *			secondary process would come from the same version
  *			of an executable.
  * @session_id:		Session ID, allocated by FW on tf_open_session()
+ * @shared_session:	Boolean controlling the use and availability of
+ *			shared session. Shared session will allow the
+ *			application to share resources on the firmware side
+ *			without having to allocate them on firmware.
+ *			Additional private session core_data will be
+ *			allocated if this boolean is set to 'true', default
+ *			'false'.
+ * @shared_session_creator: This flag indicates the shared session on
+ *			firmware side is created by this session. Some
+ *			privileges may be assigned to this session.
  * @shadow_copy:	Boolean controlling the use and availability of
  *			shadow copy. Shadow copy will allow the TruFlow
  *			Core to keep track of resource content on the
@@ -91,6 +101,8 @@
 struct tf_session {
 	struct tf_session_version	ver;
 	union tf_session_id		session_id;
+	bool				shared_session;
+	bool				shared_session_creator;
 	bool				shadow_copy;
 	u8				ref_count;
 	u8				ref_count_attach;
@@ -379,6 +391,34 @@ int tf_session_get_db(struct tf *tfp, enum tf_module_type type,
  */
 int tf_session_set_db(struct tf *tfp, enum tf_module_type type,
 		      void *db_handle);
+
+/**
+ * Check if the session is shared session.
+ *
+ * @session: pointer to the session
+ *
+ * Returns:
+ *   - true if it is shared session
+ *   - false if it is not shared session
+ */
+static inline bool tf_session_is_shared_session(struct tf_session *tfs)
+{
+	return tfs->shared_session;
+}
+
+/**
+ * Check if the session is the shared session creator
+ *
+ * @session: pointer to the session
+ *
+ * Returns:
+ *   - true if it is the shared session creator
+ *   - false if it is not the shared session creator
+ */
+static inline bool tf_session_is_shared_session_creator(struct tf_session *tfs)
+{
+	return tfs->shared_session_creator;
+}
 
 /**
  * Get the pointer to the parent bnxt struct

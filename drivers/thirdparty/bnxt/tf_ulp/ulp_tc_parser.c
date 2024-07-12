@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-3-Clause
-/* Copyright(c) 2019-2021 Broadcom
+/* Copyright(c) 2019-2023 Broadcom
  * All rights reserved.
  */
 
@@ -15,8 +15,8 @@
 #include "ulp_mapper.h"
 #include "ulp_template_db_tbl.h"
 
+#if defined(CONFIG_BNXT_FLOWER_OFFLOAD) || defined(CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD)
 #ifdef CONFIG_BNXT_FLOWER_OFFLOAD
-
 /* Local defines for the parsing functions */
 #define ULP_VLAN_PRIORITY_SHIFT		13 /* First 3 bits */
 #define ULP_VLAN_PRIORITY_MASK		0x700
@@ -177,7 +177,9 @@ static unsigned int ulp_supported_keys =
 	 BIT(FLOW_DISSECTOR_KEY_ENC_IPV6_ADDRS) |
 	 BIT(FLOW_DISSECTOR_KEY_ENC_PORTS) |
 	 BIT(FLOW_DISSECTOR_KEY_ENC_KEYID));
+#endif
 
+#if defined(CONFIG_BNXT_FLOWER_OFFLOAD) || defined(CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD)
 /* Function to handle the post processing of the computed
  * fields for the interface.
  */
@@ -185,9 +187,10 @@ static void bnxt_ulp_comp_fld_intf_update(struct ulp_tc_parser_params
 					  *params)
 {
 	enum bnxt_ulp_direction_type dir;
-	u16 port_id, parif, svif;
+	u16 port_id, parif, svif, vf_roce;
 	u32 ifindex;
 	u32 mtype;
+	u8 udcc;
 
 	/* get the direction details */
 	dir = ULP_COMP_FLD_IDX_RD(params, BNXT_ULP_CF_IDX_DIRECTION);
@@ -201,14 +204,37 @@ static void bnxt_ulp_comp_fld_intf_update(struct ulp_tc_parser_params
 		return;
 	}
 
+	/* Set VF ROCE Support*/
+	if (ulp_port_db_vf_roce_get(params->ulp_ctx, port_id, &vf_roce)) {
+		netdev_dbg(params->ulp_ctx->bp->dev, "ParseErr:port_id %d is not valid\n",
+			   port_id);
+		return;
+	}
+	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_VF_ROCE_EN, vf_roce);
+
+	/* Set UDCC Support*/
+	if (ulp_port_db_udcc_get(params->ulp_ctx, port_id, &udcc)) {
+		netdev_dbg(params->ulp_ctx->bp->dev, "ParseErr:port_id %d is not valid\n",
+			   port_id);
+		return;
+	}
+	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_UDCC_EN, udcc);
+
 	if (dir == BNXT_ULP_DIR_INGRESS) {
 		/* Set port PARIF */
 		if (ulp_port_db_parif_get(params->ulp_ctx, ifindex,
-					  BNXT_ULP_PHY_PORT_PARIF, &parif)) {
+					  BNXT_ULP_DRV_FUNC_PARIF, &parif)) {
 			netdev_dbg(params->ulp_ctx->bp->dev,
 				   "ParseErr:ifindex is not valid\n");
 			return;
 		}
+		/* Note:
+		 * We save the drv_func_parif into CF_IDX of phy_port_parif,
+		 * since that index is currently referenced by ingress templates
+		 * for datapath flows. If in the future we change the parser to
+		 * save it in the CF_IDX of drv_func_parif we also need to update
+		 * the template.
+		 */
 		ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_PHY_PORT_PARIF,
 				    parif);
 
@@ -280,6 +306,11 @@ static int ulp_post_process_normal_flow(struct ulp_tc_parser_params *params)
 			       BNXT_ULP_FLOW_DIR_BITMASK_EGR);
 		ULP_BITMAP_SET(params->act_bitmap.bits,
 			       BNXT_ULP_FLOW_DIR_BITMASK_EGR);
+	} else {
+		ULP_BITMAP_SET(params->hdr_bitmap.bits,
+			       BNXT_ULP_FLOW_DIR_BITMASK_ING);
+		ULP_BITMAP_SET(params->act_bitmap.bits,
+			       BNXT_ULP_FLOW_DIR_BITMASK_ING);
 	}
 
 	/* Evaluate the VF to VF flag */
@@ -312,6 +343,16 @@ static int ulp_post_process_normal_flow(struct ulp_tc_parser_params *params)
 
 	/* Update the comp fld fid */
 	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_FID, params->fid);
+
+	/* Update the comp fld app_priority */
+	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_APP_PRIORITY, params->priority);
+
+	/* Update the comp fld em_for_ipv6 */
+	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_EM_FOR_TC,
+			    SUPPORT_CFA_EM_FOR_TC);
+
+	/* set the L2 context usage shall change it later */
+	ULP_BITMAP_SET(params->cf_bitmap, BNXT_ULP_CF_BIT_L2_CNTXT_ID);
 
 	/* Update the computed interface parameters */
 	bnxt_ulp_comp_fld_intf_update(params);
@@ -423,9 +464,19 @@ int ulp_tc_parser_implicit_match_port_process(struct ulp_tc_parser_params
 
 	/* Update the SVIF details */
 	rc = ulp_tc_parser_svif_set(params, ifindex, svif_mask);
+
+	/* If no ETH header match added for some chain filters,
+	 * add the SVIF as the only match header bit.
+	 */
+	if (!(ULP_BITMAP_ISSET(params->hdr_bitmap.bits, BNXT_ULP_HDR_BIT_O_ETH)) &&
+	    !(ULP_BITMAP_ISSET(params->hdr_bitmap.bits, BNXT_ULP_HDR_BIT_O_L2_FILTER)))
+		ULP_BITMAP_SET(params->hdr_bitmap.bits, BNXT_ULP_HDR_BIT_SVIF);
+
 	return rc;
 }
+#endif
 
+#ifdef CONFIG_BNXT_FLOWER_OFFLOAD
 static void bnxt_ulp_flow_rule_match(struct flow_rule *rule, unsigned int key,
 				     void *match)
 {
@@ -483,10 +534,7 @@ static struct flow_dissector_key_eth_addrs eth_addr_null = {
 	{ 0, 0, 0, 0, 0, 0 }		/* src */
 };
 
-/* If a VLAN or an IPV4 or an IPV6 match is specified,
- * or only n_proto has been specified (no IP match),
- * but without an ETH hdr match, and if an ETH hdr has not
- * been already added implicitly,  return true.
+/* Return true if eth addrs should be added implicitly.
  * Otherwise, return false.
  */
 static bool bnxt_ulp_tc_is_implicit_eth_addrs(struct ulp_tc_parser_params
@@ -494,18 +542,34 @@ static bool bnxt_ulp_tc_is_implicit_eth_addrs(struct ulp_tc_parser_params
 					      enum flow_dissector_key_id key,
 					      unsigned int used_keys)
 {
-	if ((used_keys & BIT(FLOW_DISSECTOR_KEY_ETH_ADDRS)) == 0 &&
-	    !params->implicit_eth_parsed &&
-	    (key == FLOW_DISSECTOR_KEY_VLAN ||
-	     (key == FLOW_DISSECTOR_KEY_IPV4_ADDRS &&
-	      params->addr_type ==  FLOW_DISSECTOR_KEY_IPV4_ADDRS) ||
-	     (key == FLOW_DISSECTOR_KEY_IPV6_ADDRS &&
-	      params->addr_type ==  FLOW_DISSECTOR_KEY_IPV6_ADDRS) ||
-	     (!params->addr_type && key == FLOW_DISSECTOR_KEY_BASIC &&
-	      (params->n_proto == cpu_to_be16(ETH_P_IP) ||
-	       params->n_proto == cpu_to_be16(ETH_P_IPV6)))))
-		return true;
+	/* ETH_ADDRS key is present in used_keys ? or have we
+	 * already added eth addrs implicitly ?
+	 */
+	if ((used_keys & BIT(FLOW_DISSECTOR_KEY_ETH_ADDRS)) ||
+	    params->implicit_eth_parsed)
+		return false;
 
+	switch (key) {
+	case FLOW_DISSECTOR_KEY_VLAN:
+	case FLOW_DISSECTOR_KEY_IP:
+		return true;
+	case FLOW_DISSECTOR_KEY_IPV4_ADDRS:
+		if (params->addr_type ==  FLOW_DISSECTOR_KEY_IPV4_ADDRS)
+			return true;
+		break;
+	case FLOW_DISSECTOR_KEY_IPV6_ADDRS:
+		if (params->addr_type ==  FLOW_DISSECTOR_KEY_IPV6_ADDRS)
+			return true;
+		break;
+	case FLOW_DISSECTOR_KEY_BASIC:
+		if (!params->addr_type &&
+		    (params->n_proto == cpu_to_be16(ETH_P_IP) ||
+		     params->n_proto == cpu_to_be16(ETH_P_IPV6)))
+			return true;
+		break;
+	default:
+		break;
+	}
 	return false;
 }
 
@@ -604,9 +668,11 @@ static bool bnxt_ulp_tc_is_implicit_tnl_ipv4_addrs(enum
 	return false;
 }
 
-static bool bnxt_ulp_tc_is_implicit_ipv4(u16 n_proto, unsigned int used_keys)
+static bool bnxt_ulp_tc_is_implicit_ipv4(struct ulp_tc_parser_params *params,
+					 unsigned int used_keys)
 {
-	if (n_proto == cpu_to_be16(ETH_P_IP) &&
+	if (!params->implicit_ipv4_parsed &&
+	    params->n_proto == cpu_to_be16(ETH_P_IP) &&
 	    (used_keys & BIT(FLOW_DISSECTOR_KEY_IP)) == 0 &&
 	    (used_keys & BIT(FLOW_DISSECTOR_KEY_IPV4_ADDRS)) == 0)
 		return true;
@@ -614,9 +680,11 @@ static bool bnxt_ulp_tc_is_implicit_ipv4(u16 n_proto, unsigned int used_keys)
 	return false;
 }
 
-static bool bnxt_ulp_tc_is_implicit_ipv6(u16 n_proto, unsigned int used_keys)
+static bool bnxt_ulp_tc_is_implicit_ipv6(struct ulp_tc_parser_params *params,
+					 unsigned int used_keys)
 {
-	if (n_proto == cpu_to_be16(ETH_P_IPV6) &&
+	if (!params->implicit_ipv6_parsed &&
+	    params->n_proto == cpu_to_be16(ETH_P_IPV6) &&
 	    (used_keys & BIT(FLOW_DISSECTOR_KEY_IP)) == 0 &&
 	    (used_keys & BIT(FLOW_DISSECTOR_KEY_IPV6_ADDRS)) == 0)
 		return true;
@@ -703,6 +771,9 @@ static int bnxt_ulp_tc_parse_implicit_ipv4(struct bnxt *bp,
 		return rc;
 
 	rc = bnxt_ulp_tc_parse_implicit_ipv4_addrs(bp, params);
+	if (rc != BNXT_TF_RC_SUCCESS)
+		return rc;
+	params->implicit_ipv4_parsed = true;
 	return rc;
 }
 
@@ -717,6 +788,9 @@ static int bnxt_ulp_tc_parse_implicit_ipv6(struct bnxt *bp,
 		return rc;
 
 	rc = bnxt_ulp_tc_parse_implicit_ipv6_addrs(bp, params);
+	if (rc != BNXT_TF_RC_SUCCESS)
+		return rc;
+	params->implicit_ipv6_parsed = true;
 	return rc;
 }
 
@@ -850,6 +924,14 @@ static int bnxt_ulp_tc_resolve_tnl_hdrs(struct bnxt *bp,
 		return BNXT_TF_RC_ERROR;
 }
 
+static bool bnxt_ulp_tc_is_l4_key(enum flow_dissector_key_id key)
+{
+	if (key == FLOW_DISSECTOR_KEY_PORTS || key == FLOW_DISSECTOR_KEY_TCP)
+		return true;
+
+	return false;
+}
+
 static int bnxt_ulp_tc_parse_pre_process(struct bnxt *bp,
 					 struct ulp_tc_parser_params *params,
 					 enum flow_dissector_key_id key,
@@ -873,6 +955,17 @@ static int bnxt_ulp_tc_parse_pre_process(struct bnxt *bp,
 		rc = bnxt_ulp_tc_parse_implicit_ip_ctrl(bp, params);
 		if (rc != BNXT_TF_RC_SUCCESS)
 			return rc;
+	}
+
+	if (bnxt_ulp_tc_is_l4_key(key)) {
+		if (bnxt_ulp_tc_is_implicit_eth_addrs(params,
+						      FLOW_DISSECTOR_KEY_BASIC,
+						      used_keys))
+			bnxt_ulp_tc_parse_implicit_eth_addrs(bp, params);
+		if (bnxt_ulp_tc_is_implicit_ipv4(params, used_keys))
+			bnxt_ulp_tc_parse_implicit_ipv4(bp, params);
+		else if (bnxt_ulp_tc_is_implicit_ipv6(params, used_keys))
+			bnxt_ulp_tc_parse_implicit_ipv6(bp, params);
 	}
 
 	if (params->ip_proto == IPPROTO_TCP &&
@@ -1037,10 +1130,6 @@ int bnxt_ulp_tc_parser_hdr_parse(struct bnxt *bp,
 	netdev_dbg(bp->dev, "%s: Used keys:0x%x\n", __func__, used_keys);
 	params->field_idx = BNXT_ULP_PROTO_HDR_SVIF_NUM;
 
-	/* Set the computed flags for no vlan tags before parsing */
-	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_O_NO_VTAG, 1);
-	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_I_NO_VTAG, 1);
-
 	/* Parse all the keys in the rule */
 	for (i = 0; i < NUM_DISSECTOR_KEYS; i++)  {
 		key = ulp_hdr_parse_sequence[i];
@@ -1058,9 +1147,9 @@ int bnxt_ulp_tc_parser_hdr_parse(struct bnxt *bp,
 	if (bnxt_ulp_tc_is_implicit_eth_addrs(params, FLOW_DISSECTOR_KEY_BASIC,
 					      used_keys))
 		bnxt_ulp_tc_parse_implicit_eth_addrs(bp, params);
-	if (bnxt_ulp_tc_is_implicit_ipv4(params->n_proto, used_keys))
+	if (bnxt_ulp_tc_is_implicit_ipv4(params, used_keys))
 		bnxt_ulp_tc_parse_implicit_ipv4(bp, params);
-	else if (bnxt_ulp_tc_is_implicit_ipv6(params->n_proto, used_keys))
+	else if (bnxt_ulp_tc_is_implicit_ipv6(params, used_keys))
 		bnxt_ulp_tc_parse_implicit_ipv6(bp, params);
 
 	/* update the implied SVIF */
@@ -1068,20 +1157,53 @@ int bnxt_ulp_tc_parser_hdr_parse(struct bnxt *bp,
 }
 
 /* Function to handle the implicit action port id */
-int ulp_tc_parser_implicit_act_port_process(struct ulp_tc_parser_params
-					     *params)
+int ulp_tc_parser_implicit_act_port_process(struct bnxt *bp,
+					    struct ulp_tc_parser_params
+					    *params)
 {
+#ifdef HAVE_FLOW_OFFLOAD_H
+	struct flow_action_entry implicit_port_act;
+#else
+	struct tcf_mirred implicit_port_act;
+#endif
 	/* Read the action port set bit */
 	if (ULP_COMP_FLD_IDX_RD(params, BNXT_ULP_CF_IDX_ACT_PORT_IS_SET)) {
 		/* Already set, so just exit */
 		return BNXT_TF_RC_SUCCESS;
 	}
 
-	/* TBD: Do we need to handle implicit port action in kernel mode ? */
-	return BNXT_TF_RC_ERROR;
+#ifdef HAVE_FLOW_OFFLOAD_H
+	implicit_port_act.dev = bp->dev;
+#else
+	implicit_port_act.tcfm_dev = bp->dev;
+#endif
+	return ulp_tc_redirect_act_handler(bp, params, &implicit_port_act);
 }
 
 #ifdef HAVE_FLOW_OFFLOAD_H
+static int ulp_tc_parser_process_classid(struct bnxt *bp,
+					 struct ulp_tc_parser_params *params,
+					 u32 classid)
+{
+	struct ulp_tc_act_prop *act = &params->act_prop;
+	u16 queue_id = TC_H_MIN(classid);
+	u32 mtype;
+
+	mtype = ULP_COMP_FLD_IDX_RD(params, BNXT_ULP_CF_IDX_MATCH_PORT_TYPE);
+	if (mtype != BNXT_ULP_INTF_TYPE_PF) {
+		netdev_dbg(bp->dev, "Queue action on invalid port type: %d\n",
+			   mtype);
+		return BNXT_TF_RC_PARSE_ERR_NOTSUPP;
+	}
+
+	netdev_dbg(bp->dev, "%s: classid: 0x%x queue_id: %d\n",
+		   __func__, classid, queue_id);
+	memcpy(&act->act_details[BNXT_ULP_ACT_PROP_IDX_QUEUE_INDEX],
+	       &queue_id, BNXT_ULP_ACT_PROP_SZ_QUEUE_INDEX);
+	ULP_BITMAP_SET(params->act_bitmap.bits, BNXT_ULP_ACT_BIT_QUEUE);
+
+	return BNXT_TF_RC_SUCCESS;
+}
 
 /* Function to handle the parsing of TC Flows and placing
  * the TC flow actions into the ulp structures.
@@ -1095,15 +1217,24 @@ int bnxt_ulp_tc_parser_act_parse(struct bnxt *bp,
 	struct flow_action *flow_action = &rule->action;
 	struct bnxt_ulp_tc_act_info *act_info;
 	struct flow_action_entry *act;
+	int rc = BNXT_TF_RC_ERROR;
 	int i;
 
-	if (!flow_action_has_entries(flow_action)) {
+	if (!flow_action_has_entries(flow_action) && !tc_flow_cmd->classid) {
 		netdev_dbg(bp->dev, "no actions\n");
-		return BNXT_TF_RC_ERROR;
+		return rc;
 	}
 
 	if (!flow_action_basic_hw_stats_check(flow_action, extack))
-		return BNXT_TF_RC_ERROR;
+		return rc;
+
+	if (tc_flow_cmd->classid) {
+		rc = ulp_tc_parser_process_classid(bp, params,
+						   tc_flow_cmd->classid);
+		if (rc == BNXT_TF_RC_SUCCESS)
+			goto done;
+		return rc;
+	}
 
 	/* Parse all the actions in the rule */
 	flow_action_for_each(i, act, flow_action) {
@@ -1113,22 +1244,24 @@ int bnxt_ulp_tc_parser_act_parse(struct bnxt *bp,
 			netdev_dbg(bp->dev,
 				   "Truflow parser does not support act %d\n",
 				   act->id);
-			return BNXT_TF_RC_ERROR;
+			return rc;
 		}
 
 		if (act_info->proto_act_func) {
 			if (act_info->proto_act_func(bp, params, act) !=
 				BNXT_TF_RC_SUCCESS) {
-				return BNXT_TF_RC_ERROR;
+				return rc;
 			}
 		}
 	}
 
+done:
 	/* Set count action in the action bitmap */
 	ULP_BITMAP_SET(params->act_bitmap.bits, BNXT_ULP_ACT_BIT_COUNT);
 
 	/* update the implied port details */
-	ulp_tc_parser_implicit_act_port_process(params);
+	if (!ULP_BITMAP_ISSET(params->act_bitmap.bits, BNXT_ULP_ACT_BIT_QUEUE))
+		ulp_tc_parser_implicit_act_port_process(bp, params);
 
 	return BNXT_TF_RC_SUCCESS;
 }
@@ -1221,11 +1354,10 @@ int bnxt_ulp_tc_parser_act_parse(struct bnxt *bp,
 	ULP_BITMAP_SET(params->act_bitmap.bits, BNXT_ULP_ACT_BIT_COUNT);
 
 	/* update the implied port details */
-	ulp_tc_parser_implicit_act_port_process(params);
+	ulp_tc_parser_implicit_act_port_process(bp, params);
 
 	return BNXT_TF_RC_SUCCESS;
 }
-
 #endif	/* HAVE_FLOW_OFFLOAD_H */
 
 int ulp_tc_control_key_handler(struct bnxt *bp,
@@ -1281,18 +1413,21 @@ int ulp_tc_eth_addr_handler(struct bnxt *bp,
 {
 	struct flow_match_eth_addrs *match = match_arg;
 	u32 inner_flag = 0;
+	bool allow_bc_mc;
 	u32 idx = 0;
 	u32 size;
 
-	if (is_multicast_ether_addr(match->key->dst) ||
-	    is_broadcast_ether_addr(match->key->dst)) {
+	allow_bc_mc = bnxt_ulp_validate_bcast_mcast(bp);
+
+	if (!allow_bc_mc && (is_multicast_ether_addr(match->key->dst) ||
+			     is_broadcast_ether_addr(match->key->dst))) {
 		netdev_dbg(bp->dev,
 			   "Broadcast/Multicast flow offload unsupported\n");
 		return BNXT_TF_RC_PARSE_ERR_NOTSUPP;
 	}
 
-	if (is_multicast_ether_addr(match->key->src) ||
-	    is_broadcast_ether_addr(match->key->src)) {
+	if (!allow_bc_mc && (is_multicast_ether_addr(match->key->src) ||
+			     is_broadcast_ether_addr(match->key->src))) {
 		netdev_dbg(bp->dev,
 			   "Broadcast/Multicast flow offload unsupported\n");
 		return BNXT_TF_RC_PARSE_ERR_NOTSUPP;
@@ -1435,7 +1570,7 @@ int ulp_tc_vlan_handler(struct bnxt *bp, struct ulp_tc_parser_params *params,
 		outer_vtag_num++;
 		ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_O_VTAG_NUM,
 				    outer_vtag_num);
-		ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_O_NO_VTAG, 0);
+		ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_O_HAS_VTAG, 1);
 		ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_O_ONE_VTAG, 1);
 		ULP_BITMAP_SET(params->hdr_bitmap.bits,
 			       BNXT_ULP_HDR_BIT_OO_VLAN);
@@ -1463,7 +1598,7 @@ int ulp_tc_vlan_handler(struct bnxt *bp, struct ulp_tc_parser_params *params,
 		inner_vtag_num++;
 		ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_I_VTAG_NUM,
 				    inner_vtag_num);
-		ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_I_NO_VTAG, 0);
+		ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_I_HAS_VTAG, 1);
 		ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_I_ONE_VTAG, 1);
 		ULP_BITMAP_SET(params->hdr_bitmap.bits,
 			       BNXT_ULP_HDR_BIT_IO_VLAN);
@@ -1578,13 +1713,12 @@ static int ulp_tc_ipv4_ctrl_handler(struct bnxt *bp,
 	ulp_tc_prsr_fld_mask(params, &idx, size, &val8, &val8,
 			     ULP_PRSR_ACT_DEFAULT);
 
-	/* The tos field is ignored if the application sets it as wild card
-	 * match and it is not supported. This is a work around and
-	 * shall be addressed in the future.
-	 */
+	/* tos: Ignore for matching templates with tunnel flows */
 	size = sizeof(match->key->tos);
 	ulp_tc_prsr_fld_mask(params, &idx, size, &match->key->tos,
-			     &match->mask->tos, ULP_PRSR_ACT_MASK_IGNORE);
+			     &match->mask->tos,
+			     params->tnl_addr_type ? ULP_PRSR_ACT_MATCH_IGNORE :
+			     ULP_PRSR_ACT_DEFAULT);
 
 	/* total_length */
 	size = sizeof(val16);
@@ -1649,13 +1783,14 @@ static int ulp_tc_ipv6_ctrl_handler(struct bnxt *bp,
 	ulp_tc_prsr_fld_mask(params, &idx, size, &val32, &val32,
 			     ULP_PRSR_ACT_DEFAULT);
 
-	/* The traffic class and flow label fields are ignored if the
-	 * application sets it. This is a work around and shall be addressed
-	 * in the future.
-	 */
+	/* traffic class: Ignore for matching templates with tunnel flows */
 	size = sizeof(match->key->tos);
 	ulp_tc_prsr_fld_mask(params, &idx, size, &match->key->tos,
-			     &match->mask->tos, ULP_PRSR_ACT_MASK_IGNORE);
+			     &match->mask->tos,
+			     params->tnl_addr_type ? ULP_PRSR_ACT_MATCH_IGNORE :
+			     ULP_PRSR_ACT_DEFAULT);
+
+	/* flow label: Ignore for matching templates */
 	size = sizeof(val32);
 	ulp_tc_prsr_fld_mask(params, &idx, size, &val32, &val32,
 			     ULP_PRSR_ACT_MASK_IGNORE);
@@ -1894,11 +2029,13 @@ static void ulp_tc_l4_proto_type_update(struct ulp_tc_parser_params *params,
 		ULP_BITMAP_SET(params->hdr_fp_bit.bits,
 			       BNXT_ULP_HDR_BIT_T_VXLAN);
 		ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_L3_TUN, 1);
+		ULP_BITMAP_SET(params->cf_bitmap, BNXT_ULP_CF_BIT_IS_TUNNEL);
 	}
 }
 
-int ulp_tc_udp_handler(struct bnxt *bp, struct ulp_tc_parser_params *params,
-		       void *match_arg)
+static int ulp_tc_udp_handler(struct bnxt *bp,
+			      struct ulp_tc_parser_params *params,
+			      void *match_arg)
 {
 	struct ulp_tc_hdr_bitmap *hdr_bitmap = &params->hdr_bitmap;
 	enum bnxt_ulp_hdr_bit out_l4 = BNXT_ULP_HDR_BIT_O_UDP;
@@ -2003,7 +2140,7 @@ int ulp_tc_tcp_ctrl_handler(struct bnxt *bp,
 			     ULP_PRSR_ACT_DEFAULT);
 
 	/* flags */
-	size = sizeof(val8);
+	size = sizeof(match->key->flags);
 	ulp_tc_prsr_fld_mask(params, &idx, size, &match->key->flags,
 			     &match->mask->flags, ULP_PRSR_ACT_DEFAULT);
 
@@ -2026,9 +2163,9 @@ int ulp_tc_tcp_ctrl_handler(struct bnxt *bp,
 	return BNXT_TF_RC_SUCCESS;
 }
 
-int ulp_tc_tcp_ports_handler(struct bnxt *bp,
-			     struct ulp_tc_parser_params *params,
-			     void *match_arg)
+static int ulp_tc_tcp_ports_handler(struct bnxt *bp,
+				    struct ulp_tc_parser_params *params,
+				    void *match_arg)
 {
 	struct ulp_tc_hdr_bitmap *hdr_bitmap = &params->hdr_bitmap;
 	enum bnxt_ulp_hdr_bit out_l4 = BNXT_ULP_HDR_BIT_O_TCP;
@@ -2229,10 +2366,11 @@ int ulp_tc_tnl_key_handler(struct bnxt *bp,
 
 	return ulp_tc_vxlan_handler(bp, params, match_arg);
 }
+#endif
 
+#if defined(CONFIG_BNXT_FLOWER_OFFLOAD) || defined(CONFIG_BNXT_CUSTOM_FLOWER_OFFLOAD)
 /* Function to handle the parsing of action ports. */
-static int ulp_tc_parser_act_port_set(struct ulp_tc_parser_params *param,
-				      u32 ifindex)
+int ulp_tc_parser_act_port_set(struct ulp_tc_parser_params *param, u32 ifindex)
 {
 	struct ulp_tc_act_prop *act = &param->act_prop;
 	enum bnxt_ulp_intf_type port_type;
@@ -2243,6 +2381,7 @@ static int ulp_tc_parser_act_port_set(struct ulp_tc_parser_params *param,
 
 	/* Get the direction */
 	dir = ULP_COMP_FLD_IDX_RD(param, BNXT_ULP_CF_IDX_DIRECTION);
+	port_type = ULP_COMP_FLD_IDX_RD(param, BNXT_ULP_CF_IDX_ACT_PORT_TYPE);
 	if (dir == BNXT_ULP_DIR_EGRESS) {
 		/* For egress direction, fill vport */
 		if (ulp_port_db_vport_get(param->ulp_ctx, ifindex, &pid_s))
@@ -2252,10 +2391,19 @@ static int ulp_tc_parser_act_port_set(struct ulp_tc_parser_params *param,
 		pid = cpu_to_be32(pid);
 		memcpy(&act->act_details[BNXT_ULP_ACT_PROP_IDX_VPORT],
 		       &pid, BNXT_ULP_ACT_PROP_SZ_VPORT);
+		if (port_type == BNXT_ULP_INTF_TYPE_VF_REP) {
+			if (ulp_port_db_default_vnic_get(param->ulp_ctx,
+							 ifindex,
+							 BNXT_ULP_VF_FUNC_VNIC,
+							 &pid_s))
+				return BNXT_TF_RC_ERROR;
+			pid = pid_s;
+
+			/* Allows use of func_opcode with VNIC */
+			ULP_COMP_FLD_IDX_WR(param, BNXT_ULP_CF_IDX_VNIC, pid);
+		}
 	} else {
 		/* For ingress direction, fill vnic */
-		port_type = ULP_COMP_FLD_IDX_RD(param,
-						BNXT_ULP_CF_IDX_ACT_PORT_TYPE);
 		if (port_type == BNXT_ULP_INTF_TYPE_VF_REP)
 			vnic_type = BNXT_ULP_VF_FUNC_VNIC;
 		else
@@ -2273,6 +2421,53 @@ static int ulp_tc_parser_act_port_set(struct ulp_tc_parser_params *param,
 
 	/* Update the action port set bit */
 	ULP_COMP_FLD_IDX_WR(param, BNXT_ULP_CF_IDX_ACT_PORT_IS_SET, 1);
+	return BNXT_TF_RC_SUCCESS;
+}
+#endif
+
+#ifdef CONFIG_BNXT_FLOWER_OFFLOAD
+static int ulp_tc_parser_mirr_act_port_set(struct ulp_tc_parser_params *param,
+					   u32 ifindex)
+{
+	struct ulp_tc_act_prop *act = &param->act_prop;
+	enum bnxt_ulp_intf_type port_type;
+	enum bnxt_ulp_direction_type dir;
+	u32 vnic_type;
+	u16 pid_s;
+	u32 pid;
+
+	/* Get the direction */
+	dir = ULP_COMP_FLD_IDX_RD(param, BNXT_ULP_CF_IDX_DIRECTION);
+	if (dir == BNXT_ULP_DIR_EGRESS) {
+		/* For egress direction, fill vport */
+		if (ulp_port_db_vport_get(param->ulp_ctx, ifindex, &pid_s))
+			return BNXT_TF_RC_ERROR;
+
+		pid = pid_s;
+		pid = cpu_to_be32(pid);
+		memcpy(&act->act_details[BNXT_ULP_ACT_PROP_IDX_MIRR_VPORT],
+		       &pid, BNXT_ULP_ACT_PROP_SZ_MIRR_VPORT);
+	} else {
+		/* For ingress direction, fill vnic */
+		port_type = ULP_COMP_FLD_IDX_RD(param,
+						BNXT_ULP_CF_IDX_ACT_MIRR_PORT_TYPE);
+		if (port_type == BNXT_ULP_INTF_TYPE_VF_REP)
+			vnic_type = BNXT_ULP_VF_FUNC_VNIC;
+		else
+			vnic_type = BNXT_ULP_DRV_FUNC_VNIC;
+
+		if (ulp_port_db_default_vnic_get(param->ulp_ctx, ifindex,
+						 vnic_type, &pid_s))
+			return BNXT_TF_RC_ERROR;
+
+		pid = pid_s;
+		pid = cpu_to_be32(pid);
+		memcpy(&act->act_details[BNXT_ULP_ACT_PROP_IDX_MIRR_VNIC],
+		       &pid, BNXT_ULP_ACT_PROP_SZ_MIRR_VNIC);
+	}
+
+	/* Update the action port set bit */
+	ULP_COMP_FLD_IDX_WR(param, BNXT_ULP_CF_IDX_ACT_MIRR_PORT_IS_SET, 1);
 	return BNXT_TF_RC_SUCCESS;
 }
 
@@ -2310,7 +2505,7 @@ int ulp_tc_redirect_act_handler(struct bnxt *bp,
 				struct ulp_tc_parser_params *params,
 				void *action_arg)
 {
-	struct ulp_tc_act_bitmap *act = &params->act_bitmap;
+	struct ulp_tc_hdr_bitmap *act = &params->act_bitmap;
 	enum bnxt_ulp_intf_type intf_type;
 	struct net_device *redir_dev;
 	u32 ifindex;
@@ -2344,7 +2539,118 @@ int ulp_tc_redirect_act_handler(struct bnxt *bp,
 	/* Set the action port */
 	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_ACT_PORT_TYPE, intf_type);
 	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_DEV_ACT_PORT_ID, dst_fid);
+
 	return ulp_tc_parser_act_port_set(params, ifindex);
+}
+
+#ifndef HAVE_FLOW_OFFLOAD_H
+static struct net_device *tcf_mirror_dev(struct bnxt *bp,
+					 struct tc_action *tc_act)
+{
+#ifdef HAVE_TCF_MIRRED_DEV
+	struct net_device *dev = tcf_mirred_dev(tc_act);
+#else
+	int ifindex = tcf_mirred_ifindex(tc_act);
+	struct net_device *dev;
+
+	dev = __dev_get_by_index(dev_net(bp->dev), ifindex);
+#endif
+	return dev;
+}
+#endif	/* !HAVE_FLOW_OFFLOAD_H */
+
+static struct net_device *ulp_tc_get_mirror_dev(struct bnxt *bp,
+						void *action_arg)
+{
+#ifdef HAVE_FLOW_OFFLOAD_H
+	struct flow_action_entry *action = action_arg;
+
+	return action->dev;
+#else
+	struct tc_action *action = action_arg;
+
+	return tcf_mirror_dev(bp, action);
+#endif
+}
+
+static int ulp_tc_mirror_act_handler(struct bnxt *bp,
+				     struct ulp_tc_parser_params *params,
+				     void *action_arg)
+{
+	struct ulp_tc_hdr_bitmap *act = &params->act_bitmap;
+	enum bnxt_ulp_intf_type intf_type;
+	struct net_device *mirred_dev;
+	u32 ifindex;
+	u16 dst_fid;
+
+	mirred_dev = ulp_tc_get_mirror_dev(bp, action_arg);
+	if (!mirred_dev) {
+		netdev_err(bp->dev, "no dev in mirred action\n");
+		return BNXT_TF_RC_ERROR;
+	}
+
+	if (ULP_BITMAP_ISSET(act->bits, BNXT_ULP_ACT_BIT_VXLAN_ENCAP))
+		dst_fid = bp->pf.fw_fid;
+	else
+		dst_fid = bnxt_flow_get_dst_fid(bp, mirred_dev);
+
+	/* Get the port db ifindex */
+	if (ulp_port_db_dev_port_to_ulp_index(params->ulp_ctx, dst_fid,
+					      &ifindex)) {
+		netdev_dbg(bp->dev, "Invalid port id\n");
+		return BNXT_TF_RC_ERROR;
+	}
+
+	/* Get the intf type */
+	intf_type = ulp_port_db_port_type_get(params->ulp_ctx, ifindex);
+	if (!intf_type) {
+		netdev_dbg(bp->dev, "Invalid port type\n");
+		return BNXT_TF_RC_ERROR;
+	}
+
+	if (!ULP_BITMAP_ISSET(act->bits, BNXT_ULP_ACT_BIT_SHARED_SAMPLE)) {
+		netdev_dbg(bp->dev, "%s: mirror ifindex[%u], intf_type[%u], dst_fid[%u]\n",
+			   __func__, ifindex, intf_type, dst_fid);
+
+		/* Set the mirror action port */
+		ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_ACT_MIRR_PORT_TYPE, intf_type);
+		ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_DEV_ACT_MIRR_PORT_ID, dst_fid);
+
+		/* Set the shared_sample bit */
+		ULP_BITMAP_SET(params->act_bitmap.bits, BNXT_ULP_ACT_BIT_SHARED_SAMPLE);
+
+		return ulp_tc_parser_mirr_act_port_set(params, ifindex);
+	}
+
+	netdev_dbg(bp->dev,
+		   "%s: mirror->redirect ifindex[%u], intf_type[%u], dst_fid[%u]\n",
+		   __func__, ifindex, intf_type, dst_fid);
+
+	/* Override the action port, as this is a 2nd mirror destination */
+	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_ACT_PORT_TYPE, intf_type);
+	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_DEV_ACT_PORT_ID, dst_fid);
+
+	return ulp_tc_parser_act_port_set(params, ifindex);
+}
+
+int ulp_tc_ingress_mirror_act_handler(struct bnxt *bp,
+				      struct ulp_tc_parser_params *params,
+				      void *action_arg)
+{
+	netdev_dbg(bp->dev, "mirred action: ingress mirror\n");
+	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_MIRROR_COPY_ING_OR_EGR, 0);
+
+	return ulp_tc_mirror_act_handler(bp, params, action_arg);
+}
+
+int ulp_tc_egress_mirror_act_handler(struct bnxt *bp,
+				     struct ulp_tc_parser_params *params,
+				     void *action_arg)
+{
+	netdev_dbg(bp->dev, "mirred action: egress mirror\n");
+	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_MIRROR_COPY_ING_OR_EGR, 1);
+
+	return ulp_tc_mirror_act_handler(bp, params, action_arg);
 }
 
 static void ulp_encap_copy_eth(struct ulp_tc_parser_params *params,
@@ -2510,7 +2816,7 @@ static void ulp_encap_copy_udp(struct ulp_tc_parser_params *params,
 static void ulp_encap_copy_vxlan(struct ulp_tc_parser_params *params,
 				 struct ip_tunnel_key *tun_key)
 {
-	struct ulp_tc_act_bitmap *act = &params->act_bitmap;
+	struct ulp_tc_hdr_bitmap *act = &params->act_bitmap;
 	struct ulp_tc_act_prop *ap = &params->act_prop;
 	struct ulp_parser_vxlan ulp_vxlan = { 0 };
 	struct ulp_tc_hdr_field *field;
@@ -2581,9 +2887,9 @@ static int ulp_tc_save_encap_info(struct ulp_tc_parser_params *params,
 	return 0;
 }
 
-int ulp_tc_tunnel_encap_ipv4(struct bnxt *bp,
-			     struct ulp_tc_parser_params *params,
-			     struct ip_tunnel_key *tun_key)
+static int ulp_tc_tunnel_encap_ipv4(struct bnxt *bp,
+				    struct ulp_tc_parser_params *params,
+				    struct ip_tunnel_key *tun_key)
 {
 	struct bnxt_tc_neigh_key neigh_key = { 0 };
 	struct bnxt_tc_l2_key l2_info = { 0 };
@@ -2604,9 +2910,9 @@ int ulp_tc_tunnel_encap_ipv4(struct bnxt *bp,
 	return BNXT_TF_RC_SUCCESS;
 }
 
-int ulp_tc_tunnel_encap_ipv6(struct bnxt *bp,
-			     struct ulp_tc_parser_params *params,
-			     struct ip_tunnel_key *tun_key)
+static int ulp_tc_tunnel_encap_ipv6(struct bnxt *bp,
+				    struct ulp_tc_parser_params *params,
+				    struct ip_tunnel_key *tun_key)
 {
 	struct bnxt_tc_neigh_key neigh_key = { 0 };
 	struct bnxt_tc_l2_key l2_info = { 0 };
@@ -2674,6 +2980,7 @@ int ulp_tc_tunnel_decap_act_handler(struct bnxt *bp,
 	/* Update computational fields with tunnel decap info */
 	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_L3_TUN_DECAP, 1);
 	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_L3_TUN, 1);
+	ULP_BITMAP_SET(params->cf_bitmap, BNXT_ULP_CF_BIT_IS_TUNNEL);
 
 	return BNXT_TF_RC_SUCCESS;
 }
@@ -2758,22 +3065,13 @@ int ulp_tc_goto_act_handler(struct bnxt *bp,
 	u32 chain_id = ulp_tc_get_chain_index(action_arg);
 	struct ulp_tc_act_prop *act_prop = &params->act_prop;
 
-	/* Check for valid chain id range */
-	if (chain_id < 1 || chain_id > 4095) {
-		netdev_dbg(bp->dev,
-			   "%s: goto chain: %u is out of range: 1-4095\n",
-			   __func__, chain_id);
-		return BNXT_TF_RC_ERROR;
-	}
 	netdev_dbg(bp->dev, "%s: goto chain: %u\n", __func__, chain_id);
 
 	/* Set goto action in the action bitmap */
 	ULP_BITMAP_SET(params->act_bitmap.bits, BNXT_ULP_ACT_BIT_GOTO_CHAIN);
-	chain_id = cpu_to_be16(ULP_THOR_SYM_CHAIN_META_VAL +
-			       (0xfff & chain_id));
-	memcpy(&act_prop->act_details[BNXT_ULP_ACT_PROP_IDX_GOTO_CHAINID],
-	       &chain_id, BNXT_ULP_ACT_PROP_SZ_GOTO_CHAINID);
-
+	chain_id = cpu_to_be32(chain_id);
+	memcpy(&act_prop->act_details[BNXT_ULP_ACT_PROP_IDX_GOTO_CHAIN],
+	       &chain_id, BNXT_ULP_ACT_PROP_SZ_GOTO_CHAIN);
 	return BNXT_TF_RC_SUCCESS;
 }
 
@@ -2813,9 +3111,203 @@ static int bnxt_tc_set_l3_v4_action_params(struct bnxt *bp, struct ulp_tc_parser
 #define	BNXT_TC_THIRD_WORD_DST_IPV6		0x20
 #define	BNXT_TC_FOURTH_WORD_DST_IPV6		0x24
 #define	BNXT_TC_IPV6_SIZE_IN_EACH_ITERATION	4
-static int bnxt_tc_set_l3_v6_action_params(struct bnxt *bp, struct ulp_tc_parser_params *params,
-					   u32 offset, u32 val)
+#define	BNXT_TC_WORD_DSCP_IPV6			0x0
+#define	BNXT_TC_MASK_DSCP_IPV6			0x0FC00000
+
+#define BNXT_TC_DEFAULT_METER_PROFILE_ID	10
+#define BNXT_TC_DEFAULT_METER_ID		20
+
+/* Destroy the implicit meter and meter-profile */
+static void bnxt_tc_destroy_implicit_meter(struct bnxt *bp, u32 dir)
 {
+	bnxt_flow_meter_destroy(bp, BNXT_TC_DEFAULT_METER_ID, dir);
+	bnxt_flow_meter_profile_delete(bp, BNXT_TC_DEFAULT_METER_PROFILE_ID,
+				       dir);
+}
+
+/* First time init; create an implicit meter profile and meter */
+static int bnxt_tc_create_implicit_meter(struct bnxt *bp, u32 dir)
+{
+	u32 meter_profile_id = BNXT_TC_DEFAULT_METER_PROFILE_ID;
+	u32 meter_id = BNXT_TC_DEFAULT_METER_ID;
+	int rc;
+
+	rc = bnxt_flow_meter_profile_add(bp, meter_profile_id,
+					 dir);
+	if (rc) {
+		netdev_dbg(bp->dev,
+			   "%s: Failed to create meter profile, id: 0x%x\n",
+			   __func__, meter_profile_id);
+		return rc;
+	}
+
+	rc = bnxt_flow_meter_create(bp, meter_profile_id, meter_id, dir);
+	if (rc) {
+		netdev_dbg(bp->dev,
+			   "%s: Failed to create meter id: 0x%x\n",
+			   __func__, meter_id);
+		bnxt_flow_meter_profile_delete(bp, meter_profile_id, dir);
+		return rc;
+	}
+
+	return 0;
+}
+
+#define CFA_ACT_DSCP_RMP_NUM_WORDS 64
+static int bnxt_tc_dscp_global_cfg_update(struct bnxt *bp, enum tf_dir dir,
+					  enum tf_global_config_type type,
+					  u32 offset, u32 value, u32 set_flag)
+{
+	struct tf_global_cfg_parms parms = { 0 };
+	u32 dscp_val = 0;
+	u32 dscp_rmp_val;
+	u32 *global_cfg;
+	u32 size;
+	int rc;
+	int i;
+
+	size = sizeof(u32) * 64;
+	global_cfg = vzalloc(size);
+	if (!global_cfg)
+		return -ENOMEM;
+
+	parms.dir = dir,
+	parms.type = type,
+	parms.offset = offset,
+	parms.config = (u8 *)global_cfg,
+	parms.config_sz_in_bytes = size;
+
+	if (set_flag) {
+		dscp_val = cpu_to_be32(value);
+		dscp_val >>= 20;
+	}
+
+	/* Setup each row to be written; it consists of 3 fields,
+	 * each 8-bits. The upper 6-bits of each field contains
+	 * the DSCP value for each color.
+	 *
+	 * 31:24 - Unused
+	 * 24:16 - Red DSCP
+	 * 15:8 - Yellow DSCP
+	 * 7:0 - Green DSCP
+	 *
+	 * The current implementation sets the same value for all
+	 * 3 colors and across all 64 rows. But the API supports
+	 * setting unique value for each row and color.
+	 */
+	dscp_rmp_val = ((dscp_val << 16) | (dscp_val << 8) | dscp_val);
+	for (i = 0; i < CFA_ACT_DSCP_RMP_NUM_WORDS; i++)
+		global_cfg[i] = dscp_rmp_val;
+
+	netdev_dbg(bp->dev, "%s: Setting dscp: 0x%x dscp_rmp: 0x%x\n",
+		   __func__, dscp_val, dscp_rmp_val);
+
+	rc = tf_set_global_cfg(bp->tfp, &parms);
+	if (rc)
+		netdev_dbg(bp->dev, "Failed to set global cfg 0x%x rc:%d\n",
+			   type, rc);
+
+	vfree(global_cfg);
+	return rc;
+}
+
+int bnxt_tc_clear_dscp_ipv6(struct bnxt *bp, struct bnxt_ulp_context *ulp_ctx)
+{
+	struct bnxt_ulp_data *ulp_data = ulp_ctx->cfg_data;
+	int rc;
+
+	if (!ulp_data->dscp_remap_initialized)
+		return -EINVAL;
+
+	/* Clear dscp in meter table using global config */
+	rc = bnxt_tc_dscp_global_cfg_update(bp, TF_DIR_TX, TF_DSCP_RMP_CFG, 0, 0, 1);
+	if (rc)
+		return -EIO;
+
+	bnxt_tc_destroy_implicit_meter(bp, BNXT_ULP_FLOW_ATTR_EGRESS);
+	ulp_data->dscp_remap_val = 0;
+	ulp_data->dscp_remap_initialized = false;
+
+	netdev_dbg(bp->dev, "%s: dscp_remap_initialized: %d\n",
+		   __func__, ulp_data->dscp_remap_initialized);
+	return 0;
+}
+
+static void bnxt_tc_param_set_act_meter(struct ulp_tc_parser_params *params, u32 meter_id)
+{
+	u32 tmp_meter_id;
+
+	tmp_meter_id = cpu_to_be32(meter_id);
+	memcpy(&params->act_prop.act_details[BNXT_ULP_ACT_PROP_IDX_METER],
+	       &tmp_meter_id, BNXT_ULP_ACT_PROP_SZ_METER);
+	ULP_BITMAP_SET(params->act_bitmap.bits, BNXT_ULP_ACT_BIT_METER);
+
+	ULP_COMP_FLD_IDX_WR(params, BNXT_ULP_CF_IDX_DSCP_REMAP, 1);
+}
+
+static int bnxt_tc_set_dscp_ipv6(struct bnxt *bp, struct ulp_tc_parser_params *params,
+				 u32 offset, u32 val, u32 mask)
+{
+	struct bnxt_ulp_data *ulp_data = params->ulp_ctx->cfg_data;
+	u32 meter_id = BNXT_TC_DEFAULT_METER_ID;
+	u32 dir = 0;
+	int rc;
+
+	/* Only DSCP (6-bit) supported; ECN (2-bit) must be masked */
+	if (cpu_to_be32(mask) != BNXT_TC_MASK_DSCP_IPV6) {
+		netdev_dbg(bp->dev, "%s: Invalid mask: 0x%x\n", __func__, mask);
+		return -EINVAL;
+	}
+
+	/* Only TX supported for now */
+	dir = (params->dir_attr & BNXT_ULP_FLOW_ATTR_INGRESS) ?
+		BNXT_ULP_FLOW_ATTR_INGRESS : BNXT_ULP_FLOW_ATTR_EGRESS;
+	if (dir != BNXT_ULP_FLOW_ATTR_EGRESS) {
+		netdev_dbg(bp->dev, "%s: Invalid dir: 0x%x\n", __func__, dir);
+		return -EINVAL;
+	}
+
+	netdev_dbg(bp->dev, "%s: Set DSCP: val: 0x%x mask: 0x%x\n",
+		   __func__, cpu_to_be32(val), cpu_to_be32(mask));
+
+	if (ulp_data->dscp_remap_initialized) {
+		bnxt_tc_param_set_act_meter(params, meter_id);
+
+		/* Setting a new dscp val; reconfig global dscp */
+		if (cpu_to_be32(val) != ulp_data->dscp_remap_val)
+			goto dscp_glb_cfg;
+
+		/* Setting same dscp val; just return success */
+		return 0;
+	}
+
+	rc = bnxt_tc_create_implicit_meter(bp, dir);
+	if (rc)
+		return rc;
+
+	bnxt_tc_param_set_act_meter(params, meter_id);
+
+dscp_glb_cfg:
+	/* Set dscp in meter table using global config */
+	rc = bnxt_tc_dscp_global_cfg_update(bp, TF_DIR_TX, TF_DSCP_RMP_CFG, 0, val, 1);
+	if (rc) {
+		bnxt_tc_destroy_implicit_meter(bp, dir);
+		return rc;
+	}
+
+	ulp_data->dscp_remap_val = cpu_to_be32(val);
+	ulp_data->dscp_remap_initialized = true;
+
+	netdev_dbg(bp->dev, "%s: dscp_remap_initialized: %d\n",
+		   __func__, ulp_data->dscp_remap_initialized);
+	return 0;
+}
+
+static int bnxt_tc_set_l3_v6_action_params(struct bnxt *bp, struct ulp_tc_parser_params *params,
+					   u32 offset, u32 val, u32 mask)
+{
+	int rc = 0;
+
 	/* The number of bytes getting copied must be BNXT_TC_IPV6_SIZE_IN_EACH_ITERATION
 	 * i.e., 4 bytes only even though this is IPv6 address. Because the IPv6 address
 	 * comes from the stack in 4 iterations with each iteration carrying 4 bytes.
@@ -2860,11 +3352,14 @@ static int bnxt_tc_set_l3_v6_action_params(struct bnxt *bp, struct ulp_tc_parser
 		netdev_dbg(bp->dev, "Actions NAT dst IPv6 addr: %pI6\n",
 			   &params->act_prop.act_details[BNXT_ULP_ACT_PROP_IDX_SET_IPV6_DST]);
 		break;
+	case BNXT_TC_WORD_DSCP_IPV6:
+		rc = bnxt_tc_set_dscp_ipv6(bp, params, offset, val, mask);
+		break;
 	default:
 		return -EINVAL;
 	}
 
-	return 0;
+	return rc;
 }
 
 #define	BNXT_TC_L4_PORT_TYPE_SRC	1
@@ -2986,7 +3481,7 @@ static int bnxt_tc_parse_pedit(struct bnxt *bp, struct ulp_tc_parser_params *par
 			return rc;
 		break;
 	case FLOW_ACT_MANGLE_HDR_TYPE_IP6:
-		rc = bnxt_tc_set_l3_v6_action_params(bp, params, offset, val);
+		rc = bnxt_tc_set_l3_v6_action_params(bp, params, offset, val, mask);
 		if (rc)
 			return rc;
 		break;
@@ -3059,7 +3554,7 @@ static int bnxt_tc_parse_pedit(struct bnxt *bp, struct ulp_tc_parser_params *par
 			break;
 
 		case TCA_PEDIT_KEY_EX_HDR_TYPE_IP6:
-			rc = bnxt_tc_set_l3_v6_action_params(bp, params, offset, val);
+			rc = bnxt_tc_set_l3_v6_action_params(bp, params, offset, val, mask);
 			if (rc)
 				return rc;
 			break;
@@ -3098,8 +3593,13 @@ int ulp_tc_mangle_act_handler(struct bnxt *bp,
 			      struct ulp_tc_parser_params *params,
 			      void *act)
 {
-	bnxt_tc_parse_pedit(bp, params, act);
-	return 0;
+	int rc;
+
+	rc = bnxt_tc_parse_pedit(bp, params, act);
+	if (rc)
+		netdev_dbg(bp->dev, "%s failed, rc: %d\n", __func__, rc);
+
+	return rc;
 }
 
 int ulp_tc_csum_act_handler(struct bnxt *bp,
@@ -3118,5 +3618,6 @@ int ulp_tc_drop_act_handler(struct bnxt *bp,
 
 	return 0;
 }
+#endif
 
 #endif /* CONFIG_BNXT_FLOWER_OFFLOAD */
