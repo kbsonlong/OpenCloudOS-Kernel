@@ -27,6 +27,8 @@
 #include "phytium_pci.h"
 #include "phytium_platform.h"
 #include "phytium_debugfs.h"
+#include <linux/moduleparam.h>
+#include <linux/module.h>
 
 int dc_fake_mode_enable;
 module_param(dc_fake_mode_enable, int, 0644);

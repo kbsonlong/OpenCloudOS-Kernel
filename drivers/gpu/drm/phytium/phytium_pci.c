@@ -16,7 +16,8 @@
 #include "px210_dp.h"
 #include "pe220x_dc.h"
 #include "pe220x_dp.h"
-
+#include <linux/moduleparam.h>
+#include <linux/module.h>
 int dc_msi_enable;
 module_param(dc_msi_enable, int, 0644);
 MODULE_PARM_DESC(dc_msi_enable, "Enable DC msi interrupt (0-disabled; 1-enabled; default-0)");
