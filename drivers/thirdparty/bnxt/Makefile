@@ -1417,6 +1417,7 @@ define bnxt_ver
 endef
 
 cflags-y += $(EXTRA_CFLAGS)
+KBUILD_CFLAGS += -Wframe-larger-than=2144
 src=$(BNXT_SRC)
 ccflags-y := -I$(src)/
 ccflags-y += -I$(src)/tf_core/
