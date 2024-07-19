@@ -1350,6 +1350,7 @@ unsigned int vmstat_text_size = ARRAY_SIZE(vmstat_text);
 
 #if (defined(CONFIG_DEBUG_FS) && defined(CONFIG_COMPACTION)) || \
      defined(CONFIG_PROC_FS)
+
 static void *frag_start(struct seq_file *m, loff_t *pos)
 {
 	pg_data_t *pgdat;
@@ -1584,10 +1585,23 @@ static const struct seq_operations fragmentation_op = {
 	.show	= frag_show,
 };
 
+DEFINE_MUTEX(pagetype_mutex);
+static void *lock_frag_start(struct seq_file *m, loff_t *pos)
+{
+	mutex_lock(&pagetype_mutex);
+	return frag_start(m, pos);
+}
+
+static void unlock_frag_stop(struct seq_file *m, void *arg)
+{
+	frag_stop(m, arg);
+	mutex_unlock(&pagetype_mutex);
+}
+
 static const struct seq_operations pagetypeinfo_op = {
-	.start	= frag_start,
+	.start	= lock_frag_start,
 	.next	= frag_next,
-	.stop	= frag_stop,
+	.stop	= unlock_frag_stop,
 	.show	= pagetypeinfo_show,
 };
 
