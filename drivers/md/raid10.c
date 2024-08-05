@@ -1649,7 +1649,7 @@ static int raid10_handle_discard(struct mddev *mddev, struct bio *bio)
 		bio_chain(split, bio);
 		allow_barrier(conf);
 		/* Resend the fist split part */
-		submit_bio_noacct(split);
+		generic_make_request(split);
 		wait_barrier(conf);
 	}
 	div_u64_rem(bio_end, stripe_size, &remainder);
@@ -1659,7 +1659,7 @@ static int raid10_handle_discard(struct mddev *mddev, struct bio *bio)
 		bio_chain(split, bio);
 		allow_barrier(conf);
 		/* Resend the second split part */
-		submit_bio_noacct(bio);
+		generic_make_request(bio);
 		bio = split;
 		wait_barrier(conf);
 	}
