@@ -3,6 +3,14 @@
 
 #ifdef __OPENCLOUDOS__
 
+#ifndef HAVE_ETHTOOL_COALESCE_EXTACK
+#define HAVE_ETHTOOL_COALESCE_EXTACK
+#endif
+
+#ifndef HAVE_ETHTOOL_RINGPARAM_EXTACK
+#define HAVE_ETHTOOL_RINGPARAM_EXTACK
+#endif
+
 /* for opencloudos-8.6 */
 
 #endif

@@ -3,6 +3,14 @@
 
 #ifdef __TENCENTOS__
 
+#ifndef HAVE_ETHTOOL_COALESCE_EXTACK
+#define HAVE_ETHTOOL_COALESCE_EXTACK
+#endif
+
+#ifndef HAVE_ETHTOOL_RINGPARAM_EXTACK
+#define HAVE_ETHTOOL_RINGPARAM_EXTACK
+#endif
+
 /* for tencentos 2.4 2209.1 / 3.1 2209.3 */
 
 #endif
