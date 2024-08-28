@@ -591,7 +591,9 @@ static struct ctl_table kern_table[] = {
 		.data		= &raid1_max_plug_bio,
 		.maxlen		= sizeof(raid1_max_plug_bio),
 		.mode		= 0644,
-		.proc_handler	= &proc_dointvec,
+		.proc_handler	= &proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_INT_MAX,
 	},
 #endif
 #ifdef CONFIG_MD_RAID10
@@ -600,7 +602,9 @@ static struct ctl_table kern_table[] = {
 		.data		= &raid10_max_plug_bio,
 		.maxlen		= sizeof(raid10_max_plug_bio),
 		.mode		= 0644,
-		.proc_handler	= &proc_dointvec,
+		.proc_handler	= &proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_INT_MAX,
 	},
 #endif
 #ifdef CONFIG_SECURITY_MONITOR
