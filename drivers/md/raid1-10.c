@@ -21,7 +21,6 @@
 #define IO_MADE_GOOD ((struct bio *)2)
 
 #define BIO_SPECIAL(bio) ((unsigned long)bio <= 2)
-#define MAX_PLUG_BIO 32
 extern int raid1_max_plug_bio;
 extern int raid10_max_plug_bio;
 

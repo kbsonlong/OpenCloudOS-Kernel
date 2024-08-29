@@ -450,11 +450,11 @@ int sysctl_legacy_va_layout;
 #endif
 
 #if defined(CONFIG_MD_RAID1) || defined(CONFIG_MD_RAID1_MODULE)
-int raid1_max_plug_bio;
+int raid1_max_plug_bio = 32;
 EXPORT_SYMBOL(raid1_max_plug_bio);
 #endif
 #if defined(CONFIG_MD_RAID10) || defined(CONFIG_MD_RAID10_MODULE)
-int raid10_max_plug_bio;
+int raid10_max_plug_bio = 32;
 EXPORT_SYMBOL(raid10_max_plug_bio);
 #endif
 

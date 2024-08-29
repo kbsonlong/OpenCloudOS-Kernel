@@ -1259,7 +1259,6 @@ static void raid10_write_one_disk(struct mddev *mddev, struct r10bio *r10_bio,
 	struct md_rdev *rdev;
 	int devnum = r10_bio->devs[n_copy].devnum;
 	struct bio *mbio;
-	int max_plug_bio = raid10_max_plug_bio ?: MAX_PLUG_BIO;
 
 	if (replacement) {
 		rdev = conf->mirrors[devnum].replacement;
@@ -1305,7 +1304,8 @@ static void raid10_write_one_disk(struct mddev *mddev, struct r10bio *r10_bio,
 	if (plug) {
 		bio_list_add(&plug->pending, mbio);
 		plug->pending_cnt++;
-		if (plug->pending_cnt / max_plug_bio >= conf->copies) {
+		if (raid10_max_plug_bio &&
+		    (plug->pending_cnt / raid10_max_plug_bio >= conf->copies)) {
 			list_del(&cb->list);
 			cb->callback(cb, false);
 		}

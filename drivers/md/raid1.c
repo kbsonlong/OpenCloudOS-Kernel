@@ -1336,7 +1336,6 @@ static void raid1_write_request(struct mddev *mddev, struct bio *bio,
 	struct raid1_plug_cb *plug = NULL;
 	int first_clone;
 	int max_sectors;
-	int max_plug_bio = raid1_max_plug_bio ?: MAX_PLUG_BIO;
 
 	if (mddev_is_clustered(mddev) &&
 	     md_cluster_ops->area_resyncing(mddev, WRITE,
@@ -1549,8 +1548,9 @@ static void raid1_write_request(struct mddev *mddev, struct bio *bio,
 		if (plug) {
 			bio_list_add(&plug->pending, mbio);
 			plug->pending_cnt++;
-			if (plug->pending_cnt / max_plug_bio >=
-			    conf->raid_disks * 2) {
+			if (raid1_max_plug_bio &&
+			    (plug->pending_cnt / raid1_max_plug_bio >=
+			     conf->raid_disks * 2)) {
 				list_del(&cb->list);
 				cb->callback(cb, false);
 			}
