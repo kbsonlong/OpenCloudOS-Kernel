@@ -449,11 +449,13 @@ extern struct ctl_table firmware_config_table[];
 int sysctl_legacy_va_layout;
 #endif
 
-#ifdef CONFIG_MD_RAID1
+#if defined(CONFIG_MD_RAID1) || defined(CONFIG_MD_RAID1_MODULE)
 int raid1_max_plug_bio;
+EXPORT_SYMBOL(raid1_max_plug_bio);
 #endif
-#ifdef CONFIG_MD_RAID10
+#if defined(CONFIG_MD_RAID10) || defined(CONFIG_MD_RAID10_MODULE)
 int raid10_max_plug_bio;
+EXPORT_SYMBOL(raid10_max_plug_bio);
 #endif
 
 #ifdef CONFIG_SECURITY_MONITOR
@@ -585,7 +587,7 @@ static int bpf_stats_handler(struct ctl_table *table, int write,
 #endif
 
 static struct ctl_table kern_table[] = {
-#ifdef CONFIG_MD_RAID1
+#if defined(CONFIG_MD_RAID1) || defined(CONFIG_MD_RAID1_MODULE)
 	{
 		.procname	= "raid1_max_plug_bio",
 		.data		= &raid1_max_plug_bio,
@@ -596,7 +598,7 @@ static struct ctl_table kern_table[] = {
 		.extra2		= SYSCTL_INT_MAX,
 	},
 #endif
-#ifdef CONFIG_MD_RAID10
+#if defined(CONFIG_MD_RAID10) || defined(CONFIG_MD_RAID10_MODULE)
 	{
 		.procname	= "raid10_max_plug_bio",
 		.data		= &raid10_max_plug_bio,
