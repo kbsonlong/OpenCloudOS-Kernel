@@ -227,7 +227,7 @@ static int blk_ioctl_discard(struct block_device *bdev, fmode_t mode,
 		end > i_size_read(bdev->bd_inode))
 		return -EINVAL;
 
-	err = truncate_bdev_range(bdev, mode, start, start + len - 1);
+	err = truncate_bdev_range(bdev, mode, start, end - 1);
 	if (err)
 		return err;
 
