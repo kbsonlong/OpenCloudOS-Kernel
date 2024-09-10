@@ -75,6 +75,7 @@ void set_swapper_pgd(pgd_t *pgdp, pgd_t pgd)
 	pgd_clear_fixmap();
 	spin_unlock(&swapper_pgdir_lock);
 }
+EXPORT_SYMBOL(set_swapper_pgd);
 
 pgprot_t phys_mem_access_prot(struct file *file, unsigned long pfn,
 			      unsigned long size, pgprot_t vma_prot)
@@ -694,6 +695,7 @@ void __init paging_init(void)
 
 	memblock_allow_resize();
 }
+EXPORT_SYMBOL(swapper_pg_dir);
 
 /*
  * Check whether a kernel address is valid (derived from arch/x86/).

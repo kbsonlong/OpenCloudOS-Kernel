@@ -130,4 +130,9 @@
 /*
  * We share all the actual code with the native (64-bit) version.
  */
+#ifdef CONFIG_COMPAT_BINFMT_ELF
+unsigned long brk_offset = PMD_SIZE;
+EXPORT_SYMBOL(brk_offset);
+#endif
+
 #include "binfmt_elf.c"
