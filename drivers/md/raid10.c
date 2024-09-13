@@ -4188,6 +4188,7 @@ static int raid10_run(struct mddev *mddev)
 			blk_queue_flag_clear(QUEUE_FLAG_DISCARD,
 						  mddev->queue);
 	}
+	blk_queue_flag_set(QUEUE_FLAG_IO_STAT, mddev->queue);
 	/* need to check that every block has at least one working mirror */
 	if (!enough(conf, -1)) {
 		pr_err("md/raid10:%s: not enough operational mirrors.\n",
