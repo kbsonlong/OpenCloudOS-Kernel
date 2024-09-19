@@ -1,3 +1,8 @@
+* Thu Sep 19 2024 Jianping Liu <frankjpliu@tencent.com> - 5.4.119-20.0009.33
+- config,arm64: open some infiniband config
+- sssnic: add one dependency in Kconfig
+- drm: support virtualbox display
+
 * Tue Jun  4 2024 Jianping Liu <frankjpliu@tencent.com> - 5.4.119-20.0009.32
 - netfilter: nf_tables: reject QUEUE/DROP verdict parameters
 - PCI/MSI: Set device flag indicating only 32-bit MSI support
