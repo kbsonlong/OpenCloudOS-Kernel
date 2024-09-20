@@ -5893,8 +5893,10 @@ static void __setscheduler_params(struct task_struct *p,
 	else if (fair_policy(policy))
 		p->static_prio = NICE_TO_PRIO(attr->sched_nice);
 #ifdef CONFIG_BT_SCHED
-	else if (bt_policy(policy))
+	if (bt_policy(policy))
 		p->static_prio = NICE_TO_BT_PRIO(attr->sched_nice);
+	else
+		p->static_prio = NICE_TO_PRIO(attr->sched_nice);
 #endif
 
 	/*
