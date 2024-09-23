@@ -1,3 +1,6 @@
+* Mon Sep 23 2024 Jianping Liu <frankjpliu@tencent.com> - 5.4.119-20.0009.34
+- bpf: Always return target ifindex in bpf_fib_lookup
+
 * Thu Sep 19 2024 Jianping Liu <frankjpliu@tencent.com> - 5.4.119-20.0009.33
 - config,arm64: open some infiniband config
 - sssnic: add one dependency in Kconfig
