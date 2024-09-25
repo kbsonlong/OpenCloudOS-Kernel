@@ -100,11 +100,15 @@ endif
 
 ### RPM build options
 # All params enabled by default (except kABI check, see below), ENABLED overrides DEFAULT_DISABLE.
-DISABLED=$(DEFAULT_DISABLED)
-ENABLED=$(DEFAULT_ENABLED)
-# Automatically disable non core package for non standard build
+DISABLED = $(DEFAULT_DISABLED)
+ENABLED = $(DEFAULT_ENABLED)
+# Automatically disable non core package for non standard build, such as eks/cloudgame
 ifneq ($(CONFIG),generic-release)
-DISABLED=ofed bpftool perf tools
+override DISABLED := ofed $(DISABLED)
+endif
+# generic-debug only build kernel rpm, disable other rpms
+ifeq ($(CONFIG),generic-debug)
+override DISABLED := bpftool perf tools headers keypkg doc $(DISABLED)
 endif
 
 ## A few shortcut for commonly used params:
