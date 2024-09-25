@@ -95,6 +95,15 @@ RPM_BUILDROOTDIR := $(RPM_TOPDIR)/BUILDROOT
 DEFAULT_DISABLED=
 DEFAULT_ENABLED=
 
+# Automatically disable non core package for non standard build, such as eks/cloudgame
+ifneq ($(CONFIG),generic-release)
+override DEFAULT_DISABLED := ofed $(DEFAULT_DISABLED)
+endif
+# generic-debug only build kernel rpm, disable other rpms
+ifeq ($(CONFIG),generic-debug)
+override  DEFAULT_DISABLED:= bpftool perf tools headers keypkg doc $(DEFAULT_DISABLED)
+endif
+
 ## A few shortcut for commonly used params:
 # Disable KABI check by default
 KABI=0
