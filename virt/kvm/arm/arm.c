@@ -278,6 +278,9 @@ struct kvm_vcpu *kvm_arch_vcpu_create(struct kvm *kvm, unsigned int id)
 	if (err)
 		goto free_vcpu;
 
+
+	kvm_arm_pvsched_vcpu_init(&vcpu->arch);
+
 	err = create_hyp_mappings(vcpu, vcpu + 1, PAGE_HYP);
 	if (err)
 		goto vcpu_uninit;
@@ -412,6 +415,9 @@ void kvm_arch_vcpu_load(struct kvm_vcpu *vcpu, int cpu)
 		__ptrauth_save_key(ctxt->sys_regs, APGA);
 
 		vcpu_ptrauth_disable(vcpu);
+
+	if (kvm_arm_is_pvsched_enabled(&vcpu->arch))
+		kvm_update_pvsched_preempted(vcpu, 0);
 	}
 }
 
@@ -424,6 +430,9 @@ void kvm_arch_vcpu_put(struct kvm_vcpu *vcpu)
 	kvm_vcpu_pmu_restore_host(vcpu);
 
 	vcpu->cpu = -1;
+
+	if (kvm_arm_is_pvsched_enabled(&vcpu->arch))
+		kvm_update_pvsched_preempted(vcpu, 1);
 
 	kvm_arm_set_running_vcpu(NULL);
 }
@@ -1478,6 +1487,8 @@ static inline void hyp_cpu_pm_exit(void)
 static int init_common_resources(void)
 {
 	kvm_set_ipa_limit();
+
+	kvm_arm_pvsched_vcpu_init(&vcpu->arch);
 
 	return 0;
 }
