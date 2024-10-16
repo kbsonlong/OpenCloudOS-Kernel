@@ -57,6 +57,13 @@
 #define elf_check_fdpic(ex) false
 #endif
 
+#ifndef CONFIG_COMPAT_BINFMT_ELF
+unsigned long brk_offset = PMD_SIZE;
+EXPORT_SYMBOL(brk_offset);
+#endif
+
+extern struct static_key_false phytium_duptext_static_key;
+
 static int load_elf_binary(struct linux_binprm *bprm);
 
 #ifdef CONFIG_USELIB
@@ -1118,9 +1125,12 @@ out_free_interp:
 		    loc->elf_ex.e_type == ET_DYN && !interpreter)
 			current->mm->brk = current->mm->start_brk =
 				ELF_ET_DYN_BASE;
+                if (static_branch_unlikely(&phytium_duptext_static_key)) {
+                        current->mm->brk = current->mm->start_brk = arch_randomize_brk(current->mm) + brk_offset;
+                } else {
+                        current->mm->brk = current->mm->start_brk = arch_randomize_brk(current->mm);
+                }
 
-		current->mm->brk = current->mm->start_brk =
-			arch_randomize_brk(current->mm);
 #ifdef compat_brk_randomized
 		current->brk_randomized = 1;
 #endif
