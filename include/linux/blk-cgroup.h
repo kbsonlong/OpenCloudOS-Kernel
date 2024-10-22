@@ -33,6 +33,14 @@
 
 #ifdef CONFIG_BLK_CGROUP
 
+#ifdef CONFIG_BLK_DEV_THROTTLING
+/*
+ * Initial write bandwidth: 1000 MB/s (wb_init is 100 MB/s)
+ * The bandwidth will be updated via blkcg_update_bandwidth()
+ */
+#define INIT_DIRTY_BW     (1000 << (20 - PAGE_SHIFT))
+#endif
+
 enum blkg_rwstat_type {
 	BLKG_RWSTAT_READ,
 	BLKG_RWSTAT_WRITE,
