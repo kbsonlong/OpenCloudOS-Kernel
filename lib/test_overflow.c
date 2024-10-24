@@ -557,12 +557,11 @@ DEFINE_TEST_ALLOC(devm_kzalloc,  devm_kfree, 1, 1, 0);
 
 static int __init test_overflow_allocation(void)
 {
-	const char device_name[] = "overflow-test";
 	struct device *dev;
 	int err = 0;
 
 	/* Create dummy device for devm_kmalloc()-family tests. */
-	dev = root_device_register(device_name);
+	dev = root_device_register("overflow-test");
 	if (IS_ERR(dev)) {
 		pr_warn("Cannot register test device\n");
 		return 1;
