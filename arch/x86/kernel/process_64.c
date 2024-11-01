@@ -545,6 +545,10 @@ __switch_to(struct task_struct *prev_p, struct task_struct *next_p)
 	if (!test_thread_flag(TIF_NEED_FPU_LOAD))
 		switch_fpu_prepare(prev_p, cpu);
 
+#ifdef CONFIG_USING_FPU_IN_KERNEL_NONATOMIC
+	if (test_thread_flag(TIF_USING_FPU_NONATOMIC))
+		switch_kernel_fpu_prepare(prev_p, cpu);
+#endif
 	/* We must save %fs and %gs before load_TLS() because
 	 * %fs and %gs may be cleared by load_TLS().
 	 *
@@ -597,7 +601,11 @@ __switch_to(struct task_struct *prev_p, struct task_struct *next_p)
 
 	switch_fpu_finish(next_p);
 
-	/* Reload sp0. */
+#ifdef CONFIG_USING_FPU_IN_KERNEL_NONATOMIC
+       switch_kernel_fpu_finish(next_p);
+#endif
+
+	 /* Reload sp0. */
 	update_task_stack(next_p);
 
 	switch_to_extra(prev_p, next_p);

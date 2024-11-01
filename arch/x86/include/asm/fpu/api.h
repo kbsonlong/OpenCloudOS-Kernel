@@ -35,6 +35,29 @@ static inline void kernel_fpu_begin(void)
 	kernel_fpu_begin_mask(KFPU_387 | KFPU_MXCSR);
 }
 
+#ifdef CONFIG_USING_FPU_IN_KERNEL_NONATOMIC
+extern int kernel_fpu_begin_nonatomic_mask(unsigned int kfpu_mask);
+extern void kernel_fpu_end_nonatomic(void);
+
+/* Code that is unaware of kernel_fpu_begin_nonatomic_mask() can use this */
+static inline int kernel_fpu_begin_nonatomic(void)
+{
+#ifdef CONFIG_X86_64
+	/*
+	* Any 64-bit code that uses 387 instructions must explicitly request
+	* KFPU_387.
+	*/
+	return kernel_fpu_begin_nonatomic_mask(KFPU_MXCSR);
+#else
+	/*
+	 * 32-bit kernel code may use 387 operations as well as SSE2, etc,
+	 * as long as it checks that the CPU has the required capability.
+	 */
+	return kernel_fpu_begin_nonatomic_mask(KFPU_387 | KFPU_MXCSR);
+#endif
+}
+#endif //CONFIG_USING_FPU_IN_KERNEL_NONATOMIC
+
 /*
  * Use fpregs_lock() while editing CPU's FPU registers or fpu->state.
  * A context switch will (and softirq might) save CPU's FPU registers to

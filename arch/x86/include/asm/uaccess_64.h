@@ -11,6 +11,9 @@
 #include <asm/alternative.h>
 #include <asm/cpufeatures.h>
 #include <asm/page.h>
+#ifdef CONFIG_USING_FPU_IN_KERNEL_NONATOMIC
+#include <asm/fpu/api.h>
+#endif
 
 /*
  * Copy To/From Userspace
@@ -24,10 +27,55 @@ copy_user_generic_string(void *to, const void *from, unsigned len);
 __must_check unsigned long
 copy_user_generic_unrolled(void *to, const void *from, unsigned len);
 
+#ifdef CONFIG_USING_FPU_IN_KERNEL_NONATOMIC
+#ifdef CONFIG_USING_SSE2_FOR_LARGE_MEMORY_COPY
+void fpu_save_xmm0_3(void *to, const void *from, unsigned len);
+void fpu_restore_xmm0_3(void *to, const void *from, unsigned len);
+
+#define kernel_fpu_states_save         fpu_save_xmm0_3
+#define kernel_fpu_states_restore      fpu_restore_xmm0_3
+
+__must_check unsigned long
+copy_user_sse2_opt_string(void *to, const void *from, unsigned len);
+
+#define copy_user_large_memory_generic_string  copy_user_sse2_opt_string
+
+#endif //CONFIG_USING_SSE2_FOR_LARGE_MEMORY_COPY
+
+#ifdef CONFIG_USING_AVX2_FOR_LARGE_MEMORY_COPY
+#ifndef CONFIG_USING_SSE2_FOR_LARGE_MEMORY_COPY
+void fpu_save_ymm0_7(void *to, const void *from, unsigned len);
+void fpu_restore_ymm0_7(void *to, const void *from, unsigned len);
+
+#define kernel_fpu_states_save         fpu_save_ymm0_7
+#define kernel_fpu_states_restore      fpu_restore_ymm0_7
+
+__must_check unsigned long
+copy_user_avx2_pf64_nt_string(void *to, const void *from, unsigned len);
+
+#define copy_user_large_memory_generic_stirng  copy_user_avx2_pf64_nt_string
+#endif //NO DEFINE CONFIG_USING_SSE2_FOR_LARGE_MEMORY_COPY
+#endif //CONFIG_USING_AVX2_FOR_LAGRE_MEMORY_COPY
+unsigned long get_nt_block_copy_mini_len(void);
+#endif	//CONFIG_USING_FPU_IN_KERNEL_NONATOMIC
+
 static __always_inline __must_check unsigned long
 copy_user_generic(void *to, const void *from, unsigned len)
 {
 	unsigned ret;
+#ifdef CONFIG_USING_FPU_IN_KERNEL_NONATOMIC
+#if defined (CONFIG_USING_SSE2_FOR_LARGE_MEMORY_COPY) || defined (CONFIG_USING_AVX2_FOR_LARGE_MEMORY_COPY)
+	unsigned int nt_blk_cpy_mini_len = get_nt_block_copy_mini_len();
+	if (nt_blk_cpy_mini_len && (nt_blk_cpy_mini_len <= len)
+		&& (system_state == SYSTEM_RUNNING)
+		&& (!kernel_fpu_begin_nonatomic())) {
+		ret = copy_user_large_memory_generic_string(to, from, len);
+		kernel_fpu_end_nonatomic();
+
+		return ret;
+	}
+#endif
+#endif
 
 	/*
 	 * If CPU has ERMS feature, use copy_user_enhanced_fast_string.
