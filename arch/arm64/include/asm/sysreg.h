@@ -170,6 +170,9 @@
 #define SYS_ID_AA64MMFR0_EL1		sys_reg(3, 0, 0, 7, 0)
 #define SYS_ID_AA64MMFR1_EL1		sys_reg(3, 0, 0, 7, 1)
 #define SYS_ID_AA64MMFR2_EL1		sys_reg(3, 0, 0, 7, 2)
+#define SYS_ID_AA64MMFR3_EL1		sys_reg(3, 0, 0, 7, 3)
+
+#define REG_TCR2_EL1			S3_0_C2_C0_3
 
 #define SYS_SCTLR_EL1			sys_reg(3, 0, 1, 0, 0)
 #define SYS_ACTLR_EL1			sys_reg(3, 0, 1, 0, 1)
@@ -709,6 +712,9 @@
 #define ID_AA64MMFR2_LSM_SHIFT		8
 #define ID_AA64MMFR2_UAO_SHIFT		4
 #define ID_AA64MMFR2_CNP_SHIFT		0
+
+/* id_aa64mmfr3 */
+#define ID_AA64MMFR3_EL1_TCRX_SHIFT	0
 
 /* id_aa64dfr0 */
 #define ID_AA64DFR0_PMSVER_SHIFT	32
