@@ -550,4 +550,10 @@ enum PS3IoctlRetCode {
     PS3_IOCTL_STATUS_NEED_RETRY      = 7,        
 };
 
+
+enum PS3HwVdMaxIOSize {
+    PS3_ENUM_HW_VD_MAX_IO_SIZE_1M         = 0,        
+    PS3_ENUM_HW_VD_MAX_IO_SIZE_OTHER,
+};
+
 #endif 

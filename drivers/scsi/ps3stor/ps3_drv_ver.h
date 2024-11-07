@@ -2,9 +2,9 @@
 #define _PS3_DRV_VER_H_
 
 #define PS3_PRIVATE_VERSION            "00.000.00.01"
-#define PS3_DRV_VERSION                "2.5.0.10"
-#define PS3_DRV_COMMIT_ID              "b792026 219bcab"
-#define PS3_DRV_BUILD_TIME             "Oct 10 2024 18:32:52"
+#define PS3_DRV_VERSION                "2.5.0.16"
+#define PS3_DRV_COMMIT_ID              "1a43aaf bcd87d4"
+#define PS3_DRV_BUILD_TIME             "Oct 31 2024 22:09:48"
 #define PS3_DRV_TOOLCHAIN_ID            ""
 
 #define PS3_DRV_PRODUCT_SUPPORT "RAID/HBA"

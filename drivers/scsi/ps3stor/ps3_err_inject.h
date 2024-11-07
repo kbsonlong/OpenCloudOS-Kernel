@@ -516,7 +516,9 @@ typedef enum {
 	PS3_ERR_IJ_V2_FORCE_INS_DEAD,             
 	PS3_ERR_IJ_V2_IS_LOAD_FALSE1,             
 	PS3_ERR_IJ_V2_FORCE_INS_DEAD1,            
-	
+	PS3_ERR_IJ_ABORT_BLOCK1,			      
+	PS3_ERR_IJ_ABORT_BLOCK2,			      
+	PS3_ERR_IJ_SAS_PORT_CREATE_FAIL,          
 	PS3_ERR_IJ_MAX_COUNT,
 }InjectType_E;
 struct ps3_rec_work_context {

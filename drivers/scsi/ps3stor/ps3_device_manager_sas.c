@@ -598,9 +598,10 @@ static S32 ps3_sas_port_create(struct ps3_instance *instance,
 {
 	S32 ret = -PS3_FAILED;
 	ULong flags = 0;
-
+	
 	ps3_sas_port->port = ps3_sas_sas_port_create(instance, sas_node,
 		&ps3_sas_port->phy_list);
+	INJECT_START(PS3_ERR_IJ_SAS_PORT_CREATE_FAIL, ps3_sas_port);
 	if (unlikely(ps3_sas_port->port == NULL)) {
 		LOG_ERROR("hno:%u cannot add port on parent[%d] !\n",
 			PS3_HOST(instance), sas_node->encl_id);
@@ -717,7 +718,6 @@ static S32 ps3_sas_end_device_try_add(struct ps3_instance *instance,
 	list_add_tail(&ps3_phy->port_siblings, &ps3_sas_port->phy_list);
 	ps3_phy->attach_port = ps3_sas_port;
 	ps3_sas_port->phy_count++;
-
 	ps3_sas_port->pd_flat_id = pd_entry->disk_pos.diskDev.ps3Dev.phyDiskID;
 	ret = ps3_sas_port_create(instance, sas_node, ps3_sas_port);
 	if (ret != PS3_SUCCESS) {
@@ -729,6 +729,8 @@ static S32 ps3_sas_end_device_try_add(struct ps3_instance *instance,
 
 	goto l_out;
 l_failed:
+	list_del(&ps3_phy->port_siblings);
+	ps3_phy->attach_port = NULL;
 	kfree(ps3_sas_port);
 
 l_out:
@@ -872,6 +874,8 @@ static struct ps3_sas_port* ps3_sas_expander_parent_attach(struct ps3_instance *
 	U8 i = 0;
 	ULong flags = 0;
 	Bool is_exist_port = PS3_TRUE;
+	struct ps3_sas_phy *sas_phy = NULL;
+	struct ps3_sas_phy *sas_phy_next = NULL;
 
 	parent_node = ps3_sas_find_node_by_id(instance,
 		exp_node->parent_encl_id);
@@ -936,6 +940,11 @@ l_out:
 	return ps3_sas_port;
 
 l_failed:
+	list_for_each_entry_safe(sas_phy, sas_phy_next,
+			&ps3_sas_port->phy_list, port_siblings) {
+		sas_phy->attach_port = NULL;
+		list_del(&sas_phy->port_siblings);
+	}
 	kfree(ps3_sas_port);
 
 	return NULL;

@@ -562,7 +562,9 @@ S32 ps3_pci_init(struct pci_dev *pdev, struct ps3_instance *instance)
 			PS3_HOST(instance));
 		goto l_pci_request_selected_regions_failed;
 	}
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0))
+#if ((defined(RHEL_MAJOR) && \
+    ((RHEL_MAJOR == 8) || (RHEL_MAJOR == 9 && RHEL_MINOR < 4))) || \
+    (!defined(RHEL_MAJOR) && LINUX_VERSION_CODE <= KERNEL_VERSION(6, 5, 13)))
 	pci_enable_pcie_error_reporting(pdev);
 #endif
 	if (instance->ioc_adpter->reg_set) {
@@ -590,7 +592,9 @@ S32 ps3_pci_init(struct pci_dev *pdev, struct ps3_instance *instance)
 	return PS3_SUCCESS;
 l_ioremap_failed:
 	pci_release_selected_regions(instance->pdev, 1<<instance->reg_bar);
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0))
+#if ((defined(RHEL_MAJOR) && \
+    ((RHEL_MAJOR == 8) || (RHEL_MAJOR == 9 && RHEL_MINOR < 4))) || \
+    (!defined(RHEL_MAJOR) && LINUX_VERSION_CODE <= KERNEL_VERSION(6, 5, 13)))
 	pci_disable_pcie_error_reporting(pdev);
 #endif
 l_pci_request_selected_regions_failed:
@@ -609,7 +613,9 @@ static void ps3_pci_exit(struct ps3_instance *instance)
 
 	if (pci_is_enabled(instance->pdev)) {
 		pci_release_selected_regions(instance->pdev, 1<<instance->reg_bar);
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0))
+#if ((defined(RHEL_MAJOR) && \
+    ((RHEL_MAJOR == 8) || (RHEL_MAJOR == 9 && RHEL_MINOR < 4))) || \
+    (!defined(RHEL_MAJOR) && LINUX_VERSION_CODE <= KERNEL_VERSION(6, 5, 13)))
 		pci_disable_pcie_error_reporting(instance->pdev);
 #endif
 		pci_disable_device(instance->pdev);
@@ -1856,7 +1862,7 @@ static int __init ps3stor_init(void)
 		printk(KERN_ERR "ps3stor log init fail\n");
 		goto l_debug_init_failed;
 	}
-
+	ps3_host_info_get();
 	ps3cmd_init();
 	ps3_mgmt_info_init();
 
@@ -1872,8 +1878,6 @@ static int __init ps3stor_init(void)
 		ret = -ENODEV;
 		goto l_sas_transport_failed;
 	}
-
-	ps3_host_info_get();
 
 	ret = register_chrdev(0, PS3_CHRDEV_NAME, &ps3_mgmt_fops);
 	INJECT_START(PS3_ERR_IJ_FORCE_CHARDEV_INIT_FAIL, &ret);

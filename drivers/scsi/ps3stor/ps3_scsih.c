@@ -1250,12 +1250,26 @@ static inline void ps3_req_frame_head_init(PS3ReqFrameHead_s *req_head)
 	req_head->traceID = 0;
 }
 
+static inline U32 ps3_hw_vd_max_io_size_get(U8 enum_size)
+{
+	U32 max_size = PS3_HW_VD_MAX_IO_SIZE_1M;
+
+	switch (enum_size) {
+	case PS3_ENUM_HW_VD_MAX_IO_SIZE_1M:
+	default:
+		break;
+	}
+	return max_size;
+}
+
 static S32 ps3_scsih_cmd_build_prepare(struct ps3_cmd *cmd)
 {
 	S32 ret = PS3_SUCCESS;
 	S32 dma_map_ret = 0;
 	Bool is_need_split = PS3_FALSE;
 	struct ps3_scsi_priv_data *data = scsi_device_private_data(cmd->scmd);
+	U32 hw_vd_max_num_blk = 0;
+	U32 hw_vd_max_io_size = 0;
 
 	cmd->io_attr.dev_type = data->dev_type;
 	if (cmd->is_inserted_c_q == 0) {
@@ -1303,6 +1317,15 @@ static S32 ps3_scsih_cmd_build_prepare(struct ps3_cmd *cmd)
 				PS3_HOST(cmd->instance), cmd->io_attr.num_blocks,
 				cmd->io_attr.vd_entry->maxIOSize);
 			cmd->io_attr.is_force_normal = PS3_TRUE;
+		}
+
+		hw_vd_max_io_size = ps3_hw_vd_max_io_size_get(cmd->instance->ctrl_info.hwVdMaxIOSize);
+		hw_vd_max_num_blk = hw_vd_max_io_size >> ps3_blocksize_to_shift(cmd->io_attr.vd_entry->sectorSize);
+		if (unlikely(cmd->io_attr.num_blocks > hw_vd_max_num_blk &&
+			cmd->io_attr.num_blocks > cmd->io_attr.vd_entry->maxIOSize)) {
+			LOG_DEBUG("hno:%u. numblk:%u > max size, hw max numblk:%u maxIOSize:%u\n",
+				PS3_HOST(cmd->instance), cmd->io_attr.num_blocks, 
+				hw_vd_max_num_blk, cmd->io_attr.vd_entry->maxIOSize);
 			goto l_skip_r1x_write_lock;
 		}
 

@@ -3550,8 +3550,9 @@ static void ps3_qos_show_pd(struct ps3_instance *instance, U16 disk_id)
 
 		if (qos_pd_mgr->dev_type == PS3_DEV_TYPE_NVME_SSD) {
 			waitq = &qos_pd_mgr->waitqs[0];
-			ps3stor_cli_printf("     direct_used_quota[%u] qid[%u] waitq_cnt[%u]\n",
-					ps3_atomic_read(&qos_pd_mgr->direct_used_quota), waitq->count);
+			ps3stor_cli_printf("     direct_used_quota[%u] direct_quota[%u] waitq_cnt[%u]\n",
+					ps3_atomic_read(&qos_pd_mgr->direct_used_quota), 
+					qos_pd_mgr->direct_quota, waitq->count);
 		}
 
 	} else {

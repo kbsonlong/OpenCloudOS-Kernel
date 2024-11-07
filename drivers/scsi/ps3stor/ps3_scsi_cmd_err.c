@@ -162,7 +162,9 @@ static void ps3_standard_errcode_to_scsi(struct ps3_instance *instance,
 		status = err_code;
 		break;
 	case SCSI_STATUS_RESERVATION_CONFLICT:
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(6,1,38))
+#if ((defined(RHEL_MAJOR) && \
+    ((RHEL_MAJOR < 9) || (RHEL_MAJOR == 9 && RHEL_MINOR < 3))) || \
+    (!defined(RHEL_MAJOR) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 38)))
 		host_status = DID_NEXUS_FAILURE;
 #endif
 		status = err_code;
@@ -767,11 +769,13 @@ S32 ps3_err_scsi_task_mgr_abort(struct scsi_cmnd *scmd)
 		}
 		ps3_mutex_unlock(&instance->task_abort_lock);
 		INJECT_START(PS3_ERR_IJ_WAIT_CMD_FREE1, aborted_cmd);
+		INJECT_START(PS3_ERR_IJ_ABORT_BLOCK1, instance);
 		if (!aborted_peer_cmd->is_r1x_scsi_complete) {
 			ret = ps3_scsi_task_mgr_abort(instance, scsi_priv_data,
 				aborted_peer_cmd->index, scmd);
 			ret = (ret == PS3_SUCCESS) ? SUCCESS : FAILED;
 			aborted_peer_cmd->is_aborting = 0;
+			INJECT_START(PS3_ERR_IJ_ABORT_BLOCK2, instance);
 			if (ret == SUCCESS) {
 				LOG_INFO("hno:%u task abort peer cmd:%d success !\n",
 					PS3_HOST(instance), aborted_peer_cmd->index);
@@ -784,8 +788,9 @@ S32 ps3_err_scsi_task_mgr_abort(struct scsi_cmnd *scmd)
 			} else {
 				goto l_busy_clean_out;
 			}
+		} else {
+			aborted_peer_cmd->is_aborting = 0;
 		}
-		aborted_peer_cmd->is_aborting = 0;
 	}
 
 	ret = ps3_scsi_task_mgr_abort(instance, scsi_priv_data,
@@ -921,7 +926,7 @@ S32 ps3_err_scsi_task_mgr_reset(struct scsi_cmnd *scmd)
 			PS3_HOST(instance), SCMD_GET_REQUEST(scmd)->tag);
 		ps3_atomic_dec(&instance->cmd_statistics.cmd_delivering);
 		ret = FAILED;
-		goto l_out;
+		goto l_err;
 	}
 	cmd = ps3_scsi_task_mgr_reset_build(instance, &pending_priv_data);
 	if (cmd == NULL) {
@@ -929,7 +934,7 @@ S32 ps3_err_scsi_task_mgr_reset(struct scsi_cmnd *scmd)
 			PS3_HOST(instance));
 		ps3_atomic_dec(&instance->cmd_statistics.cmd_delivering);
 		ret = FAILED;
-		goto l_out;
+		goto l_err;
 	}
 
 	send_result = ps3_cmd_send_sync(instance, cmd);
@@ -954,6 +959,7 @@ S32 ps3_err_scsi_task_mgr_reset(struct scsi_cmnd *scmd)
 		ret = (ret == PS3_SUCCESS) ? SUCCESS : FAILED;
 		ps3_can_queue_depth_update(instance);
 	}
+l_err:
 	ps3_mutex_lock(&instance->dev_context.dev_priv_lock);
 	INJECT_START(PS3_ERR_IJ_PRIV_DATA_NULL2, scmd->device)
 	scsi_priv_data = scsi_device_private_data(scmd);
@@ -1309,7 +1315,7 @@ enum blk_eh_timer_return ps3_err_reset_timer(struct scsi_cmnd *scmd)
 		spin_unlock_irqrestore(instance->host->host_lock, flags);
 	}
 
-	LOG_WARN_LIM("reset timer [%u:%u:%u:%llu], tag:%d op:0x%x "
+	LOG_FILE_WARN("reset timer [%u:%u:%u:%llu], tag:%d op:0x%x "
 		"timeout:%u alloc_time:%lu cur_time:%lu\n",
 		PS3_HOST(instance), scmd->device->channel,
 		scmd->device->id, (U64)scmd->device->lun, SCMD_GET_REQUEST(scmd)->tag,

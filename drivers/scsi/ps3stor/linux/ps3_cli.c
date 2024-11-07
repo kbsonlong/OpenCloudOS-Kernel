@@ -12,13 +12,10 @@
 #include <linux/fs.h>
 #include <linux/version.h>
 #include "ps3_cli.h"
+#include "ps3_instance_manager.h"
 
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0))
-#define PS3_CLI_MINOR 26
-#else
-#define PS3_CLI_MINOR MISC_DYNAMIC_MINOR
-#endif
-
+#define PS3_CLI_STATIC_MINOR 26
+#define PS3_CLI_DYNAMIC_MINOR MISC_DYNAMIC_MINOR
 #define PS3_CLI_HASH_LEN	256		
 
 struct ps3_cli_cmd_s {
@@ -45,6 +42,20 @@ static struct mutex ps3_cli_mutex;
 #else
 #define __pl()
 #endif
+
+static inline S32 ps3_cli_minor_get(void)
+{
+	if (strstr(ps3_host_release_get(), "5.10.134-16.2.an8")) {
+		return PS3_CLI_DYNAMIC_MINOR;
+	}
+#if ((defined(RHEL_MAJOR) && \
+    ((RHEL_MAJOR < 9) || (RHEL_MAJOR == 9 && RHEL_MINOR < 3))) || \
+    (!defined(RHEL_MAJOR) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)))
+	return PS3_CLI_STATIC_MINOR;
+#else
+	return PS3_CLI_DYNAMIC_MINOR;
+#endif
+}
 
 static ssize_t ps3_cli_write(struct file *fp, const char __user *buffer,
                   size_t nbytes, loff_t *ppos)
@@ -260,7 +271,7 @@ static const struct file_operations ps3_cli_fops = {
 };
 
 static struct miscdevice ps3_cli_device = {
-    .minor = PS3_CLI_MINOR,
+    .minor = PS3_CLI_STATIC_MINOR,
     .name = "ps3stor_cli",
     .fops = &ps3_cli_fops,
 };
@@ -302,6 +313,7 @@ int ps3cmd_init(void)
 
 	mutex_init(&ps3_cli_mutex);
 
+	ps3_cli_device.minor = ps3_cli_minor_get();
 	err = misc_register(&ps3_cli_device);
 	if (err) {
 		pr_warn("Couldn't initialize miscdevice /dev/ps3stor_cli.\n");

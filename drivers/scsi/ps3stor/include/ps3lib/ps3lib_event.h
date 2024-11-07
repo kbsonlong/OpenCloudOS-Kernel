@@ -105,7 +105,7 @@ typedef struct Ps3LibPdAttrInfo {
     U16 newState    : 4;        
     U16 isEnclPd    : 1;        
     U16 longFault   : 1;        
-    U16 pad1        : 6;        
+    U16 reason      : 6;        
     U16 arrayId     : 8;        
     U16 rowId       : 8;        
     U16 prevState   : 8;        
@@ -218,7 +218,8 @@ typedef struct Ps3LibDgAttrInfo {
 
 typedef struct Ps3LibExpanderInfo {
     U8 EnclId;  
-    U8 reserved[7];
+    U8 port;
+    U8 reserved[6];
 }Ps3LibExpanderInfo_s;
 
 typedef struct Ps3LibCfgAttrInfo {
@@ -229,6 +230,11 @@ typedef struct Ps3LibCfgAttrInfo {
 typedef struct Ps3LibCfgAutoConfig {
     S8   cfgName[PS3LIB_CTRL_AUTOCONFIG_EVTDATA_SIZE];
 }Ps3LibCfgAutoConfig_s;
+
+typedef struct Ps3LibCtrlPowerMode {
+    U8   mode;
+    U8   rsv[3];
+}Ps3LibCtrlPowerMode_s;
 
 typedef struct Ps3LibBgtRebuildInfo {
     U16 newPDFlatId;     
@@ -316,7 +322,7 @@ typedef struct Ps3LibPhyEvtInfo {
     U32 enclosureId:8,  
         slotId:8,       
         phyId:8,        
-        reserved:8;
+        reason:8;
 } Ps3LibPhyEvtInfo_s;
 
 typedef struct Ps3LibVdBbmEvtInfo {
@@ -469,6 +475,21 @@ typedef struct Ps3LibSenseDataEvtInfo {
     U64 path;
 } Ps3LibSenseDataEvtInfo_s;
 
+typedef struct Ps3LibErrSenseEvtInfo {
+    U16 enclosureId;  
+    U16 slotId;       
+    U16 phyDiskID;    
+    U8 CDBLen;
+    U8 senseLen;
+    U8 cdb[32];       
+    U8 senseData[56];  
+    U8 sk;
+    U8 asc;
+    U8 ascq;
+    U8 resv;
+    U64 path;
+} Ps3LibErrSenseEvtInfo_s;
+
 typedef struct Ps3LibPdDownloadInfo {
     U32 downloadMode;
     S32 isSuccess;
@@ -512,7 +533,7 @@ typedef struct Ps3LibPdPreFailInfo {
     U32 historyErrBitMap;    
     U32 errBitMap;    
     S8  vendor[8];
-    S8  diskSerialNum[24];
+    S8  diskSerialNum[24];     
 }Ps3LibPdPreFailInfo_s;
 
 typedef struct Ps3LibNvDataInvaildInfo {
@@ -526,8 +547,15 @@ typedef struct Ps3LibSpeedNegoInfo {
     U16 slotId;        
     S8 isPcie;
     S8 speed;          
-    U16 pad;
+    U8 width;          
+    U8 type;           
 }Ps3LibSpeedNegoInfo_s;
+
+typedef struct Ps3LibInitFailInfo {
+    U64 errCode;
+    U8  initFailCnt;
+    U8  pad[3];
+} Ps3LibInitFailInfo_s;
 
 typedef struct Ps3LibOemInfo {
     S8  oemData[PS3LIB_EVT_LOG_INFO_MAX_SIZE];
@@ -536,6 +564,81 @@ typedef struct Ps3LibOemInfo {
 typedef struct Ps3LibBplaneEvtInfo {
     S8  bplaneData[PS3LIB_EVT_LOG_INFO_MAX_SIZE];
 } Ps3LibBplaneEvtInfo_s;
+
+typedef struct Ps3LibTriModeInfo {
+    U8 connectorId;
+    U8 subConnectorId;
+    U8 curMode;
+    U8 rev;
+} Ps3LibTriModeInfo_s;
+
+typedef struct Ps3LibPhyChgInfo {
+    U8 portId;
+    U8 phyId;
+    U8 reason;
+    U8 rev;
+} Ps3LibPhyChgInfo_s;
+
+typedef struct Ps3LibPhyInquiryInfo {
+    U32 pdId;
+    U16 slotId;  
+    U16 enclosureId;   
+    S8  vendor[9];     
+    S8  diskModelNum[41];
+    S8  diskSerialNum[25];
+    U8  rev;
+    U16 sectorSize;
+    U16 res;
+    U64 physicalSize;  
+} Ps3LibPhyInquiryInfo_s;
+
+typedef struct Ps3LibSmpFailInfo {
+    U8 enclId;
+    U8 function;  
+    U8 rev[2];
+    U32 code;   
+} Ps3LibSmpFailInfo_s;
+
+typedef union Ps3LibNvmeEvtInfo {
+    struct {
+        U8 sqe[64];
+        U64 path;
+        U16 enclosureId;  
+        U16 slotId;       
+        U16 phyDiskId;    
+        U16 sf;
+        U32 cmdSpecfic;
+        U32 type:8;
+        U32 isAdminCmd:1;
+        U32 rsvd:23;
+    };     
+} Ps3LibNvmeEvtInfo_u;
+ 
+typedef struct Ps3LibSasSataLinkSpeedMatchInfo {
+    U8   channelId; 
+    U8   lPhyId;    
+    U8   linkSpeed; 
+    U8   pad1;       
+    U32  pad2;       
+} Ps3LibSasSataLinkSpeedMatchInfo_s;
+
+typedef struct Ps3LibSasSataLNExceptionInfo {
+    U8   channelId; 
+    U8   lPhyId;    
+    U16  pad1;       
+    U32  type;
+    U32  status;
+    U32  pad2;       
+} Ps3LibSasSataLNExceptionInfo_s;
+
+typedef struct Ps3LibSasSataDriverInfo {
+    U8   channelId; 
+    U8   lPhyId;    
+    U16  pad1;       
+    U32  type;
+    U32  status;
+    U32  pad2;       
+} Ps3LibSasSataDriverInfo_s;
 
 typedef union Ps3LibReportEvtData
 {
@@ -583,6 +686,7 @@ typedef union Ps3LibReportEvtData
     Ps3LibTempEvtInfo_s       tempEvtInfo;
     Ps3LibDeviceResetEvtInfo_s deviceResetEvtInfo;
     Ps3LibSenseDataEvtInfo_s  senseDataEvtInfo;
+    Ps3LibErrSenseEvtInfo_s   errSenseEvtInfo;
     Ps3LibPdDownloadInfo_s    pdDldEvtInfo;
     Ps3LibSanitizeEvtInfo_s   sanitizeInfo;
     Ps3LibFormatEvtInfo_s     formatInfo;
@@ -590,7 +694,17 @@ typedef union Ps3LibReportEvtData
     Ps3LibPdPreFailInfo_s     pdPrefailInfo;
     Ps3LibDiskPFCfgModifyEvtInfo_s  diskPFCfgModifyEvtInfo;
     Ps3LibNvDataInvaildInfo_s nvDataInvaildInfo;
+    Ps3LibCtrlPowerMode_s   powerMode;
     Ps3LibSpeedNegoInfo_s     speedNegoInfo;
+    Ps3LibInitFailInfo_s      initFailInfo;
+    Ps3LibTriModeInfo_s       triModeInfo;
+    Ps3LibPhyChgInfo_s        phyChgInfo;
+    Ps3LibPhyInquiryInfo_s    phyInquiryInfo;
+    Ps3LibSmpFailInfo_s       smpFailInfo;
+    Ps3LibNvmeEvtInfo_u     nvmeInfo;
+    Ps3LibSasSataLinkSpeedMatchInfo_s sasSataLinkSpeedNoMatchInfo;
+    Ps3LibSasSataLNExceptionInfo_s  sasSataLNExceptionInfo;
+    Ps3LibSasSataDriverInfo_s  sasSataDriverInfo;
 
 
     U64 value;

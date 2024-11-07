@@ -281,6 +281,8 @@ void ps3_qos_adjust_pd_rsc(struct scsi_device *sdev,
 void ps3_qos_vd_attr_change(struct ps3_instance *instance,
 	struct PS3VDEntry *vd_entry_old, struct PS3VDEntry *vd_entry);
 
+void ps3_qos_pd_rsc_init(struct ps3_qos_pd_mgr *qos_pd_mgr, struct ps3_pd_entry *pd_entry);
+
 #if (LINUX_VERSION_CODE > KERNEL_VERSION(4,9,0) && LINUX_VERSION_CODE < KERNEL_VERSION(4,10,0))
 void ps3_linx80_vd_member_change(struct ps3_instance *instance, struct ps3_pd_entry *pd_entry);
 #endif

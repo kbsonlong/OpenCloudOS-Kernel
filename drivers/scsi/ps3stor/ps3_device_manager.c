@@ -1302,7 +1302,7 @@ struct ps3_pd_entry *ps3_dev_mgr_lookup_pd_info_by_id(
 	struct ps3_pd_entry *p_entry = NULL;
 
 	if (unlikely(disk_id > PS3_MAX_PD_COUNT(instance))) {
-		LOG_ERROR_LIM("hno:%u, dev mgr lookup pd info disk id > max count:%d>%d\n",
+		LOG_ERROR_IN_IRQ(instance, "hno:%u, dev mgr lookup pd info disk id > max count:%d>%d\n",
 			PS3_HOST(instance), disk_id,
 			PS3_MAX_PD_COUNT(instance));
 		PS3_BUG();
@@ -1313,7 +1313,7 @@ struct ps3_pd_entry *ps3_dev_mgr_lookup_pd_info_by_id(
 
 	if (PS3_DEV_INVALID(p_entry->disk_pos) ||
 			p_entry->config_flag == MIC_PD_STATE_UNKNOWN) {
-		LOG_INFO_LIM("hno:%u  pdid[%d] dev[%x] id is invalid, config_flag[%d]\n",
+		LOG_INFO_IN_IRQ(instance, "hno:%u  pdid[%d] dev[%x] id is invalid, config_flag[%d]\n",
 			PS3_HOST(instance), disk_id,
 			PS3_DISKID(&p_entry->disk_pos),
 			p_entry->config_flag);
@@ -1516,6 +1516,7 @@ S32 ps3_scsi_private_init_pd(struct scsi_device *sdev)
 	S32 ret = PS3_SUCCESS;
 	struct ps3_scsi_priv_data *p_priv_data = NULL;
 	struct ps3_pd_entry *p_pd_entry = NULL;
+	struct ps3_qos_pd_mgr *p_qos_pd_mgr = NULL;
 	struct ps3_instance *instance =
 		(struct ps3_instance*)sdev->host->hostdata;
 
@@ -1569,7 +1570,10 @@ S32 ps3_scsi_private_init_pd(struct scsi_device *sdev)
 	ps3_atomic_set(&p_priv_data->wr_io_outstand, PS3_CMD_STAT_INIT_VALUE);
 	ps3_atomic_set(&p_priv_data->r1x_read_cmd_swap_total_cnt, PS3_CMD_STAT_INIT_VALUE);
 	ps3_atomic_set(&p_priv_data->r1x_read_cmd_swap_res_cnt, PS3_CMD_STAT_INIT_VALUE);
-	ps3_qos_pd_mgr_init(instance, p_pd_entry);
+	p_qos_pd_mgr = ps3_qos_pd_mgr_init(instance, p_pd_entry);
+	if (p_qos_pd_mgr != NULL && p_qos_pd_mgr->dev_type != p_pd_entry->dev_type) {
+		ps3_qos_pd_rsc_init(p_qos_pd_mgr, p_pd_entry);
+	}
 	p_priv_data->dev_deling = PS3_FALSE;
 	p_priv_data->swap_flag = PS3_FALSE;
 	sdev->hostdata = p_priv_data;

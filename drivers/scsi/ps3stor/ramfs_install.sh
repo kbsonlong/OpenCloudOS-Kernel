@@ -48,10 +48,10 @@ if [ ! -e ${driverSourDir}/ps3stor.ko ]; then
 	exit 1;
 fi
 
-cp -rf ${driverSourDir}/ps3stor.ko ${driverDesDir}/ps3stor.ko
-check_return
 isload=`lsmod | grep -wm1 ps3stor | cut -d " " -f 1`
 if [ ! ${isload} ]; then
+	cp -rf ${driverSourDir}/ps3stor.ko ${driverDesDir}/ps3stor.ko
+	check_return
 	modprobe scsi_transport_sas
 	check_return
 	echo "Finish scsi_transport_sas.ko install!"
@@ -64,6 +64,9 @@ else
 	fi
 	if [ ${kernel} == "4.19.90-2403.3.0.0270.84.uel20.x86_64" ]; then
 		imageDir="/mnt/sysimage/usr/lib/modules/5.10.0-74.uel20.x86_64/kernel/drivers/scsi"
+	fi
+	if [ ${kernel} == "5.10.134-16.2.an8.x86_64" ]; then
+		imageDir="/mnt/sysimage/usr/lib/modules/4.19.91-27.8.an8.x86_64/kernel/drivers/scsi"
 	fi
 	echo "No need to insmod ps3stor.ko"
 fi

@@ -1755,6 +1755,16 @@ S32  force_init_cmd_running_failed(void *ptr)
     return PS3_SUCCESS;
 }
 
+S32 err_abort_block(void * ptr)
+{
+	struct ps3_instance *instance = (struct ps3_instance *)ptr;
+	while(instance->reserved2[0] == 0) {
+		instance->reserved2[1] = 0xcd;
+		msleep(10);
+	}
+	return PS3_SUCCESS;
+}
+
 static void ps3_test_recovery_call(struct work_struct* work)
 {
 	struct ps3_instance *instance = NULL;
@@ -1995,6 +2005,7 @@ S32 wait_cmd_free(void *ptr)
 {
 	struct ps3_cmd *cmd = (struct ps3_cmd *)ptr;
 	while (cmd->r1x_peer_cmd != NULL) {
+		cmd->instance->reserved2[0] = 0xcd;
 		ps3_msleep(20);
 	}
 	return PS3_SUCCESS;
@@ -2478,6 +2489,16 @@ S32 wait_recovery_end(void * ptr)
 	struct ps3_instance *instance = (struct ps3_instance *)ptr;
 	instance->reserved[0] = 0xff;
 	cancel_work_sync(&instance->recovery_context->recovery_work);
+	return PS3_SUCCESS;
+}
+
+S32 force_sas_port_create_fail(void * ptr)
+{
+	struct ps3_sas_port  *sas_port = (struct ps3_sas_port *)ptr;
+	if (sas_port->port != NULL) {
+		sas_port_delete(sas_port->port);
+		sas_port->port = NULL;
+	}
 	return PS3_SUCCESS;
 }
 
@@ -3020,6 +3041,9 @@ void inject_init(void)
 	INJECT_REG(PS3_ERR_IJ_V2_FORCE_INS_DEAD, force_recovery_state_dead)
 	INJECT_REG(PS3_ERR_IJ_V2_IS_LOAD_FALSE1, force_instance_unload)
 	INJECT_REG(PS3_ERR_IJ_V2_FORCE_INS_DEAD1, force_recovery_state_dead)
+	INJECT_REG(PS3_ERR_IJ_ABORT_BLOCK1, err_abort_block)
+	INJECT_REG(PS3_ERR_IJ_ABORT_BLOCK2, wait_cmd_send_block)
+	INJECT_REG(PS3_ERR_IJ_SAS_PORT_CREATE_FAIL, force_sas_port_create_fail)
 
 	LOG_INFO("inject_init success\n");
 	ps3_inject_init();

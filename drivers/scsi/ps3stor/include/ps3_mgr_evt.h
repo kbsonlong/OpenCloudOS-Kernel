@@ -118,6 +118,7 @@ typedef Ps3LibIoCmdType_s IoCmdType_s;
 
 
 typedef Ps3LibSenseDataEvtInfo_s MgrSenseDataEvtInfo_s;
+typedef Ps3LibErrSenseEvtInfo_s   MgrErrSenseEvtInfo_s;
 
 typedef Ps3LibPdDownloadInfo_s MgrPdDownloadInfo_s;
 

@@ -27,6 +27,13 @@ typedef enum MicPdState {
 }MicPdState_e;
 
 
+typedef enum PhyProtoType {
+	PHY_PROTO_SAS_SATA,
+	PHY_PROTO_PCIE,
+	PHY_PROTO_BOTTOM,
+}PhyProtoType_e;
+
+
 static inline const char *getPdStateName(MicPdState_e pdSate, unsigned char isRaid)
 {
     static const char *raidPdName[] = {
@@ -89,6 +96,22 @@ typedef enum MicVdState {
     MIC_VD_STATE_DEGRADE          
 }MicVdState_e;
 
+
+typedef enum InquiryFailReason {
+    INSERT_INQUIRY_ERR = 0,
+    INSERT_TUR_ERR  = 1,
+}InquiryFailReason_e;
+
+
+typedef enum pdUnspReason {
+    PD_UNSP_EXCEED_MAX_SIZE = 0,
+    PD_UNSP_EXCEED_MAX_NUM  = 1,
+    PD_UNSP_TUR_ERR,
+    PD_UNSP_SANITIZE,
+    PD_UNSP_INQUIRY_FAIL,
+    PD_UNSP_RESET_FAIL,
+}pdUnspReason_e;
+
 static inline const char *getVdStateName(MicVdState_e vdSate)
 {
     static const char *vdStateName[] = {
@@ -100,6 +123,16 @@ static inline const char *getVdStateName(MicVdState_e vdSate)
     };
 
     return vdStateName[vdSate];
+}
+
+static inline const char *triModeNameGet(PhyProtoType_e protoType)
+{
+    static const char *protoTypeName[] = {
+        [PHY_PROTO_SAS_SATA]        = "SAS/SATA",
+        [PHY_PROTO_PCIE]            = "PCIe",
+        [PHY_PROTO_BOTTOM]          = "DEFAULT",
+    };
+    return protoTypeName[protoType];
 }
 
 

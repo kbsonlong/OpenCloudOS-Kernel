@@ -2388,7 +2388,7 @@ static inline U16 ps3_qos_pd_workq_id_get(struct ps3_qos_pd_context *qos_pd_ctx)
 	return ps3_atomic_inc_return(&qos_pd_ctx->workq_id_cnt) % qos_pd_ctx->workq_count;
 }
 
-static void ps3_qos_pd_rsc_init(struct ps3_qos_pd_mgr *qos_pd_mgr, struct ps3_pd_entry *pd_entry)
+void ps3_qos_pd_rsc_init(struct ps3_qos_pd_mgr *qos_pd_mgr, struct ps3_pd_entry *pd_entry)
 {
 	struct ps3_qos_pd_context *pd_ctx = NULL;
 	struct PS3QosInfo *qos_cfg_info = NULL;
@@ -2396,6 +2396,7 @@ static void ps3_qos_pd_rsc_init(struct ps3_qos_pd_mgr *qos_pd_mgr, struct ps3_pd
 	qos_cfg_info = &qos_pd_mgr->instance->ctrl_info.qosInfo;
 	qos_pd_mgr->pd_quota = pd_entry->normal_quota;
 	qos_pd_mgr->direct_quota = pd_entry->direct_quota;
+	qos_pd_mgr->dev_type = pd_entry->dev_type;
 	switch (pd_entry->dev_type) {
 		case PS3_DEV_TYPE_SAS_HDD:
 			if (qos_pd_mgr->pd_quota == 0) {
@@ -2522,6 +2523,7 @@ l_out:
 
 	pd_id = PS3_PDID(&pd_entry->disk_pos);
 	qos_pd_mgr = ps3_qos_pd_mgr_get(instance, pd_id);
+	
 	if ((ps3_atomic_add_unless(&qos_pd_mgr->valid, 1, 1) != 0) ||
 #if (LINUX_VERSION_CODE > KERNEL_VERSION(4,9,0) && LINUX_VERSION_CODE < KERNEL_VERSION(4,10,0))
 		((ps3_sas_is_support_smp(instance)) && (!ps3_check_pd_is_vd_member(pd_entry->config_flag))) ||
@@ -2532,9 +2534,8 @@ l_out:
 		if (pd_entry->config_flag == MIC_PD_STATE_JBOD) {
 			ps3_qos_vd_member_del(instance, &pd_entry->disk_pos);
 		}
-
+		
 		ps3_qos_pd_rsc_init(qos_pd_mgr, pd_entry);
-		qos_pd_mgr->dev_type = pd_entry->dev_type;
 		qos_pd_mgr->disk_id = pd_id;
 		qos_pd_mgr->vd_id = 0;
 		qos_pd_mgr->workq_id = ps3_qos_pd_workq_id_get(&instance->qos_context.pd_ctx);
@@ -2702,6 +2703,13 @@ void ps3_qos_vd_init(struct ps3_instance *instance, struct PS3VDEntry *vd_entry)
 				pd_entry = ps3_dev_mgr_lookup_pd_info_by_id(instance, pd_id);
 				if (pd_entry) {
 					qos_pd_mgr = ps3_qos_pd_mgr_init(instance, pd_entry);
+					if (unlikely(qos_pd_mgr->dev_type != pd_entry->dev_type)) {
+						ps3_qos_pd_rsc_init(qos_pd_mgr, pd_entry);
+						if (!vd_entry->isSsd) {
+							qos_pd_mgr->pd_quota = instance->cmd_context.max_scsi_cmd_count;
+						}
+					}
+					
 					ps3_qos_r1x_member_init(qos_pd_mgr, pd_entry, judge_type);
 					if (qos_pd_mgr->dev_type == PS3_DEV_TYPE_NVME_SSD) {
 						if (qos_pd_mgr->pd_quota > qos_pd_mgr->direct_quota) {

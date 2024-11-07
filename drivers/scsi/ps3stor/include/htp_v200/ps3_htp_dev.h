@@ -83,7 +83,8 @@ struct PS3IocCtrlInfo {
     U8 vdQueueNum;
 
     U8 ioTimeOut;
-    U8 reserved2[1];
+    U8 hwVdMaxIOSize:4;
+    U8 reserved2:4;
 
     struct PS3ChannelInfo channelInfo;
 

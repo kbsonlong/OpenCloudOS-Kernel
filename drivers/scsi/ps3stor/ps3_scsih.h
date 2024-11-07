@@ -12,6 +12,7 @@
 #include "ps3_htp_def.h"
 #include "ps3_inner_data.h"
 
+#define PS3_HW_VD_MAX_IO_SIZE_1M (1ULL << 20)
 #define PS3_PAGE_MODE_ABOVE_3_ADDR_MASK 0xFFFFFF8000000000ULL
 #define PS3_PAGE_MODE_ABOVE_4_ADDR_MASK 0xFFFF000000000000ULL
 
