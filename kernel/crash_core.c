@@ -41,6 +41,23 @@ struct resource crashk_low_res = {
 	.desc  = IORES_DESC_CRASH_KERNEL
 };
 
+unsigned long long pstore_addr;
+/* pstore reserve memory size default 2M */
+unsigned long long pstore_size = 0x200000;
+
+static void __init pstore_reserve_mem_configure(const char *cmdline)
+{
+	char *p;
+	char *size = "pstore_size=";
+
+	p = strstr(cmdline, size);
+	if (!p)
+		return;
+
+	p += strlen(size);
+	pstore_size = memparse(p, NULL);
+}
+
 /*
  * parsing the "crashkernel" commandline
  *
@@ -465,6 +482,16 @@ void __init reserve_crashkernel(void)
 
 	crashk_res.start = crash_base;
 	crashk_res.end   = crash_base + crash_size - 1;
+
+	pstore_reserve_mem_configure(boot_command_line);
+	if (crash_size > pstore_size) {
+		crashk_res.end -= pstore_size;
+		pstore_addr = crashk_res.end + 1;
+		pr_info("Reserving 0x%llx pstore_size from crashkernel\n", pstore_size);
+	} else {
+		pstore_size = 0;
+		pr_info("pstore_size is too big than crash_size!\n");
+	}
 }
 #endif /* CONFIG_ARCH_WANT_RESERVE_CRASH_KERNEL */
 

@@ -67,6 +67,9 @@ extern u32 *vmcoreinfo_note;
 extern struct resource crashk_res;
 extern struct resource crashk_low_res;
 
+extern unsigned long long pstore_addr;
+extern unsigned long long pstore_size;
+
 Elf_Word *append_elf_note(Elf_Word *buf, char *name, unsigned int type,
 			  void *data, size_t data_len);
 void final_note(Elf_Word *buf);
