@@ -278,7 +278,6 @@ struct kvm_vcpu *kvm_arch_vcpu_create(struct kvm *kvm, unsigned int id)
 	if (err)
 		goto free_vcpu;
 
-
 	kvm_arm_pvsched_vcpu_init(&vcpu->arch);
 
 	err = create_hyp_mappings(vcpu, vcpu + 1, PAGE_HYP);
@@ -308,6 +307,9 @@ void kvm_arch_vcpu_free(struct kvm_vcpu *vcpu)
 	kvm_pmu_vcpu_destroy(vcpu);
 	kvm_vcpu_uninit(vcpu);
 	kmem_cache_free(kvm_vcpu_cache, vcpu);
+
+	if (kvm_arm_is_pvsched_enabled(&vcpu->arch))
+		kvm_update_pvsched_preempted(vcpu, 0);
 }
 
 void kvm_arch_vcpu_destroy(struct kvm_vcpu *vcpu)
@@ -415,9 +417,6 @@ void kvm_arch_vcpu_load(struct kvm_vcpu *vcpu, int cpu)
 		__ptrauth_save_key(ctxt->sys_regs, APGA);
 
 		vcpu_ptrauth_disable(vcpu);
-
-	if (kvm_arm_is_pvsched_enabled(&vcpu->arch))
-		kvm_update_pvsched_preempted(vcpu, 0);
 	}
 }
 
@@ -484,7 +483,9 @@ int kvm_arch_vcpu_ioctl_set_mpstate(struct kvm_vcpu *vcpu,
 int kvm_arch_vcpu_runnable(struct kvm_vcpu *v)
 {
 	bool irq_lines = *vcpu_hcr(v) & (HCR_VI | HCR_VF);
-	return ((irq_lines || kvm_vgic_vcpu_pending_irq(v))
+	bool pv_unhalted = v->arch.pvsched.pv_unhalted;
+
+	return ((irq_lines || kvm_vgic_vcpu_pending_irq(v) || pv_unhalted)
 		&& !v->arch.power_off && !v->arch.pause);
 }
 
@@ -1487,8 +1488,6 @@ static inline void hyp_cpu_pm_exit(void)
 static int init_common_resources(void)
 {
 	kvm_set_ipa_limit();
-
-	kvm_arm_pvsched_vcpu_init(&vcpu->arch);
 
 	return 0;
 }

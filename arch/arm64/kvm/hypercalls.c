@@ -12,7 +12,7 @@
 int kvm_hvc_call_handler(struct kvm_vcpu *vcpu)
 {
 	u32 func_id = smccc_get_function(vcpu);
-	long val = SMCCC_RET_NOT_SUPPORTED;
+	u32 val = SMCCC_RET_NOT_SUPPORTED;
 	u32 feature;
 	gpa_t gpa;
 
@@ -22,9 +22,35 @@ int kvm_hvc_call_handler(struct kvm_vcpu *vcpu)
 		break;
 	case ARM_SMCCC_ARCH_FEATURES_FUNC_ID:
 		feature = smccc_get_arg1(vcpu);
-		switch (feature) {
+		switch(feature) {
 		case ARM_SMCCC_ARCH_WORKAROUND_1:
-			switch (arm64_get_spectre_v2_state()) {
+			switch (kvm_arm_harden_branch_predictor()) {
+			case KVM_BP_HARDEN_UNKNOWN:
+				break;
+			case KVM_BP_HARDEN_WA_NEEDED:
+				val = SMCCC_RET_SUCCESS;
+				break;
+			case KVM_BP_HARDEN_NOT_REQUIRED:
+				val = SMCCC_ARCH_WORKAROUND_RET_UNAFFECTED;
+				break;
+			}
+			break;
+		case ARM_SMCCC_ARCH_WORKAROUND_2:
+			switch (kvm_arm_have_ssbd()) {
+			case KVM_SSBD_FORCE_DISABLE:
+			case KVM_SSBD_UNKNOWN:
+				break;
+			case KVM_SSBD_KERNEL:
+				val = SMCCC_RET_SUCCESS;
+				break;
+			case KVM_SSBD_FORCE_ENABLE:
+			case KVM_SSBD_MITIGATED:
+				val = SMCCC_RET_NOT_REQUIRED;
+				break;
+			}
+			break;
+		case ARM_SMCCC_ARCH_WORKAROUND_3:
+			switch (kvm_arm_get_spectre_bhb_state()) {
 			case SPECTRE_VULNERABLE:
 				break;
 			case SPECTRE_MITIGATED:
@@ -35,44 +61,10 @@ int kvm_hvc_call_handler(struct kvm_vcpu *vcpu)
 				break;
 			}
 			break;
-		case ARM_SMCCC_ARCH_WORKAROUND_2:
-			switch (arm64_get_spectre_v4_state()) {
-			case SPECTRE_VULNERABLE:
-				break;
-			case SPECTRE_MITIGATED:
-				/*
-				 * SSBS everywhere: Indicate no firmware
-				 * support, as the SSBS support will be
-				 * indicated to the guest and the default is
-				 * safe.
-				 *
-				 * Otherwise, expose a permanent mitigation
-				 * to the guest, and hide SSBS so that the
-				 * guest stays protected.
-				 */
-				if (cpus_have_final_cap(ARM64_SSBS))
-					break;
-				fallthrough;
-			case SPECTRE_UNAFFECTED:
-				val = SMCCC_RET_NOT_REQUIRED;
-				break;
-			}
-			break;
-		case ARM_SMCCC_HV_PV_TIME_FEATURES:
-			val = SMCCC_RET_SUCCESS;
-			break;
 		case ARM_SMCCC_HV_PV_SCHED_FEATURES:
 			val = SMCCC_RET_SUCCESS;
 			break;
 		}
-		break;
-	case ARM_SMCCC_HV_PV_TIME_FEATURES:
-		val = kvm_hypercall_pv_features(vcpu);
-		break;
-	case ARM_SMCCC_HV_PV_TIME_ST:
-		gpa = kvm_init_stolen_time(vcpu);
-		if (gpa != GPA_INVALID)
-			val = gpa;
 		break;
 	case ARM_SMCCC_HV_PV_SCHED_FEATURES:
 		val = kvm_hypercall_pvsched_features(vcpu);
