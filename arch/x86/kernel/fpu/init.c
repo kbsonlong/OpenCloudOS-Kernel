@@ -138,6 +138,10 @@ static void __init fpu__init_system_generic(void)
  */
 unsigned int fpu_kernel_xstate_size;
 EXPORT_SYMBOL_GPL(fpu_kernel_xstate_size);
+#ifdef CONFIG_USING_FPU_IN_KERNEL_NONATOMIC
+unsigned int fpu_kernel_nonatomic_xstate_size;
+EXPORT_SYMBOL_GPL(fpu_kernel_nonatomic_xstate_size);
+#endif
 
 /*
  * Enforce that 'MEMBER' is the last field of 'TYPE'.
@@ -168,6 +172,9 @@ static void __init fpu__init_task_struct_size(void)
 	 */
 	task_size += fpu_kernel_xstate_size;
 
+#ifdef CONFIG_USING_FPU_IN_KERNEL_NONATOMIC
+	task_size += fpu_kernel_nonatomic_xstate_size;
+#endif
 	/*
 	 * We dynamically size 'struct fpu', so we require that
 	 * it be at the end of 'thread_struct' and that

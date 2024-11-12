@@ -300,9 +300,6 @@ struct fpu {
 	 */
 	unsigned long			avx512_timestamp;
 
-#ifdef CONFIG_USING_FPU_IN_KERNEL_NONATOMIC
-	union fpregs_state              kernel_state;
-#endif
 	/*
 	 * @state:
 	 *

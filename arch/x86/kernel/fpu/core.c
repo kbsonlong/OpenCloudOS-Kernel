@@ -137,6 +137,25 @@ void kernel_fpu_end(void)
 EXPORT_SYMBOL_GPL(kernel_fpu_end);
 
 #ifdef CONFIG_USING_FPU_IN_KERNEL_NONATOMIC
+extern unsigned int fpu_kernel_nonatomic_xstate_size;
+unsigned int get_fpustate_free_space(struct fpu *fpu)
+{
+	if ((fpu_kernel_xstate_size + fpu_kernel_nonatomic_xstate_size) > sizeof(fpu->state))
+		return 0;
+
+	return fpu_kernel_nonatomic_xstate_size;
+}
+
+unsigned long get_fpu_registers_pos(struct fpu *fpu, unsigned int off)
+{
+	unsigned long addr = 0;
+	if (fpu && (fpu_kernel_nonatomic_xstate_size > off)) {
+		addr = (unsigned long)&fpu->state.__padding[0];
+		addr += fpu_kernel_xstate_size + off;
+	}
+	return addr;
+}
+
 /*
  * We can call kernel_fpu_begin_nonatomic in non-atomic task context.
  */
@@ -147,6 +166,9 @@ int kernel_fpu_begin_nonatomic_mask(unsigned int kfpu_mask)
 	/* we not support Nested call */
 	if (test_thread_flag(TIF_USING_FPU_NONATOMIC))
 		goto nested_err;
+
+	if (KERNEL_FPU_NONATOMIC_SIZE > get_fpustate_free_space(&current->thread.fpu))
+		goto err;
 
 	/*
 	 * This means we call kernel_fpu_begin_nonatomic after kernel_fpu_begin,
@@ -209,7 +231,7 @@ EXPORT_SYMBOL_GPL(kernel_fpu_end_nonatomic);
 
 void save_fpregs_to_fpkernelstate(struct fpu *kfpu)
 {
-	kernel_fpu_states_save(&kfpu->kernel_state, NULL, sizeof(kfpu->kernel_state));
+	kernel_fpu_states_save((void *)get_fpu_registers_pos(kfpu, MAX_FPU_CTX_SIZE), NULL, MAX_FPU_CTX_SIZE);
 }
 #endif //CONFIG_USING_FPU_IN_KERNEL_NONATOMIC
 

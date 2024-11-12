@@ -642,9 +642,10 @@ static inline void switch_kernel_fpu_prepare(struct task_struct *prev, int cpu)
 }
 
 /* Internal helper for switch_kernel_fpu_finish() and signal frame setup */
+extern unsigned long get_fpu_registers_pos(struct fpu *fpu, unsigned int neg_off);
 static inline void fpregs_restore_kernelregs(struct fpu *kfpu)
 {
-	kernel_fpu_states_restore(NULL, &kfpu->kernel_state, sizeof(kfpu->kernel_state));
+	kernel_fpu_states_restore(NULL, (void *)get_fpu_registers_pos(kfpu, MAX_FPU_CTX_SIZE), MAX_FPU_CTX_SIZE);
 }
 
 /*

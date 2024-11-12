@@ -40,6 +40,9 @@ copy_user_sse2_opt_string(void *to, const void *from, unsigned len);
 
 #define copy_user_large_memory_generic_string  copy_user_sse2_opt_string
 
+#define MAX_FPU_CTX_SIZE                64
+#define KERNEL_FPU_NONATOMIC_SIZE       (2*(MAX_FPU_CTX_SIZE))
+
 #endif //CONFIG_USING_SSE2_FOR_LARGE_MEMORY_COPY
 
 #ifdef CONFIG_USING_AVX2_FOR_LARGE_MEMORY_COPY
@@ -54,6 +57,9 @@ __must_check unsigned long
 copy_user_avx2_pf64_nt_string(void *to, const void *from, unsigned len);
 
 #define copy_user_large_memory_generic_stirng  copy_user_avx2_pf64_nt_string
+#define MAX_FPU_CTX_SIZE		256
+#define KERNEL_FPU_NONATOMIC_SIZE	(2*(MAX_FPU_CTX_SIZE))
+
 #endif //NO DEFINE CONFIG_USING_SSE2_FOR_LARGE_MEMORY_COPY
 #endif //CONFIG_USING_AVX2_FOR_LAGRE_MEMORY_COPY
 unsigned long get_nt_block_copy_mini_len(void);
