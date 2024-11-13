@@ -424,7 +424,7 @@ struct hygon_c86_info {
 };
 
 static struct hygon_c86_info hygon_c86_data = {
-	.nt_cpy_mini_len = PAGE_SIZE,
+	.nt_cpy_mini_len = 0,
 	.nt_cpy_to_user_mini_nr_pages = 3,
 	.nt_cpy_from_user_mini_nr_pages = 2
 };
