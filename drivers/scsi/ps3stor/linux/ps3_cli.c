@@ -43,20 +43,6 @@ static struct mutex ps3_cli_mutex;
 #define __pl()
 #endif
 
-static inline S32 ps3_cli_minor_get(void)
-{
-	if (strstr(ps3_host_release_get(), "5.10.134-16.2.an8")) {
-		return PS3_CLI_DYNAMIC_MINOR;
-	}
-#if ((defined(RHEL_MAJOR) && \
-    ((RHEL_MAJOR < 9) || (RHEL_MAJOR == 9 && RHEL_MINOR < 3))) || \
-    (!defined(RHEL_MAJOR) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)))
-	return PS3_CLI_STATIC_MINOR;
-#else
-	return PS3_CLI_DYNAMIC_MINOR;
-#endif
-}
-
 static ssize_t ps3_cli_write(struct file *fp, const char __user *buffer,
                   size_t nbytes, loff_t *ppos)
 {
@@ -313,7 +299,7 @@ int ps3cmd_init(void)
 
 	mutex_init(&ps3_cli_mutex);
 
-	ps3_cli_device.minor = ps3_cli_minor_get();
+	ps3_cli_device.minor = PS3_CLI_DYNAMIC_MINOR;
 	err = misc_register(&ps3_cli_device);
 	if (err) {
 		pr_warn("Couldn't initialize miscdevice /dev/ps3stor_cli.\n");
