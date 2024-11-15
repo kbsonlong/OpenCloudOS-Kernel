@@ -919,6 +919,11 @@ again:
 		return;
 	}
 	now = rtc_tm_to_ktime(tm);
+	if (now == KTIME_MAX) {
+		dev_err(&rtc->dev, "Failed to convert rtc time\n");
+		mutex_unlock(&rtc->ops_lock);
+		return;
+	}
 	while ((next = timerqueue_getnext(&rtc->timerqueue))) {
 		if (next->expires > now)
 			break;
