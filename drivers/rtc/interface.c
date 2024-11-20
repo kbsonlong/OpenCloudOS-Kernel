@@ -915,14 +915,12 @@ again:
 	err = __rtc_read_time(rtc, &tm);
 	if (err) {
 		dev_err(&rtc->dev, "Failed to read rtc time, err=%d\n", err);
-		mutex_unlock(&rtc->ops_lock);
-		return;
+		goto out;
 	}
 	now = rtc_tm_to_ktime(tm);
 	if (now == KTIME_MAX) {
 		dev_err(&rtc->dev, "Failed to convert rtc time\n");
-		mutex_unlock(&rtc->ops_lock);
-		return;
+		goto out;
 	}
 	while ((next = timerqueue_getnext(&rtc->timerqueue))) {
 		if (next->expires > now)
@@ -974,6 +972,7 @@ reprogram:
 		rtc_alarm_disable(rtc);
 	}
 
+out:
 	pm_relax(rtc->dev.parent);
 	mutex_unlock(&rtc->ops_lock);
 }
