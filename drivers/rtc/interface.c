@@ -175,6 +175,12 @@ int rtc_set_time(struct rtc_device *rtc, struct rtc_time *tm)
 }
 EXPORT_SYMBOL_GPL(rtc_set_time);
 
+static void rtc_show_time(struct rtc_device *rtc, struct rtc_time *tm)
+{
+	dev_info(&rtc->dev, "year=%d, mon=%d, mday=%d, hour=%d, min=%d, sec=%d\n",
+		tm->tm_year, tm->tm_mon, tm->tm_mday, tm->tm_hour, tm->tm_min, tm->tm_sec);
+}
+
 static int rtc_read_alarm_internal(struct rtc_device *rtc,
 				   struct rtc_wkalrm *alarm)
 {
@@ -915,11 +921,13 @@ again:
 	err = __rtc_read_time(rtc, &tm);
 	if (err) {
 		dev_err(&rtc->dev, "Failed to read rtc time, err=%d\n", err);
+		rtc_show_time(rtc, &tm);
 		goto out;
 	}
 	now = rtc_tm_to_ktime(tm);
 	if (now == KTIME_MAX) {
 		dev_err(&rtc->dev, "Failed to convert rtc time\n");
+		rtc_show_time(rtc, &tm);
 		goto out;
 	}
 	while ((next = timerqueue_getnext(&rtc->timerqueue))) {
