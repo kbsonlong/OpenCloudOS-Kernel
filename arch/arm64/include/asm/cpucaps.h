@@ -66,6 +66,7 @@
 #define ARM64_WORKAROUND_HISILICON_ERRATUM_162100602	56
 #define ARM64_HAS_TIDCP1            57
 #define ARM64_HAS_FGT               58
+#define ARM64_HAFT				59
 
 #define ARM64_NCAPS				80
 

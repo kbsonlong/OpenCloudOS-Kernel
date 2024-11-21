@@ -439,6 +439,13 @@ ENTRY(__cpu_setup)
 	msr	mair_el1, x5
 	mov     tcr2, xzr
 
+#ifdef CONFIG_ARM64_HAFT
+	mrs	x9, ID_AA64MMFR1_EL1
+	cmp	x9, ID_AA64MMFR1_EL1_HAFDBS_HAFT
+	b.lt	1f
+	orr	tcr2, tcr2, TCR2_EL1x_HAFT
+#endif /* CONFIG_ARM64_HAFT */
+1:
 	mrs_s	x1, SYS_ID_AA64MMFR3_EL1
 	ubfx	x1, x1, #ID_AA64MMFR3_EL1_TCRX_SHIFT, #4
 	cbz	x1, 1f

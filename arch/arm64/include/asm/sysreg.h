@@ -714,6 +714,7 @@
 #define ID_AA64MMFR2_CNP_SHIFT		0
 
 /* id_aa64mmfr3 */
+#define ID_AA64MMFR3_EL1_TCRX		GENMASK(3, 0)
 #define ID_AA64MMFR3_EL1_TCRX_SHIFT	0
 
 /* id_aa64dfr0 */
@@ -790,6 +791,7 @@
 #define CPACR_EL1_ZEN_EL0EN	(BIT(17)) /* enable EL0 access, if EL1EN set */
 #define CPACR_EL1_ZEN		(CPACR_EL1_ZEN_EL1EN | CPACR_EL1_ZEN_EL0EN)
 
+#define TCR2_EL1x_HAFT		GENMASK(11, 11)
 
 /* Safe value for MPIDR_EL1: Bit31:RES1, Bit30:U:0, Bit24:MT:0 */
 #define SYS_MPIDR_SAFE_VAL	(BIT(31))
