@@ -1,3 +1,12 @@
+* Thu Nov 28 2024 Jianping Liu <frankjpliu@tencent.com> - 5.4.241-30.0017.15
+- crashkernel: give 2M default reserve memory to pstore
+- net: fix premature exit from NAPI state polling in napi_disable()
+- net: make napi_disable() symmetric with enable
+- napi: fix race inside napi_enable
+- rtc: retry to read rtc time if it fails
+- rtc: show rtc time upon read or time conversion failure
+- rtc: fix the issue of missing pm_relax
+
 * Thu Nov 28 2024 Jianping Liu <frankjpliu@tencent.com> - 5.4.241-30-0017.14
 - rtc: check if rtc_tm_to_ktime was successful in rtc_timer_do_work()
 - rue/io: fix child blkcg of hier buffered write can not exceed 2MB
