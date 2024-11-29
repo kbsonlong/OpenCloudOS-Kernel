@@ -798,8 +798,8 @@ xfs_log_mount_finish(
 	if (!error && recovered) {
 		xfs_log_force(mp, XFS_LOG_SYNC);
 		xfs_ail_push_all_sync(mp->m_ail);
+		xfs_wait_buftarg(mp->m_ddev_targp);
 	}
-	xfs_wait_buftarg(mp->m_ddev_targp);
 
 	if (readonly)
 		mp->m_flags |= XFS_MOUNT_RDONLY;
