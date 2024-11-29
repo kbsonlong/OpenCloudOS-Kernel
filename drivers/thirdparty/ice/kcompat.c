@@ -1289,7 +1289,7 @@ int _kc_flow_block_cb_setup_simple(struct flow_block_offload *f,
 
 /*****************************************************************************/
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(5,7,0))
-u64 _kc_pci_get_dsn(struct pci_dev *dev)
+u64 _kc_pci_get_dsn_ice(struct pci_dev *dev)
 {
 	u32 dword;
 	u64 dsn;
