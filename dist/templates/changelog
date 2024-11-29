@@ -1,3 +1,8 @@
+* Fri Nov 29 2024 Jianping Liu <frankjpliu@tencent.com> - 5.4.241-30.0017.16
+- drivers,wangxun: fix compile error when using allyesconfig
+- libbpf: backport BTF_KIND_* from upstream
+- drivers: fix compile error when using allyesconfig
+
 * Thu Nov 28 2024 Jianping Liu <frankjpliu@tencent.com> - 5.4.241-30.0017.15
 - crashkernel: give 2M default reserve memory to pstore
 - net: fix premature exit from NAPI state polling in napi_disable()
