@@ -1,7 +1,4 @@
 
-SYS_TIME=$(shell date +%Y-%m-%d_%H:%M:%S)
-ccflags-y += -D __TIME_STR__=\"$(SYS_TIME)\"
-
 TAGET_KMOD_NAME ?= sssdk
 
 EXPORT_SYMBOL := true

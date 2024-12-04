@@ -14,8 +14,6 @@ ccflags-y += -I$(PWD)/../kcompat
 KBUILD_EXTRA_SYMBOLS += $(PWD)/../hw/Module.symvers
 
 ccflags-y += -Werror
-SYS_TIME=$(shell date +%Y-%m-%d_%H:%M:%S)
-ccflags-y += -D __TIME_STR__=\"$(SYS_TIME)\"
 
 include $(PWD)/../kcompat/mk/kcompat.mk
 

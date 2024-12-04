@@ -13,8 +13,6 @@ ccflags-y += -I$(srctree)/drivers/net/ethernet/3snic/sssnic/kcompat
 ccflags-y += -I$(srctree)/drivers/net/ethernet/3snic/sssnic/nic/tool
 
 #ccflags-y += -Werror
-SYS_TIME=$(shell date +%Y-%m-%d_%H:%M:%S)
-ccflags-y += -D __TIME_STR__=\"$(SYS_TIME)\"
 
 include $(srctree)/drivers/net/ethernet/3snic/sssnic/kcompat/mk/kcompat.mk
 
