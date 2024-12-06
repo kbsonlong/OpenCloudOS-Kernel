@@ -622,6 +622,7 @@ struct rdists {
 	u32			gicd_typer;
 	u32			gicd_typer2;
 	bool			has_vlpis;
+	bool			has_rvpeid;
 	bool			has_direct_lpi;
 };
 
