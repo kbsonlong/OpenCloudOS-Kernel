@@ -1,3 +1,15 @@
+* Mon Dec  9 2024 Jianping Liu <frankjpliu@tencent.com> - 5.4.241-30.0017.17
+- mm: make concurrent-accessing of pagetypeinfo queued on a mutex lock
+- xfs: modify mount recovery
+- config,arm64: enable CONFIG_DRM_HISI_HIBMC and CONFIG_DRM_HISI_KIRIN
+- scsi: linkdata ps3stor compilation optimization category: feature
+- config,arm64: update tencent.config without manual change
+- Merge branch linux-5.4/devel into linux-5.4/lts/5.4.241-30.0017
+- drivers,3snic: support incremental compilation
+- !275 [devel-5.4] linkdata: add ps3stor driver support Merge pull request !275 from liujie_answer/linux-5.4/devel
+- scsi: add support for linkdata HBA/RAID Controller driver category: feature
+- selftests/bpf: Fix pyperf180 compilation failure with clang18
+
 * Fri Nov 29 2024 Jianping Liu <frankjpliu@tencent.com> - 5.4.241-30.0017.16
 - drivers,wangxun: fix compile error when using allyesconfig
 - libbpf: backport BTF_KIND_* from upstream
