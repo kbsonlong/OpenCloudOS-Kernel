@@ -2170,6 +2170,8 @@ void microcode_check(void)
 
 	get_cpu_cap(&info);
 
+	amd_check_microcode();
+
 	if (!memcmp(&info.x86_capability, &boot_cpu_data.x86_capability, sizeof(info.x86_capability)))
 		return;
 
