@@ -700,9 +700,6 @@ static int __init init_xstate_size(void)
 	/* Recompute the context size for enabled features: */
 	unsigned int possible_xstate_size;
 	unsigned int xsave_size;
-#ifdef CONFIG_USING_FPU_IN_KERNEL_NONATOMIC
-	extern unsigned int fpu_kernel_nonatomic_xstate_size;
-#endif
 
 	xsave_size = get_xsave_size();
 
@@ -726,9 +723,6 @@ static int __init init_xstate_size(void)
 	 * User space is always in standard format.
 	 */
 	fpu_user_xstate_size = xsave_size;
-#ifdef CONFIG_USING_FPU_IN_KERNEL_NONATOMIC
-	fpu_kernel_nonatomic_xstate_size = KERNEL_FPU_NONATOMIC_SIZE;
-#endif
 	return 0;
 }
 
