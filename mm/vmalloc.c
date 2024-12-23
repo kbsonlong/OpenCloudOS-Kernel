@@ -1245,6 +1245,13 @@ void set_iounmap_nonlazy(void)
 	atomic_long_set(&vmap_lazy_nr, lazy_max_pages()+1);
 }
 
+static inline bool too_many_lazy_pages(void)
+{
+	if (atomic_long_read(&vmap_lazy_nr) >= lazy_max_pages() << 1)
+		return true;
+	return false;
+}
+
 /*
  * Purges all lazily-freed vmap areas.
  */
@@ -1255,6 +1262,7 @@ static bool __purge_vmap_area_lazy(unsigned long start, unsigned long end)
 	struct vmap_area *va;
 	struct vmap_area *n_va;
 	unsigned long current_nr;
+	bool need_resched;
 
 	lockdep_assert_held(&vmap_purge_lock);
 
@@ -1284,6 +1292,8 @@ static bool __purge_vmap_area_lazy(unsigned long start, unsigned long end)
 
 	spin_lock(&vmap_area_lock);
 	current_nr = 0;
+	need_resched = too_many_lazy_pages();
+
 	llist_for_each_entry_safe(va, n_va, valist, purge_list) {
 		unsigned long nr = (va->va_end - va->va_start) >> PAGE_SHIFT;
 
@@ -1299,7 +1309,8 @@ static bool __purge_vmap_area_lazy(unsigned long start, unsigned long end)
 		current_nr += nr;
 		if (atomic_long_read(&vmap_lazy_nr) < resched_threshold)
 			cond_resched_lock(&vmap_area_lock);
-		else if (current_nr >= resched_threshold) {
+
+		if (need_resched && current_nr >= resched_threshold) {
 			cond_resched_lock(&vmap_area_lock);
 			current_nr = 0;
 		}
