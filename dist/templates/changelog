@@ -1,3 +1,340 @@
+* Tue Dec 31 2024 Jianping Liu <frankjpliu@tencent.com> - 5.4.241-30.0017.18
+- mm/vmalloc: make cond_resched() in __purge_vmap_area_lazy() more conservative
+- mm/vmalloc: add cond_resched() in __purge_vmap_area_lazy()
+- xfs: fix low space alloc deadlock
+- xfs: Process allocated extent in a separate function
+- xfs: Remove duplicate assert statement in xfs_bmap_btalloc()
+- xfs: don't use BMBT btree split workers for IO completion
+- drm/amdgpu/debugfs: fix error code when smc register accessors are NULL
+- drm/amdgpu: Fix a null pointer access when the smc_rreg pointer is NULL
+- IB/core: Fix ib_cache_setup_one error flow cleanup
+- ACPI: sysfs: validate return type of _STR method
+- md/raid5: fix deadlock that raid5d() wait for itself to clear MD_SB_CHANGE_PENDING
+- scsi: libfc: Fix potential NULL pointer dereference in fc_lport_ptp_setup()
+- drivers/amd/pm: fix a use-after-free in kv_parse_power_table
+- x86/CPU/AMD: Check vendor in the AMD microcode callback
+- x86/CPU/AMD: Only apply Zenbleed fix for Zen2 during late microcode load
+- x86/CPU/AMD: Update the Zenbleed microcode revisions
+- x86/cpu: Comment Skylake server stepping too
+- x86/cpu: Fix amd_check_microcode() declaration
+- x86/cpu: Fix core name for Sapphire Rapids
+- docs: filesystems: convert sysfs.txt to ReST
+- x86/CPU/AMD: Add models 0x10-0x1f to the Zen5 range
+- x86/CPU/AMD: Do the common init on future Zens too
+- x86/CPU/AMD: Add more models to X86_FEATURE_ZEN5
+- x86/CPU/AMD: Add X86_FEATURE_ZEN5
+- x86/CPU/AMD: Add X86_FEATURE_ZEN1
+- x86/CPU/AMD: Get rid of amd_erratum_1485[]
+- x86/CPU/AMD: Get rid of amd_erratum_400[]
+- x86/CPU/AMD: Get rid of amd_erratum_383[]
+- x86/CPU/AMD: Get rid of amd_erratum_1054[]
+- x86/CPU/AMD: Move the DIV0 bug detection to the Zen1 init function
+- x86/bugs: Increase the x86 bugs vector size to two u32s
+- x86/CPU/AMD: Move Zenbleed check to the Zen2 init function
+- x86/cpu/amd: Enable Zenbleed fix for AMD Custom APU 0405
+- x86/CPU/AMD: Rename init_amd_zn() to init_amd_zen_common()
+- x86/CPU/AMD: Call the spectral chicken in the Zen2 init function
+- x86/CPU/AMD: Move erratum 1076 fix into the Zen1 init function
+- x86/CPU/AMD: Move the Zen3 BTC_NO detection to the Zen3 init function
+- x86/kernel: Convert to new CPU match macros
+- x86/perf/events: Convert to new CPU match macros
+- x86/cpu: Resort and comment Intel models
+- x86/CPU/AMD: Carve out the erratum 1386 fix
+- x86/CPU/AMD: Add ZenX generations flags
+- x86/resctrl: Query LLC monitoring properties once during boot
+- x86/resctrl: Fix memory bandwidth counter width for AMD
+- x86/resctrl: Support CPUID enumeration of MBM counter width
+- x86/cpu: Move resctrl CPUID code to resctrl/
+- x86/cpu: Fix AMD erratum #1485 on Zen4-based CPUs
+- x86/resctrl: Rename asm/resctrl_sched.h to asm/resctrl.h
+- x86: Fix comment for X86_FEATURE_ZEN
+- x86/cpu/amd: Add Spectral Chicken
+- x86/cpu/amd: Add a Zenbleed fix
+- x86/cpu/amd: Move the errata checking functionality up
+- x86/amd: Cache debug register values in percpu variables
+- net: ice: Fix potential NULL pointer dereference in ice_bridge_setlink()
+- net/sched: taprio: always validate TCA_TAPRIO_ATTR_PRIOMAP
+- net: sched: sch_multiq: fix possible OOB write in multiq_tune()
+- tcp: Fix shift-out-of-bounds in dctcp_update_alpha().
+- params: lift param_set_uint_minmax to common code
+- bonding: Fix out-of-bounds read in bond_option_arp_ip_targets_set()
+- ipv6: sr: fix memleak in seg6_hmac_init_algo
+- liquidio: Adjust a NULL pointer handling path in lio_vf_rep_copy_packet
+- ipv6: fix possible race in __fib6_drop_pcpu_from()
+- tun: add missing verification for short frame
+- inet_diag: Initialize pad field in struct inet_diag_req_v2
+- tcp_bpf: fix return value of tcp_bpf_sendmsg()
+- net: add more sanity checks to qdisc_pkt_len_init()
+- netrom: Fix data-races around sysctl_net_busy_read
+- wifi: mac80211: check/clear fast rx for non-4addr sta VLAN changes
+- wifi: libertas: fix some memleaks in lbs_allocate_cmd_buffer()
+- mlxsw: spectrum_acl_tcam: Fix memory leak during rehash
+- mlxsw: spectrum_acl_tcam: Fix possible use-after-free during rehash
+- mlxsw: spectrum_acl_tcam: Fix possible use-after-free during activity update
+- mlxsw: spectrum_acl_tcam: Fix memory leak when canceling rehash work
+- tipc: fix UAF in error path
+- ipv6: prevent NULL dereference in ip6_output()
+- net: fix out-of-bounds access in ops_init
+- ipv6: fib6_rules: avoid possible NULL dereference in fib6_rule_action()
+- hygon: Add a GRUB switch to avoid increasing the size of the task_struct due to hygon memcpy opt feature.
+- net/rds: fix possible cp null dereference
+- inet: read sk->sk_family once in inet_recv_error()
+- net: ip_tunnel: make sure to pull inner header in ip_tunnel_rcv()
+- Bluetooth: hci_core: Fix possible buffer overflow
+- netfilter: nf_tables: Fix potential data-race in __nft_expr_type_get()
+- octeontx2-af: Use separate handlers for interrupts
+- nfp: flower: handle acti_netdevs allocation failure
+- net/rds: fix WARNING in rds_conn_connect_if_down
+- wifi: mac80211: fix potential key use-after-free
+- ipc: replace costly bailout check in sysvipc_find_ipc()
+- RDMA/rxe: Return CQE error if invalid lkey was supplied
+- can: j1939: Fix UAF in j1939_sk_match_filter during setsockopt(SO_J1939_FILTER)
+- VMCI: Fix use-after-free when removing resource in vmci_resource_remove()
+- md/raid5: avoid BUG_ON() while continue reshape after reassembling
+- drm/amdgpu: Fix the null pointer dereference to ras_manager
+- serial: core: check uartclk for zero to avoid divide by zero
+- firmware_loader: Block path traversal
+- binder: fix use-after-free in shinker's callback
+- vmci: prevent speculation leaks by sanitizing event in event_deliver()
+- tty: n_gsm: fix possible out-of-bounds in gsm0_receive()
+- scsi: qla2xxx: Complete command early within lock
+- scsi: qla2xxx: Fix for possible memory corruption
+- scsi: qla2xxx: validate nvme_local_port correctly
+- scsi: qla2xxx: During vport delete send async logout explicitly
+- drm/i915/gem: Fix Virtual Memory mapping boundaries calculation
+- dm cache: fix potential out-of-bounds access on the first resume
+- dm cache: optimize dirty bit checking with find_next_bit when resizing
+- dm cache: correct the number of origin blocks to match the target length
+- virtio_pmem: Check device status before requesting flush
+- drm/amd/display: Check stream before comparing them
+- nilfs2: fix kernel bug due to missing clearing of checked flag
+- jfs: Fix uninit-value access of new_ea in ea_buffer
+- ext4: fix double brelse() the buffer of the extents path
+- filelock: fix potential use-after-free in posix_lock_inode
+- locks: fix KASAN: use-after-free in trace_event_raw_event_filelock_lock
+- ocfs2: add bounds checking to ocfs2_xattr_find_entry()
+- ocfs2: reserve space for inline xattr before attaching reflink tree
+- ocfs2: add bounds checking to ocfs2_check_dir_entry()
+- jfs: Fix uaf in dbFreeBits
+- nilfs2: fix potential oob read in nilfs_btree_check_delete()
+- jfs: Fix sanity check in dbMount
+- jfs: fix out-of-bounds in dbNextAG() and diAlloc()
+- nilfs2: do not repair reserved inode bitmap in nilfs_new_inode()
+- nilfs2: fix incorrect inode allocation from reserved inodes
+- net/sched: stop qdisc_tree_reduce_backlog on TC_H_ROOT
+- USB: class: cdc-wdm: Fix CPU lockup caused by excessive log messages
+- ata: libata-core: Fix double free on error
+- IB/core: Implement a limit on UMAD receive List
+- USB: core: Fix duplicate endpoint bug by clearing reserved bits in the descriptor
+- drm/client: fix null pointer dereference in drm_client_modeset_probe
+- netfilter: ipset: Fix suspicious rcu_dereference_protected()
+- netfilter: ipset: Fix race between namespace cleanup and gc in the list:set type
+- netfilter: ipset: Add list flush to cancel_gc
+- netfilter: ipset: Missing gc cancellations fixed
+- netfilter: ipset: fix performance regression in swap operation
+- netfilter: ipset: fix race condition between swap/destroy and kernel side add/del/test
+- netrom: Fix a memory leak in nr_heartbeat_expiry()
+- netns: Make get_net_ns() handle zero refcount net
+- filelock: fix potential use-after-free in posix_lock_inode
+- locks: fix KASAN: use-after-free in trace_event_raw_event_filelock_lock
+- RDMA/iwcm: Fix WARNING:at_kernel/workqueue.c:#check_flush_dependency
+- RDMA/iwcm: Fix a use-after-free related to destroying CM IDs
+- md/raid1-10: make raid{1,10}_max_plug_bio default to 32
+- md/raid1-10: make raid{1,10}_max_plug_bio usable for RAID{1,10}=m
+- md/raid1-10: limits the sysctl for raid{1,10}_max_plug_bio
+- md/raid1-10: limit the number of plugged bio
+- md/raid10: enable iostat for raid10
+- md/raid10: fix backported struct member
+- md/raid10: fix the condition to call bio_end_io_acct()
+- md/raid10: don't call bio_start_io_acct twice for bio which experienced read error
+- md/raid10: enable io accounting
+- sdei_watchdog: add sdei_nmi_watchdog boot option
+- config: enable CONFIG_SDEI_WATCHDOG
+- arm64: perf: Fix 64-bit event counter read truncation
+- arm64: enable CONFIG_ARM64_PSEUDO_NMI
+- x86/mm: Fix pti_clone_pgtable() alignment assumption
+- Revert "driver core: Fix uevent_show() vs driver detach race"
+- KVM: x86/mmu: make apf token non-zero to fix bug
+- PCI: keystone: Fix if-statement expression in ks_pcie_quirk()
+- USB: serial: io_edgeport: fix use after free in debug printk
+- usb: musb: sunxi: Fix accessing an released usb phy
+- fbdev: sisfb: Fix strbuf array overflow
+- PCI: keystone: Add workaround for Errata #i2037 (AM65x SR 1.0)
+- drivers: media: dvb-frontends/rtl2830: fix an out-of-bounds write error
+- drm/mediatek: Add 0 size check to mtk_drm_gem_obj
+- HID: bigben: fix slab-out-of-bounds Write in bigben_probe
+- memcg: protect concurrent access to mem_cgroup_idr
+- memcg_write_event_control(): fix a user-triggerable oops
+- kunit/overflow: Fix UB in overflow_allocation_test
+- ALSA: asihpi: Fix potential OOB array access
+- mm: call the security_mmap_file() LSM hook in remap_file_pages()
+- x86/mtrr: Check if fixed MTRRs exist before saving them
+- drm/amdgpu: prevent NULL pointer dereference if ATIF is not supported
+- drm/amd: Guard against bad data for ATIF ACPI method
+- drm/amdgpu/pm: Fix the null pointer dereference in apply_state_adjust_rules
+- serial: protect uart_port_dtr_rts() in uart_shutdown() too
+- vhost/scsi: null-ptr-dereference in vhost_scsi_get_req()
+- vhost: Create accessors for virtqueues private_data
+- ACPI: PAD: fix crash in exit_round_robin()
+- btrfs: reinitialize delayed ref list after deleting it from the list
+- ocfs2: pass u64 to ocfs2_truncate_inline maybe overflow
+- ceph: remove the incorrect Fw reference check when dirtying pages
+- smb: client: fix OOBs when building SMB2_IOCTL request
+- nilfs2: fix kernel bug due to missing clearing of buffer delay flag
+- Input: powermate - fix use-after-free in powermate_config_complete
+- drm/amdgpu: add missing size check in amdgpu_debugfs_gprwave_read()
+- dm cache: fix out-of-bounds access to the dirty bitset when resizing
+- blk-rq-qos: fix crash on rq_qos_wait vs. rq_qos_wake_function race
+- zram: don't free statically defined names
+- zram: free secondary algorithms names
+- jfs: check if leafidx greater than num leaves per dmap tree
+- ext4: aovid use-after-free in ext4_ext_insert_extent()
+- btrfs: fix a NULL pointer dereference when failed to start a new trasacntion
+- ocfs2: fix possible null-ptr-deref in ocfs2_set_buffer_uptodate
+- ocfs2: cancel dqi_sync_work before freeing oinfo
+- ocfs2: fix null-ptr-deref when journal load failed.
+- nilfs2: fix potential null-ptr-deref in nilfs_btree_insert()
+- block, bfq: fix possible UAF for bfqq->bic with merge chain
+- vfs: fix race between evice_inodes() and find_inode()&iput()
+- btrfs: fix the length of reserved qgroup to free
+- btrfs: fix qgroup reserve leaks in cow_file_range
+- KVM: nSVM: Ignore nCR3[4:0] when loading PDPTEs from memory
+- arm64: probes: Remove broken LDR (literal) uprobe support
+- x86/mm/ident_map: Use gbpages only where full GB page should be mapped.
+- x86/ioapic: Handle allocation failures gracefully
+- perf/x86/intel: Limit the period on Haswell
+- KVM: arm64: Make ICC_*SGI*_EL1 undef in the absence of a vGICv3
+- lib/generic-radix-tree.c: Fix rare race in __genradix_ptr_alloc()
+- fix bitmap corruption on close_range() with CLOSE_RANGE_UNSHARE
+- security/keys: fix slab-out-of-bounds in key_task_permission
+- selinux,smack: don't bypass permissions check in inode_setsecctx hook
+- smack: tcp: ipv4, fix incorrect labeling
+- libbpf: Handle size overflow for ringbuf mmap
+- PCI/EDR: Align EDR_PORT_DPC_ENABLE_DSM with PCI Firmware r3.3
+- PCI/EDR: Align EDR_PORT_LOCATE_DSM with PCI Firmware r3.3
+- PCIe hotplug interrupt and AER deadlock with reset_lock and pci_slot_mutex
+- config: PCI: enable CONFIG_PCIE_EDR
+- PCI: pciehp: Fix AB-BA deadlock between reset_lock and device_lock
+- PCI: pciehp: Use down_read/write_nested(reset_lock) to fix lockdep errors
+- PCI: pciehp: Ignore Link Down/Up caused by DPC
+- PCI/DPC: Add Error Disconnect Recover (EDR) support
+- PCI/DPC: Expose dpc_process_error(), dpc_reset_link() for use by EDR
+- PCI/AER: Add pci_aer_raw_clear_status() to unconditionally clear Error Status
+- PCI/DPC: Cache DPC capabilities in pci_init_capabilities()
+- PCI: Remove useless comments and tidy others
+- PCI/ERR: Return status of pcie_do_recovery()
+- PCI/AER: Factor message prefixes with dev_fmt()
+- PCI/AER: Log which device prevents error recovery
+- PCI/ERR: Remove service dependency in pcie_do_recovery()
+- PCI/DPC: Move DPC data into struct pci_dev
+- PCI/ERR: Combine pci_channel_io_frozen cases
+- ext4: do not mark inode dirty every time when appending using delalloc
+- arm64: enable KVM
+- Merge branch 'linux-5.4/devel' into linux-5.4/lts/5.4.241-30.0017
+- !292 Integrate patches related to GICv4.1 Merge pull request !292 from jiaminghu/linux-5.4/devel
+- drivers,ps3stor: fix compile error when using allyesconfig config
+- drivers,ps3stor: fix compile error when using allyesconfig config
+- scsi: Solve the problem of duplicate definition of first_online_pgdat and next_online_pgdat functions in ps3stor and other modules category: bugfix
+- !287 [devel-5.4] linkdata:  solve the problem of duplicate definition of first_online_pgdat and next_online_pgdat functions in ps3stor and other modules Merge pull request !287 from liujie_answer/linux-5.4/devel
+- scsi: Solve the problem of duplicate definition of first_online_pgdat and next_online_pgdat functions in ps3stor and other modules category: bugfix
+- resolve drivers/irqchip/irq-gic-phytium-2500-its.c error message
+- iommu/arm-smmu-v3: Add a SYNC command to avoid broken page table prefetch
+- arm64: kernel: disable CNP on LINXICORE9100
+- irqchip/gicv3-its: Add workaround for hip09 ITS erratum 162100801
+- cache: Workaround HiSilicon Taishan DC CVAU
+- irqchip/gic-v4: Wait for GICR_VPENDBASER.Dirty to clear before descheduling
+- KVM: arm64: Delay the polling of the GICR_VPENDBASER.Dirty bit
+- irqchip/gic-v4: Disable redistributors' view of the VPE table at boot time
+- KVM: arm64: GICv4.1: Fix race with doorbell on VPE activation/deactivation
+- KVM: arm64: GICv4.1: Try to save VLPI state in save_pending_tables
+- KVM: arm64: GICv4.1: Add function to get VLPI state
+- KVM: arm64: GICv4.1: Restore VLPI pending state to physical side
+- irqchip/gic-v4.1: Disable vSGI upon (GIC CPUIF < v4.1) detection
+- irqchip/gic-v4.1: Use readx_poll_timeout_atomic() to fix sleep in atomic
+- irqchip/gic-v4.1: Update effective affinity of virtual SGIs
+- irqchip/gic-v4.1: Add support for VPENDBASER's Dirty+Valid signaling
+- irqchip/gic-v3: Move irq_domain_update_bus_token to after checking for NULL domain
+- KVM: arm64: GICv4.1: Expose HW-based SGIs in debugfs
+- KVM: arm64: GICv4.1: Allow non-trapping WFI when using HW SGIs
+- resolve patch Reload VLPI configuration conflict
+- KVM: arm64: GICv4.1: Reload VLPI configuration on distributor enable/disable
+- KVM: arm64: GICv4.1: Plumb SGI implementation selection in the distributor
+- KVM: arm64: GICv4.1: Allow SGIs to switch between HW and SW interrupts
+- KVM: arm64: GICv4.1: Add direct injection capability to SGI registers
+- KVM: arm64: GICv4.1: Let doorbells be auto-enabled
+- irqchip/gic-v4.1: Eagerly vmap vPEs
+- irqchip/gic-v4.1: Add VSGI property setup
+- irqchip/gic-v4.1: Add VSGI allocation/teardown
+- KVM: arm64: vgic-v4: Plug race between non-residency and v4.1 doorbell
+- irqchip/gic-v4.1: Move doorbell management to the GICv4 abstraction layer
+- irqchip/gic-v4.1: Plumb set_vcpu_affinity SGI callbacks
+- irqchip/gic-v4.1: Plumb get/set_irqchip_state SGI callbacks
+- irqchip/gic-v4.1: Plumb mask/unmask SGI callbacks
+- irqchip/gic-v4.1: Add initial SGI configuration
+- irqchip/gic-v4.1: Plumb skeletal VSGI irqchip
+- irqchip/gic-v4.1: Map the ITS SGIR register page
+- irqchip/gic-v4.1: Advertise support v4.1 to KVM
+- irqchip/gic-v4.1: Properly lock VPEs when doing a directLPI invalidation
+- irqchip/gic-v4.1: Ensure accessing the correct RD when writing INVALLR
+- irqchip/gic-v4.1: Ensure mutual exclusion betwen invalidations on the same RD
+- irqchip/gic-v4.1: Wait for completion of redistributor's INVALL operation
+- irqchip/gic-v3-its: Fix GICv4.1 VPE affinity update
+- irqchip/gic-v4.1: Ensure mutual exclusion between vPE affinity change and RD access
+- irqchip/gic-v4.1: Skip absent CPUs while iterating over redistributors
+- irqchip/gic-v3: Use SGIs without active state if offered
+- resolve patch Probe ITS page size conflict
+- irqchip/gic-v3-its: Probe ITS page size for all GITS_BASERn registers
+- irqchip/gic-v3-its: Fix access width for gicr_syncr
+- KVM: Reinstall old memslots if arch preparation fails
+- irqchip/gic-v4.1: Avoid 64bit division for the sake of 32bit ARM
+- irqchip/gic-v3-its: Rename VPENDBASER/VPROPBASER accessors
+- irqchip/gic-v3-its: Remove superfluous WARN_ON
+- irqchip/gic-v4.1: Drop 'tmp' in inherit_vpe_l1_table_from_rd()
+- irqchip/gic-v4.1: Ensure L2 vPE table is allocated at RD level
+- irqchip/gic-v4.1: Set vpe_l1_base for all redistributors
+- irqchip/gic-v4.1: Fix programming of GICR_VPROPBASER_4_1_SIZE
+- KVM: arm/arm64: vgic-its: Properly check the unmapped coll in DISCARD handler
+- irqchip/gic-v4.1: Allow direct invalidation of VLPIs
+- irqchip/gic-v4.1: Suppress per-VLPI doorbell
+- irqchip/gic-v4.1: Add VPE INVALL callback
+- irqchip/gic-v4.1: Add VPE eviction callback
+- irqchip/gic-v4.1: Add VPE residency callback
+- irqchip/gic-v4.1: Add mask/unmask doorbell callbacks
+- irqchip/gic-v4.1: Plumb skeletal VPE irqchip
+- irqchip/gic-v4.1: Implement the v4.1 flavour of VMOVP
+- irqchip/gic-v4.1: Don't use the VPE proxy if RVPEID is set
+- irqchip/gic-v4.1: Implement the v4.1 flavour of VMAPP
+- irqchip/gic-v4.1: Use GFP_ATOMIC flag in allocate_vpe_l1_table()
+- irqchip/gic-v4.1: VPE table (aka GICR_VPROPBASER) allocation
+- resolve patch Detect GICv4.1 supporting RVPEID conflict
+- irqchip/gic-v3: Detect GICv4.1 supporting RVPEID
+- resolve patch Add GICv4.1 VPEID size discovery conflict
+- irqchip/gic-v3: Add GICv4.1 VPEID size discovery
+- irqchip/gic-v4: Use Inner-Shareable attributes for virtual pending tables
+- irqchip/gic-v3-its: Make vlpi_lock a spinlock
+- irqchip/gic-v3-its: Lock VLPI map array before translating it
+- irqchip/gic-v3-its: Synchronise INT/CLEAR commands targetting a VLPI using VSYNC
+- irqchip/gic-v3-its: Synchronise INV command targetting a VLPI using VSYNC
+- irqchip/gic-v3-its: Fix get_vlpi_map() breakage with doorbells
+- irqchip/gic-v3-its: Add its_vlpi_map helpers
+- irqchip/gic-v3-its: Kill its->device_ids and use TYPER copy instead
+- irqchip/gic-v3-its: Kill its->ite_size and use TYPER copy instead
+- irqchip/gic-v3-its: Make is_v4 use a TYPER copy
+- irqchip/gic-v3-its: Allow LPI invalidation via the DirectLPI interface
+- irqchip/gic-v3-its: Factor out wait_for_syncr primitive
+- irqchip/gic-v3-its: Free collection mapping on device teardown
+- resolve patch Opportunistically turn off WFI trapping conflict
+- KVM: arm64: Opportunistically turn off WFI trapping when using direct LPI injection
+- KVM: vgic-v4: Track the number of VLPIs per vcpu
+- KVM: arm/arm64: vgic: Fix some comments typo
+- resolve patch Don't set HCR_EL2.TVM conflict
+- KVM: arm64: Don't set HCR_EL2.TVM when S2FWB is supported
+- KVM: arm64: vgic-v4: Move the GICv4 residency flow to be driven by vcpu_load/put
+- irqchip/gic-v3: Fix __iomem warning
+- !283 [devel-5.4] linkdata: ps3stor compilation optimization Merge pull request !283 from liujie_answer/linux-5.4/devel
+- scsi: linkdata ps3stor compilation optimization category: feature
+- drivers,3snic: support incremental compilation
+
 * Mon Dec  9 2024 Jianping Liu <frankjpliu@tencent.com> - 5.4.241-30.0017.17
 - mm: make concurrent-accessing of pagetypeinfo queued on a mutex lock
 - xfs: modify mount recovery
