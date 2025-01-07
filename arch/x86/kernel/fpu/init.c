@@ -147,7 +147,10 @@ static int __init hygon_fpu_parse_cmdline(char *arg)
 	if (!strcmp(arg, "off"))
 		fpu_kernel_nonatomic_xstate_size = 0;
 	else if ((!strcmp(arg, "on")) && (boot_cpu_data.x86_vendor == X86_VENDOR_HYGON))
-		fpu_kernel_nonatomic_xstate_size = KERNEL_FPU_NONATOMIC_SIZE;
+		{
+			fpu_kernel_nonatomic_xstate_size = KERNEL_FPU_NONATOMIC_SIZE;
+			arch_task_struct_size += fpu_kernel_nonatomic_xstate_size;
+		}
 	else
 		pr_crit("Unsupported hygon_fpu param=%s, hygon_memcpy_opt may still be disabled\n", arg);
 
