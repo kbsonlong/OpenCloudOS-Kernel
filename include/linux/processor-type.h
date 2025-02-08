@@ -5,5 +5,6 @@ extern unsigned int  is_phytium2000(void);
 extern unsigned int  is_phytium1500(void);
 extern unsigned int  is_huawei(void);
 extern unsigned int  is_virtual(void);
+extern unsigned int  is_ampere_one(void);
 
 #endif

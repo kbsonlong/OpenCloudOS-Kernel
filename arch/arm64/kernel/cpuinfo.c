@@ -163,6 +163,8 @@ static int c_show(struct seq_file *m, void *v)
 			seq_puts(m, "model name\t: Virtual\n");
 		else if (MIDR_IMPLEMENTOR(midr) == ARM_CPU_IMP_HISI)
 			set_hisi_model_name(m, midr);
+		else if (is_ampere_one())
+			seq_printf(m, "model name\t: AmpereOne\n");
 		else
 			seq_puts(m, "model name\t: Unknown(jws) Model\n");
 

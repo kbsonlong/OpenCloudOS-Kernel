@@ -66,3 +66,21 @@ unsigned int  is_virtual(void)
 	return virtual_cpu;
 }
 EXPORT_SYMBOL(is_virtual);
+
+#define MIDR_AMPERE1 MIDR_CPU_MODEL(ARM_CPU_IMP_AMPERE, AMPERE_CPU_PART_AMPERE1)
+#define MIDR_ALL_VERSIONS(m) MIDR_RANGE(m, 0, 0, 0xf, 0xf)
+int is_ampereone = -1;
+unsigned int is_ampere_one(void)
+{
+	if (is_ampereone != -1)
+		return is_ampereone;
+
+	const struct midr_range list[] = {
+		MIDR_ALL_VERSIONS(MIDR_AMPERE1),
+		{},
+	};
+
+	is_ampereone = is_midr_in_range_list(read_cpuid_id(), list);
+
+	return is_ampereone;
+}
