@@ -8,7 +8,6 @@
  * the Free Software Foundation.
  */
 
-#include <linux/ethtool.h>
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/netdevice.h>
@@ -125,13 +124,12 @@ static int bnxt_hwrm_func_qcfg_flags(struct bnxt *bp, struct bnxt_vf_info *vf)
 	return 0;
 }
 
-bool bnxt_is_trusted_vf(struct bnxt *bp, struct bnxt_vf_info *vf)
+static bool bnxt_is_trusted_vf(struct bnxt *bp, struct bnxt_vf_info *vf)
 {
-	if (BNXT_PF(bp) && !(bp->fw_cap & BNXT_FW_CAP_TRUSTED_VF))
+	if (!(bp->fw_cap & BNXT_FW_CAP_TRUSTED_VF))
 		return !!(vf->flags & BNXT_VF_TRUST);
 
-	if (!(bp->fw_cap & BNXT_FW_CAP_VF_CFG_FOR_PF))
-		bnxt_hwrm_func_qcfg_flags(bp, vf);
+	bnxt_hwrm_func_qcfg_flags(bp, vf);
 	return !!(vf->func_qcfg_flags & FUNC_QCFG_RESP_FLAGS_TRUSTED_VF);
 }
 
@@ -383,31 +381,9 @@ static int bnxt_hwrm_func_vf_resource_free(struct bnxt *bp, int num_vfs)
 	return rc;
 }
 
-void bnxt_free_vf_stats_mem(struct bnxt *bp)
-{
-	int num_vfs = pci_num_vf(bp->pdev);
-	struct bnxt_vf_info *vf;
-	int i;
-
-	mutex_lock(&bp->sriov_lock);
-	vf = rcu_dereference_protected(bp->pf.vf,
-				       lockdep_is_held(&bp->sriov_lock));
-	if (!vf) {
-		mutex_unlock(&bp->sriov_lock);
-		return;
-	}
-
-	for (i = 0; i < num_vfs; i++) {
-		if (vf[i].stats.hw_stats)
-			bnxt_free_stats_mem(bp, &vf[i].stats);
-	}
-	mutex_unlock(&bp->sriov_lock);
-}
-
 static void bnxt_free_vf_resources(struct bnxt *bp)
 {
 	struct pci_dev *pdev = bp->pdev;
-	struct bnxt_vf_info *vf;
 	int i;
 
 	kfree(bp->pf.vf_event_bmap);
@@ -748,38 +724,12 @@ int bnxt_cfg_hw_sriov(struct bnxt *bp, int *num_vfs, bool reset)
 	return 0;
 }
 
-static int bnxt_get_msix_vec_per_vf(struct bnxt *bp, u32 *msix_per_vf)
-{
-	u16 bits = sizeof(*msix_per_vf);
-	union bnxt_nvm_data *data;
-	dma_addr_t data_dma_addr;
-	u16 dim = 1;
-	int rc;
-
-	data = dma_zalloc_coherent(&bp->pdev->dev, sizeof(*data),
-				   &data_dma_addr, GFP_KERNEL);
-	if (!data)
-		return -ENOMEM;
-
-	rc = bnxt_hwrm_nvm_get_var(bp, data_dma_addr,
-				   NVM_OFF_MSIX_VEC_PER_VF, dim, 0, bits);
-	if (rc)
-		*msix_per_vf = 1; /* At least 1 MSI-X per VF */
-
-	*msix_per_vf = le32_to_cpu(data->val32);
-
-	dma_free_coherent(&bp->pdev->dev, sizeof(*data), data, data_dma_addr);
-
-	return rc;
-}
-
 static int bnxt_sriov_enable(struct bnxt *bp, int *num_vfs)
 {
 	int rc = 0, vfs_supported;
 	int min_rx_rings, min_tx_rings, min_rss_ctxs;
 	struct bnxt_hw_resc *hw_resc = &bp->hw_resc;
 	int tx_ok = 0, rx_ok = 0, rss_ok = 0;
-	u32 nvm_cfg_msix_per_vf = 1;
 	int avail_cp, avail_stat;
 
 	/* Check if we can enable requested num of vf's. At a mininum
@@ -791,23 +741,6 @@ static int bnxt_sriov_enable(struct bnxt *bp, int *num_vfs)
 	avail_cp = bnxt_get_avail_cp_rings_for_en(bp);
 	avail_stat = bnxt_get_avail_stat_ctxs_for_en(bp);
 	avail_cp = min_t(int, avail_cp, avail_stat);
-
-	/* Workaround for Thor HW issue (fixed in B2, so check
-	 * for metal version < 2).
-	 * Create only those many VFs with which NQ's/VF >= N.
-	 * where, N = MSI-X table size advertised in the VF's PCIe configuration space
-	 * Also, it is expected to be rounded to a multiple of 8 as that is how the HW
-	 * is programmed
-	 */
-	if (BNXT_CHIP_THOR(bp) && bp->chip_rev == 1 &&
-	    bp->ver_resp.chip_metal < 2) {
-		u32 max_vf_msix, max_vfs_possible;
-
-		max_vf_msix = hw_resc->max_nqs - bnxt_nq_rings_in_use(bp);
-		bnxt_get_msix_vec_per_vf(bp, &nvm_cfg_msix_per_vf);
-		max_vfs_possible = round_down(max_vf_msix / nvm_cfg_msix_per_vf, 8);
-		vfs_supported = min_t(u32, max_vfs_possible, vfs_supported);
-	}
 
 	while (vfs_supported) {
 		min_rx_rings = vfs_supported;
@@ -861,19 +794,14 @@ static int bnxt_sriov_enable(struct bnxt *bp, int *num_vfs)
 		goto err_out2;
 
 	rc = pci_enable_sriov(bp->pdev, *num_vfs);
-	if (rc) {
-		bnxt_ulp_sriov_cfg(bp, 0);
+	if (rc)
 		goto err_out2;
-	}
 
 	return 0;
 
 err_out2:
 	/* Free the resources reserved for various VF's */
 	bnxt_hwrm_func_vf_resource_free(bp, *num_vfs);
-
-	/* Restore the max resources */
-	bnxt_hwrm_func_qcaps(bp, false);
 
 err_out1:
 	bnxt_free_vf_resources(bp);
@@ -891,13 +819,6 @@ void bnxt_sriov_disable(struct bnxt *bp)
 	/* synchronize VF and VF-rep create and destroy */
 	mutex_lock(&bp->sriov_lock);
 	bnxt_vf_reps_destroy(bp);
-	mutex_unlock(&bp->vf_rep_lock);
-
-	/* Free VF stats mem after destroying VF-reps */
-	bnxt_free_vf_stats_mem(bp);
-
-	if (bnxt_tc_flower_enabled(bp))
-		bnxt_tc_flush_flows(bp);
 
 	if (pci_vfs_assigned(bp->pdev)) {
 		bnxt_hwrm_fwd_async_event_cmpl(
@@ -1273,7 +1194,7 @@ void bnxt_update_vf_mac(struct bnxt *bp)
 {
 }
 
-int bnxt_approve_mac(struct bnxt *bp, const u8 *mac, bool strict)
+int bnxt_approve_mac(struct bnxt *bp, u8 *mac, bool strict)
 {
 	return 0;
 }

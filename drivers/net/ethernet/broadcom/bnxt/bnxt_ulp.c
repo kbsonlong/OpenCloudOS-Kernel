@@ -30,31 +30,25 @@ static int bnxt_register_dev(struct bnxt_en_dev *edev, int ulp_id,
 	struct net_device *dev = edev->net;
 	struct bnxt *bp = netdev_priv(dev);
 	struct bnxt_ulp *ulp;
-	int rc = 0;
 
 	ASSERT_RTNL();
 	if (ulp_id >= BNXT_MAX_ULP)
 		return -EINVAL;
 
-	mutex_lock(&bp->en_ops_lock);
 	ulp = &edev->ulp_tbl[ulp_id];
 	if (rcu_access_pointer(ulp->ulp_ops)) {
 		netdev_err(bp->dev, "ulp id %d already registered\n", ulp_id);
-		rc = -EBUSY;
-		goto exit;
+		return -EBUSY;
 	}
 	if (ulp_id == BNXT_ROCE_ULP) {
 		unsigned int max_stat_ctxs;
 
 		max_stat_ctxs = bnxt_get_max_func_stat_ctxs(bp);
 		if (max_stat_ctxs <= BNXT_MIN_ROCE_STAT_CTXS ||
-		    bp->cp_nr_rings == max_stat_ctxs) {
-			rc = -ENOMEM;
-			goto exit;
-		}
+		    bp->cp_nr_rings == max_stat_ctxs)
+			return -ENOMEM;
 	}
 
-	edev->flags &= ~BNXT_EN_FLAG_ULP_STOPPED;
 	atomic_set(&ulp->ref_count, 0);
 	ulp->handle = handle;
 	rcu_assign_pointer(ulp->ulp_ops, ulp_ops);
@@ -64,9 +58,7 @@ static int bnxt_register_dev(struct bnxt_en_dev *edev, int ulp_id,
 			bnxt_hwrm_vnic_cfg(bp, 0);
 	}
 
-exit:
-	mutex_unlock(&bp->en_ops_lock);
-	return rc;
+	return 0;
 }
 
 static int bnxt_unregister_dev(struct bnxt_en_dev *edev, int ulp_id)
@@ -88,7 +80,6 @@ static int bnxt_unregister_dev(struct bnxt_en_dev *edev, int ulp_id)
 	if (ulp_id == BNXT_ROCE_ULP && ulp->msix_requested)
 		edev->en_ops->bnxt_free_msix(edev, ulp_id);
 
-	mutex_lock(&bp->en_ops_lock);
 	if (ulp->max_async_event_id)
 		bnxt_hwrm_func_rgtr_async_events(bp, NULL, 0);
 
@@ -100,7 +91,6 @@ static int bnxt_unregister_dev(struct bnxt_en_dev *edev, int ulp_id)
 		msleep(100);
 		i++;
 	}
-	mutex_unlock(&bp->en_ops_lock);
 	return 0;
 }
 
@@ -130,7 +120,6 @@ static int bnxt_req_msix_vecs(struct bnxt_en_dev *edev, int ulp_id,
 	int rc = 0;
 
 	ASSERT_RTNL();
-
 	if (ulp_id != BNXT_ROCE_ULP)
 		return -EINVAL;
 
@@ -153,7 +142,6 @@ static int bnxt_req_msix_vecs(struct bnxt_en_dev *edev, int ulp_id,
 		max_idx = min_t(int, bp->total_irqs, max_cp_rings);
 		idx = max_idx - avail_msix;
 	}
-	mutex_lock(&bp->en_ops_lock);
 	edev->ulp_tbl[ulp_id].msix_base = idx;
 	edev->ulp_tbl[ulp_id].msix_requested = avail_msix;
 	hw_resc = &bp->hw_resc;
@@ -169,7 +157,6 @@ static int bnxt_req_msix_vecs(struct bnxt_en_dev *edev, int ulp_id,
 	}
 	if (rc) {
 		edev->ulp_tbl[ulp_id].msix_requested = 0;
-		mutex_unlock(&bp->en_ops_lock);
 		return -EAGAIN;
 	}
 
@@ -182,7 +169,6 @@ static int bnxt_req_msix_vecs(struct bnxt_en_dev *edev, int ulp_id,
 	}
 	bnxt_fill_msix_vecs(bp, ent);
 	edev->flags |= BNXT_EN_FLAG_MSIX_REQUESTED;
-	mutex_unlock(&bp->en_ops_lock);
 	return avail_msix;
 }
 
@@ -198,20 +184,12 @@ static int bnxt_free_msix_vecs(struct bnxt_en_dev *edev, int ulp_id)
 	if (!(edev->flags & BNXT_EN_FLAG_MSIX_REQUESTED))
 		return 0;
 
-	mutex_lock(&bp->en_ops_lock);
 	edev->ulp_tbl[ulp_id].msix_requested = 0;
 	edev->flags &= ~BNXT_EN_FLAG_MSIX_REQUESTED;
-	if (edev->flags & BNXT_EN_FLAG_ULP_STOPPED)
-		goto stopped;
-
-	if (netif_running(dev)) {
+	if (netif_running(dev) && !(edev->flags & BNXT_EN_FLAG_ULP_STOPPED)) {
 		bnxt_close_nic(bp, true, false);
 		bnxt_open_nic(bp, true, false);
 	}
-
-stopped:
-	mutex_unlock(&bp->en_ops_lock);
-
 	return 0;
 }
 
@@ -245,23 +223,7 @@ int bnxt_get_ulp_stat_ctxs(struct bnxt *bp)
 			return BNXT_MIN_ROCE_STAT_CTXS;
 	}
 
-	if (bnxt_ulp_registered(bp->edev, BNXT_ROCE_ULP)) {
-		struct bnxt_en_dev *edev = bp->edev;
-
-		if (edev->ulp_tbl[BNXT_ROCE_ULP].msix_requested) {
-			ulp_stat = BNXT_MIN_ROCE_STAT_CTXS;
-
-			/* Reserve one additional stat_ctx for PF0 (except
-			 * on 1-port NICs) as it also creates one stat_ctx
-			 * for PF1 in case of RoCE bonding.
-			 */
-			if (BNXT_PF(bp) && !bp->pf.port_id &&
-			    bp->port_count > 1)
-				ulp_stat++;
-		}
-	}
-
-	return ulp_stat;
+	return 0;
 }
 
 static int bnxt_send_msg(struct bnxt_en_dev *edev, int ulp_id,
@@ -270,7 +232,6 @@ static int bnxt_send_msg(struct bnxt_en_dev *edev, int ulp_id,
 	struct net_device *dev = edev->net;
 	struct bnxt *bp = netdev_priv(dev);
 	struct input *req;
-	u32 resp_len;
 	int rc;
 
 	if (ulp_id != BNXT_ROCE_ULP && bp->fw_reset_state)
@@ -285,7 +246,10 @@ static int bnxt_send_msg(struct bnxt_en_dev *edev, int ulp_id,
 		struct output *resp = bp->hwrm_cmd_resp_addr;
 		u32 len = le16_to_cpu(resp->resp_len);
 
-		memcpy(fw_msg->resp, resp, resp_len);
+		if (fw_msg->resp_max_len < len)
+			len = fw_msg->resp_max_len;
+
+		memcpy(fw_msg->resp, resp, len);
 	}
 	mutex_unlock(&bp->hwrm_cmd_lock);
 	return rc;
@@ -307,7 +271,6 @@ void bnxt_ulp_stop(struct bnxt *bp)
 	struct bnxt_ulp_ops *ops;
 	int i;
 
-	ASSERT_RTNL();
 	if (!edev)
 		return;
 
@@ -328,7 +291,6 @@ void bnxt_ulp_start(struct bnxt *bp, int err)
 	struct bnxt_ulp_ops *ops;
 	int i;
 
-	ASSERT_RTNL();
 	if (!edev)
 		return;
 
@@ -378,7 +340,6 @@ void bnxt_ulp_shutdown(struct bnxt *bp)
 	struct bnxt_ulp_ops *ops;
 	int i;
 
-	ASSERT_RTNL();
 	if (!edev)
 		return;
 
@@ -397,7 +358,6 @@ void bnxt_ulp_irq_stop(struct bnxt *bp)
 	struct bnxt_en_dev *edev = bp->edev;
 	struct bnxt_ulp_ops *ops;
 
-	ASSERT_RTNL();
 	if (!edev || !(edev->flags & BNXT_EN_FLAG_MSIX_REQUESTED))
 		return;
 
@@ -419,7 +379,6 @@ void bnxt_ulp_irq_restart(struct bnxt *bp, int err)
 	struct bnxt_en_dev *edev = bp->edev;
 	struct bnxt_ulp_ops *ops;
 
-	ASSERT_RTNL();
 	if (!edev || !(edev->flags & BNXT_EN_FLAG_MSIX_REQUESTED))
 		return;
 
@@ -469,9 +428,6 @@ void bnxt_ulp_async_events(struct bnxt *bp, struct hwrm_async_event_cmpl *cmpl)
 
 		/* Read max_async_event_id first before testing the bitmap. */
 		smp_rmb();
-		if (edev->flags & BNXT_EN_FLAG_ULP_STOPPED)
-			continue;
-
 		if (test_bit(event_id, ulp->async_events_bmap))
 			ops->ulp_async_notifier(ulp->handle, cmpl);
 	}
@@ -488,7 +444,6 @@ static int bnxt_register_async_events(struct bnxt_en_dev *edev, int ulp_id,
 	if (ulp_id >= BNXT_MAX_ULP)
 		return -EINVAL;
 
-	mutex_lock(&bp->en_ops_lock);
 	ulp = &edev->ulp_tbl[ulp_id];
 	ulp->async_events_bmap = events_bmap;
 	/* Make sure bnxt_ulp_async_events() sees this order */
@@ -505,75 +460,7 @@ static const struct bnxt_en_ops bnxt_en_ops_tbl = {
 	.bnxt_free_msix		= bnxt_free_msix_vecs,
 	.bnxt_send_fw_msg	= bnxt_send_msg,
 	.bnxt_register_fw_async_events	= bnxt_register_async_events,
-	.bnxt_dbr_complete	= bnxt_dbr_complete,
 };
-
-void bnxt_aux_dev_release(struct device *dev)
-{
-	struct bnxt_aux_dev *bnxt_adev =
-		container_of(dev, struct bnxt_aux_dev, aux_dev.dev);
-	struct bnxt *bp = netdev_priv(bnxt_adev->edev->net);
-
-	kfree(bnxt_adev->edev);
-	bnxt_adev->edev = NULL;
-	bp->edev = NULL;
-}
-
-static inline void bnxt_set_edev_info(struct bnxt_en_dev *edev, struct bnxt *bp)
-{
-	edev->en_ops = &bnxt_en_ops_tbl;
-	edev->net = bp->dev;
-	edev->pdev = bp->pdev;
-	edev->l2_db_size = bp->db_size;
-	edev->l2_db_size_nc = bp->db_size_nc;
-	mutex_init(&bp->en_ops_lock);
-
-	if (bp->flags & BNXT_FLAG_ROCEV1_CAP)
-		edev->flags |= BNXT_EN_FLAG_ROCEV1_CAP;
-	if (bp->flags & BNXT_FLAG_ROCEV2_CAP)
-		edev->flags |= BNXT_EN_FLAG_ROCEV2_CAP;
-}
-
-int bnxt_rdma_aux_device_add(struct bnxt *bp)
-{
-	struct bnxt_aux_dev *bnxt_adev = bp->aux_dev;
-	struct bnxt_en_dev *edev = bnxt_adev->edev;
-	struct auxiliary_device *aux_dev;
-	int ret;
-
-	aux_dev = &bnxt_adev->aux_dev;
-	aux_dev->id = bnxt_adev->id;
-	aux_dev->name = "rdma";
-	aux_dev->dev.parent = &bp->pdev->dev;
-	aux_dev->dev.release = bnxt_aux_dev_release;
-
-	if (!edev) {
-		edev = kzalloc(sizeof(*edev), GFP_KERNEL);
-		if (!edev)
-			return -ENOMEM;
-	}
-
-	bnxt_set_edev_info(edev, bp);
-	bnxt_adev->edev = edev;
-	bp->edev = edev;
-
-	ret = auxiliary_device_init(aux_dev);
-	if (ret)
-		goto err_free_edev;
-
-	ret = auxiliary_device_add(aux_dev);
-	if (ret)
-		goto err_dev_uninit;
-
-	return 0;
-err_dev_uninit:
-	auxiliary_device_uninit(aux_dev);
-err_free_edev:
-	kfree(edev);
-	bnxt_adev->edev = NULL;
-	bp->edev = NULL;
-	return ret;
-}
 
 struct bnxt_en_dev *bnxt_ulp_probe(struct net_device *dev)
 {

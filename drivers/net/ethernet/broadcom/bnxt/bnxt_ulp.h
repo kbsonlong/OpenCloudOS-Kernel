@@ -80,7 +80,6 @@ struct bnxt_en_ops {
 				struct bnxt_fw_msg *);
 	int (*bnxt_register_fw_async_events)(struct bnxt_en_dev *, int,
 					     unsigned long *, u16);
-	int (*bnxt_dbr_complete)(struct bnxt_en_dev *, int, u32);
 };
 
 static inline bool bnxt_ulp_registered(struct bnxt_en_dev *edev, int ulp_id)

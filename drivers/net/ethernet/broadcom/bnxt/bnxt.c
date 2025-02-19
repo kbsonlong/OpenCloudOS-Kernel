@@ -69,17 +69,13 @@
 #include "bnxt_debugfs.h"
 
 #define BNXT_TX_TIMEOUT		(5 * HZ)
-#define BNXT_DEF_MSG_ENABLE	(NETIF_MSG_DRV | NETIF_MSG_HW |		\
-				 NETIF_MSG_RX_ERR | NETIF_MSG_TX_ERR)
 
 static const char version[] =
-	"Broadcom NetXtreme-C/E/S driver " DRV_MODULE_NAME " v" DRV_MODULE_VERSION "\n";
+	"Broadcom NetXtreme-C/E driver " DRV_MODULE_NAME " v" DRV_MODULE_VERSION "\n";
 
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Broadcom NetXtreme-C/E/S network driver");
+MODULE_DESCRIPTION("Broadcom BCM573xx network driver");
 MODULE_VERSION(DRV_MODULE_VERSION);
-
-static DEFINE_IDA(bnxt_aux_dev_ids);
 
 #define BNXT_RX_OFFSET (NET_SKB_PAD + NET_IP_ALIGN)
 #define BNXT_RX_DMA_OFFSET NET_SKB_PAD
@@ -171,12 +167,6 @@ static const struct {
 	[BCM57508] = { "Broadcom BCM57508 NetXtreme-E 10Gb/25Gb/50Gb/100Gb/200Gb Ethernet" },
 	[BCM57504] = { "Broadcom BCM57504 NetXtreme-E 10Gb/25Gb/50Gb/100Gb/200Gb Ethernet" },
 	[BCM57502] = { "Broadcom BCM57502 NetXtreme-E 10Gb/25Gb/50Gb Ethernet" },
-#ifdef BNXT_FPGA
-	[BCM57608] = { "Broadcom BCM57608 NetXtreme-E 10Gb/25Gb/50Gb/100Gb/200Gb Ethernet" },
-	[BCM57604] = { "Broadcom BCM57604 NetXtreme-E 10Gb/25Gb/50Gb/100Gb Ethernet" },
-	[BCM57602] = { "Broadcom BCM57602 NetXtreme-E 10Gb/25Gb/50Gb Ethernet" },
-	[BCM57601] = { "Broadcom BCM57601 NetXtreme-E 10Gb/25Gb/50Gb Ethernet" },
-#endif
 	[BCM57508_NPAR] = { "Broadcom BCM57508 NetXtreme-E Ethernet Partition" },
 	[BCM57504_NPAR] = { "Broadcom BCM57504 NetXtreme-E Ethernet Partition" },
 	[BCM57502_NPAR] = { "Broadcom BCM57502 NetXtreme-E Ethernet Partition" },
@@ -231,12 +221,6 @@ static const struct pci_device_id bnxt_pci_tbl[] = {
 	{ PCI_VDEVICE(BROADCOM, 0x1750), .driver_data = BCM57508 },
 	{ PCI_VDEVICE(BROADCOM, 0x1751), .driver_data = BCM57504 },
 	{ PCI_VDEVICE(BROADCOM, 0x1752), .driver_data = BCM57502 },
-#ifdef BNXT_FPGA
-	{ PCI_VDEVICE(BROADCOM, 0x1760), .driver_data = BCM57608 },
-	{ PCI_VDEVICE(BROADCOM, 0x1761), .driver_data = BCM57604 },
-	{ PCI_VDEVICE(BROADCOM, 0x1762), .driver_data = BCM57602 },
-	{ PCI_VDEVICE(BROADCOM, 0x1763), .driver_data = BCM57601 },
-#endif
 	{ PCI_VDEVICE(BROADCOM, 0x1800), .driver_data = BCM57502_NPAR },
 	{ PCI_VDEVICE(BROADCOM, 0x1801), .driver_data = BCM57504_NPAR },
 	{ PCI_VDEVICE(BROADCOM, 0x1802), .driver_data = BCM57508_NPAR },
@@ -267,76 +251,11 @@ static const struct pci_device_id bnxt_pci_tbl[] = {
 	{ PCI_VDEVICE(BROADCOM, 0x1808), .driver_data = NETXTREME_E_P5_VF_HV },
 	{ PCI_VDEVICE(BROADCOM, 0x1809), .driver_data = NETXTREME_E_P5_VF_HV },
 	{ PCI_VDEVICE(BROADCOM, 0xd800), .driver_data = NETXTREME_S_VF },
-#ifdef BNXT_FPGA
-	{ PCI_VDEVICE(BROADCOM, 0xd82e), .driver_data = NETXTREME_S_VF },
-#endif
 #endif
 	{ 0 }
 };
 
 MODULE_DEVICE_TABLE(pci, bnxt_pci_tbl);
-
-static void bnxt_aux_dev_free(struct bnxt *bp)
-{
-	kfree(bp->aux_dev);
-	bp->aux_dev = NULL;
-}
-
-static struct bnxt_aux_dev *bnxt_aux_dev_init(struct bnxt *bp)
-{
-	struct bnxt_aux_dev *bnxt_adev;
-
-	bnxt_adev = kzalloc(sizeof(*bnxt_adev), GFP_KERNEL);
-	if (!bnxt_adev)
-		return ERR_PTR(-ENOMEM);
-
-	return bnxt_adev;
-}
-
-static void bnxt_aux_device_uninit(struct bnxt_aux_dev *bnxt_adev)
-{
-	struct auxiliary_device *adev;
-
-	if (IS_ERR_OR_NULL(bnxt_adev))
-		return;
-
-	adev = &bnxt_adev->aux_dev;
-	auxiliary_device_delete(adev);
-	auxiliary_device_uninit(adev);
-	if (bnxt_adev->id >= 0)
-		ida_free(&bnxt_aux_dev_ids, bnxt_adev->id);
-}
-
-static void bnxt_rdma_aux_device_init(struct bnxt *bp)
-{
-	struct net_device *dev = bp->dev;
-	int rc;
-
-	if (bp->flags & BNXT_FLAG_ROCE_CAP) {
-		bp->aux_dev = bnxt_aux_dev_init(bp);
-		if (IS_ERR_OR_NULL(bp->aux_dev)) {
-			netdev_warn(dev, "Failed to init auxiliary device for ROCE\n");
-			goto skip_aux_init;
-		}
-
-		bp->aux_dev->id = ida_alloc(&bnxt_aux_dev_ids, GFP_KERNEL);
-		if (bp->aux_dev->id < 0) {
-			netdev_warn(dev, "ida alloc failed for ROCE auxiliary device\n");
-			bnxt_aux_dev_free(bp);
-			goto skip_aux_init;
-		}
-
-		/* If aux bus init fails, continue with netdev init. */
-		rc = bnxt_rdma_aux_device_add(bp);
-		if (rc) {
-			netdev_warn(dev, "Failed to add auxiliary device for ROCE\n");
-			ida_free(&bnxt_aux_dev_ids, bp->aux_dev->id);
-			bnxt_aux_dev_free(bp);
-		}
-	}
-skip_aux_init:
-	return;
-}
 
 static const u16 bnxt_vf_req_snif[] = {
 	HWRM_FUNC_CFG,
@@ -356,49 +275,6 @@ static const u16 bnxt_async_events_arr[] = {
 };
 
 static struct workqueue_struct *bnxt_pf_wq;
-
-#define BNXT_IPV6_MASK_ALL {{{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, \
-			       0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff }}}
-#define BNXT_IPV6_MASK_NONE {{{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }}}
-
-const struct bnxt_flow_masks BNXT_FLOW_MASK_NONE = {
-	.ports = {
-		.src = 0,
-		.dst = 0,
-	},
-	.addrs = {
-		.v6addrs = {
-			.src = BNXT_IPV6_MASK_NONE,
-			.dst = BNXT_IPV6_MASK_NONE,
-		},
-	},
-};
-
-const struct bnxt_flow_masks BNXT_FLOW_IPV6_MASK_ALL = {
-	.ports = {
-		.src = 0xffff,
-		.dst = 0xffff,
-	},
-	.addrs = {
-		.v6addrs = {
-			.src = BNXT_IPV6_MASK_ALL,
-			.dst = BNXT_IPV6_MASK_ALL,
-		},
-	},
-};
-
-const struct bnxt_flow_masks BNXT_FLOW_IPV4_MASK_ALL = {
-	.ports = {
-		.src = 0xffff,
-		.dst = 0xffff,
-	},
-	.addrs = {
-		.v4addrs = {
-			.src = 0xffffffff,
-			.dst = 0xffffffff,
-		},
-	},
-};
 
 static bool bnxt_vf_pciid(enum board_idx idx)
 {
@@ -429,9 +305,7 @@ static bool bnxt_vf_pciid(enum board_idx idx)
 
 static void bnxt_db_nq(struct bnxt *bp, struct bnxt_db_info *db, u32 idx)
 {
-	if (bp->flags & BNXT_FLAG_CHIP_P5_THOR2)
-		BNXT_DB_NQ_P5_THOR2(db, idx);
-	else if (bp->flags & BNXT_FLAG_CHIP_P5)
+	if (bp->flags & BNXT_FLAG_CHIP_P5)
 		BNXT_DB_NQ_P5(db, idx);
 	else
 		BNXT_DB_CQ(db, idx);
@@ -476,46 +350,14 @@ const u16 bnxt_lhint_arr[] = {
 	TX_BD_FLAGS_LHINT_2048_AND_LARGER,
 };
 
-static u16 bnxt_xmit_get_cfa_action(struct bnxt *bp, struct sk_buff *skb)
+static u16 bnxt_xmit_get_cfa_action(struct sk_buff *skb)
 {
 	struct metadata_dst *md_dst = skb_metadata_dst(skb);
 
-	/* If the transmit is happening on the uplink port (PF), use the
-	 * tx_cfa_action.
-	 */
 	if (!md_dst || md_dst->type != METADATA_HW_PORT_MUX)
-		return bp->tx_cfa_action;
+		return 0;
 
 	return md_dst->u.port_info.port_id;
-}
-
-static bool bnxt_txr_netif_try_stop_queue(struct bnxt *bp,
-					  struct bnxt_tx_ring_info *txr,
-					  struct netdev_queue *txq)
-{
-	netif_tx_stop_queue(txq);
-
-	/* netif_tx_stop_queue() must be done before checking
-	 * tx index in bnxt_tx_avail() below, because in
-	 * bnxt_tx_int(), we update tx index before checking for
-	 * netif_tx_queue_stopped().
-	 */
-	smp_mb();
-	if (bnxt_tx_avail(bp, txr) >= bp->tx_wake_thresh) {
-		netif_tx_wake_queue(txq);
-		return false;
-	}
-
-	return true;
-}
-
-static void bnxt_txr_db_kick(struct bnxt *bp, struct bnxt_tx_ring_info *txr,
-			     u16 prod)
-{
-	/* Sync BD data before updating doorbell */
-	wmb();
-	bnxt_db_write(bp, &txr->tx_db, prod);
-	txr->kick_pending = 0;
 }
 
 static bool bnxt_txr_netif_try_stop_queue(struct bnxt *bp,
@@ -541,7 +383,7 @@ static bool bnxt_txr_netif_try_stop_queue(struct bnxt *bp,
 static netdev_tx_t bnxt_start_xmit(struct sk_buff *skb, struct net_device *dev)
 {
 	struct bnxt *bp = netdev_priv(dev);
-	struct tx_bd *txbd, *txbd0;
+	struct tx_bd *txbd;
 	struct tx_bd_ext *txbd1;
 	struct netdev_queue *txq;
 	int i;
@@ -582,7 +424,7 @@ static netdev_tx_t bnxt_start_xmit(struct sk_buff *skb, struct net_device *dev)
 	tx_buf->nr_frags = last_frag;
 
 	vlan_tag_flags = 0;
-	cfa_action = bnxt_xmit_get_cfa_action(bp, skb);
+	cfa_action = bnxt_xmit_get_cfa_action(skb);
 	if (skb_vlan_tag_present(skb)) {
 		vlan_tag_flags = TX_BD_CFA_META_KEY_VLAN |
 				 skb_vlan_tag_get(skb);
@@ -668,7 +510,7 @@ static netdev_tx_t bnxt_start_xmit(struct sk_buff *skb, struct net_device *dev)
 normal_tx:
 	if (length < BNXT_MIN_PKT_SIZE) {
 		pad = BNXT_MIN_PKT_SIZE - length;
-		if (skb_pad(skb, pad))
+		if (skb_pad(skb, pad)) {
 			/* SKB already freed. */
 			tx_buf->skb = NULL;
 			return NETDEV_TX_OK;
@@ -706,7 +548,7 @@ normal_tx:
 			hdr_len = skb_transport_offset(skb) +
 				tcp_hdrlen(skb);
 
-		txbd1->tx_bd_hsize_lflags |= cpu_to_le32(TX_BD_FLAGS_LSO |
+		txbd1->tx_bd_hsize_lflags = cpu_to_le32(TX_BD_FLAGS_LSO |
 					TX_BD_FLAGS_T_IPID |
 					(hdr_len << (TX_BD_HSIZE_SHIFT - 1)));
 		length = skb_shinfo(skb)->gso_size;
@@ -731,7 +573,6 @@ normal_tx:
 	txbd1->tx_bd_cfa_meta = cpu_to_le32(vlan_tag_flags);
 	txbd1->tx_bd_cfa_action =
 			cpu_to_le32(cfa_action << TX_BD_CFA_ACTION_SHIFT);
-	txbd0 = txbd;
 	for (i = 0; i < last_frag; i++) {
 		skb_frag_t *frag = &skb_shinfo(skb)->frags[i];
 
@@ -765,8 +606,6 @@ normal_tx:
 	wmb();
 
 	prod = NEXT_TX(prod);
-	txbd0->tx_bd_opaque = SET_TX_OPAQUE(txr, RING_TX(prod));
-
 	txr->tx_prod = prod;
 
 	if (!netdev_xmit_more() || netif_xmit_stopped(txq))
@@ -790,7 +629,7 @@ tx_dma_error:
 	tx_buf = &txr->tx_buf_ring[prod];
 	tx_buf->skb = NULL;
 	dma_unmap_single(&pdev->dev, dma_unmap_addr(tx_buf, mapping),
-			 skb_headlen(skb), DMA_TO_DEVICE);
+			 skb_headlen(skb), PCI_DMA_TODEVICE);
 	prod = NEXT_TX(prod);
 
 	/* unmap remaining mapped pages */
@@ -799,24 +638,23 @@ tx_dma_error:
 		tx_buf = &txr->tx_buf_ring[prod];
 		dma_unmap_page(&pdev->dev, dma_unmap_addr(tx_buf, mapping),
 			       skb_frag_size(&skb_shinfo(skb)->frags[i]),
-			       DMA_TO_DEVICE);
+			       PCI_DMA_TODEVICE);
 	}
 
-tx_free:
 	dev_kfree_skb_any(skb);
 	return NETDEV_TX_OK;
 }
 
-static void __bnxt_tx_int(struct bnxt *bp, struct bnxt_tx_ring_info *txr)
+static void bnxt_tx_int(struct bnxt *bp, struct bnxt_napi *bnapi, int nr_pkts)
 {
+	struct bnxt_tx_ring_info *txr = bnapi->tx_ring;
 	struct netdev_queue *txq = netdev_get_tx_queue(bp->dev, txr->txq_index);
-	struct pci_dev *pdev = bp->pdev;
-	u16 hw_cons = txr->tx_hw_cons;
-	unsigned int tx_bytes = 0;
 	u16 cons = txr->tx_cons;
-	int tx_pkts = 0;
+	struct pci_dev *pdev = bp->pdev;
+	int i;
+	unsigned int tx_bytes = 0;
 
-	while (RING_TX(cons) != hw_cons) {
+	for (i = 0; i < nr_pkts; i++) {
 		struct bnxt_sw_tx_bd *tx_buf;
 		struct sk_buff *skb;
 		int j, last;
@@ -832,7 +670,7 @@ static void __bnxt_tx_int(struct bnxt *bp, struct bnxt_tx_ring_info *txr)
 		}
 
 		dma_unmap_single(&pdev->dev, dma_unmap_addr(tx_buf, mapping),
-				 skb_headlen(skb), DMA_TO_DEVICE);
+				 skb_headlen(skb), PCI_DMA_TODEVICE);
 		last = tx_buf->nr_frags;
 
 		for (j = 0; j < last; j++) {
@@ -842,18 +680,17 @@ static void __bnxt_tx_int(struct bnxt *bp, struct bnxt_tx_ring_info *txr)
 				&pdev->dev,
 				dma_unmap_addr(tx_buf, mapping),
 				skb_frag_size(&skb_shinfo(skb)->frags[j]),
-				DMA_TO_DEVICE);
+				PCI_DMA_TODEVICE);
 		}
 
 next_tx_int:
 		cons = NEXT_TX(cons);
 
-		tx_pkts++;
 		tx_bytes += skb->len;
 		dev_kfree_skb_any(skb);
 	}
 
-	netdev_tx_completed_queue(txq, tx_pkts, tx_bytes);
+	netdev_tx_completed_queue(txq, nr_pkts, tx_bytes);
 	txr->tx_cons = cons;
 
 	/* Need to make the tx_cons update visible to bnxt_start_xmit()
@@ -886,19 +723,17 @@ static struct page *__bnxt_alloc_rx_page(struct bnxt *bp, dma_addr_t *mapping,
 		page_pool_recycle_direct(rxr->page_pool, page);
 		return NULL;
 	}
+	*mapping += bp->rx_dma_offset;
 	return page;
 }
 
-static inline u8 *__bnxt_alloc_rx_frag(struct bnxt *bp, dma_addr_t *mapping,
+static inline u8 *__bnxt_alloc_rx_data(struct bnxt *bp, dma_addr_t *mapping,
 				       gfp_t gfp)
 {
 	u8 *data;
 	struct pci_dev *pdev = bp->pdev;
 
-	if (gfp == GFP_ATOMIC)
-		data = napi_alloc_frag(bp->rx_buf_size);
-	else
-		data = netdev_alloc_frag(bp->rx_buf_size);
+	data = kmalloc(bp->rx_buf_size, gfp);
 	if (!data)
 		return NULL;
 
@@ -907,7 +742,7 @@ static inline u8 *__bnxt_alloc_rx_frag(struct bnxt *bp, dma_addr_t *mapping,
 					DMA_ATTR_WEAK_ORDERING);
 
 	if (dma_mapping_error(&pdev->dev, *mapping)) {
-		skb_free_frag(data);
+		kfree(data);
 		data = NULL;
 	}
 	return data;
@@ -927,7 +762,6 @@ int bnxt_alloc_rx_data(struct bnxt *bp, struct bnxt_rx_ring_info *rxr,
 		if (!page)
 			return -ENOMEM;
 
-		mapping += bp->rx_dma_offset;
 		rx_buf->data = page;
 		rx_buf->data_ptr = page_address(page) + bp->rx_offset;
 	} else {
@@ -988,40 +822,33 @@ static inline int bnxt_alloc_rx_page(struct bnxt *bp,
 	u16 sw_prod = rxr->rx_sw_agg_prod;
 	unsigned int offset = 0;
 
-	if (BNXT_RX_PAGE_MODE(bp)) {
-		page = __bnxt_alloc_rx_page(bp, &mapping, rxr, gfp);
-
-		if (!page)
-			return -ENOMEM;
-
-	} else {
-		if (PAGE_SIZE > BNXT_RX_PAGE_SIZE) {
-			page = rxr->rx_page;
-			if (!page) {
-				page = alloc_page(gfp);
-				if (!page)
-					return -ENOMEM;
-				rxr->rx_page = page;
-				rxr->rx_page_offset = 0;
-			}
-			offset = rxr->rx_page_offset;
-			rxr->rx_page_offset += BNXT_RX_PAGE_SIZE;
-			if (rxr->rx_page_offset == PAGE_SIZE)
-				rxr->rx_page = NULL;
-			else
-				get_page(page);
-		} else {
+	if (PAGE_SIZE > BNXT_RX_PAGE_SIZE) {
+		page = rxr->rx_page;
+		if (!page) {
 			page = alloc_page(gfp);
 			if (!page)
 				return -ENOMEM;
+			rxr->rx_page = page;
+			rxr->rx_page_offset = 0;
 		}
-		mapping = dma_map_page_attrs(&pdev->dev, page, offset,
-					     BNXT_RX_PAGE_SIZE, DMA_FROM_DEVICE,
-					     DMA_ATTR_WEAK_ORDERING);
-		if (dma_mapping_error(&pdev->dev, mapping)) {
-			__free_page(page);
-			return -EIO;
-		}
+		offset = rxr->rx_page_offset;
+		rxr->rx_page_offset += BNXT_RX_PAGE_SIZE;
+		if (rxr->rx_page_offset == PAGE_SIZE)
+			rxr->rx_page = NULL;
+		else
+			get_page(page);
+	} else {
+		page = alloc_page(gfp);
+		if (!page)
+			return -ENOMEM;
+	}
+
+	mapping = dma_map_page_attrs(&pdev->dev, page, offset,
+				     BNXT_RX_PAGE_SIZE, PCI_DMA_FROMDEVICE,
+				     DMA_ATTR_WEAK_ORDERING);
+	if (dma_mapping_error(&pdev->dev, mapping)) {
+		__free_page(page);
+		return -EIO;
 	}
 
 	if (unlikely(test_bit(sw_prod, rxr->rx_agg_bmap)))
@@ -1139,10 +966,8 @@ static struct sk_buff *bnxt_rx_page_skb(struct bnxt *bp,
 	dma_addr -= bp->rx_dma_offset;
 	dma_unmap_page_attrs(&bp->pdev->dev, dma_addr, PAGE_SIZE, bp->rx_dir,
 			     DMA_ATTR_WEAK_ORDERING);
-
-#ifndef HAVE_XDP_MULTI_BUFF
 	page_pool_release_page(rxr->page_pool, page);
-#endif
+
 	if (unlikely(!payload))
 		payload = eth_get_headlen(bp->dev, data_ptr, len);
 
@@ -1152,9 +977,6 @@ static struct sk_buff *bnxt_rx_page_skb(struct bnxt *bp,
 		return NULL;
 	}
 
-#ifdef HAVE_XDP_MULTI_BUFF
-	skb_mark_for_recycle(skb);
-#endif
 	off = (void *)data_ptr - page_address(page);
 	skb_add_rx_frag(skb, 0, page, off, len, PAGE_SIZE);
 	memcpy(skb->data - NET_IP_ALIGN, data_ptr - NET_IP_ALIGN,
@@ -1185,11 +1007,11 @@ static struct sk_buff *bnxt_rx_skb(struct bnxt *bp,
 		return NULL;
 	}
 
-	skb = build_skb(data, bp->rx_buf_size);
+	skb = build_skb(data, 0);
 	dma_unmap_single_attrs(&bp->pdev->dev, dma_addr, bp->rx_buf_use_size,
 			       bp->rx_dir, DMA_ATTR_WEAK_ORDERING);
 	if (!skb) {
-		skb_free_frag(data);
+		kfree(data);
 		return NULL;
 	}
 
@@ -1198,24 +1020,22 @@ static struct sk_buff *bnxt_rx_skb(struct bnxt *bp,
 	return skb;
 }
 
-static u32 __bnxt_rx_agg_pages(struct bnxt *bp,
-			       struct bnxt_cp_ring_info *cpr,
-			       struct skb_shared_info *shinfo,
-			       u16 idx, u32 agg_bufs, bool tpa,
-			       struct xdp_buff *xdp)
+static struct sk_buff *bnxt_rx_pages(struct bnxt *bp,
+				     struct bnxt_cp_ring_info *cpr,
+				     struct sk_buff *skb, u16 idx,
+				     u32 agg_bufs, bool tpa)
 {
 	struct bnxt_napi *bnapi = cpr->bnapi;
 	struct pci_dev *pdev = bp->pdev;
 	struct bnxt_rx_ring_info *rxr = bnapi->rx_ring;
 	u16 prod = rxr->rx_agg_prod;
-	u32 i, total_frag_len = 0;
 	bool p5_tpa = false;
+	u32 i;
 
 	if ((bp->flags & BNXT_FLAG_CHIP_P5) && tpa)
 		p5_tpa = true;
 
 	for (i = 0; i < agg_bufs; i++) {
-		skb_frag_t *frag = &shinfo->frags[i];
 		u16 cons, frag_len;
 		struct rx_agg_cmp *agg;
 		struct bnxt_sw_rx_agg_bd *cons_rx_buf;
@@ -1231,10 +1051,8 @@ static u32 __bnxt_rx_agg_pages(struct bnxt *bp,
 			    RX_AGG_CMP_LEN) >> RX_AGG_CMP_LEN_SHIFT;
 
 		cons_rx_buf = &rxr->rx_agg_ring[cons];
-		skb_frag_off_set(frag, cons_rx_buf->offset);
-		skb_frag_size_set(frag, frag_len);
-		__skb_frag_set_page(frag, cons_rx_buf->page);
-		shinfo->nr_frags = i + 1;
+		skb_fill_page_desc(skb, i, cons_rx_buf->page,
+				   cons_rx_buf->offset, frag_len);
 		__clear_bit(cons, rxr->rx_agg_bmap);
 
 		/* It is possible for bnxt_alloc_rx_page() to allocate
@@ -1245,14 +1063,16 @@ static u32 __bnxt_rx_agg_pages(struct bnxt *bp,
 		page = cons_rx_buf->page;
 		cons_rx_buf->page = NULL;
 
-		if (xdp && page_is_pfmemalloc(page))
-			xdp_buff_set_frag_pfmemalloc(xdp);
-
 		if (bnxt_alloc_rx_page(bp, rxr, prod, GFP_ATOMIC) != 0) {
+			struct skb_shared_info *shinfo;
 			unsigned int nr_frags;
 
+			shinfo = skb_shinfo(skb);
 			nr_frags = --shinfo->nr_frags;
 			__skb_frag_set_page(&shinfo->frags[nr_frags], NULL);
+
+			dev_kfree_skb(skb);
+
 			cons_rx_buf->page = page;
 
 			/* Update prod since possibly some pages have been
@@ -1260,67 +1080,21 @@ static u32 __bnxt_rx_agg_pages(struct bnxt *bp,
 			 */
 			rxr->rx_agg_prod = prod;
 			bnxt_reuse_rx_agg_bufs(cpr, idx, i, agg_bufs - i, tpa);
-			return 0;
+			return NULL;
 		}
 
 		dma_unmap_page_attrs(&pdev->dev, mapping, BNXT_RX_PAGE_SIZE,
-				     bp->rx_dir,
+				     PCI_DMA_FROMDEVICE,
 				     DMA_ATTR_WEAK_ORDERING);
 
-		total_frag_len += frag_len;
+		skb->data_len += frag_len;
+		skb->len += frag_len;
+		skb->truesize += PAGE_SIZE;
+
 		prod = NEXT_RX_AGG(prod);
 	}
 	rxr->rx_agg_prod = prod;
-	return total_frag_len;
-}
-
-static struct sk_buff *bnxt_rx_agg_pages_skb(struct bnxt *bp,
-					     struct bnxt_cp_ring_info *cpr,
-					     struct sk_buff *skb, u16 idx,
-					     u32 agg_bufs, bool tpa)
-{
-	struct skb_shared_info *shinfo = skb_shinfo(skb);
-	u32 total_frag_len = 0;
-
-	total_frag_len = __bnxt_rx_agg_pages(bp, cpr, shinfo, idx,
-					     agg_bufs, tpa, NULL);
-
-	if (!total_frag_len) {
-		dev_kfree_skb(skb);
-		return NULL;
-	}
-
-	skb->data_len += total_frag_len;
-	skb->len += total_frag_len;
-	skb->truesize += PAGE_SIZE * agg_bufs;
 	return skb;
-}
-
-static u32 bnxt_rx_agg_pages_xdp(struct bnxt *bp,
-				 struct bnxt_cp_ring_info *cpr,
-				 struct xdp_buff *xdp, u16 idx,
-				 u32 agg_bufs, bool tpa)
-{
-	struct skb_shared_info *shinfo = xdp_get_shared_info_from_buff(xdp);
-	u32 total_frag_len = 0;
-
-	if (!shinfo)
-		return -EOPNOTSUPP;
-
-	if (!xdp_buff_has_frags(xdp))
-		shinfo->nr_frags = 0;
-
-	total_frag_len = __bnxt_rx_agg_pages(bp, cpr, shinfo,
-					     idx, agg_bufs, tpa, xdp);
-
-	if (total_frag_len) {
-		xdp_buff_set_frags_flag(xdp);
-		shinfo->nr_frags = agg_bufs;
-#ifdef HAVE_XDP_MULTI_BUFF
-		shinfo->xdp_frags_size = total_frag_len;
-#endif
-	}
-	return total_frag_len;
 }
 
 static int bnxt_agg_bufs_valid(struct bnxt *bp, struct bnxt_cp_ring_info *cpr,
@@ -1447,39 +1221,8 @@ static u16 bnxt_lookup_agg_idx(struct bnxt_rx_ring_info *rxr, u16 agg_id)
 	return map->agg_id_tbl[agg_id];
 }
 
-static void bnxt_tpa_metadata(struct bnxt_tpa_info *tpa_info,
-			      struct rx_tpa_start_cmp *tpa_start,
-			      struct rx_tpa_start_cmp_ext *tpa_start1)
-{
-	tpa_info->cfa_code_valid = 1;
-	tpa_info->cfa_code = TPA_START_CFA_CODE(tpa_start1);
-	tpa_info->vlan_valid = 0;
-	if (tpa_info->flags2 & RX_CMP_FLAGS2_META_FORMAT_VLAN) {
-		tpa_info->vlan_valid = 1;
-		tpa_info->metadata =
-			le32_to_cpu(tpa_start1->rx_tpa_start_cmp_metadata);
-	}
-}
-
-static void bnxt_tpa_metadata_v2(struct bnxt_tpa_info *tpa_info,
-				 struct rx_tpa_start_cmp *tpa_start,
-				 struct rx_tpa_start_cmp_ext *tpa_start1)
-{
-	tpa_info->vlan_valid = 0;
-	if (TPA_START_VLAN_VALID(tpa_start)) {
-		u32 tpid_sel = TPA_START_VLAN_TPID_SEL(tpa_start);
-		u32 vlan_proto = ETH_P_8021Q;
-
-		tpa_info->vlan_valid = 1;
-		if (tpid_sel == RX_TPA_START_METADATA1_TPID_8021AD)
-			vlan_proto = ETH_P_8021AD;
-		tpa_info->metadata = vlan_proto << 16 |
-				     TPA_START_METADATA0_TCI(tpa_start1);
-	}
-}
-
 static void bnxt_tpa_start(struct bnxt *bp, struct bnxt_rx_ring_info *rxr,
-			   u8 cmp_type, struct rx_tpa_start_cmp *tpa_start,
+			   struct rx_tpa_start_cmp *tpa_start,
 			   struct rx_tpa_start_cmp_ext *tpa_start1)
 {
 	struct bnxt_sw_rx_bd *cons_rx_buf, *prod_rx_buf;
@@ -1502,12 +1245,16 @@ static void bnxt_tpa_start(struct bnxt *bp, struct bnxt_rx_ring_info *rxr,
 
 	if (unlikely(cons != rxr->rx_next_cons ||
 		     TPA_START_ERROR(tpa_start))) {
-		netif_warn(bp, rx_err, bp->dev, "TPA cons %x, expected cons %x, error code %x\n",
-			   cons, rxr->rx_next_cons,
-			   TPA_START_ERROR_CODE(tpa_start1));
+		netdev_warn(bp->dev, "TPA cons %x, expected cons %x, error code %x\n",
+			    cons, rxr->rx_next_cons,
+			    TPA_START_ERROR_CODE(tpa_start1));
 		bnxt_sched_reset(bp, rxr);
 		return;
 	}
+	/* Store cfa_code in tpa_info to use in tpa_end
+	 * completion processing.
+	 */
+	tpa_info->cfa_code = TPA_START_CFA_CODE(tpa_start1);
 	prod_rx_buf->data = tpa_info->data;
 	prod_rx_buf->data_ptr = tpa_info->data_ptr;
 
@@ -1527,27 +1274,24 @@ static void bnxt_tpa_start(struct bnxt *bp, struct bnxt_rx_ring_info *rxr,
 		le32_to_cpu(tpa_start->rx_tpa_start_cmp_len_flags_type) >>
 				RX_TPA_START_CMP_LEN_SHIFT;
 	if (likely(TPA_START_HASH_VALID(tpa_start))) {
+		u32 hash_type = TPA_START_HASH_TYPE(tpa_start);
+
 		tpa_info->hash_type = PKT_HASH_TYPE_L4;
 		tpa_info->gso_type = SKB_GSO_TCPV4;
-		if (TPA_START_IS_IPV6(tpa_start1))
-			tpa_info->gso_type = SKB_GSO_TCPV6;
 		/* RSS profiles 1 and 3 with extract code 0 for inner 4-tuple */
-		else if (cmp_type == CMP_TYPE_RX_L2_TPA_START_CMP &&
-			 TPA_START_HASH_TYPE(tpa_start) == 3)
+		if (hash_type == 3 || TPA_START_IS_IPV6(tpa_start1))
 			tpa_info->gso_type = SKB_GSO_TCPV6;
 		tpa_info->rss_hash =
 			le32_to_cpu(tpa_start->rx_tpa_start_cmp_rss_hash);
 	} else {
 		tpa_info->hash_type = PKT_HASH_TYPE_NONE;
 		tpa_info->gso_type = 0;
-		netif_warn(bp, rx_err, bp->dev, "TPA packet without valid hash\n");
+		if (netif_msg_rx_err(bp))
+			netdev_warn(bp->dev, "TPA packet without valid hash\n");
 	}
 	tpa_info->flags2 = le32_to_cpu(tpa_start1->rx_tpa_start_cmp_flags2);
+	tpa_info->metadata = le32_to_cpu(tpa_start1->rx_tpa_start_cmp_metadata);
 	tpa_info->hdr_info = le32_to_cpu(tpa_start1->rx_tpa_start_cmp_hdr_info);
-	if (cmp_type == CMP_TYPE_RX_L2_TPA_START_CMP)
-		bnxt_tpa_metadata(tpa_info, tpa_start, tpa_start1);
-	else
-		bnxt_tpa_metadata_v2(tpa_info, tpa_start, tpa_start1);
 	tpa_info->agg_count = 0;
 
 	rxr->rx_prod = NEXT_RX(prod);
@@ -1765,57 +1509,12 @@ static inline struct sk_buff *bnxt_gro_skb(struct bnxt *bp,
 /* Given the cfa_code of a received packet determine which
  * netdev (vf-rep or PF) the packet is destined to.
  */
-static struct net_device *bnxt_get_pkt_dev(struct bnxt *bp,
-					   struct rx_cmp_ext *rxcmp1,
-					   struct bnxt_tpa_info *tpa_info)
+static struct net_device *bnxt_get_pkt_dev(struct bnxt *bp, u16 cfa_code)
 {
-	struct net_device *dev;
-	u16 cfa_code;
-
-	cfa_code = rxcmp1 ? RX_CMP_CFA_CODE(rxcmp1) : tpa_info->cfa_code;
-	dev = bnxt_get_vf_rep(bp, cfa_code);
+	struct net_device *dev = bnxt_get_vf_rep(bp, cfa_code);
 
 	/* if vf-rep dev is NULL, the must belongs to the PF */
 	return dev ? dev : bp->dev;
-}
-
-static struct net_device *bnxt_tf_get_pkt_dev(struct bnxt *bp,
-					      struct rx_cmp_ext *rxcmp1,
-					      struct bnxt_tpa_info *tpa_info)
-{
-	struct net_device *dev = bnxt_tf_get_vf_rep(bp, rxcmp1, tpa_info);
-
-	/* if vf-rep dev is NULL, the must belongs to the PF */
-	return dev ? dev : bp->dev;
-}
-
-static void bnxt_tpa_csum(struct bnxt *bp, struct sk_buff *skb,
-			  struct bnxt_tpa_info *tpa_info)
-{
-	skb_checksum_none_assert(skb);
-	if (bp->flags & BNXT_FLAG_RX_CMPL_V2) {
-		u32 csum_count = TPA_START_V2_L4_CS_OK_CNT(tpa_info->flags2);
-
-		if (csum_count) {
-			skb->ip_summed = CHECKSUM_UNNECESSARY;
-#ifdef HAVE_CSUM_LEVEL
-			skb->csum_level = csum_count - 1;
-#elif defined(HAVE_INNER_NETWORK_OFFSET)
-			skb->encapsulation = csum_count > 1;
-#endif
-		}
-		return;
-	}
-	if (likely(tpa_info->flags2 & RX_TPA_START_CMP_FLAGS2_L4_CS_CALC)) {
-		skb->ip_summed = CHECKSUM_UNNECESSARY;
-#ifdef HAVE_CSUM_LEVEL
-		skb->csum_level =
-			(tpa_info->flags2 & RX_CMP_FLAGS2_T_L4_CS_CALC) >> 3;
-#elif defined(HAVE_INNER_NETWORK_OFFSET)
-		skb->encapsulation =
-			(tpa_info->flags2 & RX_CMP_FLAGS2_T_L4_CS_CALC) >> 3;
-#endif
-	}
 }
 
 static inline struct sk_buff *bnxt_tpa_end(struct bnxt *bp,
@@ -1827,7 +1526,6 @@ static inline struct sk_buff *bnxt_tpa_end(struct bnxt *bp,
 {
 	struct bnxt_napi *bnapi = cpr->bnapi;
 	struct bnxt_rx_ring_info *rxr = bnapi->rx_ring;
-	struct net_device *dev = bp->dev;
 	u8 *data_ptr, agg_bufs;
 	unsigned int len;
 	struct bnxt_tpa_info *tpa_info;
@@ -1892,17 +1590,15 @@ static inline struct sk_buff *bnxt_tpa_end(struct bnxt *bp,
 		skb = bnxt_copy_skb(bnapi, data_ptr, len, mapping);
 		if (!skb) {
 			bnxt_abort_tpa(cpr, idx, agg_bufs);
-			cpr->sw_stats->rx.rx_oom_discards += 1;
 			return NULL;
 		}
 	} else {
 		u8 *new_data;
 		dma_addr_t new_mapping;
 
-		new_data = __bnxt_alloc_rx_frag(bp, &new_mapping, GFP_ATOMIC);
+		new_data = __bnxt_alloc_rx_data(bp, &new_mapping, GFP_ATOMIC);
 		if (!new_data) {
 			bnxt_abort_tpa(cpr, idx, agg_bufs);
-			cpr->sw_stats->rx.rx_oom_discards += 1;
 			return NULL;
 		}
 
@@ -1916,9 +1612,8 @@ static inline struct sk_buff *bnxt_tpa_end(struct bnxt *bp,
 				       DMA_ATTR_WEAK_ORDERING);
 
 		if (!skb) {
-			skb_free_frag(data);
+			kfree(data);
 			bnxt_abort_tpa(cpr, idx, agg_bufs);
-			cpr->sw_stats->rx.rx_oom_discards += 1;
 			return NULL;
 		}
 		skb_reserve(skb, bp->rx_offset);
@@ -1926,18 +1621,15 @@ static inline struct sk_buff *bnxt_tpa_end(struct bnxt *bp,
 	}
 
 	if (agg_bufs) {
-		skb = bnxt_rx_agg_pages_skb(bp, cpr, skb, idx, agg_bufs, true);
+		skb = bnxt_rx_pages(bp, cpr, skb, idx, agg_bufs, true);
 		if (!skb) {
 			/* Page reuse already handled by bnxt_rx_pages(). */
-			cpr->sw_stats->rx.rx_oom_discards += 1;
 			return NULL;
 		}
 	}
 
-	if (tpa_info->cfa_code_valid)
-		dev = bp->get_pkt_dev(bp, NULL, tpa_info);
-
-	skb->protocol = eth_type_trans(skb, dev);
+	skb->protocol =
+		eth_type_trans(skb, bnxt_get_pkt_dev(bp, tpa_info->cfa_code));
 
 	if (tpa_info->hash_type != PKT_HASH_TYPE_NONE)
 		skb_set_hash(skb, tpa_info->rss_hash, tpa_info->hash_type);
@@ -1958,7 +1650,6 @@ static inline struct sk_buff *bnxt_tpa_end(struct bnxt *bp,
 			(tpa_info->flags2 & RX_CMP_FLAGS2_T_L4_CS_CALC) >> 3;
 	}
 
-	bnxt_tpa_csum(bp, skb, tpa_info);
 	if (gro)
 		skb = bnxt_gro_skb(bp, tpa_info, tpa_end, tpa_end1, skb);
 
@@ -2005,7 +1696,7 @@ static int bnxt_rx_pkt(struct bnxt *bp, struct bnxt_cp_ring_info *cpr,
 	struct rx_cmp *rxcmp;
 	struct rx_cmp_ext *rxcmp1;
 	u32 tmp_raw_cons = *raw_cons;
-	u16 cons, prod, cp_cons = RING_CMP(tmp_raw_cons);
+	u16 cfa_code, cons, prod, cp_cons = RING_CMP(tmp_raw_cons);
 	struct bnxt_sw_rx_bd *rx_buf;
 	unsigned int len;
 	u8 *data_ptr, agg_bufs, cmp_type;
@@ -2039,11 +1730,8 @@ static int bnxt_rx_pkt(struct bnxt *bp, struct bnxt_cp_ring_info *cpr,
 	dma_rmb();
 	prod = rxr->rx_prod;
 
-	if (cmp_type == CMP_TYPE_RX_L2_TPA_START_CMP ||
-	    cmp_type == CMP_TYPE_RX_L2_TPA_START_V2_CMP ||
-	    cmp_type == CMP_TYPE_RX_L2_TPA_START_V3_CMP) {
-		bnxt_tpa_start(bp, rxr, cmp_type,
-			       (struct rx_tpa_start_cmp *)rxcmp,
+	if (cmp_type == CMP_TYPE_RX_L2_TPA_START_CMP) {
+		bnxt_tpa_start(bp, rxr, (struct rx_tpa_start_cmp *)rxcmp,
 			       (struct rx_tpa_start_cmp_ext *)rxcmp1);
 
 		*event |= BNXT_RX_EVENT;
@@ -2070,10 +1758,8 @@ static int bnxt_rx_pkt(struct bnxt *bp, struct bnxt_cp_ring_info *cpr,
 	if (unlikely(cons != rxr->rx_next_cons)) {
 		int rc1 = bnxt_discard_rx(bp, cpr, &tmp_raw_cons, rxcmp);
 
-		/* 0xffff is forced error, don't print it */
-		if (rxr->rx_next_cons != 0xffff)
-			netif_warn(bp, rx_err, bp->dev, "RX cons %x != expected cons %x\n",
-				   cons, rxr->rx_next_cons);
+		netdev_warn(bp->dev, "RX cons %x != expected cons %x\n",
+			    cons, rxr->rx_next_cons);
 		bnxt_sched_reset(bp, rxr);
 		if (rc1)
 			return rc1;
@@ -2129,16 +1815,9 @@ static int bnxt_rx_pkt(struct bnxt *bp, struct bnxt_cp_ring_info *cpr,
 		skb = bnxt_copy_skb(bnapi, data_ptr, len, dma_addr);
 		bnxt_reuse_rx_data(rxr, cons, data);
 		if (!skb) {
-			if (agg_bufs) {
-				if (!xdp_active)
-					bnxt_reuse_rx_agg_bufs(cpr, cp_cons, 0,
-							       agg_bufs, false);
-#ifdef HAVE_XDP_MULTI_BUFF
-				else
-					bnxt_xdp_buff_frags_free(rxr, &xdp);
-#endif
-			}
-			cpr->sw_stats->rx.rx_oom_discards += 1;
+			if (agg_bufs)
+				bnxt_reuse_rx_agg_bufs(cpr, cp_cons, 0,
+						       agg_bufs, false);
 			rc = -ENOMEM;
 			goto next_rx;
 		}
@@ -2152,31 +1831,16 @@ static int bnxt_rx_pkt(struct bnxt *bp, struct bnxt_cp_ring_info *cpr,
 		skb = bp->rx_skb_func(bp, rxr, cons, data, data_ptr, dma_addr,
 				      payload | len);
 		if (!skb) {
-			cpr->sw_stats->rx.rx_oom_discards += 1;
 			rc = -ENOMEM;
 			goto next_rx;
 		}
 	}
 
 	if (agg_bufs) {
-		if (!xdp_active) {
-			skb = bnxt_rx_agg_pages_skb(bp, cpr, skb, cp_cons, agg_bufs, false);
-			if (!skb) {
-				cpr->sw_stats->rx.rx_oom_discards += 1;
-				rc = -ENOMEM;
-				goto next_rx;
-			}
-#ifdef HAVE_XDP_MULTI_BUFF
-		} else {
-			skb = bnxt_xdp_build_skb(bp, skb, agg_bufs, rxr->page_pool, &xdp, rxcmp1);
-			if (!skb) {
-				/* we should be able to free the old skb here */
-				bnxt_xdp_buff_frags_free(rxr, &xdp);
-				cpr->sw_stats->rx.rx_oom_discards += 1;
-				rc = -ENOMEM;
-				goto next_rx;
-			}
-#endif
+		skb = bnxt_rx_pages(bp, cpr, skb, cp_cons, agg_bufs, false);
+		if (!skb) {
+			rc = -ENOMEM;
+			goto next_rx;
 		}
 	}
 
@@ -2190,9 +1854,8 @@ static int bnxt_rx_pkt(struct bnxt *bp, struct bnxt_cp_ring_info *cpr,
 		skb_set_hash(skb, le32_to_cpu(rxcmp->rx_cmp_rss_hash), type);
 	}
 
-	if (cmp_type == CMP_TYPE_RX_L2_CMP)
-		dev = bp->get_pkt_dev(bp, rxcmp1, NULL);
-	skb->protocol = eth_type_trans(skb, dev);
+	cfa_code = RX_CMP_CFA_CODE(rxcmp1);
+	skb->protocol = eth_type_trans(skb, bnxt_get_pkt_dev(bp, cfa_code));
 
 	if ((rxcmp1->rx_cmp_flags2 &
 	     cpu_to_le32(RX_CMP_FLAGS2_META_FORMAT_VLAN)) &&
@@ -2246,7 +1909,6 @@ static int bnxt_force_rx_discard(struct bnxt *bp,
 	struct rx_cmp *rxcmp;
 	u16 cp_cons;
 	u8 cmp_type;
-	int rc;
 
 	cp_cons = RING_CMP(tmp_raw_cons);
 	rxcmp = (struct rx_cmp *)
@@ -2265,9 +1927,7 @@ static int bnxt_force_rx_discard(struct bnxt *bp,
 	 */
 	dma_rmb();
 	cmp_type = RX_CMP_TYPE(rxcmp);
-	if (cmp_type == CMP_TYPE_RX_L2_CMP ||
-	    cmp_type == CMP_TYPE_RX_L2_V2_CMP ||
-	    cmp_type == CMP_TYPE_RX_L2_V3_CMP) {
+	if (cmp_type == CMP_TYPE_RX_L2_CMP) {
 		rxcmp1->rx_cmp_cfa_code_errors_v2 |=
 			cpu_to_le32(RX_CMPL_ERRORS_CRC_ERROR);
 	} else if (cmp_type == CMP_TYPE_RX_L2_TPA_END_CMP) {
@@ -2277,10 +1937,7 @@ static int bnxt_force_rx_discard(struct bnxt *bp,
 		tpa_end1->rx_tpa_end_cmp_errors_v2 |=
 			cpu_to_le32(RX_TPA_END_CMP_ERRORS);
 	}
-	rc = bnxt_rx_pkt(bp, cpr, raw_cons, event);
-	if (rc && rc != -EBUSY)
-		cpr->sw_stats->rx.rx_netpoll_discards += 1;
-	return rc;
+	return bnxt_rx_pkt(bp, cpr, raw_cons, event);
 }
 
 u32 bnxt_fw_health_readl(struct bnxt *bp, int reg_idx)
@@ -2310,412 +1967,19 @@ u32 bnxt_fw_health_readl(struct bnxt *bp, int reg_idx)
 	return val;
 }
 
-static int bnxt_hwrm_dbr_pacing_qcfg(struct bnxt *bp)
-{
-	struct hwrm_func_dbr_pacing_qcfg_output *resp;
-	struct hwrm_func_dbr_pacing_qcfg_input *req;
-	struct bnxt_dbr *dbr = &bp->dbr;
-	int rc = 0;
-
-	if (!(bp->fw_cap & BNXT_FW_CAP_DBR_PACING_SUPPORTED))
-		return -EOPNOTSUPP;
-
-	rc = hwrm_req_init(bp, req, HWRM_FUNC_DBR_PACING_QCFG);
-	if (rc)
-		return rc;
-
-	resp = hwrm_req_hold(bp, req);
-	rc = hwrm_req_send(bp, req);
-	if (rc)
-		goto req_drop;
-
-	if ((resp->dbr_stat_db_fifo_reg &
-	     FUNC_DBR_PACING_QCFG_RESP_DBR_STAT_DB_FIFO_REG_ADDR_SPACE_MASK) ==
-	    FUNC_DBR_PACING_QCFG_RESP_DBR_STAT_DB_FIFO_REG_ADDR_SPACE_GRC) {
-		dbr->stat_db_fifo_reg = resp->dbr_stat_db_fifo_reg &
-			~FUNC_DBR_PACING_QCFG_RESP_DBR_STAT_DB_FIFO_REG_ADDR_SPACE_MASK;
-		dbr->db_fifo_reg_off = BNXT_DBR_PACING_WIN_OFF(dbr->stat_db_fifo_reg);
-		writel(dbr->stat_db_fifo_reg & BNXT_GRC_BASE_MASK,
-		       bp->bar0 + BNXT_GRCPF_REG_WINDOW_BASE_OUT +
-		       BNXT_DBR_PACING_WIN_MAP_OFF);
-		dbr->pacing_enable = 1;
-	}
-
-req_drop:
-	hwrm_req_drop(bp, req);
-	return rc;
-}
-
-static int bnxt_hwrm_dbr_recovery_completed(struct bnxt *bp, u32 epoch)
-{
-	struct hwrm_func_dbr_recovery_completed_input *req;
-	int rc;
-
-	if (!(bp->fw_cap & BNXT_FW_CAP_DBR_SUPPORTED) || !(BNXT_PF(bp)))
-		return -EOPNOTSUPP;
-
-	rc = hwrm_req_init(bp, req, HWRM_FUNC_DBR_RECOVERY_COMPLETED);
-	if (rc)
-		return rc;
-
-	req->epoch = epoch;
-
-	return hwrm_req_send_silent(bp, req);
-}
-
-void bnxt_dbr_recovery_done(struct bnxt *bp, u32 epoch, int ulp_id)
-{
-	struct bnxt_dbr_debug *debug;
-	u32 l2_epoch, roce_epoch;
-	struct bnxt_dbr *dbr;
-	int rc = 0;
-
-	dbr = &bp->dbr;
-	debug = &dbr->debug;
-
-	if (debug->recover_enable)
-		return;
-
-	mutex_lock(&dbr->lock);
-
-	if (ulp_id == BNXT_ROCE_ULP) {
-		roce_epoch = epoch;
-		dbr->last_roce_epoch = roce_epoch;
-		l2_epoch = dbr->last_l2_epoch;
-	} else {
-		l2_epoch = epoch;
-		dbr->last_l2_epoch = l2_epoch;
-		roce_epoch = dbr->last_roce_epoch;
-	}
-
-	/* if RoCE is active, its EPOCH needs to match */
-	if (bnxt_ulp_registered(bp->edev, BNXT_ROCE_ULP) &&
-	    l2_epoch != roce_epoch)
-		goto exit;
-
-	/* nothing to be done if EPOCH is already up-to-date */
-	if (l2_epoch == dbr->last_completed_epoch)
-		goto exit;
-
-	rc = bnxt_hwrm_dbr_recovery_completed(bp, epoch);
-	if (rc && rc != -EBUSY) {
-		netdev_warn(bp->dev,
-			    "hwrm_dbr_recovery_completed failure: %x\n", rc);
-		goto exit;
-	}
-	dbr->last_completed_epoch = epoch;
-	dev_info_ratelimited(&bp->dev->dev,
-			     "DBR recovery completed! epoch: 0x%x\n", epoch);
-exit:
-	mutex_unlock(&dbr->lock);
-}
-
-static int bnxt_cp_num_to_irq_num(struct bnxt *bp, int n);
-
-static void bnxt_dbr_task(struct work_struct *work)
-{
-	struct bnxt_dbr_sw_stats *stats;
-	struct bnxt_dbr_debug *debug;
-	struct delayed_work *dwork;
-	ktime_t start_ts, end_ts;
-	struct bnxt_dbr *dbr;
-	struct bnxt *bp;
-	u32 i, epoch;
-	u64 delta_t;
-
-	dwork = to_delayed_work(work);
-	dbr = container_of(dwork, struct bnxt_dbr, dwork);
-	bp = container_of(dbr, struct bnxt, dbr);
-	stats = &dbr->sw_stats;
-	debug = &dbr->debug;
-
-	if (!dbr->enable) {
-		netdev_info(bp->dev, "DBR recovery is currently disabled\n");
-		goto queue_recovery_work;
-	}
-
-	start_ts = ktime_get();
-
-	mutex_lock(&dbr->lock);
-
-	epoch = dbr->curr_epoch;
-	/*
-	 * If it's under test mode, always perform recovery. Otherwise, only
-	 * perform recovery if epoch is new
-	 */
-	if (!debug->recover_enable && epoch == dbr->last_l2_epoch) {
-		mutex_unlock(&dbr->lock);
-		goto recovery_done;
-	}
-
-	mutex_unlock(&dbr->lock);
-
-	rtnl_lock();
-	if (!test_bit(BNXT_STATE_OPEN, &bp->state)) {
-		rtnl_unlock();
-		atomic_dec(&dbr->event_cnt);
-		return;
-	}
-	for (i = 0; i < bp->cp_nr_rings; i++) {
-		int map_idx = bnxt_cp_num_to_irq_num(bp, i), j;
-		struct bnxt_cp_ring_info *cpr, *cpr2;
-		struct netdev_queue *txq = NULL;
-		struct bnxt_tx_ring_info *txr;
-		struct bnxt_rx_ring_info *rxr;
-		struct bnxt_napi *bnapi;
-
-		bnapi = bp->bnapi[i];
-		if (!bnapi)
-			continue;
-
-		rxr = bnapi->rx_ring;
-		cpr = &bnapi->cp_ring;
-
-		disable_irq(bp->irq_tbl[map_idx].vector);
-
-		bnxt_for_each_napi_tx(j, bnapi, txr) {
-			WRITE_ONCE(txr->dev_state, BNXT_DEV_STATE_CLOSING);
-			synchronize_net();
-
-			txq = netdev_get_tx_queue(bp->dev, txr->txq_index);
-			if (txq) {
-				__netif_tx_lock_bh(txq);
-				netif_tx_stop_queue(txq);
-				__netif_tx_unlock_bh(txq);
-			}
-		}
-
-		napi_disable(&bnapi->napi);
-
-		/* replay the last CP cons idx with ARMALL */
-		for (j = 0; j < cpr->cp_ring_count; j++) {
-			cpr2 = &cpr->cp_ring_arr[j];
-			bnxt_do_pacing_default(bp, &cpr2->cp_ring_struct.seed);
-			bnxt_db_cq(bp, &cpr2->cp_db, cpr2->cp_raw_cons);
-		}
-
-		/* replay the last TX prod idx */
-		bnxt_for_each_napi_tx(j, bnapi, txr) {
-			bnxt_do_pacing_default(bp, &txr->tx_ring_struct.seed);
-			bnxt_db_write(bp, &txr->tx_db, txr->tx_prod);
-		}
-
-		/* replay the last RX/AGG prod index */
-		if (rxr) {
-			if (bp->flags & BNXT_FLAG_AGG_RINGS) {
-				bnxt_do_pacing_default(bp, &rxr->rx_agg_ring_struct.seed);
-				bnxt_db_write(bp, &rxr->rx_agg_db,
-					      rxr->rx_agg_prod);
-			}
-
-			bnxt_do_pacing_default(bp, &rxr->rx_ring_struct.seed);
-			bnxt_db_write(bp, &rxr->rx_db, rxr->rx_prod);
-		}
-
-		/* replay the last NQ cons idx with ARMALL */
-		bnxt_do_pacing_default(bp, &cpr->cp_ring_struct.seed);
-		bnxt_db_nq_arm(bp, &cpr->cp_db, cpr->cp_raw_cons);
-
-		napi_enable(&bnapi->napi);
-
-		bnxt_for_each_napi_tx(j, bnapi, txr) {
-			WRITE_ONCE(txr->dev_state, 0);
-			synchronize_net();
-
-			txq = netdev_get_tx_queue(bp->dev, txr->txq_index);
-			if (txq)
-				netif_tx_start_queue(txq);
-		}
-
-		enable_irq(bp->irq_tbl[map_idx].vector);
-	}
-
-	rtnl_unlock();
-
-recovery_done:
-	bnxt_dbr_recovery_done(bp, epoch, -1);
-
-	end_ts = ktime_get();
-
-	stats->nr_dbr++;
-
-	delta_t = ktime_to_us(ktime_sub(end_ts, start_ts));
-	stats->min_dbr_us = stats->min_dbr_us ?
-			    min(delta_t, stats->min_dbr_us) : delta_t;
-	stats->max_dbr_us = max(delta_t, stats->max_dbr_us);
-	stats->total_dbr_us += delta_t;
-	stats->avg_dbr_us = stats->total_dbr_us / stats->nr_dbr;
-
-	atomic_dec(&dbr->event_cnt);
-
-queue_recovery_work:
-	/* queue recovery work periodically if recovery test is enabled */
-	if (dbr->wq && debug->recover_enable) {
-		if (queue_delayed_work(dbr->wq, &dbr->dwork,
-				       msecs_to_jiffies(debug->recover_interval_ms)))
-			atomic_inc(&dbr->event_cnt);
-	}
-}
-
-int bnxt_dbr_init(struct bnxt *bp)
-{
-	struct bnxt_dbr *dbr = &bp->dbr;
-	int rc;
-
-	if (!dbr->enable)
-		return 0;
-
-	if (dbr->wq)
-		return 0;
-
-	mutex_init(&dbr->lock);
-	atomic_set(&dbr->event_cnt, 0);
-
-	/*
-	 * Use high-priority worker pool to achieve better DB recovery
-	 * performance in a congested system
-	 */
-	dbr->wq = alloc_ordered_workqueue("bnxt_dbr_wq",
-					  WQ_HIGHPRI | WQ_MEM_RECLAIM);
-	if (!dbr->wq) {
-		netdev_err(bp->dev, "Unable to create DBR workqueue.\n");
-		rc = -ENOMEM;
-		goto err_create_wq;
-	}
-
-	INIT_DELAYED_WORK(&dbr->dwork, bnxt_dbr_task);
-
-	return 0;
-
-err_create_wq:
-	return rc;
-}
-
-void bnxt_dbr_exit(struct bnxt *bp)
-{
-	struct bnxt_dbr *dbr = &bp->dbr;
-	struct workqueue_struct *old_wq;
-
-	old_wq = dbr->wq;
-
-	if (!old_wq)
-		return;
-
-	cancel_delayed_work_sync(&dbr->dwork);
-	atomic_set(&dbr->event_cnt, 0);
-	dbr->wq = NULL;
-	destroy_workqueue(old_wq);
-}
-
-static void bnxt_dbr_cancel(struct bnxt *bp)
-{
-	struct bnxt_dbr *dbr = &bp->dbr;
-
-	if (!dbr->wq)
-		return;
-
-	/*
-	 * No need to wait for the wq to finish.  DBR task will see that the
-	 * BNXT_STATE_OPEN flag is cleared and will abort.
-	 */
-	if (cancel_delayed_work(&dbr->dwork))
-		atomic_dec(&dbr->event_cnt);
-}
-
-static u16 bnxt_agg_ring_id_to_grp_idx(struct bnxt *bp, u16 ring_id)
-{
-	int i;
-
-	for (i = 0; i < bp->rx_nr_rings; i++) {
-		u16 grp_idx = bp->rx_ring[i].bnapi->index;
-		struct bnxt_ring_grp_info *grp_info;
-
-		grp_info = &bp->grp_info[grp_idx];
-		if (grp_info->agg_fw_ring_id == ring_id)
-			return grp_idx;
-	}
-	return INVALID_HW_RING_ID;
-}
-
-#define BNXT_EVENT_DBR_EPOCH(data)									\
-	(((data) & ASYNC_EVENT_CMPL_ERROR_REPORT_DOORBELL_DROP_THRESHOLD_EVENT_DATA1_EPOCH_MASK) >>	\
-	 ASYNC_EVENT_CMPL_ERROR_REPORT_DOORBELL_DROP_THRESHOLD_EVENT_DATA1_EPOCH_SFT)
-
-static void bnxt_event_error_report(struct bnxt *bp, u32 data1, u32 data2)
-{
-	u32 err_type = BNXT_EVENT_ERROR_REPORT_TYPE(data1);
-
-	switch (err_type) {
-	case ASYNC_EVENT_CMPL_ERROR_REPORT_BASE_EVENT_DATA1_ERROR_TYPE_INVALID_SIGNAL:
-		netdev_err(bp->dev, "1PPS: Received invalid signal on pin%lu from the external source. Please fix the signal and reconfigure the pin\n",
-			   BNXT_EVENT_INVALID_SIGNAL_DATA(data2));
-		break;
-	case ASYNC_EVENT_CMPL_ERROR_REPORT_BASE_EVENT_DATA1_ERROR_TYPE_PAUSE_STORM:
-		netdev_warn(bp->dev, "Pause Storm detected!\n");
-		break;
-	case ASYNC_EVENT_CMPL_ERROR_REPORT_BASE_EVENT_DATA1_ERROR_TYPE_DOORBELL_DROP_THRESHOLD:
-		dev_warn_ratelimited(&bp->dev->dev, "One or more MMIO doorbells dropped by the device! epoch: 0x%lx\n",
-				     BNXT_EVENT_DBR_EPOCH(data1));
-		if (BNXT_PF(bp)) {
-			struct bnxt_dbr *dbr = &bp->dbr;
-
-			if (dbr->enable) {
-				dbr->curr_epoch = BNXT_EVENT_DBR_EPOCH(data1);
-				if (queue_delayed_work(dbr->wq, &dbr->dwork, 0))
-					atomic_inc(&dbr->event_cnt);
-			}
-		}
-		break;
-	default:
-		netdev_err(bp->dev, "FW reported unknown error type: %u, data1: 0x%x data2: 0x%x\n",
-			   err_type, data1, data2);
-		break;
-	}
-}
-
 #define BNXT_GET_EVENT_PORT(data)	\
 	((data) &			\
 	 ASYNC_EVENT_CMPL_PORT_CONN_NOT_ALLOWED_EVENT_DATA1_PORT_ID_MASK)
-
-#define BNXT_EVENT_RING_TYPE(data2)	\
-	((data2) &			\
-	 ASYNC_EVENT_CMPL_RING_MONITOR_MSG_EVENT_DATA2_DISABLE_RING_TYPE_MASK)
-
-#define BNXT_EVENT_RING_TYPE_RX(data2)	\
-	(BNXT_EVENT_RING_TYPE(data2) ==	\
-	 ASYNC_EVENT_CMPL_RING_MONITOR_MSG_EVENT_DATA2_DISABLE_RING_TYPE_RX)
-
-#define BNXT_EVENT_PHC_EVENT_TYPE(data1)				  \
-	(((data1) & ASYNC_EVENT_CMPL_PHC_UPDATE_EVENT_DATA1_FLAGS_MASK) >>\
-	 ASYNC_EVENT_CMPL_PHC_UPDATE_EVENT_DATA1_FLAGS_SFT)
-
-#define BNXT_EVENT_PHC_MASTER_FID(data2)					   \
-	(((data2) & ASYNC_EVENT_CMPL_PHC_UPDATE_EVENT_DATA2_PHC_MASTER_FID_MASK) >>\
-	 ASYNC_EVENT_CMPL_PHC_UPDATE_EVENT_DATA2_PHC_MASTER_FID_SFT)
-
-#define BNXT_EVENT_PHC_SECONDARY_FID(data2)					   \
-	(((data2) & ASYNC_EVENT_CMPL_PHC_UPDATE_EVENT_DATA2_PHC_SEC_FID_MASK) >>\
-	 ASYNC_EVENT_CMPL_PHC_UPDATE_EVENT_DATA2_PHC_SEC_FID_SFT)
-
-#define BNXT_EVENT_PHC_RTC_UPDATE(data1)					   \
-	(((data1) & ASYNC_EVENT_CMPL_PHC_UPDATE_EVENT_DATA1_PHC_TIME_MSB_MASK) >>\
-	 ASYNC_EVENT_CMPL_PHC_UPDATE_EVENT_DATA1_PHC_TIME_MSB_SFT)
-
-#define BNXT_PHC_BITS	48
 
 static int bnxt_async_event_process(struct bnxt *bp,
 				    struct hwrm_async_event_cmpl *cmpl)
 {
 	u16 event_id = le16_to_cpu(cmpl->event_id);
-	u32 data1 = le32_to_cpu(cmpl->event_data1);
-	u32 data2 = le32_to_cpu(cmpl->event_data2);
-
-	netdev_dbg(bp->dev, "hwrm event 0x%x {0x%x, 0x%x}\n",
-		   event_id, data1, data2);
 
 	/* TODO CHIMP_FW: Define event id's for link change, error etc */
 	switch (event_id) {
 	case ASYNC_EVENT_CMPL_EVENT_ID_LINK_SPEED_CFG_CHANGE: {
+		u32 data1 = le32_to_cpu(cmpl->event_data1);
 		struct bnxt_link_info *link_info = &bp->link_info;
 
 		if (BNXT_VF(bp))
@@ -2741,6 +2005,7 @@ static int bnxt_async_event_process(struct bnxt *bp,
 		set_bit(BNXT_HWRM_PF_UNLOAD_SP_EVENT, &bp->sp_event);
 		break;
 	case ASYNC_EVENT_CMPL_EVENT_ID_PORT_CONN_NOT_ALLOWED: {
+		u32 data1 = le32_to_cpu(cmpl->event_data1);
 		u16 port_id = BNXT_GET_EVENT_PORT(data1);
 
 		if (BNXT_VF(bp))
@@ -2753,18 +2018,12 @@ static int bnxt_async_event_process(struct bnxt *bp,
 		break;
 	}
 	case ASYNC_EVENT_CMPL_EVENT_ID_VF_CFG_CHANGE:
-		if (BNXT_PF(bp)) {
-			u16 vf_id = EVENT_DATA2_VF_CFG_CHNG_VF_ID(data2);
-
-			if (!bnxt_vf_cfg_change(bp, vf_id, data1))
-				goto async_event_process_exit;
-			set_bit(BNXT_VF_CFG_CHNG_SP_EVENT, &bp->sp_event);
-			break;
-		}
+		if (BNXT_PF(bp))
+			goto async_event_process_exit;
 		set_bit(BNXT_RESET_TASK_SILENT_SP_EVENT, &bp->sp_event);
 		break;
 	case ASYNC_EVENT_CMPL_EVENT_ID_RESET_NOTIFY: {
-		char *type_str = "Solicited";
+		u32 data1 = le32_to_cpu(cmpl->event_data1);
 
 		if (!bp->fw_health)
 			goto async_event_process_exit;
@@ -2776,63 +2035,43 @@ static int bnxt_async_event_process(struct bnxt *bp,
 		bp->fw_reset_max_dsecs = le16_to_cpu(cmpl->timestamp_hi);
 		if (!bp->fw_reset_max_dsecs)
 			bp->fw_reset_max_dsecs = BNXT_DFLT_FW_RST_MAX_DSECS;
-		if (EVENT_DATA1_RESET_NOTIFY_FW_ACTIVATION(data1)) {
-			set_bit(BNXT_STATE_FW_ACTIVATE_RESET, &bp->state);
-		} else if (EVENT_DATA1_RESET_NOTIFY_FATAL(data1)) {
-			type_str = "Fatal";
-			bp->fw_health->fatalities++;
+		if (EVENT_DATA1_RESET_NOTIFY_FATAL(data1)) {
+			netdev_warn(bp->dev, "Firmware fatal reset event received\n");
 			set_bit(BNXT_STATE_FW_FATAL_COND, &bp->state);
-		} else if (data2 && BNXT_FW_STATUS_HEALTHY !=
-			   EVENT_DATA2_RESET_NOTIFY_FW_STATUS_CODE(data2)) {
-			type_str = "Non-fatal";
-			bp->fw_health->survivals++;
-			set_bit(BNXT_STATE_FW_NON_FATAL_COND, &bp->state);
+		} else {
+			netdev_warn(bp->dev, "Firmware non-fatal reset event received, max wait time %d msec\n",
+				    bp->fw_reset_max_dsecs * 100);
 		}
-		netif_warn(bp, hw, bp->dev,
-			   "%s firmware reset event, data1: 0x%x, data2: 0x%x, min wait %u ms, max wait %u ms\n",
-			   type_str, data1, data2,
-			   bp->fw_reset_min_dsecs * 100,
-			   bp->fw_reset_max_dsecs * 100);
 		set_bit(BNXT_FW_RESET_NOTIFY_SP_EVENT, &bp->sp_event);
 		break;
 	}
 	case ASYNC_EVENT_CMPL_EVENT_ID_ERROR_RECOVERY: {
 		struct bnxt_fw_health *fw_health = bp->fw_health;
-		char *status_desc = "healthy";
-		u32 status;
+		u32 data1 = le32_to_cpu(cmpl->event_data1);
 
 		if (!fw_health)
 			goto async_event_process_exit;
 
-		if (!EVENT_DATA1_RECOVERY_ENABLED(data1)) {
-			fw_health->enabled = false;
-			netif_info(bp, drv, bp->dev, "Driver recovery watchdog is disabled\n");
+		fw_health->enabled = EVENT_DATA1_RECOVERY_ENABLED(data1);
+		fw_health->master = EVENT_DATA1_RECOVERY_MASTER_FUNC(data1);
+		if (!fw_health->enabled)
 			break;
-		}
-		fw_health->primary = EVENT_DATA1_RECOVERY_MASTER_FUNC(data1);
+
+		if (netif_msg_drv(bp))
+			netdev_info(bp->dev, "Error recovery info: error recovery[%d], master[%d], reset count[0x%x], health status: 0x%x\n",
+				    fw_health->enabled, fw_health->master,
+				    bnxt_fw_health_readl(bp,
+							 BNXT_FW_RESET_CNT_REG),
+				    bnxt_fw_health_readl(bp,
+							 BNXT_FW_HEALTH_REG));
 		fw_health->tmr_multiplier =
 			DIV_ROUND_UP(fw_health->polling_dsecs * HZ,
 				     bp->current_interval * 10);
 		fw_health->tmr_counter = fw_health->tmr_multiplier;
-		if (!fw_health->enabled)
-			fw_health->last_fw_heartbeat =
-				bnxt_fw_health_readl(bp, BNXT_FW_HEARTBEAT_REG);
+		fw_health->last_fw_heartbeat =
+			bnxt_fw_health_readl(bp, BNXT_FW_HEARTBEAT_REG);
 		fw_health->last_fw_reset_cnt =
 			bnxt_fw_health_readl(bp, BNXT_FW_RESET_CNT_REG);
-		status = bnxt_fw_health_readl(bp, BNXT_FW_HEALTH_REG);
-		if (status != BNXT_FW_STATUS_HEALTHY)
-			status_desc = "unhealthy";
-		netif_info(bp, drv, bp->dev,
-			   "Driver recovery watchdog, role: %s, firmware status: 0x%x (%s), resets: %u\n",
-			   fw_health->primary ? "primary" : "backup", status,
-			   status_desc, fw_health->last_fw_reset_cnt);
-		if (!fw_health->enabled) {
-			/* Make sure tmr_counter is set and seen by
-			 * bnxt_health_check() before setting enabled
-			 */
-			smp_mb();
-			fw_health->enabled = true;
-		}
 		goto async_event_process_exit;
 	}
 	default:
@@ -2878,7 +2117,6 @@ static int bnxt_hwrm_handler(struct bnxt *bp, struct tx_cmp *txcmp)
 	case CMPL_BASE_TYPE_HWRM_ASYNC_EVENT:
 		bnxt_async_event_process(bp,
 					 (struct hwrm_async_event_cmpl *)txcmp);
-		break;
 
 	default:
 		break;
@@ -2945,6 +2183,7 @@ static int __bnxt_poll_work(struct bnxt *bp, struct bnxt_cp_ring_info *cpr,
 	struct bnxt_napi *bnapi = cpr->bnapi;
 	u32 raw_cons = cpr->cp_raw_cons;
 	u32 cons;
+	int tx_pkts = 0;
 	int rx_pkts = 0;
 	u8 event = 0;
 	struct tx_cmp *txcmp;
@@ -3008,10 +2247,10 @@ static int __bnxt_poll_work(struct bnxt *bp, struct bnxt_cp_ring_info *cpr,
 	}
 
 	if (event & BNXT_REDIRECT_EVENT)
-		xdp_do_flush();
+		xdp_do_flush_map();
 
 	if (event & BNXT_TX_EVENT) {
-		struct bnxt_tx_ring_info *txr = bnapi->tx_ring[0];
+		struct bnxt_tx_ring_info *txr = bnapi->tx_ring;
 		u16 prod = txr->tx_prod;
 
 		/* Sync BD data before updating doorbell */
@@ -3021,24 +2260,24 @@ static int __bnxt_poll_work(struct bnxt *bp, struct bnxt_cp_ring_info *cpr,
 	}
 
 	cpr->cp_raw_cons = raw_cons;
+	bnapi->tx_pkts += tx_pkts;
 	bnapi->events |= event;
 	return rx_pkts;
 }
 
 static void __bnxt_poll_work_done(struct bnxt *bp, struct bnxt_napi *bnapi)
 {
-	if (bnapi->events & BNXT_TX_CMP_EVENT)
-		bnapi->tx_int(bp, bnapi);
+	if (bnapi->tx_pkts) {
+		bnapi->tx_int(bp, bnapi, bnapi->tx_pkts);
+		bnapi->tx_pkts = 0;
+	}
 
 	if (bnapi->events & BNXT_RX_EVENT) {
 		struct bnxt_rx_ring_info *rxr = bnapi->rx_ring;
 
+		if (bnapi->events & BNXT_AGG_EVENT)
+			bnxt_db_write(bp, &rxr->rx_agg_db, rxr->rx_agg_prod);
 		bnxt_db_write(bp, &rxr->rx_db, rxr->rx_prod);
-	}
-	if (bnapi->events & BNXT_AGG_EVENT) {
-		struct bnxt_rx_ring_info *rxr = bnapi->rx_ring;
-
-		bnxt_db_write(bp, &rxr->rx_agg_db, rxr->rx_agg_prod);
 	}
 	bnapi->events = 0;
 }
@@ -3171,10 +2410,10 @@ static int __bnxt_poll_cqs(struct bnxt *bp, struct bnxt_napi *bnapi, int budget)
 	struct bnxt_cp_ring_info *cpr = &bnapi->cp_ring;
 	int i, work_done = 0;
 
-	for (i = 0; i < cpr->cp_ring_count; i++) {
-		struct bnxt_cp_ring_info *cpr2 = &cpr->cp_ring_arr[i];
+	for (i = 0; i < 2; i++) {
+		struct bnxt_cp_ring_info *cpr2 = cpr->cp_ring_arr[i];
 
-		if (cpr2->had_nqe_notify) {
+		if (cpr2) {
 			work_done += __bnxt_poll_work(bp, cpr2,
 						      budget - work_done);
 			cpr->has_more_work |= cpr2->has_more_work;
@@ -3189,8 +2428,8 @@ static void __bnxt_poll_cqs_done(struct bnxt *bp, struct bnxt_napi *bnapi,
 	struct bnxt_cp_ring_info *cpr = &bnapi->cp_ring;
 	int i;
 
-	for (i = 0; i < cpr->cp_ring_count; i++) {
-		struct bnxt_cp_ring_info *cpr2 = &cpr->cp_ring_arr[i];
+	for (i = 0; i < 2; i++) {
+		struct bnxt_cp_ring_info *cpr2 = cpr->cp_ring_arr[i];
 		struct bnxt_db_info *db;
 
 		if (cpr2 && (all || cpr2->had_work_done)) {
@@ -3207,7 +2446,6 @@ static int bnxt_poll_p5(struct napi_struct *napi, int budget)
 {
 	struct bnxt_napi *bnapi = container_of(napi, struct bnxt_napi, napi);
 	struct bnxt_cp_ring_info *cpr = &bnapi->cp_ring;
-	struct bnxt_cp_ring_info *cpr_rx;
 	u32 raw_cons = cpr->cp_raw_cons;
 	struct bnxt *bp = bnapi->bp;
 	struct nqe_cn *nqcmp;
@@ -3227,8 +2465,6 @@ static int bnxt_poll_p5(struct napi_struct *napi, int budget)
 		return work_done;
 	}
 	while (1) {
-		u16 type;
-
 		cons = RING_CMP(raw_cons);
 		nqcmp = &cpr->nq_desc_ring[CP_RING(cons)][CP_IDX(cons)];
 
@@ -3247,21 +2483,11 @@ static int bnxt_poll_p5(struct napi_struct *napi, int budget)
 		 */
 		dma_rmb();
 
-		type = le16_to_cpu(nqcmp->type);
-		if (NQE_CN_TYPE(type) == NQ_CN_TYPE_CQ_NOTIFICATION) {
+		if (nqcmp->type == cpu_to_le16(NQ_CN_TYPE_CQ_NOTIFICATION)) {
 			u32 idx = le32_to_cpu(nqcmp->cq_handle_low);
-			u32 cq_type = BNXT_NQ_HDL_TYPE(idx);
 			struct bnxt_cp_ring_info *cpr2;
 
-			/* No more budget for RX work */
-			if (budget && work_done >= budget &&
-			    cq_type == BNXT_NQ_HDL_TYPE_RX)
-				break;
-
-			idx = BNXT_NQ_HDL_IDX(idx);
-			cpr2 = &cpr->cp_ring_arr[idx];
-			cpr2->had_nqe_notify = 1;
-			cpr2->toggle = NQE_CN_TOGGLE(type);
+			cpr2 = cpr->cp_ring_arr[idx];
 			work_done += __bnxt_poll_work(bp, cpr2,
 						      budget - work_done);
 			cpr->has_more_work = cpr2->has_more_work;
@@ -3289,9 +2515,6 @@ static void bnxt_free_tx_skbs(struct bnxt *bp)
 	for (i = 0; i < bp->tx_nr_rings; i++) {
 		struct bnxt_tx_ring_info *txr = &bp->tx_ring[i];
 		int j;
-
-		if (!txr->tx_buf_ring)
-			continue;
 
 		for (j = 0; j < max_idx;) {
 			struct bnxt_sw_tx_bd *tx_buf = &txr->tx_buf_ring[j];
@@ -3328,7 +2551,7 @@ static void bnxt_free_tx_skbs(struct bnxt *bp)
 			dma_unmap_single(&pdev->dev,
 					 dma_unmap_addr(tx_buf, mapping),
 					 skb_headlen(skb),
-					 DMA_TO_DEVICE);
+					 PCI_DMA_TODEVICE);
 
 			last = tx_buf->nr_frags;
 			j += 2;
@@ -3340,7 +2563,7 @@ static void bnxt_free_tx_skbs(struct bnxt *bp)
 				dma_unmap_page(
 					&pdev->dev,
 					dma_unmap_addr(tx_buf, mapping),
-					skb_frag_size(frag), DMA_TO_DEVICE);
+					skb_frag_size(frag), PCI_DMA_TODEVICE);
 			}
 			dev_kfree_skb(skb);
 		}
@@ -3443,30 +2666,10 @@ static void bnxt_free_skbs(struct bnxt *bp)
 	bnxt_free_rx_skbs(bp);
 }
 
-static void bnxt_init_ctx_mem(struct bnxt_ctx_mem_type *ctxm, void *p, int len)
-{
-	u8 init_val = ctxm->init_value;
-	u16 offset = ctxm->init_offset;
-	u8 *p2 = p;
-	int i;
-
-	if (!init_val)
-		return;
-	if (offset == BNXT_CTX_INIT_INVALID_OFFSET) {
-		memset(p, init_val, len);
-		return;
-	}
-	for (i = 0; i < len; i += ctxm->entry_size)
-		*(p2 + i + offset) = init_val;
-}
-
 static void bnxt_free_ring(struct bnxt *bp, struct bnxt_ring_mem_info *rmem)
 {
 	struct pci_dev *pdev = bp->pdev;
 	int i;
-
-	if (!rmem->pg_arr)
-		goto skip_pages;
 
 	for (i = 0; i < rmem->nr_pages; i++) {
 		if (!rmem->pg_arr[i])
@@ -3477,7 +2680,6 @@ static void bnxt_free_ring(struct bnxt *bp, struct bnxt_ring_mem_info *rmem)
 
 		rmem->pg_arr[i] = NULL;
 	}
-skip_pages:
 	if (rmem->pg_tbl) {
 		size_t pg_tbl_size = rmem->nr_pages * 8;
 
@@ -3733,15 +2935,6 @@ static void bnxt_free_tx_rings(struct bnxt *bp)
 	}
 }
 
-#define BNXT_TC_TO_RING_BASE(bp, tc)	\
-	((tc) * (bp)->tx_nr_rings_per_tc)
-
-#define BNXT_RING_TO_TC_OFF(bp, tx)	\
-	((tx) % (bp)->tx_nr_rings_per_tc)
-
-#define BNXT_RING_TO_TC(bp, tx)		\
-	((tx) / (bp)->tx_nr_rings_per_tc)
-
 static int bnxt_alloc_tx_rings(struct bnxt *bp)
 {
 	int i, j, rc;
@@ -3793,70 +2986,11 @@ static int bnxt_alloc_tx_rings(struct bnxt *bp)
 			txr->data_mapping = cpu_to_le64(mapping);
 		}
 		qidx = bp->tc_to_qidx[j];
-		ring->queue_id = bp->tx_q_info[qidx].queue_id;
-#ifdef HAVE_XDP_FRAME
-		spin_lock_init(&txr->xdp_tx_lock);
-#endif
+		ring->queue_id = bp->q_info[qidx].queue_id;
 		if (i < bp->tx_nr_rings_xdp)
 			continue;
-		if (BNXT_RING_TO_TC_OFF(bp, i) == (bp->tx_nr_rings_per_tc - 1))
+		if (i % bp->tx_nr_rings_per_tc == (bp->tx_nr_rings_per_tc - 1))
 			j++;
-	}
-	return 0;
-}
-
-static void bnxt_free_cp_arrays(struct bnxt_cp_ring_info *cpr)
-{
-	struct bnxt_ring_struct *ring = &cpr->cp_ring_struct;
-
-	kfree(cpr->cp_desc_ring);
-	cpr->cp_desc_ring = NULL;
-	ring->ring_mem.pg_arr = NULL;
-	kfree(cpr->cp_desc_mapping);
-	cpr->cp_desc_mapping = NULL;
-	ring->ring_mem.dma_arr = NULL;
-}
-
-static int bnxt_alloc_cp_arrays(struct bnxt_cp_ring_info *cpr, int n)
-{
-	cpr->cp_desc_ring = kcalloc(n, sizeof(*cpr->cp_desc_ring), GFP_KERNEL);
-	if (!cpr->cp_desc_ring)
-		return -ENOMEM;
-	cpr->cp_desc_mapping = kcalloc(n, sizeof(*cpr->cp_desc_mapping),
-				       GFP_KERNEL);
-	if (!cpr->cp_desc_mapping)
-		return -ENOMEM;
-	return 0;
-}
-
-static void bnxt_free_all_cp_arrays(struct bnxt *bp)
-{
-	int i;
-
-	if (!bp->bnapi)
-		return;
-	for (i = 0; i < bp->cp_nr_rings; i++) {
-		struct bnxt_napi *bnapi = bp->bnapi[i];
-
-		if (!bnapi)
-			continue;
-		bnxt_free_cp_arrays(&bnapi->cp_ring);
-	}
-}
-
-static int bnxt_alloc_all_cp_arrays(struct bnxt *bp)
-{
-	int i, n = bp->cp_nr_pages;
-
-	for (i = 0; i < bp->cp_nr_rings; i++) {
-		struct bnxt_napi *bnapi = bp->bnapi[i];
-		int rc;
-
-		if (!bnapi)
-			continue;
-		rc = bnxt_alloc_cp_arrays(&bnapi->cp_ring, n);
-		if (rc)
-			return rc;
 	}
 	return 0;
 }
@@ -3882,34 +3016,30 @@ static void bnxt_free_cp_rings(struct bnxt *bp)
 
 		bnxt_free_ring(bp, &ring->ring_mem);
 
-		if (!cpr->cp_ring_arr)
-			continue;
+		for (j = 0; j < 2; j++) {
+			struct bnxt_cp_ring_info *cpr2 = cpr->cp_ring_arr[j];
 
-		for (j = 0; j < cpr->cp_ring_count; j++) {
-			struct bnxt_cp_ring_info *cpr2 = &cpr->cp_ring_arr[j];
-
-			ring = &cpr2->cp_ring_struct;
-			bnxt_free_ring(bp, &ring->ring_mem);
-			bnxt_free_cp_arrays(cpr2);
+			if (cpr2) {
+				ring = &cpr2->cp_ring_struct;
+				bnxt_free_ring(bp, &ring->ring_mem);
+				kfree(cpr2);
+				cpr->cp_ring_arr[j] = NULL;
+			}
 		}
-		kfree(cpr->cp_ring_arr);
-		cpr->cp_ring_arr = NULL;
-		cpr->cp_ring_count = 0;
 	}
 }
 
-static int bnxt_alloc_cp_sub_ring(struct bnxt *bp,
-				  struct bnxt_cp_ring_info *cpr)
+static struct bnxt_cp_ring_info *bnxt_alloc_cp_sub_ring(struct bnxt *bp)
 {
 	struct bnxt_ring_mem_info *rmem;
 	struct bnxt_ring_struct *ring;
+	struct bnxt_cp_ring_info *cpr;
 	int rc;
 
-	rc = bnxt_alloc_cp_arrays(cpr, bp->cp_nr_pages);
-	if (rc) {
-		bnxt_free_cp_arrays(cpr);
-		return -ENOMEM;
-	}
+	cpr = kzalloc(sizeof(*cpr), GFP_KERNEL);
+	if (!cpr)
+		return NULL;
+
 	ring = &cpr->cp_ring_struct;
 	rmem = &ring->ring_mem;
 	rmem->nr_pages = bp->cp_nr_pages;
@@ -3920,27 +3050,23 @@ static int bnxt_alloc_cp_sub_ring(struct bnxt *bp,
 	rc = bnxt_alloc_ring(bp, rmem);
 	if (rc) {
 		bnxt_free_ring(bp, rmem);
-		bnxt_free_cp_arrays(cpr);
+		kfree(cpr);
+		cpr = NULL;
 	}
-	return rc;
+	return cpr;
 }
 
 static int bnxt_alloc_cp_rings(struct bnxt *bp)
 {
 	bool sh = !!(bp->flags & BNXT_FLAG_SHARED_RINGS);
-	int i, j, rc, ulp_base_vec, ulp_msix;
-	int tcs = netdev_get_num_tc(bp->dev);
+	int i, rc, ulp_base_vec, ulp_msix;
 
-	if (!tcs)
-		tcs = 1;
 	ulp_msix = bnxt_get_ulp_msix_num(bp);
 	ulp_base_vec = bnxt_get_ulp_msix_base(bp);
-	for (i = 0, j = 0; i < bp->cp_nr_rings; i++) {
+	for (i = 0; i < bp->cp_nr_rings; i++) {
 		struct bnxt_napi *bnapi = bp->bnapi[i];
-		struct bnxt_cp_ring_info *cpr, *cpr2;
+		struct bnxt_cp_ring_info *cpr;
 		struct bnxt_ring_struct *ring;
-		int cp_count = 0, k;
-		int rx = 0, tx = 0;
 
 		if (!bnapi)
 			continue;
@@ -3962,52 +3088,31 @@ static int bnxt_alloc_cp_rings(struct bnxt *bp)
 			continue;
 
 		if (i < bp->rx_nr_rings) {
-			cp_count++;
-			rx = 1;
-		}
-		if (i < bp->tx_nr_rings_xdp) {
-			cp_count++;
-			tx = 1;
-		} else if ((sh && i < bp->tx_nr_rings) ||
-			 (!sh && i >= bp->rx_nr_rings)) {
-			cp_count += tcs;
-			tx = 1;
-		}
+			struct bnxt_cp_ring_info *cpr2 =
+				bnxt_alloc_cp_sub_ring(bp);
 
-		cpr->cp_ring_arr = kcalloc(cp_count, sizeof(*cpr),
-					   GFP_KERNEL);
-		if (!cpr->cp_ring_arr)
-			return -ENOMEM;
-		cpr->cp_ring_count = cp_count;
-
-		for (k = 0; k < cp_count; k++) {
-			cpr2 = &cpr->cp_ring_arr[k];
-			rc = bnxt_alloc_cp_sub_ring(bp, cpr2);
-			if (rc)
-				return rc;
+			cpr->cp_ring_arr[BNXT_RX_HDL] = cpr2;
+			if (!cpr2)
+				return -ENOMEM;
 			cpr2->bnapi = bnapi;
-			cpr2->sw_stats = cpr->sw_stats;
-			cpr2->cp_idx = k;
-			if (!k && rx) {
-				bp->rx_ring[i].rx_cpr = cpr2;
-				cpr2->cp_ring_type = BNXT_NQ_HDL_TYPE_RX;
-			} else {
-				int n, tc = k - rx;
-
-				n = BNXT_TC_TO_RING_BASE(bp, tc) + j;
-				bp->tx_ring[n].tx_cpr = cpr2;
-				cpr2->cp_ring_type = BNXT_NQ_HDL_TYPE_TX;
-			}
 		}
-		if (tx)
-			j++;
+		if ((sh && i < bp->tx_nr_rings) ||
+		    (!sh && i >= bp->rx_nr_rings)) {
+			struct bnxt_cp_ring_info *cpr2 =
+				bnxt_alloc_cp_sub_ring(bp);
+
+			cpr->cp_ring_arr[BNXT_TX_HDL] = cpr2;
+			if (!cpr2)
+				return -ENOMEM;
+			cpr2->bnapi = bnapi;
+		}
 	}
 	return 0;
 }
 
 static void bnxt_init_ring_struct(struct bnxt *bp)
 {
-	int i, j;
+	int i;
 
 	for (i = 0; i < bp->cp_nr_rings; i++) {
 		struct bnxt_napi *bnapi = bp->bnapi[i];
@@ -4185,10 +3290,11 @@ static void bnxt_init_cp_rings(struct bnxt *bp)
 		ring->fw_ring_id = INVALID_HW_RING_ID;
 		cpr->rx_ring_coal.coal_ticks = bp->rx_coal.coal_ticks;
 		cpr->rx_ring_coal.coal_bufs = bp->rx_coal.coal_bufs;
-		if (!cpr->cp_ring_arr)
-			continue;
-		for (j = 0; j < cpr->cp_ring_count; j++) {
-			struct bnxt_cp_ring_info *cpr2 = &cpr->cp_ring_arr[j];
+		for (j = 0; j < 2; j++) {
+			struct bnxt_cp_ring_info *cpr2 = cpr->cp_ring_arr[j];
+
+			if (!cpr2)
+				continue;
 
 			ring = &cpr2->cp_ring_struct;
 			ring->fw_ring_id = INVALID_HW_RING_ID;
@@ -4357,7 +3463,7 @@ void bnxt_set_ring_params(struct bnxt *bp)
 	/* 8 for CRC and VLAN */
 	rx_size = SKB_DATA_ALIGN(bp->dev->mtu + ETH_HLEN + NET_IP_ALIGN + 8);
 
-	rx_space = rx_size + ALIGN(max(NET_SKB_PAD, XDP_PACKET_HEADROOM), 8) +
+	rx_space = rx_size + NET_SKB_PAD +
 		SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
 
 	bp->rx_copy_thresh = BNXT_RX_COPY_THRESH;
@@ -4377,15 +3483,9 @@ void bnxt_set_ring_params(struct bnxt *bp)
 		if (jumbo_factor > agg_factor)
 			agg_factor = jumbo_factor;
 	}
-	if (agg_factor) {
-		if (ring_size > BNXT_MAX_RX_DESC_CNT_JUM_ENA) {
-			ring_size = BNXT_MAX_RX_DESC_CNT_JUM_ENA;
-			netdev_warn(bp->dev, "RX ring size reduced from %d to %d because the jumbo ring is now enabled\n",
-				    bp->rx_ring_size, ring_size);
-			bp->rx_ring_size = ring_size;
-		}
-		agg_ring_size = ring_size * agg_factor;
+	agg_ring_size = ring_size * agg_factor;
 
+	if (agg_ring_size) {
 		bp->rx_agg_nr_pages = bnxt_calc_nr_ring_pages(agg_ring_size,
 							RX_DESC_CNT);
 		if (bp->rx_agg_nr_pages > MAX_RX_AGG_PAGES) {
@@ -4398,15 +3498,9 @@ void bnxt_set_ring_params(struct bnxt *bp)
 		}
 		bp->rx_agg_ring_size = agg_ring_size;
 		bp->rx_agg_ring_mask = (bp->rx_agg_nr_pages * RX_DESC_CNT) - 1;
-
-		if (BNXT_RX_PAGE_MODE(bp)) {
-			rx_space = BNXT_PAGE_MODE_BUF_SIZE;
-			rx_size = BNXT_MAX_PAGE_MODE_MTU;
-		} else {
-			rx_size = SKB_DATA_ALIGN(BNXT_RX_COPY_THRESH + NET_IP_ALIGN);
-			rx_space = rx_size + NET_SKB_PAD +
-				SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
-		}
+		rx_size = SKB_DATA_ALIGN(BNXT_RX_COPY_THRESH + NET_IP_ALIGN);
+		rx_space = rx_size + NET_SKB_PAD +
+			SKB_DATA_ALIGN(sizeof(struct skb_shared_info));
 	}
 
 	bp->rx_buf_use_size = rx_size;
@@ -4431,6 +3525,12 @@ void bnxt_set_ring_params(struct bnxt *bp)
 	bp->cp_ring_size = ring_size;
 
 	bp->cp_nr_pages = bnxt_calc_nr_ring_pages(ring_size, CP_DESC_CNT);
+	if (bp->cp_nr_pages > MAX_CP_PAGES) {
+		bp->cp_nr_pages = MAX_CP_PAGES;
+		bp->cp_ring_size = MAX_CP_PAGES * CP_DESC_CNT - 1;
+		netdev_warn(bp->dev, "completion ring size %d reduced to %d.\n",
+			    ring_size, bp->cp_ring_size);
+	}
 	bp->cp_bit = bp->cp_nr_pages * CP_DESC_CNT;
 	bp->cp_ring_mask = bp->cp_bit - 1;
 }
@@ -4701,29 +3801,6 @@ static void bnxt_free_ring_stats(struct bnxt *bp)
 			cpr->hw_stats = NULL;
 		}
 	}
-
-	return rc;
-}
-
-static int bnxt_hwrm_port_ecn_qstats(struct bnxt *bp, u8 flags)
-{
-	struct hwrm_port_ecn_qstats_input *req;
-	struct bnxt_pf_info *pf = &bp->pf;
-	int rc;
-
-	if (!(bp->flags & BNXT_FLAG_ECN_STATS))
-		return 0;
-
-	rc = hwrm_req_init(bp, req, HWRM_PORT_ECN_QSTATS);
-	if (rc)
-		return rc;
-
-	req->flags = flags;
-	req->port_id = cpu_to_le16(pf->port_id);
-	req->ecn_stat_buf_size = cpu_to_le16(sizeof(struct port_stats_ecn));
-	req->ecn_stat_host_addr = cpu_to_le64(bp->ecn_marked_stats.hw_stats_map);
-
-	return hwrm_req_send(bp, req);
 }
 
 static int bnxt_alloc_stats(struct bnxt *bp)
@@ -4771,7 +3848,7 @@ alloc_ext_stats:
 	/* Display extended statistics only if FW supports it */
 	if (bp->hwrm_spec_code < 0x10804 || bp->hwrm_spec_code == 0x10900)
 		if (!(bp->fw_cap & BNXT_FW_CAP_EXT_STATS_SUPPORTED))
-			goto alloc_generic_stats;
+			return 0;
 
 	if (bp->hw_rx_port_stats_ext)
 		goto alloc_tx_ext_stats;
@@ -4813,7 +3890,7 @@ alloc_pcie_stats:
 
 static void bnxt_clear_ring_indices(struct bnxt *bp)
 {
-	int i, j;
+	int i;
 
 	if (!bp->bnapi)
 		return;
@@ -4830,10 +3907,10 @@ static void bnxt_clear_ring_indices(struct bnxt *bp)
 		cpr = &bnapi->cp_ring;
 		cpr->cp_raw_cons = 0;
 
-		bnxt_for_each_napi_tx(j, bnapi, txr) {
+		txr = bnapi->tx_ring;
+		if (txr) {
 			txr->tx_prod = 0;
 			txr->tx_cons = 0;
-			txr->tx_hw_cons = 0;
 		}
 
 		rxr = bnapi->rx_ring;
@@ -4907,9 +3984,6 @@ static void bnxt_free_mem(struct bnxt *bp, bool irq_re_init)
 	bnxt_free_ntp_fltrs(bp, irq_re_init);
 	if (irq_re_init) {
 		bnxt_free_ring_stats(bp);
-		if (!(bp->phy_flags & BNXT_PHY_FL_PORT_STATS_NO_RESET) ||
-		    test_bit(BNXT_STATE_IN_FW_RESET, &bp->state))
-			bnxt_free_port_stats(bp);
 		bnxt_free_ring_grps(bp);
 		bnxt_free_vnics(bp);
 		kfree(bp->tx_ring_map);
@@ -4970,8 +4044,6 @@ static int bnxt_alloc_mem(struct bnxt *bp, bool irq_re_init)
 					BNXT_RMEM_RING_PTE_FLAG;
 				rxr->rx_agg_ring_struct.ring_mem.flags =
 					BNXT_RMEM_RING_PTE_FLAG;
-			} else {
-				rxr->rx_cpr =  &bp->bnapi[i]->cp_ring;
 			}
 			rxr->bnapi = bp->bnapi[i];
 			bp->bnapi[i]->rx_ring = &bp->rx_ring[i];
@@ -4994,33 +4066,22 @@ static int bnxt_alloc_mem(struct bnxt *bp, bool irq_re_init)
 		else
 			j = bp->rx_nr_rings;
 
-		for (i = 0; i < bp->tx_nr_rings; i++) {
+		for (i = 0; i < bp->tx_nr_rings; i++, j++) {
 			struct bnxt_tx_ring_info *txr = &bp->tx_ring[i];
-			struct bnxt_napi *bnapi2;
 
 			if (bp->flags & BNXT_FLAG_CHIP_P5)
 				txr->tx_ring_struct.ring_mem.flags =
 					BNXT_RMEM_RING_PTE_FLAG;
+			txr->bnapi = bp->bnapi[j];
+			bp->bnapi[j]->tx_ring = txr;
 			bp->tx_ring_map[i] = bp->tx_nr_rings_xdp + i;
 			if (i >= bp->tx_nr_rings_xdp) {
-				int k = j + BNXT_RING_TO_TC_OFF(bp, i);
-
-				bnapi2 = bp->bnapi[k];
 				txr->txq_index = i - bp->tx_nr_rings_xdp;
-				txr->tx_napi_idx =
-					BNXT_RING_TO_TC(bp, txr->txq_index);
-				bnapi2->tx_ring[txr->tx_napi_idx] = txr;
-				bnapi2->tx_int = bnxt_tx_int;
+				bp->bnapi[j]->tx_int = bnxt_tx_int;
 			} else {
-				bnapi2 = bp->bnapi[j];
-				bnapi2->flags |= BNXT_NAPI_FLAG_XDP;
-				bnapi2->tx_ring[0] = txr;
-				bnapi2->tx_int = bnxt_tx_int_xdp;
-				j++;
+				bp->bnapi[j]->flags |= BNXT_NAPI_FLAG_XDP;
+				bp->bnapi[j]->tx_int = bnxt_tx_int_xdp;
 			}
-			txr->bnapi = bnapi2;
-			if (!(bp->flags & BNXT_FLAG_CHIP_P5))
-				txr->tx_cpr = &bnapi2->cp_ring;
 		}
 
 		rc = bnxt_alloc_stats(bp);
@@ -5035,10 +4096,6 @@ static int bnxt_alloc_mem(struct bnxt *bp, bool irq_re_init)
 		if (rc)
 			goto alloc_mem_err;
 	}
-
-	rc = bnxt_alloc_all_cp_arrays(bp);
-	if (rc)
-		goto alloc_mem_err;
 
 	bnxt_init_ring_struct(bp);
 
@@ -5070,6 +4127,9 @@ static void bnxt_disable_int(struct bnxt *bp)
 {
 	int i;
 
+	if (!bp->bnapi)
+		return;
+
 	for (i = 0; i < bp->cp_nr_rings; i++) {
 		struct bnxt_napi *bnapi = bp->bnapi[i];
 		struct bnxt_cp_ring_info *cpr = &bnapi->cp_ring;
@@ -5092,9 +4152,6 @@ static int bnxt_cp_num_to_irq_num(struct bnxt *bp, int n)
 static void bnxt_disable_int_sync(struct bnxt *bp)
 {
 	int i;
-
-	if (!bp->irq_tbl || !bp->bnapi)
-		return;
 
 	atomic_inc(&bp->intr_sem);
 
@@ -5660,7 +4717,7 @@ static int bnxt_hwrm_cfa_ntuple_filter_alloc(struct bnxt *bp,
 #endif
 
 static int bnxt_hwrm_set_vnic_filter(struct bnxt *bp, u16 vnic_id, u16 idx,
-				     const u8 *mac_addr)
+				     u8 *mac_addr)
 {
 	u32 rc = 0;
 	struct hwrm_cfa_l2_filter_alloc_input req = {0};
@@ -5790,10 +4847,15 @@ static u16 bnxt_cp_ring_from_grp(struct bnxt *bp, struct bnxt_ring_struct *ring)
 
 static u16 bnxt_cp_ring_for_rx(struct bnxt *bp, struct bnxt_rx_ring_info *rxr)
 {
-	if (bp->flags & BNXT_FLAG_CHIP_P5)
-		return rxr->rx_cpr->cp_ring_struct.fw_ring_id;
-	else
+	if (bp->flags & BNXT_FLAG_CHIP_P5) {
+		struct bnxt_napi *bnapi = rxr->bnapi;
+		struct bnxt_cp_ring_info *cpr;
+
+		cpr = bnapi->cp_ring.cp_ring_arr[BNXT_RX_HDL];
+		return cpr->cp_ring_struct.fw_ring_id;
+	} else {
 		return bnxt_cp_ring_from_grp(bp, &rxr->rx_ring_struct);
+	}
 }
 
 static u16 bnxt_cp_ring_for_tx(struct bnxt *bp, struct bnxt_tx_ring_info *txr)
@@ -5807,29 +4869,6 @@ static u16 bnxt_cp_ring_for_tx(struct bnxt *bp, struct bnxt_tx_ring_info *txr)
 	} else {
 		return bnxt_cp_ring_from_grp(bp, &txr->tx_ring_struct);
 	}
-}
-
-static void
-__bnxt_hwrm_vnic_set_rss(struct bnxt *bp, struct hwrm_vnic_rss_cfg_input *req,
-			 struct bnxt_vnic_info *vnic)
-{
-	if (bp->flags & BNXT_FLAG_CHIP_P5)
-		bnxt_fill_hw_rss_tbl_p5(bp, vnic);
-	else
-		bnxt_fill_hw_rss_tbl(bp, vnic);
-
-	if (bp->rss_hash_delta) {
-		req->hash_type = cpu_to_le32(bp->rss_hash_delta);
-		if (bp->rss_hash_cfg & bp->rss_hash_delta)
-			req->flags |= VNIC_RSS_CFG_REQ_FLAGS_HASH_TYPE_INCLUDE;
-		else
-			req->flags |= VNIC_RSS_CFG_REQ_FLAGS_HASH_TYPE_EXCLUDE;
-	} else {
-		req->hash_type = cpu_to_le32(bp->rss_hash_cfg);
-	}
-	req->hash_mode_flags = VNIC_RSS_CFG_REQ_HASH_MODE_FLAGS_DEFAULT;
-	req->ring_grp_tbl_addr = cpu_to_le64(vnic->rss_table_dma_addr);
-	req->hash_key_tbl_addr = cpu_to_le64(vnic->rss_hash_key_dma_addr);
 }
 
 static int bnxt_hwrm_vnic_set_rss(struct bnxt *bp, u16 vnic_id, bool set_rss)
@@ -5913,25 +4952,6 @@ static int bnxt_hwrm_vnic_set_rss_p5(struct bnxt *bp, u16 vnic_id, bool set_rss)
 			return rc;
 	}
 	return 0;
-}
-
-static void bnxt_hwrm_update_rss_hash_cfg(struct bnxt *bp)
-{
-	struct bnxt_vnic_info *vnic = &bp->vnic_info[0];
-	struct hwrm_vnic_rss_qcfg_output *resp;
-	struct hwrm_vnic_rss_qcfg_input *req;
-
-	if (hwrm_req_init(bp, req, HWRM_VNIC_RSS_QCFG))
-		return;
-
-	/* all contexts configured to same hash_type, zero always exists */
-	req->rss_ctx_idx = cpu_to_le16(vnic->fw_rss_cos_lb_ctx[0]);
-	resp = hwrm_req_hold(bp, req);
-	if (!hwrm_req_send(bp, req)) {
-		bp->rss_hash_cfg = le32_to_cpu(resp->hash_type) ?: bp->rss_hash_cfg;
-		bp->rss_hash_delta = 0;
-	}
-	hwrm_req_drop(bp, req);
 }
 
 static int bnxt_hwrm_vnic_set_hds(struct bnxt *bp, u16 vnic_id)
@@ -6169,12 +5189,9 @@ static int bnxt_hwrm_vnic_qcaps(struct bnxt *bp)
 		    VNIC_QCAPS_RESP_FLAGS_ROCE_MIRRORING_CAPABLE_VNIC_CAP)
 			bp->flags |= BNXT_FLAG_ROCE_MIRROR_CAP;
 		bp->max_tpa_v2 = le16_to_cpu(resp->max_aggs_supported);
-		if (bp->max_tpa_v2) {
-			if (BNXT_CHIP_P5_THOR(bp))
-				bp->hw_ring_stats_size = BNXT_RING_STATS_SIZE_P5;
-			else
-				bp->hw_ring_stats_size = BNXT_RING_STATS_SIZE_P5_THOR2;
-		}
+		if (bp->max_tpa_v2)
+			bp->hw_ring_stats_size =
+				sizeof(struct ctx_hw_stats_ext);
 	}
 	mutex_unlock(&bp->hwrm_cmd_lock);
 	return rc;
@@ -6250,7 +5267,6 @@ static int hwrm_ring_alloc_send_msg(struct bnxt *bp,
 	struct bnxt_ring_mem_info *rmem = &ring->ring_mem;
 	struct bnxt_ring_grp_info *grp_info;
 	u16 ring_id;
-	u8 push_idx;
 
 	bnxt_hwrm_cmd_hdr_init(bp, &req, HWRM_RING_ALLOC, -1, -1);
 
@@ -6353,8 +5369,6 @@ static int hwrm_ring_alloc_send_msg(struct bnxt *bp,
 		return -EIO;
 	}
 	ring->fw_ring_id = ring_id;
-	ring->seed = ring_id + 1;
-	ring->push_idx = push_idx;
 	return rc;
 }
 
@@ -6466,12 +5480,14 @@ static int bnxt_hwrm_ring_alloc(struct bnxt *bp)
 		u32 map_idx;
 
 		if (bp->flags & BNXT_FLAG_CHIP_P5) {
-			struct bnxt_cp_ring_info *cpr2 = txr->tx_cpr;
 			struct bnxt_napi *bnapi = txr->bnapi;
+			struct bnxt_cp_ring_info *cpr, *cpr2;
 			u32 type2 = HWRM_RING_ALLOC_CMPL;
 
+			cpr = &bnapi->cp_ring;
+			cpr2 = cpr->cp_ring_arr[BNXT_TX_HDL];
 			ring = &cpr2->cp_ring_struct;
-			ring->handle = BNXT_SET_NQ_HDL(cpr2);
+			ring->handle = BNXT_TX_HDL;
 			map_idx = bnapi->index;
 			rc = hwrm_ring_alloc_send_msg(bp, ring, type2, map_idx);
 			if (rc)
@@ -6504,11 +5520,13 @@ static int bnxt_hwrm_ring_alloc(struct bnxt *bp)
 			bnxt_db_write(bp, &rxr->rx_db, rxr->rx_prod);
 		bp->grp_info[map_idx].rx_fw_ring_id = ring->fw_ring_id;
 		if (bp->flags & BNXT_FLAG_CHIP_P5) {
-			struct bnxt_cp_ring_info *cpr2 = rxr->rx_cpr;
+			struct bnxt_cp_ring_info *cpr = &bnapi->cp_ring;
 			u32 type2 = HWRM_RING_ALLOC_CMPL;
+			struct bnxt_cp_ring_info *cpr2;
 
+			cpr2 = cpr->cp_ring_arr[BNXT_RX_HDL];
 			ring = &cpr2->cp_ring_struct;
-			ring->handle = BNXT_SET_NQ_HDL(cpr2);
+			ring->handle = BNXT_RX_HDL;
 			rc = hwrm_ring_alloc_send_msg(bp, ring, type2, map_idx);
 			if (rc)
 				goto err_out;
@@ -6538,10 +5556,6 @@ static int bnxt_hwrm_ring_alloc(struct bnxt *bp)
 			bp->grp_info[grp_idx].agg_fw_ring_id = ring->fw_ring_id;
 		}
 	}
-
-	if (bnxt_dbr_init(bp))
-		netdev_warn(bp->dev,
-			    "Failed to initialize DB recovery. Proceed with DBR disabled\n");
 err_out:
 	return rc;
 }
@@ -6582,8 +5596,6 @@ static void bnxt_hwrm_ring_free(struct bnxt *bp, bool close_path)
 
 	if (!bp->bnapi)
 		return;
-
-	bnxt_dbr_cancel(bp);
 
 	for (i = 0; i < bp->tx_nr_rings; i++) {
 		struct bnxt_tx_ring_info *txr = &bp->tx_ring[i];
@@ -6655,16 +5667,18 @@ static void bnxt_hwrm_ring_free(struct bnxt *bp, bool close_path)
 		struct bnxt_ring_struct *ring;
 		int j;
 
-		for (j = 0; j < cpr->cp_ring_count && cpr->cp_ring_arr; j++) {
-			struct bnxt_cp_ring_info *cpr2 = &cpr->cp_ring_arr[j];
+		for (j = 0; j < 2; j++) {
+			struct bnxt_cp_ring_info *cpr2 = cpr->cp_ring_arr[j];
 
-			ring = &cpr2->cp_ring_struct;
-			if (ring->fw_ring_id == INVALID_HW_RING_ID)
-				continue;
-			hwrm_ring_free_send_msg(bp, ring,
-						RING_FREE_REQ_RING_TYPE_L2_CMPL,
-						INVALID_HW_RING_ID);
-			ring->fw_ring_id = INVALID_HW_RING_ID;
+			if (cpr2) {
+				ring = &cpr2->cp_ring_struct;
+				if (ring->fw_ring_id == INVALID_HW_RING_ID)
+					continue;
+				hwrm_ring_free_send_msg(bp, ring,
+					RING_FREE_REQ_RING_TYPE_L2_CMPL,
+					INVALID_HW_RING_ID);
+				ring->fw_ring_id = INVALID_HW_RING_ID;
+			}
 		}
 		ring = &cpr->cp_ring_struct;
 		if (ring->fw_ring_id != INVALID_HW_RING_ID) {
@@ -6676,8 +5690,6 @@ static void bnxt_hwrm_ring_free(struct bnxt *bp, bool close_path)
 	}
 }
 
-static int __bnxt_trim_rings(struct bnxt *bp, int *rx, int *tx, int max,
-			     bool shared);
 static int bnxt_trim_rings(struct bnxt *bp, int *rx, int *tx, int max,
 			   bool shared);
 
@@ -6718,9 +5730,7 @@ static int bnxt_hwrm_get_rings(struct bnxt *bp)
 			if (bp->flags & BNXT_FLAG_AGG_RINGS)
 				rx >>= 1;
 			if (cp < (rx + tx)) {
-				rc = __bnxt_trim_rings(bp, &rx, &tx, cp, false);
-				if (rc)
-					return rc;
+				bnxt_trim_rings(bp, &rx, &tx, cp, false);
 				if (bp->flags & BNXT_FLAG_AGG_RINGS)
 					rx <<= 1;
 				hw_resc->resv_rx_rings = rx;
@@ -6945,21 +5955,6 @@ static int bnxt_get_func_stat_ctxs(struct bnxt *bp)
 	return cp + ulp_stat;
 }
 
-/* Check if a default RSS map needs to be setup.  This function is only
- * used on older firmware that does not require reserving RX rings.
- */
-static void bnxt_check_rss_tbl_no_rmgr(struct bnxt *bp)
-{
-	struct bnxt_hw_resc *hw_resc = &bp->hw_resc;
-
-	/* The RSS map is valid for RX rings set to resv_rx_rings */
-	if (hw_resc->resv_rx_rings != bp->rx_nr_rings) {
-		hw_resc->resv_rx_rings = bp->rx_nr_rings;
-		if (!netif_is_rxfh_configured(bp->dev))
-			bnxt_set_dflt_rss_indir_tbl(bp);
-	}
-}
-
 static bool bnxt_need_reserve_rings(struct bnxt *bp)
 {
 	struct bnxt_hw_resc *hw_resc = &bp->hw_resc;
@@ -6968,28 +5963,22 @@ static bool bnxt_need_reserve_rings(struct bnxt *bp)
 	int rx = bp->rx_nr_rings, stat;
 	int vnic = 1, grp = rx;
 
-	if (hw_resc->resv_tx_rings != bp->tx_nr_rings &&
-	    bp->hwrm_spec_code >= 0x10601)
+	if (bp->hwrm_spec_code < 0x10601)
+		return false;
+
+	if (hw_resc->resv_tx_rings != bp->tx_nr_rings)
 		return true;
 
-	/* Old firmware does not need RX ring reservations but we still
-	 * need to setup a default RSS map when needed.  With new firmware
-	 * we go through RX ring reservations first and then set up the
-	 * RSS map for the successfully reserved RX rings when needed.
-	 */
-	if (!BNXT_NEW_RM(bp)) {
-		bnxt_check_rss_tbl_no_rmgr(bp);
-		return false;
-	}
 	if ((bp->flags & BNXT_FLAG_RFS) && !(bp->flags & BNXT_FLAG_CHIP_P5))
 		vnic = rx + 1;
 	if (bp->flags & BNXT_FLAG_AGG_RINGS)
 		rx <<= 1;
 	stat = bnxt_get_func_stat_ctxs(bp);
-	if (hw_resc->resv_rx_rings != rx || hw_resc->resv_cp_rings != cp ||
-	    hw_resc->resv_vnics != vnic || hw_resc->resv_stat_ctxs != stat ||
-	    (hw_resc->resv_hw_ring_grps != grp &&
-	     !(bp->flags & BNXT_FLAG_CHIP_P5)))
+	if (BNXT_NEW_RM(bp) &&
+	    (hw_resc->resv_rx_rings != rx || hw_resc->resv_cp_rings != cp ||
+	     hw_resc->resv_vnics != vnic || hw_resc->resv_stat_ctxs != stat ||
+	     (hw_resc->resv_hw_ring_grps != grp &&
+	      !(bp->flags & BNXT_FLAG_CHIP_P5))))
 		return true;
 	if ((bp->flags & BNXT_FLAG_CHIP_P5) && BNXT_PF(bp) &&
 	    hw_resc->resv_irqs != nq)
@@ -7006,7 +5995,6 @@ static int __bnxt_reserve_rings(struct bnxt *bp)
 	int grp, rx_rings, rc;
 	int vnic = 1, stat;
 	bool sh = false;
-	int tx_cp;
 
 	if (!bnxt_need_reserve_rings(bp))
 		return 0;
@@ -7056,17 +6044,13 @@ static int __bnxt_reserve_rings(struct bnxt *bp)
 	rc = bnxt_trim_rings(bp, &rx_rings, &tx, cp, sh);
 	if (bp->flags & BNXT_FLAG_AGG_RINGS)
 		rx = rx_rings << 1;
-	tx_cp = bnxt_num_tx_to_cp(bp, tx);
-	cp = sh ? max_t(int, tx_cp, rx_rings) : tx_cp + rx_rings;
+	cp = sh ? max_t(int, tx, rx_rings) : tx + rx_rings;
 	bp->tx_nr_rings = tx;
 	bp->rx_nr_rings = rx_rings;
 	bp->cp_nr_rings = cp;
 
 	if (!tx || !rx || !cp || !grp || !vnic || !stat)
 		return -ENOMEM;
-
-	if (!netif_is_rxfh_configured(bp->dev))
-		bnxt_set_dflt_rss_indir_tbl(bp);
 
 	return rc;
 }
@@ -7199,8 +6183,8 @@ static void bnxt_hwrm_set_coal_params(struct bnxt *bp,
 	struct hwrm_ring_cmpl_ring_cfg_aggint_params_input *req)
 {
 	struct bnxt_coal_cap *coal_cap = &bp->coal_cap;
-	u16 val, tmr, max, flags = hw_coal->flags;
 	u32 cmpl_params = coal_cap->cmpl_params;
+	u16 val, tmr, max, flags = 0;
 
 	max = hw_coal->bufs_per_record * 128;
 	if (hw_coal->budget)
@@ -7243,6 +6227,8 @@ static void bnxt_hwrm_set_coal_params(struct bnxt *bp,
 			cpu_to_le16(BNXT_COAL_CMPL_AGGR_TMR_DURING_INT_ENABLE);
 	}
 
+	if (cmpl_params & RING_AGGINT_QCAPS_RESP_CMPL_PARAMS_TIMER_RESET)
+		flags |= RING_CMPL_RING_CFG_AGGINT_PARAMS_REQ_FLAGS_TIMER_RESET;
 	if ((cmpl_params & RING_AGGINT_QCAPS_RESP_CMPL_PARAMS_RING_IDLE) &&
 	    hw_coal->idle_thresh && hw_coal->coal_ticks < hw_coal->idle_thresh)
 		flags |= RING_CMPL_RING_CFG_AGGINT_PARAMS_REQ_FLAGS_RING_IDLE;
@@ -7304,37 +6290,6 @@ int bnxt_hwrm_set_ring_coal(struct bnxt *bp, struct bnxt_napi *bnapi)
 				 HWRM_CMD_TIMEOUT);
 }
 
-static int
-bnxt_hwrm_set_rx_coal(struct bnxt *bp, struct bnxt_napi *bnapi,
-		      struct hwrm_ring_cmpl_ring_cfg_aggint_params_input *req)
-{
-	u16 ring_id = bnxt_cp_ring_for_rx(bp, bnapi->rx_ring);
-
-	req->ring_id = cpu_to_le16(ring_id);
-	return hwrm_req_send(bp, req);
-}
-
-static int
-bnxt_hwrm_set_tx_coal(struct bnxt *bp, struct bnxt_napi *bnapi,
-		      struct hwrm_ring_cmpl_ring_cfg_aggint_params_input *req)
-{
-	struct bnxt_tx_ring_info *txr;
-	int i, rc;
-
-	bnxt_for_each_napi_tx(i, bnapi, txr) {
-		u16 ring_id;
-
-		ring_id = bnxt_cp_ring_for_tx(bp, txr);
-		req->ring_id = cpu_to_le16(ring_id);
-		rc = hwrm_req_send(bp, req);
-		if (rc)
-			return rc;
-		if (!(bp->flags & BNXT_FLAG_CHIP_P5))
-			return 0;
-	}
-	return 0;
-}
-
 int bnxt_hwrm_set_coal(struct bnxt *bp)
 {
 	int i, rc = 0;
@@ -7352,7 +6307,6 @@ int bnxt_hwrm_set_coal(struct bnxt *bp)
 	mutex_lock(&bp->hwrm_cmd_lock);
 	for (i = 0; i < bp->cp_nr_rings; i++) {
 		struct bnxt_napi *bnapi = bp->bnapi[i];
-		struct bnxt_cp_ring_info *cpr;
 		struct bnxt_coal *hw_coal;
 		u16 ring_id;
 
@@ -7369,10 +6323,6 @@ int bnxt_hwrm_set_coal(struct bnxt *bp)
 					HWRM_CMD_TIMEOUT);
 		if (rc)
 			break;
-
-		cpr = &bnapi->cp_ring;
-		cpr->rx_ring_coal.coal_ticks = bp->rx_coal.coal_ticks;
-		cpr->rx_ring_coal.coal_bufs = bp->rx_coal.coal_bufs;
 
 		if (!(bp->flags & BNXT_FLAG_CHIP_P5))
 			continue;
@@ -7475,10 +6425,6 @@ static int bnxt_hwrm_func_qcfg(struct bnxt *bp)
 	if (rc)
 		goto func_qcfg_exit;
 
-	svif_info = le16_to_cpu(resp->svif_info);
-	if (svif_info & FUNC_QCFG_RESP_SVIF_INFO_SVIF_VALID)
-		bp->func_svif = svif_info &
-					FUNC_QCFG_RESP_SVIF_INFO_SVIF_MASK;
 #ifdef CONFIG_BNXT_SRIOV
 	if (BNXT_VF(bp)) {
 		struct bnxt_vf_info *vf = &bp->vf;
@@ -7500,7 +6446,6 @@ static int bnxt_hwrm_func_qcfg(struct bnxt *bp)
 
 	switch (resp->port_partition_type) {
 	case FUNC_QCFG_RESP_PORT_PARTITION_TYPE_NPAR1_0:
-	case FUNC_QCFG_RESP_PORT_PARTITION_TYPE_NPAR1_2:
 	case FUNC_QCFG_RESP_PORT_PARTITION_TYPE_NPAR1_5:
 	case FUNC_QCFG_RESP_PORT_PARTITION_TYPE_NPAR2_0:
 		bp->port_partition_type = resp->port_partition_type;
@@ -7537,11 +6482,11 @@ static int bnxt_hwrm_func_backing_store_qcaps(struct bnxt *bp)
 	mutex_lock(&bp->hwrm_cmd_lock);
 	rc = _hwrm_send_message_silent(bp, &req, sizeof(req), HWRM_CMD_TIMEOUT);
 	if (!rc) {
-		struct bnxt_ctx_mem_type *ctxm;
+		struct bnxt_ctx_pg_info *ctx_pg;
 		struct bnxt_ctx_mem_info *ctx;
 		int i;
 
-		ctx = bp->ctx;
+		ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
 		if (!ctx) {
 			rc = -ENOMEM;
 			goto ctx_err;
@@ -7570,32 +6515,20 @@ static int bnxt_hwrm_func_backing_store_qcaps(struct bnxt *bp)
 			le16_to_cpu(resp->vnic_max_vnic_entries);
 		ctx->vnic_max_ring_table_entries =
 			le16_to_cpu(resp->vnic_max_ring_table_entries);
-		ctxm->entry_size = le16_to_cpu(resp->vnic_entry_size);
-		bnxt_init_ctx_initializer(ctxm, init_val,
-					  resp->vnic_init_offset,
-					  (init_mask & (1 << init_idx++)) != 0);
-
-		ctxm = &ctx->ctx_arr[BNXT_CTX_STAT];
-		ctxm->max_entries = le32_to_cpu(resp->stat_max_entries);
-		ctxm->entry_size = le16_to_cpu(resp->stat_entry_size);
-		bnxt_init_ctx_initializer(ctxm, init_val,
-					  resp->stat_init_offset,
-					  (init_mask & (1 << init_idx++)) != 0);
-
-		ctxm = &ctx->ctx_arr[BNXT_CTX_STQM];
-		ctxm->entry_size = le16_to_cpu(resp->tqm_entry_size);
-		ctxm->min_entries = le32_to_cpu(resp->tqm_min_entries_per_ring);
-		ctxm->max_entries = le32_to_cpu(resp->tqm_max_entries_per_ring);
-		ctxm->entry_multiple = resp->tqm_entries_multiple;
-		if (!ctxm->entry_multiple)
-			ctxm->entry_multiple = 1;
-
-		memcpy(&ctx->ctx_arr[BNXT_CTX_FTQM], ctxm, sizeof(*ctxm));
-
-		ctxm = &ctx->ctx_arr[BNXT_CTX_MRAV];
-		ctxm->max_entries = le32_to_cpu(resp->mrav_max_entries);
-		ctxm->entry_size = le16_to_cpu(resp->mrav_entry_size);
-		ctxm->mrav_num_entries_units =
+		ctx->vnic_entry_size = le16_to_cpu(resp->vnic_entry_size);
+		ctx->stat_max_entries = le32_to_cpu(resp->stat_max_entries);
+		ctx->stat_entry_size = le16_to_cpu(resp->stat_entry_size);
+		ctx->tqm_entry_size = le16_to_cpu(resp->tqm_entry_size);
+		ctx->tqm_min_entries_per_ring =
+			le32_to_cpu(resp->tqm_min_entries_per_ring);
+		ctx->tqm_max_entries_per_ring =
+			le32_to_cpu(resp->tqm_max_entries_per_ring);
+		ctx->tqm_entries_multiple = resp->tqm_entries_multiple;
+		if (!ctx->tqm_entries_multiple)
+			ctx->tqm_entries_multiple = 1;
+		ctx->mrav_max_entries = le32_to_cpu(resp->mrav_max_entries);
+		ctx->mrav_entry_size = le16_to_cpu(resp->mrav_entry_size);
+		ctx->mrav_num_entries_units =
 			le16_to_cpu(resp->mrav_num_entries_units);
 		ctx->tim_entry_size = le16_to_cpu(resp->tim_entry_size);
 		ctx->tim_max_entries = le32_to_cpu(resp->tim_max_entries);
@@ -7610,10 +6543,14 @@ ctx_err:
 static void bnxt_hwrm_set_pg_attr(struct bnxt_ring_mem_info *rmem, u8 *pg_attr,
 				  __le64 *pg_dir)
 {
-	if (!rmem->nr_pages)
-		return;
+	u8 pg_size = 0;
 
-	BNXT_SET_CTX_PAGE_ATTR(*pg_attr);
+	if (BNXT_PAGE_SHIFT == 13)
+		pg_size = 1 << 4;
+	else if (BNXT_PAGE_SIZE == 16)
+		pg_size = 2 << 4;
+
+	*pg_attr = pg_size;
 	if (rmem->depth >= 1) {
 		if (rmem->depth == 2)
 			*pg_attr |= 2;
@@ -7637,9 +6574,6 @@ static int bnxt_hwrm_func_backing_store_cfg(struct bnxt *bp, u32 enables)
 	struct hwrm_func_backing_store_cfg_input req = {0};
 	struct bnxt_ctx_mem_info *ctx = bp->ctx;
 	struct bnxt_ctx_pg_info *ctx_pg;
-	struct bnxt_ctx_mem_type *ctxm;
-	void **__req = (void **)&req;
-	u32 req_len = sizeof(*req);
 	__le32 *num_entries;
 	__le64 *pg_dir;
 	u32 flags = 0;
@@ -7838,34 +6772,10 @@ static void bnxt_free_ctx_pg_tbls(struct bnxt *bp,
 	ctx_pg->nr_pages = 0;
 }
 
-static int bnxt_setup_ctxm_pg_tbls(struct bnxt *bp,
-				   struct bnxt_ctx_mem_type *ctxm, u32 entries,
-				   u8 pg_lvl)
-{
-	struct bnxt_ctx_pg_info *ctx_pg = ctxm->pg_info;
-	int i, rc = 0, n = 1;
-	u32 mem_size;
-
-	if (!ctxm->entry_size || !ctx_pg)
-		return 0;
-	if (ctxm->instance_bmap)
-		n = hweight32(ctxm->instance_bmap);
-	if (ctxm->entry_multiple)
-		entries = roundup(entries, ctxm->entry_multiple);
-	entries = clamp_t(u32, entries, ctxm->min_entries, ctxm->max_entries);
-	mem_size = entries * ctxm->entry_size;
-	for (i = 0; i < n && !rc; i++) {
-		ctx_pg[i].entries = entries;
-		rc = bnxt_alloc_ctx_pg_tbls(bp, &ctx_pg[i], mem_size, pg_lvl,
-					    ctxm->init_value ? ctxm : NULL);
-	}
-	return rc;
-}
-
-void bnxt_free_ctx_mem(struct bnxt *bp)
+static void bnxt_free_ctx_mem(struct bnxt *bp)
 {
 	struct bnxt_ctx_mem_info *ctx = bp->ctx;
-	u16 type;
+	int i;
 
 	if (!ctx)
 		return;
@@ -7877,15 +6787,19 @@ void bnxt_free_ctx_mem(struct bnxt *bp)
 		ctx->tqm_mem[0] = NULL;
 	}
 
+	bnxt_free_ctx_pg_tbls(bp, &ctx->tim_mem);
+	bnxt_free_ctx_pg_tbls(bp, &ctx->mrav_mem);
+	bnxt_free_ctx_pg_tbls(bp, &ctx->stat_mem);
+	bnxt_free_ctx_pg_tbls(bp, &ctx->vnic_mem);
+	bnxt_free_ctx_pg_tbls(bp, &ctx->cq_mem);
+	bnxt_free_ctx_pg_tbls(bp, &ctx->srq_mem);
+	bnxt_free_ctx_pg_tbls(bp, &ctx->qp_mem);
 	ctx->flags &= ~BNXT_CTX_FLAG_INITED;
-	kfree(ctx);
-	bp->ctx = NULL;
 }
 
 static int bnxt_alloc_ctx_mem(struct bnxt *bp)
 {
 	struct bnxt_ctx_pg_info *ctx_pg;
-	struct bnxt_ctx_mem_type *ctxm;
 	struct bnxt_ctx_mem_info *ctx;
 	u32 mem_size, ena, entries;
 	u32 num_mr, num_ah;
@@ -7904,13 +6818,6 @@ static int bnxt_alloc_ctx_mem(struct bnxt *bp)
 	if (!ctx || (ctx->flags & BNXT_CTX_FLAG_INITED))
 		return 0;
 
-	ctxm = &ctx->ctx_arr[BNXT_CTX_QP];
-	l2_qps = ctxm->qp_l2_entries;
-	qp1_qps = ctxm->qp_qp1_entries;
-	max_qps = ctxm->max_entries;
-	ctxm = &ctx->ctx_arr[BNXT_CTX_SRQ];
-	srqs = ctxm->srq_l2_entries;
-	max_srqs = ctxm->max_entries;
 	if ((bp->flags & BNXT_FLAG_ROCE_CAP) && !is_kdump_kernel()) {
 		pg_lvl = 2;
 		extra_qps = 65536;
@@ -7969,12 +6876,11 @@ static int bnxt_alloc_ctx_mem(struct bnxt *bp)
 	rc = bnxt_alloc_ctx_pg_tbls(bp, ctx_pg, mem_size, 2);
 	if (rc)
 		return rc;
-	ctx_pg->entries = num_mr + num_ah;
 	ena = FUNC_BACKING_STORE_CFG_REQ_ENABLES_MRAV;
-	if (ctxm->mrav_num_entries_units)
+	if (ctx->mrav_num_entries_units)
 		ctx_pg->entries =
-			((num_mr / ctxm->mrav_num_entries_units) << 16) |
-			 (num_ah / ctxm->mrav_num_entries_units);
+			((num_mr / ctx->mrav_num_entries_units) << 16) |
+			 (num_ah / ctx->mrav_num_entries_units);
 
 	ctx_pg = &ctx->tim_mem;
 	ctx_pg->entries = ctx->qp_mem.entries;
@@ -8126,8 +7032,7 @@ static int __bnxt_hwrm_func_qcaps(struct bnxt *bp)
 		pf->max_rx_em_flows = le32_to_cpu(resp->max_rx_em_flows);
 		pf->max_rx_wm_flows = le32_to_cpu(resp->max_rx_wm_flows);
 		bp->flags &= ~BNXT_FLAG_WOL_CAP;
-		if (flags & FUNC_QCAPS_RESP_FLAGS_WOL_MAGICPKT_SUPPORTED) {
-			netif_info(bp, wol, bp->dev, "WOL capable\n");
+		if (flags & FUNC_QCAPS_RESP_FLAGS_WOL_MAGICPKT_SUPPORTED)
 			bp->flags |= BNXT_FLAG_WOL_CAP;
 	} else {
 #ifdef CONFIG_BNXT_SRIOV
@@ -8137,18 +7042,6 @@ static int __bnxt_hwrm_func_qcaps(struct bnxt *bp)
 		memcpy(vf->mac_addr, resp->mac_address, ETH_ALEN);
 #endif
 	}
-
-	if (flags & FUNC_QCAPS_RESP_FLAGS_PTP_SUPPORTED) {
-		if (BNXT_CHIP_P5(bp) || BNXT_PF(bp))
-			__bnxt_hwrm_ptp_qcfg(bp);
-	} else {
-		bnxt_ptp_clear(bp);
-		kfree(bp->ptp_cfg);
-		bp->ptp_cfg = NULL;
-	}
-
-	if (bp->fw_cap & BNXT_FW_CAP_DBR_SUPPORTED)
-		bp->dbr.enable = 1;
 
 hwrm_func_qcaps_exit:
 	mutex_unlock(&bp->hwrm_cmd_lock);
@@ -8164,38 +7057,11 @@ static int bnxt_hwrm_func_qcaps(struct bnxt *bp)
 	rc = __bnxt_hwrm_func_qcaps(bp);
 	if (rc)
 		return rc;
-
-	bnxt_hwrm_dbg_qcaps(bp);
-
-	if (!init)
-		goto skip_rgtr;
-
-	rc = bnxt_drv_rgtr(bp);
-	if (rc)
-		return -ENODEV;
-
-	rc = bnxt_hwrm_queue_qportcfg(bp,
-				      QUEUE_QPORTCFG_REQ_FLAGS_PATH_TX);
+	rc = bnxt_hwrm_queue_qportcfg(bp);
 	if (rc) {
 		netdev_err(bp->dev, "hwrm query qportcfg failure rc: %d\n", rc);
 		return rc;
 	}
-
-	if (bp->is_asym_q) {
-		rc = bnxt_hwrm_queue_qportcfg(bp,
-					      QUEUE_QPORTCFG_REQ_FLAGS_PATH_RX);
-		if (rc) {
-			netdev_err(bp->dev, "hwrm query qportcfg failure rc: %x\n", rc);
-			return rc;
-		}
-		bnxt_verify_asym_queues(bp);
-	} else {
-		bp->rx_max_q = bp->tx_max_q;
-		memcpy(bp->rx_q_info, bp->tx_q_info, sizeof(bp->rx_q_info));
-		memcpy(bp->rx_q_ids, bp->tx_q_ids, sizeof(bp->rx_q_ids));
-	}
-
-skip_rgtr:
 	if (bp->hwrm_spec_code >= 0x10803) {
 		rc = bnxt_alloc_ctx_mem(bp);
 		if (rc)
@@ -8230,13 +7096,6 @@ static int bnxt_hwrm_cfa_adv_flow_mgnt_qcaps(struct bnxt *bp)
 	    CFA_ADV_FLOW_MGNT_QCAPS_RESP_FLAGS_RFS_RING_TBL_IDX_SUPPORTED)
 		bp->fw_cap |= BNXT_FW_CAP_CFA_RFS_RING_TBL_IDX;
 
-	if (flags & CFA_ADV_FLOW_MGNT_QCAPS_RESP_FLAGS_TRUFLOW_CAPABLE)
-		bp->fw_cap |= BNXT_FW_CAP_TRUFLOW;
-
-	if (flags &
-	    CFA_ADV_FLOW_MGNT_QCAPS_RESP_FLAGS_NTUPLE_FLOW_RX_EXT_IP_PROTO_SUPPORTED)
-		bp->fw_cap |= BNXT_FW_CAP_CFA_NTUPLE_RX_EXT_IP_PROTO;
-
 hwrm_cfa_adv_qcaps_exit:
 	mutex_unlock(&bp->hwrm_cmd_lock);
 	return rc;
@@ -8248,8 +7107,6 @@ static int bnxt_map_fw_health_regs(struct bnxt *bp)
 	u32 reg_base = 0xffffffff;
 	int i;
 
-	bp->fw_health->status_reliable = false;
-	bp->fw_health->resets_reliable = false;
 	/* Only pre-map the monitoring GRC registers using window 3 */
 	for (i = 0; i < 4; i++) {
 		u32 reg = fw_health->regs[i];
@@ -8263,27 +7120,12 @@ static int bnxt_map_fw_health_regs(struct bnxt *bp)
 		fw_health->mapped_regs[i] = BNXT_FW_HEALTH_WIN_BASE +
 					    (reg & BNXT_GRC_OFFSET_MASK);
 	}
-	bp->fw_health->status_reliable = true;
-	bp->fw_health->resets_reliable = true;
 	if (reg_base == 0xffffffff)
 		return 0;
 
 	writel(reg_base, bp->bar0 + BNXT_GRCPF_REG_WINDOW_BASE_OUT +
 			 BNXT_FW_HEALTH_WIN_MAP_OFF);
 	return 0;
-}
-
-static void bnxt_remap_fw_health_regs(struct bnxt *bp)
-{
-	if (!bp->fw_health)
-		return;
-
-	if (bp->fw_cap & BNXT_FW_CAP_ERROR_RECOVERY) {
-		bp->fw_health->status_reliable = true;
-		bp->fw_health->resets_reliable = true;
-	} else {
-		bnxt_try_map_fw_health_reg(bp);
-	}
 }
 
 static int bnxt_hwrm_error_recovery_qcfg(struct bnxt *bp)
@@ -8434,11 +7276,6 @@ static int bnxt_hwrm_ver_get(struct bnxt *bp)
 	if (rc)
 		goto hwrm_ver_get_exit;
 
-	if (resp->flags & VER_GET_RESP_FLAGS_DEV_NOT_RDY) {
-		rc = -EAGAIN;
-		goto hwrm_ver_get_exit;
-	}
-
 	memcpy(&bp->ver_resp, resp, sizeof(struct hwrm_ver_get_output));
 
 	bp->hwrm_spec_code = resp->hwrm_intf_maj_8b << 16 |
@@ -8466,12 +7303,6 @@ static int bnxt_hwrm_ver_get(struct bnxt *bp)
 	bp->hwrm_cmd_timeout = le16_to_cpu(resp->def_req_timeout);
 	if (!bp->hwrm_cmd_timeout)
 		bp->hwrm_cmd_timeout = DFLT_HWRM_CMD_TIMEOUT;
-	bp->hwrm_cmd_max_timeout = le16_to_cpu(resp->max_req_timeout) * 1000;
-	if (!bp->hwrm_cmd_max_timeout)
-		bp->hwrm_cmd_max_timeout = HWRM_CMD_MAX_TIMEOUT;
-	else if (bp->hwrm_cmd_max_timeout > HWRM_CMD_MAX_TIMEOUT)
-		netdev_warn(bp->dev, "Device requests max timeout of %d seconds, may trigger hung task watchdog\n",
-			    bp->hwrm_cmd_max_timeout / 1000);
 
 	if (resp->hwrm_intf_maj_8b >= 1) {
 		bp->hwrm_max_req_len = le16_to_cpu(resp->max_req_win_len);
@@ -8633,16 +7464,16 @@ static int bnxt_hwrm_pcie_qstats(struct bnxt *bp)
 
 static void bnxt_hwrm_free_tunnel_ports(struct bnxt *bp)
 {
-	if (bp->vxlan_fw_dst_port_id != INVALID_HW_RING_ID)
+	if (bp->vxlan_port_cnt) {
 		bnxt_hwrm_tunnel_dst_port_free(
 			bp, TUNNEL_DST_PORT_FREE_REQ_TUNNEL_TYPE_VXLAN);
-	if (bp->nge_fw_dst_port_id != INVALID_HW_RING_ID)
+	}
+	bp->vxlan_port_cnt = 0;
+	if (bp->nge_port_cnt) {
 		bnxt_hwrm_tunnel_dst_port_free(
 			bp, TUNNEL_DST_PORT_FREE_REQ_TUNNEL_TYPE_GENEVE);
-#ifndef HAVE_UDP_TUNNEL_NIC
-	atomic_set(&bp->vxlan_port_cnt, 0);
-	atomic_set(&bp->nge_port_cnt, 0);
-#endif
+	}
+	bp->nge_port_cnt = 0;
 }
 
 static int bnxt_set_tpa(struct bnxt *bp, bool set_tpa)
@@ -8880,11 +7711,11 @@ static int bnxt_alloc_rfs_vnics(struct bnxt *bp)
 #endif
 }
 
-/* Allow PF, trusted VFs and VFs with default VLAN to be in promiscuous mode */
+/* Allow PF and VF with default VLAN to be in promiscuous mode */
 static bool bnxt_promisc_ok(struct bnxt *bp)
 {
 #ifdef CONFIG_BNXT_SRIOV
-	if (BNXT_VF(bp) && !bp->vf.vlan && !bnxt_is_trusted_vf(bp, &bp->vf))
+	if (BNXT_VF(bp) && !bp->vf.vlan)
 		return false;
 #endif
 	return true;
@@ -8912,20 +7743,6 @@ static int bnxt_setup_nitroa0_vnic(struct bnxt *bp)
 
 static int bnxt_cfg_rx_mode(struct bnxt *);
 static bool bnxt_mc_list_updated(struct bnxt *, u32 *);
-
-static int bnxt_cfg_host_mtu(struct bnxt *bp)
-{
-	struct hwrm_func_cfg_input *req;
-	int rc;
-
-	rc = hwrm_req_init(bp, req, HWRM_FUNC_CFG);
-	if (rc)
-		return rc;
-	req->fid = cpu_to_le16(0xffff);
-	req->enables = cpu_to_le32(FUNC_CFG_REQ_ENABLES_HOST_MTU);
-	req->host_mtu = cpu_to_le16(bp->dev->mtu);
-	return hwrm_req_send(bp, req);
-}
 
 static int bnxt_init_chip(struct bnxt *bp, bool irq_re_init)
 {
@@ -8964,11 +7781,12 @@ static int bnxt_init_chip(struct bnxt *bp, bool irq_re_init)
 		goto err_out;
 	}
 
+	if (BNXT_VF(bp))
+		bnxt_hwrm_func_qcfg(bp);
+
 	rc = bnxt_setup_vnic(bp, 0);
 	if (rc)
 		goto err_out;
-	if (bp->fw_cap & BNXT_FW_CAP_RSS_HASH_TYPE_DELTA)
-		bnxt_hwrm_update_rss_hash_cfg(bp);
 
 	if (bp->flags & BNXT_FLAG_RFS) {
 		rc = bnxt_alloc_rfs_vnics(bp);
@@ -8988,28 +7806,22 @@ static int bnxt_init_chip(struct bnxt *bp, bool irq_re_init)
 	/* Filter for default vnic 0 */
 	rc = bnxt_hwrm_set_vnic_filter(bp, 0, 0, bp->dev->dev_addr);
 	if (rc) {
-		if (BNXT_VF(bp) && rc == -ENODEV)
-			netdev_err(bp->dev, "Cannot configure L2 filter while PF is unavailable\n");
-		else
-			netdev_err(bp->dev, "HWRM vnic filter failure rc: %x\n", rc);
+		netdev_err(bp->dev, "HWRM vnic filter failure rc: %x\n", rc);
 		goto err_out;
 	}
 	vnic->uc_filter_count = 1;
 
 	vnic->rx_mask = 0;
-	if (test_bit(BNXT_STATE_HALF_OPEN, &bp->state))
-		goto skip_rx_mask;
-
 	if (bp->dev->flags & IFF_BROADCAST)
 		vnic->rx_mask |= CFA_L2_SET_RX_MASK_REQ_MASK_BCAST;
 
-	if (bp->dev->flags & IFF_PROMISC)
+	if ((bp->dev->flags & IFF_PROMISC) && bnxt_promisc_ok(bp))
 		vnic->rx_mask |= CFA_L2_SET_RX_MASK_REQ_MASK_PROMISCUOUS;
 
 	if (bp->dev->flags & IFF_ALLMULTI) {
 		vnic->rx_mask |= CFA_L2_SET_RX_MASK_REQ_MASK_ALL_MCAST;
 		vnic->mc_list_count = 0;
-	} else if (bp->dev->flags & IFF_MULTICAST) {
+	} else {
 		u32 mask = 0;
 
 		bnxt_mc_list_updated(bp, &mask);
@@ -9019,10 +7831,6 @@ static int bnxt_init_chip(struct bnxt *bp, bool irq_re_init)
 	rc = bnxt_cfg_rx_mode(bp);
 	if (rc)
 		goto err_out;
-
-skip_rx_mask:
-	if (BNXT_PF(bp) && bnxt_cfg_host_mtu(bp))
-		netdev_warn(bp->dev, "Could not configure host MTU\n");
 
 	rc = bnxt_hwrm_set_coal(bp);
 	if (rc)
@@ -9088,8 +7896,8 @@ static int bnxt_set_real_num_queues(struct bnxt *bp)
 	return rc;
 }
 
-static int __bnxt_trim_rings(struct bnxt *bp, int *rx, int *tx, int max,
-			     bool shared)
+static int bnxt_trim_rings(struct bnxt *bp, int *rx, int *tx, int max,
+			   bool shared)
 {
 	int _rx = *rx, _tx = *tx;
 
@@ -9112,33 +7920,57 @@ static int __bnxt_trim_rings(struct bnxt *bp, int *rx, int *tx, int max,
 	return 0;
 }
 
-static int __bnxt_num_tx_to_cp(struct bnxt *bp, int tx, int tx_sets, int tx_xdp)
+static void bnxt_setup_msix(struct bnxt *bp)
 {
-	return (tx - tx_xdp) / tx_sets + tx_xdp;
+	const int len = sizeof(bp->irq_tbl[0].name);
+	struct net_device *dev = bp->dev;
+	int tcs, i;
+
+	tcs = netdev_get_num_tc(dev);
+	if (tcs) {
+		int i, off, count;
+
+		for (i = 0; i < tcs; i++) {
+			count = bp->tx_nr_rings_per_tc;
+			off = i * count;
+			netdev_set_tc_queue(dev, i, count, off);
+		}
+	}
+
+	for (i = 0; i < bp->cp_nr_rings; i++) {
+		int map_idx = bnxt_cp_num_to_irq_num(bp, i);
+		char *attr;
+
+		if (bp->flags & BNXT_FLAG_SHARED_RINGS)
+			attr = "TxRx";
+		else if (i < bp->rx_nr_rings)
+			attr = "rx";
+		else
+			attr = "tx";
+
+		snprintf(bp->irq_tbl[map_idx].name, len, "%s-%s-%d", dev->name,
+			 attr, i);
+		bp->irq_tbl[map_idx].handler = bnxt_msix;
+	}
 }
 
-int bnxt_num_tx_to_cp(struct bnxt *bp, int tx)
+static void bnxt_setup_inta(struct bnxt *bp)
 {
-	int tcs = netdev_get_num_tc(bp->dev);
+	const int len = sizeof(bp->irq_tbl[0].name);
 
-	if (!tcs)
-		tcs = 1;
-	return __bnxt_num_tx_to_cp(bp, tx, tcs, bp->tx_nr_rings_xdp);
-}
+	if (netdev_get_num_tc(bp->dev))
+		netdev_reset_tc(bp->dev);
 
-static int bnxt_num_cp_to_tx(struct bnxt *bp, int tx_cp)
-{
-	int tcs = netdev_get_num_tc(bp->dev);
-
-	return (tx_cp - bp->tx_nr_rings_xdp) * tcs +
-	       bp->tx_nr_rings_xdp;
+	snprintf(bp->irq_tbl[0].name, len, "%s-%s-%d", bp->dev->name, "TxRx",
+		 0);
+	bp->irq_tbl[0].handler = bnxt_inta;
 }
 
 static int bnxt_init_int_mode(struct bnxt *bp);
 
 static int bnxt_setup_int_mode(struct bnxt *bp)
 {
-	int tx_cp = bnxt_num_tx_to_cp(bp, *tx);
+	int rc;
 
 	if (!bp->irq_tbl) {
 		rc = bnxt_init_int_mode(bp);
@@ -9151,14 +7983,8 @@ static int bnxt_setup_int_mode(struct bnxt *bp)
 	else
 		bnxt_setup_inta(bp);
 
-		rc = __bnxt_trim_rings(bp, rx, &tx_cp, max, sh);
-		if (rc)
-			return rc;
-		if (tx_cp != tx_saved)
-			*tx = bnxt_num_cp_to_tx(bp, tx_cp);
-		return 0;
-	}
-	return __bnxt_trim_rings(bp, rx, tx, max, sh);
+	rc = bnxt_set_real_num_queues(bp);
+	return rc;
 }
 
 #ifdef CONFIG_RFS_ACCEL
@@ -9256,7 +8082,7 @@ static int bnxt_get_num_msix(struct bnxt *bp)
 
 static int bnxt_init_msix(struct bnxt *bp)
 {
-	int i, total_vecs, max, rc = 0, min = 1, ulp_msix, tx_cp;
+	int i, total_vecs, max, rc = 0, min = 1, ulp_msix;
 	struct msix_entry *msix_ent;
 
 	total_vecs = bnxt_get_num_msix(bp);
@@ -9298,10 +8124,9 @@ static int bnxt_init_msix(struct bnxt *bp)
 		if (rc)
 			goto msix_setup_exit;
 
-		tx_cp = bnxt_num_tx_to_cp(bp, bp->tx_nr_rings);
 		bp->cp_nr_rings = (min == 1) ?
-				  max_t(int, tx_cp, bp->rx_nr_rings) :
-				  tx_cp + bp->rx_nr_rings;
+				  max_t(int, bp->tx_nr_rings, bp->rx_nr_rings) :
+				  bp->tx_nr_rings + bp->rx_nr_rings;
 
 	} else {
 		rc = -ENOMEM;
@@ -9322,7 +8147,7 @@ msix_setup_exit:
 
 static int bnxt_init_inta(struct bnxt *bp)
 {
-	bp->irq_tbl = kzalloc(sizeof(struct bnxt_irq), GFP_KERNEL);
+	bp->irq_tbl = kcalloc(1, sizeof(struct bnxt_irq), GFP_KERNEL);
 	if (!bp->irq_tbl)
 		return -ENOMEM;
 
@@ -9357,74 +8182,6 @@ static void bnxt_clear_int_mode(struct bnxt *bp)
 	kfree(bp->irq_tbl);
 	bp->irq_tbl = NULL;
 	bp->flags &= ~BNXT_FLAG_USING_MSIX;
-}
-
-static void bnxt_setup_msix(struct bnxt *bp)
-{
-	const int len = sizeof(bp->irq_tbl[0].name);
-	struct net_device *dev = bp->dev;
-	int tcs, i;
-
-	tcs = netdev_get_num_tc(dev);
-	if (tcs) {
-		int i, off, count;
-
-		for (i = 0; i < tcs; i++) {
-			count = bp->tx_nr_rings_per_tc;
-			off = BNXT_TC_TO_RING_BASE(bp, i);
-			netdev_set_tc_queue(dev, i, count, off);
-		}
-	}
-
-	for (i = 0; i < bp->cp_nr_rings; i++) {
-		int map_idx = bnxt_cp_num_to_irq_num(bp, i);
-		char *attr;
-
-		if (bp->flags & BNXT_FLAG_SHARED_RINGS)
-			attr = "TxRx";
-		else if (i < bp->rx_nr_rings)
-			attr = "rx";
-		else
-			attr = "tx";
-
-		snprintf(bp->irq_tbl[map_idx].name, len, "%s-%s-%d", dev->name,
-			 attr, i);
-		bp->irq_tbl[map_idx].handler = bnxt_msix;
-	}
-}
-
-static void bnxt_setup_inta(struct bnxt *bp)
-{
-	const int len = sizeof(bp->irq_tbl[0].name);
-
-	if (netdev_get_num_tc(bp->dev))
-		netdev_reset_tc(bp->dev);
-
-	snprintf(bp->irq_tbl[0].name, len, "%s-%s-%d", bp->dev->name, "TxRx",
-		 0);
-	bp->irq_tbl[0].handler = bnxt_inta;
-}
-
-static int bnxt_setup_int_mode(struct bnxt *bp)
-{
-	int rc = -ENODEV;
-
-	if (bp->flags & BNXT_FLAG_MSIX_CAP)
-		rc = bnxt_init_msix(bp);
-
-	if (!bp->irq_tbl) {
-		rc = bnxt_init_int_mode(bp);
-		if (rc)
-			return rc;
-	}
-
-	if (bp->flags & BNXT_FLAG_USING_MSIX)
-		bnxt_setup_msix(bp);
-	else
-		bnxt_setup_inta(bp);
-
-	rc = bnxt_set_real_num_queues(bp);
-	return rc;
 }
 
 int bnxt_reserve_rings(struct bnxt *bp, bool irq_re_init)
@@ -9536,10 +8293,6 @@ static int bnxt_request_irq(struct bnxt *bp)
 
 		if (zalloc_cpumask_var(&irq->cpu_mask, GFP_KERNEL)) {
 			int numa_node = dev_to_node(&bp->pdev->dev);
-			int nr_cpus = num_online_cpus();
-
-			if (bp->flags & BNXT_FLAG_NUMA_DIRECT)
-				nr_cpus = nr_cpus_node(numa_node);
 
 			irq->have_cpumask = 1;
 			cpumask_set_cpu(cpumask_local_spread(i, numa_node),
@@ -9566,9 +8319,10 @@ static void bnxt_del_napi(struct bnxt *bp)
 	for (i = 0; i < bp->cp_nr_rings; i++) {
 		struct bnxt_napi *bnapi = bp->bnapi[i];
 
-		__netif_napi_del(&bnapi->napi);
+		napi_hash_del(&bnapi->napi);
+		netif_napi_del(&bnapi->napi);
 	}
-	/* We called __netif_napi_del(), we need
+	/* We called napi_hash_del() before netif_napi_del(), we need
 	 * to respect an RCU grace period before freeing napi structures.
 	 */
 	synchronize_net();
@@ -9606,8 +8360,7 @@ static void bnxt_disable_napi(struct bnxt *bp)
 {
 	int i;
 
-	if (!bp->bnapi ||
-	    test_and_set_bit(BNXT_STATE_NAPI_DISABLED, &bp->state))
+	if (!bp->bnapi)
 		return;
 
 	for (i = 0; i < bp->cp_nr_rings; i++) {
@@ -9623,7 +8376,6 @@ static void bnxt_enable_napi(struct bnxt *bp)
 {
 	int i;
 
-	clear_bit(BNXT_STATE_NAPI_DISABLED, &bp->state);
 	for (i = 0; i < bp->cp_nr_rings; i++) {
 		struct bnxt_cp_ring_info *cpr = &bp->bnapi[i]->cp_ring;
 		bp->bnapi[i]->in_reset = false;
@@ -9667,40 +8419,15 @@ void bnxt_tx_enable(struct bnxt *bp)
 	/* Make sure napi polls see @dev_state change */
 	synchronize_net();
 	netif_tx_wake_all_queues(bp->dev);
-	if (BNXT_LINK_IS_UP(bp))
+	if (bp->link_info.link_up)
 		netif_carrier_on(bp->dev);
 }
 
-static char *bnxt_report_fec(struct bnxt_link_info *link_info)
+static void bnxt_report_link(struct bnxt *bp)
 {
-	u8 active_fec = link_info->active_fec_sig_mode &
-			PORT_PHY_QCFG_RESP_ACTIVE_FEC_MASK;
-
-	switch (active_fec) {
-	default:
-	case PORT_PHY_QCFG_RESP_ACTIVE_FEC_FEC_NONE_ACTIVE:
-		return "None";
-	case PORT_PHY_QCFG_RESP_ACTIVE_FEC_FEC_CLAUSE74_ACTIVE:
-		return "Clause 74 BaseR";
-	case PORT_PHY_QCFG_RESP_ACTIVE_FEC_FEC_CLAUSE91_ACTIVE:
-		return "Clause 91 RS(528,514)";
-	case PORT_PHY_QCFG_RESP_ACTIVE_FEC_FEC_RS544_1XN_ACTIVE:
-		return "Clause 91 RS544_1XN";
-	case PORT_PHY_QCFG_RESP_ACTIVE_FEC_FEC_RS544_IEEE_ACTIVE:
-		return "Clause 91 RS(544,514)";
-	case PORT_PHY_QCFG_RESP_ACTIVE_FEC_FEC_RS272_1XN_ACTIVE:
-		return "Clause 91 RS272_1XN";
-	case PORT_PHY_QCFG_RESP_ACTIVE_FEC_FEC_RS272_IEEE_ACTIVE:
-		return "Clause 91 RS(272,257)";
-	}
-}
-
-void bnxt_report_link(struct bnxt *bp)
-{
-	if (BNXT_LINK_IS_UP(bp)) {
-		const char *signal = "";
-		const char *flow_ctrl;
+	if (bp->link_info.link_up) {
 		const char *duplex;
+		const char *flow_ctrl;
 		u32 speed;
 		u16 fec;
 
@@ -9730,23 +8457,14 @@ void bnxt_report_link(struct bnxt *bp)
 							 "not active");
 		fec = bp->link_info.fec_cfg;
 		if (!(fec & PORT_PHY_QCFG_RESP_FEC_CFG_FEC_NONE_SUPPORTED))
-			netdev_info(bp->dev, "FEC autoneg %s encoding: %s\n",
+			netdev_info(bp->dev, "FEC autoneg %s encodings: %s\n",
 				    (fec & BNXT_FEC_AUTONEG) ? "on" : "off",
-				    bnxt_report_fec(&bp->link_info));
+				    (fec & BNXT_FEC_ENC_BASE_R) ? "BaseR" :
+				     (fec & BNXT_FEC_ENC_RS) ? "RS" : "None");
 	} else {
 		netif_carrier_off(bp->dev);
 		netdev_err(bp->dev, "NIC Link is Down\n");
 	}
-}
-
-static bool bnxt_phy_qcaps_no_speed(struct hwrm_port_phy_qcaps_output *resp)
-{
-	if (!resp->supported_speeds_auto_mode &&
-	    !resp->supported_speeds_force_mode &&
-	    !resp->supported_pam4_speeds_auto_mode &&
-	    !resp->supported_pam4_speeds_force_mode)
-		return true;
-	return false;
 }
 
 static int bnxt_hwrm_phy_qcaps(struct bnxt *bp)
@@ -9769,11 +8487,11 @@ static int bnxt_hwrm_phy_qcaps(struct bnxt *bp)
 	if (rc)
 		goto hwrm_phy_qcaps_exit;
 
-	bp->phy_flags = resp->flags | (resp->flags2 << 8);
 	if (resp->flags & PORT_PHY_QCAPS_RESP_FLAGS_EEE_SUPPORTED) {
 		struct ethtool_eee *eee = &bp->eee;
 		u16 fw_speeds = le16_to_cpu(resp->supported_speeds_eee_mode);
 
+		bp->flags |= BNXT_FLAG_EEE_CAP;
 		eee->supported = _bnxt_fw_to_ethtool_adv_spds(fw_speeds, 0);
 		bp->lpi_tmr_lo = le32_to_cpu(resp->tx_lpi_timer_low) &
 				 PORT_PHY_QCAPS_RESP_TX_LPI_TIMER_LOW_MASK;
@@ -9815,7 +8533,6 @@ static int bnxt_update_link(struct bnxt *bp, bool chng_link_state)
 
 	memcpy(&link_info->phy_qcfg_resp, resp, sizeof(*resp));
 	link_info->phy_link_status = resp->link;
-	netif_info(bp, link, bp->dev, "FW reports link: %d\n", (u32)resp->link);
 	link_info->duplex = resp->duplex_cfg;
 	if (bp->hwrm_spec_code >= 0x10800)
 		link_info->duplex = resp->duplex_state;
@@ -9845,7 +8562,7 @@ static int bnxt_update_link(struct bnxt *bp, bool chng_link_state)
 			      PORT_PHY_QCFG_RESP_PHY_ADDR_MASK;
 	link_info->module_status = resp->module_status;
 
-	if (bp->phy_flags & BNXT_PHY_FL_EEE_CAP) {
+	if (bp->flags & BNXT_FLAG_EEE_CAP) {
 		struct ethtool_eee *eee = &bp->eee;
 		u16 fw_speeds;
 
@@ -9882,25 +8599,20 @@ static int bnxt_update_link(struct bnxt *bp, bool chng_link_state)
 	}
 
 	link_info->fec_cfg = PORT_PHY_QCFG_RESP_FEC_CFG_FEC_NONE_SUPPORTED;
-	if (bp->hwrm_spec_code >= 0x10504) {
+	if (bp->hwrm_spec_code >= 0x10504)
 		link_info->fec_cfg = le16_to_cpu(resp->fec_cfg);
-		link_info->active_fec_sig_mode = resp->active_fec_signal_mode;
-	}
+
 	/* TODO: need to add more logic to report VF link */
 	if (chng_link_state) {
-		if (link_info->phy_link_status == BNXT_LINK_LINK) {
-			link_info->link_state = BNXT_LINK_STATE_UP;
-			netif_info(bp, link, bp->dev, "Updated link: up\n");
-		} else {
-			link_info->link_state = BNXT_LINK_STATE_DOWN;
-			netif_info(bp, link, bp->dev, "Updated link: down\n");
-		}
-		if (link_state != link_info->link_state)
+		if (link_info->phy_link_status == BNXT_LINK_LINK)
+			link_info->link_up = 1;
+		else
+			link_info->link_up = 0;
+		if (link_up != link_info->link_up)
 			bnxt_report_link(bp);
 	} else {
-		/* always link down if not require to update link state */
-		link_info->link_state = BNXT_LINK_STATE_DOWN;
-		netif_info(bp, link, bp->dev, "Init link: down\n");
+		/* alwasy link down if not require to update link state */
+		link_info->link_up = 0;
 	}
 	mutex_unlock(&bp->hwrm_cmd_lock);
 
@@ -9974,8 +8686,6 @@ bnxt_hwrm_set_pause_common(struct bnxt *bp, struct hwrm_port_phy_cfg_input *req)
 				PORT_PHY_CFG_REQ_ENABLES_AUTO_PAUSE);
 		}
 	}
-	netif_info(bp, link, bp->dev, "Configuring FW pause auto: 0x%x force: 0x%x\n",
-		   req->auto_pause, req->force_pause);
 }
 
 static void bnxt_hwrm_set_link_common(struct bnxt *bp,
@@ -10053,11 +8763,8 @@ static void bnxt_hwrm_set_eee(struct bnxt *bp,
 		eee_speeds = bnxt_get_fw_auto_link_speeds(eee->advertised);
 		req->eee_link_speed_mask = cpu_to_le16(eee_speeds);
 		req->tx_lpi_timer = cpu_to_le32(eee->tx_lpi_timer);
-		netif_info(bp, link, bp->dev, "Enabling FW EEE speeds 0x%x lpi %d\n",
-			   eee_speeds, eee->tx_lpi_enabled);
 	} else {
 		req->flags |= cpu_to_le32(PORT_PHY_CFG_REQ_FLAGS_EEE_DISABLE);
-		netif_info(bp, link, bp->dev, "Disabling FW EEE\n");
 	}
 }
 
@@ -10083,8 +8790,7 @@ static int bnxt_hwrm_shutdown_link(struct bnxt *bp)
 	if (!BNXT_SINGLE_PF(bp))
 		return 0;
 
-	if (pci_num_vf(bp->pdev) &&
-	    !(bp->phy_flags & BNXT_PHY_FL_FW_MANAGED_LKDN))
+	if (pci_num_vf(bp->pdev))
 		return 0;
 
 	bnxt_hwrm_cmd_hdr_init(bp, &req, HWRM_PORT_PHY_CFG, -1, -1);
@@ -10092,18 +8798,7 @@ static int bnxt_hwrm_shutdown_link(struct bnxt *bp)
 	return hwrm_send_message(bp, &req, sizeof(req), HWRM_CMD_TIMEOUT);
 }
 
-int bnxt_cancel_reservations(struct bnxt *bp, bool fw_reset)
-{
-	int rc;
-
-	rc = bnxt_hwrm_func_resc_qcaps(bp, true);
-	if (rc)
-		netdev_err(bp->dev, "resc_qcaps failed\n");
-
-	bnxt_clear_reservations(bp, fw_reset);
-
-	return rc;
-}
+static int bnxt_fw_init_one(struct bnxt *bp);
 
 static int bnxt_hwrm_if_change(struct bnxt *bp, bool up)
 {
@@ -10112,6 +8807,7 @@ static int bnxt_hwrm_if_change(struct bnxt *bp, bool up)
 	bool fw_reset = !bp->irq_tbl;
 	bool resc_reinit = false;
 	u32 flags = 0;
+	int rc;
 
 	if (!(bp->fw_cap & BNXT_FW_CAP_IF_CHANGE))
 		return 0;
@@ -10127,18 +8823,13 @@ static int bnxt_hwrm_if_change(struct bnxt *bp, bool up)
 	if (rc)
 		return rc;
 
-	if (!up) {
-		bnxt_inv_fw_health_reg(bp);
+	if (!up)
 		return 0;
-	}
 
 	if (flags & FUNC_DRV_IF_CHANGE_RESP_FLAGS_RESC_CHANGE)
 		resc_reinit = true;
-	if (flags & FUNC_DRV_IF_CHANGE_RESP_FLAGS_HOT_FW_RESET_DONE ||
-	    test_bit(BNXT_STATE_FW_RESET_DET, &bp->state))
+	if (flags & FUNC_DRV_IF_CHANGE_RESP_FLAGS_HOT_FW_RESET_DONE)
 		fw_reset = true;
-	else
-		bnxt_remap_fw_health_regs(bp);
 
 	if (test_bit(BNXT_STATE_IN_FW_RESET, &bp->state) && !fw_reset) {
 		netdev_err(bp->dev, "RESET_DONE not set during FW reset.\n");
@@ -10152,21 +8843,35 @@ static int bnxt_hwrm_if_change(struct bnxt *bp, bool up)
 			bp->ctx = NULL;
 			rc = bnxt_fw_init_one(bp);
 			if (rc) {
-				clear_bit(BNXT_STATE_FW_RESET_DET, &bp->state);
 				set_bit(BNXT_STATE_ABORT_ERR, &bp->state);
 				return rc;
 			}
 			bnxt_clear_int_mode(bp);
 			rc = bnxt_init_int_mode(bp);
 			if (rc) {
-				clear_bit(BNXT_STATE_FW_RESET_DET, &bp->state);
 				netdev_err(bp->dev, "init int mode failed\n");
 				return rc;
 			}
+			set_bit(BNXT_STATE_FW_RESET_DET, &bp->state);
 		}
-		rc = bnxt_cancel_reservations(bp, fw_reset);
+		if (BNXT_NEW_RM(bp)) {
+			struct bnxt_hw_resc *hw_resc = &bp->hw_resc;
+
+			rc = bnxt_hwrm_func_resc_qcaps(bp, true);
+			hw_resc->resv_cp_rings = 0;
+			hw_resc->resv_stat_ctxs = 0;
+			hw_resc->resv_irqs = 0;
+			hw_resc->resv_tx_rings = 0;
+			hw_resc->resv_rx_rings = 0;
+			hw_resc->resv_hw_ring_grps = 0;
+			hw_resc->resv_vnics = 0;
+			if (!fw_reset) {
+				bp->tx_nr_rings = 0;
+				bp->rx_nr_rings = 0;
+			}
+		}
 	}
-	return rc;
+	return 0;
 }
 
 static int bnxt_hwrm_port_led_qcaps(struct bnxt *bp)
@@ -10356,7 +9061,7 @@ static bool bnxt_eee_config_ok(struct bnxt *bp)
 	struct ethtool_eee *eee = &bp->eee;
 	struct bnxt_link_info *link_info = &bp->link_info;
 
-	if (!(bp->phy_flags & BNXT_PHY_FL_EEE_CAP))
+	if (!(bp->flags & BNXT_FLAG_EEE_CAP))
 		return true;
 
 	if (eee->eee_enabled) {
@@ -10451,35 +9156,9 @@ static void bnxt_preset_reg_win(struct bnxt *bp)
 
 static int bnxt_init_dflt_ring_mode(struct bnxt *bp);
 
-static int bnxt_reinit_after_abort(struct bnxt *bp)
-{
-	int rc;
-
-	if (test_bit(BNXT_STATE_IN_FW_RESET, &bp->state))
-		return -EBUSY;
-
-	if (bp->dev->reg_state == NETREG_UNREGISTERED)
-		return -ENODEV;
-
-	rc = bnxt_fw_init_one(bp);
-	if (!rc) {
-		bnxt_clear_int_mode(bp);
-		rc = bnxt_init_int_mode(bp);
-		if (!rc) {
-			bnxt_dl_health_fw_status_update(bp, true);
-			clear_bit(BNXT_STATE_ABORT_ERR, &bp->state);
-			set_bit(BNXT_STATE_FW_RESET_DET, &bp->state);
-		}
-	}
-	return rc;
-}
-
 static int __bnxt_open_nic(struct bnxt *bp, bool irq_re_init, bool link_re_init)
 {
 	int rc = 0;
-
-	netif_info(bp, ifup, bp->dev, "Opening irq: %d link: %d\n",
-		   irq_re_init, link_re_init);
 
 	bnxt_preset_reg_win(bp);
 	netif_carrier_off(bp->dev);
@@ -10506,11 +9185,6 @@ static int __bnxt_open_nic(struct bnxt *bp, bool irq_re_init, bool link_re_init)
 		netdev_err(bp->dev, "bnxt_alloc_mem err: %x\n", rc);
 		goto open_err_free_mem;
 	}
-
-	if (BNXT_TRUFLOW_EN(bp))
-		bp->get_pkt_dev = bnxt_tf_get_pkt_dev;
-	else
-		bp->get_pkt_dev = bnxt_get_pkt_dev;
 
 	if (irq_re_init) {
 		bnxt_init_napi(bp);
@@ -10547,14 +9221,6 @@ static int __bnxt_open_nic(struct bnxt *bp, bool irq_re_init, bool link_re_init)
 	if (irq_re_init)
 		udp_tunnel_get_rx_info(bp->dev);
 
-#ifdef HAVE_XDP_FRAME
-	if (bp->tx_nr_rings_xdp < num_possible_cpus()) {
-		if (!static_key_enabled(&bnxt_xdp_locking_key))
-			static_branch_enable(&bnxt_xdp_locking_key);
-	} else if (static_key_enabled(&bnxt_xdp_locking_key)) {
-		static_branch_disable(&bnxt_xdp_locking_key);
-	}
-#endif
 	set_bit(BNXT_STATE_OPEN, &bp->state);
 	bnxt_enable_int(bp);
 	/* Enable TX queues */
@@ -10566,8 +9232,6 @@ static int __bnxt_open_nic(struct bnxt *bp, bool irq_re_init, bool link_re_init)
 	/* VF-reps may need to be re-opened after the PF is re-opened */
 	if (BNXT_PF(bp))
 		bnxt_vf_reps_open(bp);
-	bnxt_ptp_init_rtc(bp, true);
-	bnxt_ptp_cfg_tstamp_filters(bp);
 	return 0;
 
 open_err_irq:
@@ -10615,10 +9279,8 @@ int bnxt_half_open_nic(struct bnxt *bp)
 		netdev_err(bp->dev, "bnxt_alloc_mem err: %x\n", rc);
 		goto half_open_err;
 	}
-	set_bit(BNXT_STATE_HALF_OPEN, &bp->state);
-	rc = bnxt_init_nic(bp, true);
+	rc = bnxt_init_nic(bp, false);
 	if (rc) {
-		clear_bit(BNXT_STATE_HALF_OPEN, &bp->state);
 		netdev_err(bp->dev, "bnxt_init_nic err: %x\n", rc);
 		goto half_open_err;
 	}
@@ -10626,7 +9288,7 @@ int bnxt_half_open_nic(struct bnxt *bp)
 
 half_open_err:
 	bnxt_free_skbs(bp);
-	bnxt_free_mem(bp, true);
+	bnxt_free_mem(bp, false);
 	dev_close(bp->dev);
 	return rc;
 }
@@ -10636,10 +9298,9 @@ half_open_err:
  */
 void bnxt_half_close_nic(struct bnxt *bp)
 {
-	bnxt_hwrm_resource_free(bp, false, true);
+	bnxt_hwrm_resource_free(bp, false, false);
 	bnxt_free_skbs(bp);
-	bnxt_free_mem(bp, true);
-	clear_bit(BNXT_STATE_HALF_OPEN, &bp->state);
+	bnxt_free_mem(bp, false);
 }
 
 static int bnxt_open(struct net_device *dev)
@@ -10648,14 +9309,8 @@ static int bnxt_open(struct net_device *dev)
 	int rc;
 
 	if (test_bit(BNXT_STATE_ABORT_ERR, &bp->state)) {
-		rc = bnxt_reinit_after_abort(bp);
-		if (rc) {
-			if (rc == -EBUSY)
-				netdev_err(bp->dev, "A previous firmware reset has not completed, aborting\n");
-			else
-				netdev_err(bp->dev, "Failed to reinitialize after aborted firmware reset\n");
-			return -ENODEV;
-		}
+		netdev_err(bp->dev, "A previous firmware reset did not complete, aborting\n");
+		return -ENODEV;
 	}
 
 	rc = bnxt_hwrm_if_change(bp, true);
@@ -10691,17 +9346,9 @@ static void bnxt_get_ring_stats(struct bnxt *bp,
 static void __bnxt_close_nic(struct bnxt *bp, bool irq_re_init,
 			     bool link_re_init)
 {
-	netif_info(bp, ifdown, bp->dev, "Closing irq: %d link: %d\n",
-		   irq_re_init, link_re_init);
-
 	/* Close the VF-reps before closing PF */
-	if (BNXT_PF(bp)) {
-		if (bnxt_tc_is_switchdev_mode(bp))
-			bnxt_vf_reps_close(bp);
-	}
-
-	bnxt_debug_dev_exit(bp);
-	bnxt_dbr_cancel(bp);
+	if (BNXT_PF(bp))
+		bnxt_vf_reps_close(bp);
 
 	/* Change device state to avoid TX queue wake up's */
 	bnxt_tx_disable(bp);
@@ -10716,6 +9363,7 @@ static void __bnxt_close_nic(struct bnxt *bp, bool irq_re_init,
 
 	/* TODO CHIMP_FW: Link/PHY related cleanup if (link_re_init) */
 
+	bnxt_debug_dev_exit(bp);
 	bnxt_disable_napi(bp);
 	del_timer_sync(&bp->timer);
 	bnxt_free_skbs(bp);
@@ -10833,7 +9481,7 @@ static int bnxt_ioctl(struct net_device *dev, struct ifreq *ifr, int cmd)
 	case SIOCGMIIPHY:
 		mdio->phy_id = bp->link_info.phy_addr;
 
-		fallthrough;
+		/* fallthru */
 	case SIOCGMIIREG: {
 		u16 mii_regval = 0;
 
@@ -10894,7 +9542,6 @@ static void bnxt_get_ring_stats(struct bnxt *bp,
 
 		stats->tx_dropped += le64_to_cpu(hw_stats->tx_drop_pkts);
 	}
-	mutex_unlock(&bp->sriov_lock);
 }
 
 static void bnxt_add_prev_stats(struct bnxt *bp,
@@ -10908,7 +9555,6 @@ static void bnxt_add_prev_stats(struct bnxt *bp,
 	stats->tx_bytes += prev_stats->tx_bytes;
 	stats->rx_missed_errors += prev_stats->rx_missed_errors;
 	stats->multicast += prev_stats->multicast;
-	stats->rx_dropped += prev_stats->rx_dropped;
 	stats->tx_dropped += prev_stats->tx_dropped;
 }
 
@@ -11020,7 +9666,7 @@ static void bnxt_set_rx_mode(struct net_device *dev)
 		  CFA_L2_SET_RX_MASK_REQ_MASK_ALL_MCAST |
 		  CFA_L2_SET_RX_MASK_REQ_MASK_BCAST);
 
-	if (dev->flags & IFF_PROMISC)
+	if ((dev->flags & IFF_PROMISC) && bnxt_promisc_ok(bp))
 		mask |= CFA_L2_SET_RX_MASK_REQ_MASK_PROMISCUOUS;
 
 	uc_update = bnxt_uc_list_updated(bp);
@@ -11030,7 +9676,7 @@ static void bnxt_set_rx_mode(struct net_device *dev)
 	if (dev->flags & IFF_ALLMULTI) {
 		mask |= CFA_L2_SET_RX_MASK_REQ_MASK_ALL_MCAST;
 		vnic->mc_list_count = 0;
-	} else if (dev->flags & IFF_MULTICAST) {
+	} else {
 		mc_update = bnxt_mc_list_updated(bp, &mask);
 	}
 
@@ -11088,32 +9734,18 @@ static int bnxt_cfg_rx_mode(struct bnxt *bp)
 	for (i = 1, off = 0; i < vnic->uc_filter_count; i++, off += ETH_ALEN) {
 		rc = bnxt_hwrm_set_vnic_filter(bp, 0, i, vnic->uc_list + off);
 		if (rc) {
-			if (BNXT_VF(bp) && rc == -ENODEV) {
-				if (!test_and_set_bit(BNXT_STATE_L2_FILTER_RETRY, &bp->state))
-					netdev_warn(bp->dev, "Cannot configure L2 filters while PF is unavailable, will retry\n");
-				else
-					netdev_dbg(bp->dev, "PF still unavailable while configuring L2 filters.\n");
-				rc = 0;
-			} else {
-				netdev_err(bp->dev, "HWRM vnic filter failure rc: %x\n", rc);
-			}
+			netdev_err(bp->dev, "HWRM vnic filter failure rc: %x\n",
+				   rc);
 			vnic->uc_filter_count = i;
 			return rc;
 		}
 	}
-	if (test_and_clear_bit(BNXT_STATE_L2_FILTER_RETRY, &bp->state))
-		netdev_notice(bp->dev, "Retry of L2 filter configuration successful.\n");
-
 
 skip_uc:
-	if ((vnic->rx_mask & CFA_L2_SET_RX_MASK_REQ_MASK_PROMISCUOUS) &&
-	    !bnxt_promisc_ok(bp))
-		vnic->rx_mask &= ~CFA_L2_SET_RX_MASK_REQ_MASK_PROMISCUOUS;
 	rc = bnxt_hwrm_cfa_l2_set_rx_mask(bp, 0);
-	if (rc && (vnic->rx_mask & CFA_L2_SET_RX_MASK_REQ_MASK_MCAST)) {
+	if (rc && vnic->mc_list_count) {
 		netdev_info(bp->dev, "Failed setting MC filters rc: %d, turning on ALL_MCAST mode\n",
 			    rc);
-		vnic->rx_mask &= ~CFA_L2_SET_RX_MASK_REQ_MASK_MCAST;
 		vnic->rx_mask |= CFA_L2_SET_RX_MASK_REQ_MASK_ALL_MCAST;
 		vnic->mc_list_count = 0;
 		rc = bnxt_hwrm_cfa_l2_set_rx_mask(bp, 0);
@@ -11152,9 +9784,6 @@ static bool bnxt_rfs_supported(struct bnxt *bp)
 			return true;
 		return false;
 	}
-	/* 212 firmware is broken for aRFS */
-	if (BNXT_FW_MAJ(bp) == 212)
-		return false;
 	if (BNXT_PF(bp) && !BNXT_CHIP_TYPE_NITRO_A0(bp))
 		return true;
 	if (bp->flags & BNXT_FLAG_NEW_RSS_CAP)
@@ -11215,14 +9844,8 @@ static netdev_features_t bnxt_fix_features(struct net_device *dev,
 	if ((features & NETIF_F_NTUPLE) && !bnxt_rfs_capable(bp))
 		features &= ~NETIF_F_NTUPLE;
 
-	if ((bp->flags & BNXT_FLAG_NO_AGG_RINGS) ||
-	    !BNXT_TPA_MTU_OK(bp))
+	if (bp->flags & BNXT_FLAG_NO_AGG_RINGS)
 		features &= ~(NETIF_F_LRO | NETIF_F_GRO_HW);
-
-#ifdef HAVE_XDP_MULTI_BUFF
-	if (bnxt_enabled_xdp(bp))
-		features &= ~(NETIF_F_LRO | NETIF_F_GRO_HW);
-#endif
 
 	if (!(features & NETIF_F_GRO))
 		features &= ~NETIF_F_GRO_HW;
@@ -11252,7 +9875,6 @@ static netdev_features_t bnxt_fix_features(struct net_device *dev,
 		}
 	}
 #endif
-
 	return features;
 }
 
@@ -11344,13 +9966,15 @@ static int bnxt_dbg_hwrm_ring_info_get(struct bnxt *bp, u8 ring_type,
 
 static void bnxt_dump_tx_sw_state(struct bnxt_napi *bnapi)
 {
-	struct bnxt_tx_ring_info *txr;
-	int i = bnapi->index, j;
+	struct bnxt_tx_ring_info *txr = bnapi->tx_ring;
+	int i = bnapi->index;
 
-	bnxt_for_each_napi_tx(j, bnapi, txr)
-		netdev_info(bnapi->bp->dev, "[%d]: tx{fw_ring: %d prod: %x cons: %x}\n",
-			    i, txr->tx_ring_struct.fw_ring_id, txr->tx_prod,
-			    txr->tx_cons);
+	if (!txr)
+		return;
+
+	netdev_info(bnapi->bp->dev, "[%d]: tx{fw_ring: %d prod: %x cons: %x}\n",
+		    i, txr->tx_ring_struct.fw_ring_id, txr->tx_prod,
+		    txr->tx_cons);
 }
 
 static void bnxt_dump_rx_sw_state(struct bnxt_napi *bnapi)
@@ -11396,8 +10020,17 @@ static void bnxt_reset_task(struct bnxt *bp, bool silent)
 	if (!silent)
 		bnxt_dbg_dump_states(bp);
 	if (netif_running(bp->dev)) {
-		bnxt_close_nic(bp, !silent, false);
-		bnxt_open_nic(bp, !silent, false);
+		int rc;
+
+		if (silent) {
+			bnxt_close_nic(bp, false, false);
+			bnxt_open_nic(bp, false, false);
+		} else {
+			bnxt_ulp_stop(bp);
+			bnxt_close_nic(bp, true, false);
+			rc = bnxt_open_nic(bp, true, false);
+			bnxt_ulp_start(bp, rc);
+		}
 	}
 }
 
@@ -11418,26 +10051,20 @@ static void bnxt_fw_health_check(struct bnxt *bp)
 	if (!fw_health->enabled || test_bit(BNXT_STATE_IN_FW_RESET, &bp->state))
 		return;
 
-	/* Make sure it is enabled before checking the tmr_counter */
-	smp_mb();
 	if (fw_health->tmr_counter) {
 		fw_health->tmr_counter--;
 		return;
 	}
 
 	val = bnxt_fw_health_readl(bp, BNXT_FW_HEARTBEAT_REG);
-	if (val == fw_health->last_fw_heartbeat) {
-		fw_health->arrests++;
+	if (val == fw_health->last_fw_heartbeat)
 		goto fw_reset;
-	}
 
 	fw_health->last_fw_heartbeat = val;
 
 	val = bnxt_fw_health_readl(bp, BNXT_FW_RESET_CNT_REG);
-	if (val != fw_health->last_fw_reset_cnt) {
-		fw_health->discoveries++;
+	if (val != fw_health->last_fw_reset_cnt)
 		goto fw_reset;
-	}
 
 	fw_health->tmr_counter = fw_health->tmr_multiplier;
 	return;
@@ -11451,7 +10078,6 @@ static void bnxt_timer(struct timer_list *t)
 {
 	struct bnxt *bp = from_timer(bp, t, timer);
 	struct net_device *dev = bp->dev;
-	bool queue_work = false;
 
 	if (!netif_running(dev) || !test_bit(BNXT_STATE_OPEN, &bp->state))
 		return;
@@ -11465,12 +10091,12 @@ static void bnxt_timer(struct timer_list *t)
 	if (bp->link_info.link_up && (bp->flags & BNXT_FLAG_PORT_STATS) &&
 	    bp->stats_coal_ticks) {
 		set_bit(BNXT_PERIODIC_STATS_SP_EVENT, &bp->sp_event);
-		queue_work = true;
+		bnxt_queue_sp_work(bp);
 	}
 
 	if (bnxt_tc_flower_enabled(bp)) {
 		set_bit(BNXT_FLOW_STATS_SP_EVENT, &bp->sp_event);
-		queue_work = true;
+		bnxt_queue_sp_work(bp);
 	}
 
 	if (bp->link_info.phy_retry) {
@@ -11479,17 +10105,14 @@ static void bnxt_timer(struct timer_list *t)
 			netdev_warn(bp->dev, "failed to update phy settings after maximum retries.\n");
 		} else {
 			set_bit(BNXT_UPDATE_PHY_SP_EVENT, &bp->sp_event);
-			queue_work = true;
+			bnxt_queue_sp_work(bp);
 		}
 	}
 
 	if ((bp->flags & BNXT_FLAG_CHIP_P5) && netif_carrier_ok(dev)) {
 		set_bit(BNXT_RING_COAL_NOW_SP_EVENT, &bp->sp_event);
-		queue_work = true;
-	}
-
-	if (queue_work)
 		bnxt_queue_sp_work(bp);
+	}
 bnxt_restart_timer:
 	mod_timer(&bp->timer, jiffies + bp->current_interval);
 }
@@ -11527,23 +10150,15 @@ static void bnxt_fw_reset_close(struct bnxt *bp)
 	/* When firmware is fatal state, disable PCI device to prevent
 	 * any potential bad DMAs before freeing kernel memory.
 	 */
-	if (test_bit(BNXT_STATE_FW_FATAL_COND, &bp->state)) {
-		u16 val = 0;
-
-		pci_read_config_word(bp->pdev, PCI_SUBSYSTEM_ID, &val);
-		if (val == 0xffff)
-			bp->fw_reset_min_dsecs = 0;
-		bnxt_tx_disable(bp);
-		bnxt_disable_napi(bp);
-		bnxt_disable_int_sync(bp);
-		bnxt_free_irq(bp);
-		bnxt_clear_int_mode(bp);
+	if (test_bit(BNXT_STATE_FW_FATAL_COND, &bp->state))
 		pci_disable_device(bp->pdev);
 	bnxt_clear_int_mode(bp);
 	bnxt_hwrm_func_drv_unrgtr(bp);
 	if (pci_is_enabled(bp->pdev))
 		pci_disable_device(bp->pdev);
 	bnxt_free_ctx_mem(bp);
+	kfree(bp->ctx);
+	bp->ctx = NULL;
 }
 
 static bool is_bnxt_fw_ok(struct bnxt *bp)
@@ -11570,28 +10185,16 @@ static bool is_bnxt_fw_ok(struct bnxt *bp)
 static void bnxt_force_fw_reset(struct bnxt *bp)
 {
 	struct bnxt_fw_health *fw_health = bp->fw_health;
-	struct bnxt_ptp_cfg *ptp = bp->ptp_cfg;
 	u32 wait_dsecs;
 
 	if (!test_bit(BNXT_STATE_OPEN, &bp->state) ||
 	    test_bit(BNXT_STATE_IN_FW_RESET, &bp->state))
 		return;
 
-	if (ptp) {
-#ifdef HAVE_IEEE1588_SUPPORT
-		bnxt_save_pre_reset_ts(bp);
-		spin_lock_bh(&bp->ptp_cfg->ptp_lock);
-#endif
-		set_bit(BNXT_STATE_IN_FW_RESET, &bp->state);
-#ifdef HAVE_IEEE1588_SUPPORT
-		spin_unlock_bh(&bp->ptp_cfg->ptp_lock);
-#endif
-	} else {
-		set_bit(BNXT_STATE_IN_FW_RESET, &bp->state);
-	}
+	set_bit(BNXT_STATE_IN_FW_RESET, &bp->state);
 	bnxt_fw_reset_close(bp);
 	wait_dsecs = fw_health->master_func_wait_dsecs;
-	if (fw_health->primary) {
+	if (fw_health->master) {
 		if (fw_health->flags & ERROR_RECOVERY_QCFG_RESP_FLAGS_CO_CPU)
 			wait_dsecs = 0;
 		bp->fw_reset_state = BNXT_FW_RESET_STATE_RESET_FW;
@@ -11643,21 +10246,9 @@ void bnxt_fw_reset(struct bnxt *bp)
 	bnxt_rtnl_lock_sp(bp);
 	if (test_bit(BNXT_STATE_OPEN, &bp->state) &&
 	    !test_bit(BNXT_STATE_IN_FW_RESET, &bp->state)) {
-		struct bnxt_ptp_cfg *ptp = bp->ptp_cfg;
 		int n = 0, tmo;
 
-		if (ptp) {
-#ifdef HAVE_IEEE1588_SUPPORT
-			bnxt_save_pre_reset_ts(bp);
-			spin_lock_bh(&bp->ptp_cfg->ptp_lock);
-#endif
-			set_bit(BNXT_STATE_IN_FW_RESET, &bp->state);
-#ifdef HAVE_IEEE1588_SUPPORT
-			spin_unlock_bh(&bp->ptp_cfg->ptp_lock);
-#endif
-		} else {
-			set_bit(BNXT_STATE_IN_FW_RESET, &bp->state);
-		}
+		set_bit(BNXT_STATE_IN_FW_RESET, &bp->state);
 		if (bp->pf.active_vfs &&
 		    !test_bit(BNXT_STATE_FW_FATAL_COND, &bp->state))
 			n = bnxt_get_registered_vfs(bp);
@@ -11691,38 +10282,6 @@ fw_reset_exit:
 	bnxt_rtnl_unlock_sp(bp);
 }
 
-static bool bnxt_has_missed_cp(struct bnxt *bp, struct bnxt_napi *bnapi,
-			       struct bnxt_cp_ring_info *cpr, bool nq)
-{
-	u32 val[2];
-
-	if (!cpr->bnapi || cpr->has_more_work || !bnxt_has_work(bp, cpr))
-		return false;
-
-	if (cpr->cp_raw_cons != cpr->last_cp_raw_cons) {
-		cpr->last_cp_raw_cons = cpr->cp_raw_cons;
-		return false;
-	}
-
-	cpr->sw_stats->cmn.missed_irqs++;
-
-	if (!bp->chip_rev) {
-		u32 fw_ring_id = cpr->cp_ring_struct.fw_ring_id;
-
-		if (!nq)
-			bnxt_dbg_hwrm_ring_info_get(bp, DBG_RING_INFO_GET_REQ_RING_TYPE_L2_CMPL,
-						    fw_ring_id, &val[0], &val[1]);
-		else
-			netdev_err(bp->dev, "Unable to recover missed irq!\n");
-	} else {
-		local_bh_disable();
-		napi_schedule(&bnapi->napi);
-		local_bh_enable();
-	}
-
-	return true;
-}
-
 static void bnxt_chk_missed_irq(struct bnxt *bp)
 {
 	int i;
@@ -11733,26 +10292,24 @@ static void bnxt_chk_missed_irq(struct bnxt *bp)
 	for (i = 0; i < bp->cp_nr_rings; i++) {
 		struct bnxt_napi *bnapi = bp->bnapi[i];
 		struct bnxt_cp_ring_info *cpr;
+		u32 fw_ring_id;
 		int j;
 
 		if (!bnapi)
 			continue;
 
 		cpr = &bnapi->cp_ring;
-		if (bnxt_has_missed_cp(bp, bnapi, cpr, true)) {
-			netdev_warn(bp->dev,
-				    "Recovering missed irq [%d]: raw_cons: %x\n",
-				    i, cpr->cp_raw_cons);
-			continue;
-		}
+		for (j = 0; j < 2; j++) {
+			struct bnxt_cp_ring_info *cpr2 = cpr->cp_ring_arr[j];
+			u32 val[2];
 
-		for (j = 0; j < cpr->cp_ring_count; j++) {
-			struct bnxt_cp_ring_info *cpr2 = &cpr->cp_ring_arr[j];
+			if (!cpr2 || cpr2->has_more_work ||
+			    !bnxt_has_work(bp, cpr2))
+				continue;
 
-			if (bnxt_has_missed_cp(bp, bnapi, cpr2, false)) {
-				netdev_warn(bp->dev,
-					    "Recovering missed irq [%d.%d]: raw_cons: %x\n",
-					    i, j, cpr2->cp_raw_cons);
+			if (cpr2->cp_raw_cons != cpr2->last_cp_raw_cons) {
+				cpr2->last_cp_raw_cons = cpr2->cp_raw_cons;
+				continue;
 			}
 			fw_ring_id = cpr2->cp_ring_struct.fw_ring_id;
 			bnxt_dbg_hwrm_ring_info_get(bp,
@@ -11783,20 +10340,21 @@ static void bnxt_sp_task(struct work_struct *work)
 		bnxt_cfg_ntp_filters(bp);
 	if (test_and_clear_bit(BNXT_HWRM_EXEC_FWD_REQ_SP_EVENT, &bp->sp_event))
 		bnxt_hwrm_exec_fwd_req(bp);
-#ifndef HAVE_UDP_TUNNEL_NIC
+	if (test_and_clear_bit(BNXT_HWRM_PF_UNLOAD_SP_EVENT, &bp->sp_event))
+		netdev_info(bp->dev, "Receive PF driver unload event!\n");
 	if (test_and_clear_bit(BNXT_VXLAN_ADD_PORT_SP_EVENT, &bp->sp_event)) {
-		if (bnxt_hwrm_tunnel_dst_port_alloc(bp, bp->vxlan_port_pending,
-				TUNNEL_DST_PORT_FREE_REQ_TUNNEL_TYPE_VXLAN))
-			atomic_set(&bp->vxlan_port_cnt, 0);
+		bnxt_hwrm_tunnel_dst_port_alloc(
+			bp, bp->vxlan_port,
+			TUNNEL_DST_PORT_FREE_REQ_TUNNEL_TYPE_VXLAN);
 	}
 	if (test_and_clear_bit(BNXT_VXLAN_DEL_PORT_SP_EVENT, &bp->sp_event)) {
 		bnxt_hwrm_tunnel_dst_port_free(
 			bp, TUNNEL_DST_PORT_FREE_REQ_TUNNEL_TYPE_VXLAN);
 	}
 	if (test_and_clear_bit(BNXT_GENEVE_ADD_PORT_SP_EVENT, &bp->sp_event)) {
-		if (bnxt_hwrm_tunnel_dst_port_alloc(bp, bp->nge_port_pending,
-				TUNNEL_DST_PORT_FREE_REQ_TUNNEL_TYPE_GENEVE))
-			atomic_set(&bp->nge_port_cnt, 0);
+		bnxt_hwrm_tunnel_dst_port_alloc(
+			bp, bp->nge_port,
+			TUNNEL_DST_PORT_FREE_REQ_TUNNEL_TYPE_GENEVE);
 	}
 	if (test_and_clear_bit(BNXT_GENEVE_DEL_PORT_SP_EVENT, &bp->sp_event)) {
 		bnxt_hwrm_tunnel_dst_port_free(
@@ -11847,17 +10405,6 @@ static void bnxt_sp_task(struct work_struct *work)
 	if (test_and_clear_bit(BNXT_RING_COAL_NOW_SP_EVENT, &bp->sp_event))
 		bnxt_chk_missed_irq(bp);
 
-#if !defined HAVE_PTP_DO_AUX_WORK
-	if (test_and_clear_bit(BNXT_PTP_CURRENT_TIME_EVENT, &bp->sp_event))
-		bnxt_ptp_timer(bp);
-#endif
-
-	if (test_and_clear_bit(BNXT_FW_ECHO_REQUEST_SP_EVENT, &bp->sp_event))
-		bnxt_fw_echo_reply(bp);
-
-	if (test_and_clear_bit(BNXT_VF_CFG_CHNG_SP_EVENT, &bp->sp_event))
-		bnxt_update_vf_cfg(bp);
-
 	/* These functions below will clear BNXT_STATE_IN_SP_TASK.  They
 	 * must be the last functions to be called before exiting.
 	 */
@@ -11872,35 +10419,32 @@ static void bnxt_sp_task(struct work_struct *work)
 
 	if (test_and_clear_bit(BNXT_FW_EXCEPTION_SP_EVENT, &bp->sp_event)) {
 		if (!is_bnxt_fw_ok(bp))
-			bnxt_devlink_health_fw_report(bp);
+			bnxt_devlink_health_report(bp,
+						   BNXT_FW_EXCEPTION_SP_EVENT);
 	}
 
 	smp_mb__before_atomic();
 	clear_bit(BNXT_STATE_IN_SP_TASK, &bp->state);
 }
 
-static void _bnxt_get_max_rings(struct bnxt *bp, int *max_rx, int *max_tx,
-				int *max_cp);
-
 /* Under rtnl_lock */
 int bnxt_check_rings(struct bnxt *bp, int tx, int rx, bool sh, int tcs,
 		     int tx_xdp)
 {
-	int max_rx, max_tx, max_cp, tx_sets = 1, tx_cp;
+	int max_rx, max_tx, tx_sets = 1;
 	int tx_rings_needed, stats;
 	int rx_rings = rx;
-	int cp, vnics;
+	int cp, vnics, rc;
 
 	if (tcs)
 		tx_sets = tcs;
 
-	_bnxt_get_max_rings(bp, &max_rx, &max_tx, &max_cp);
+	rc = bnxt_get_max_rings(bp, &max_rx, &max_tx, sh);
+	if (rc)
+		return rc;
 
-	if (max_rx < rx_rings)
+	if (max_rx < rx)
 		return -ENOMEM;
-
-	if (bp->flags & BNXT_FLAG_AGG_RINGS)
-		rx_rings <<= 1;
 
 	tx_rings_needed = tx * tx_sets + tx_xdp;
 	if (max_tx < tx_rings_needed)
@@ -11908,12 +10452,11 @@ int bnxt_check_rings(struct bnxt *bp, int tx, int rx, bool sh, int tcs,
 
 	vnics = 1;
 	if ((bp->flags & (BNXT_FLAG_RFS | BNXT_FLAG_CHIP_P5)) == BNXT_FLAG_RFS)
-		vnics += rx;
+		vnics += rx_rings;
 
-	tx_cp = __bnxt_num_tx_to_cp(bp, tx_rings_needed, tx_sets, tx_xdp);
-	cp = sh ? max_t(int, tx_cp, rx) : tx_cp + rx;
-	if (max_cp < cp)
-		return -ENOMEM;
+	if (bp->flags & BNXT_FLAG_AGG_RINGS)
+		rx_rings <<= 1;
+	cp = sh ? max_t(int, tx_rings_needed, rx) : tx_rings_needed + rx;
 	stats = cp;
 	if (BNXT_NEW_RM(bp)) {
 		cp += bnxt_get_ulp_msix_num(bp);
@@ -11951,13 +10494,7 @@ static void bnxt_cleanup_pci(struct bnxt *bp)
 
 static void bnxt_init_dflt_coal(struct bnxt *bp)
 {
-	struct bnxt_coal_cap *coal_cap = &bp->coal_cap;
 	struct bnxt_coal *coal;
-	u16 flags = 0;
-
-	if (coal_cap->cmpl_params &
-	    RING_AGGINT_QCAPS_RESP_CMPL_PARAMS_TIMER_RESET)
-		flags |= RING_CMPL_RING_CFG_AGGINT_PARAMS_REQ_FLAGS_TIMER_RESET;
 
 	/* Tick values in micro seconds.
 	 * 1 coal_buf x bufs_per_record = 1 completion record.
@@ -11970,7 +10507,6 @@ static void bnxt_init_dflt_coal(struct bnxt *bp)
 	coal->idle_thresh = 50;
 	coal->bufs_per_record = 2;
 	coal->budget = 64;		/* NAPI budget */
-	coal->flags = flags;
 
 	coal = &bp->tx_coal;
 	coal->coal_ticks = 28;
@@ -11978,7 +10514,6 @@ static void bnxt_init_dflt_coal(struct bnxt *bp)
 	coal->coal_ticks_irq = 2;
 	coal->coal_bufs_irq = 2;
 	coal->bufs_per_record = 1;
-	coal->flags = flags;
 
 	bp->stats_coal_ticks = BNXT_DEF_STATS_COAL_TICKS;
 }
@@ -12005,7 +10540,6 @@ static int bnxt_fw_init_one_p1(struct bnxt *bp)
 	int rc;
 
 	bp->fw_cap = 0;
-	bp->fw_dbg_cap = 0;
 	rc = bnxt_hwrm_ver_get(bp);
 	if (rc)
 		return rc;
@@ -12034,10 +10568,8 @@ static int bnxt_fw_init_one_p2(struct bnxt *bp)
 {
 	int rc;
 
-	bp->max_tc = 0;
-	bp->max_lltc = 0;
 	/* Get the MAX capabilities for this function */
-	rc = bnxt_hwrm_func_qcaps(bp, true);
+	rc = bnxt_hwrm_func_qcaps(bp);
 	if (rc) {
 		netdev_err(bp->dev, "hwrm query capability failure rc: %x\n",
 			   rc);
@@ -12061,21 +10593,11 @@ static int bnxt_fw_init_one_p2(struct bnxt *bp)
 
 	rc = bnxt_hwrm_func_rgtr_async_events(bp, NULL, 0);
 	if (rc)
-		netdev_warn(bp->dev, "crash dump mem alloc failure rc: %d\n",
-			    rc);
-	if (!rc) {
-		rc = bnxt_hwrm_crash_dump_mem_cfg(bp);
-		if (rc) {
-			bnxt_free_crash_dump_mem(bp);
-			netdev_warn(bp->dev,
-				    "hwrm crash dump mem failure rc: %d\n", rc);
-		}
-	}
+		return -ENODEV;
 
 	bnxt_hwrm_func_qcfg(bp);
 	bnxt_hwrm_vnic_qcaps(bp);
 	bnxt_hwrm_port_led_qcaps(bp);
-	bnxt_hwrm_dbr_pacing_qcfg(bp);
 	bnxt_ethtool_init(bp);
 	bnxt_dcb_init(bp);
 	return 0;
@@ -12119,13 +10641,10 @@ static void bnxt_fw_init_one_p3(struct bnxt *bp)
 	bnxt_set_dflt_rfs(bp);
 
 	bnxt_get_wol_settings(bp);
-	if (bp->flags & BNXT_FLAG_WOL_CAP) {
-		netif_info(bp, wol, bp->dev, "WOL device wakeup: %d\n",
-			   (u32)bp->wol);
+	if (bp->flags & BNXT_FLAG_WOL_CAP)
 		device_set_wakeup_enable(&pdev->dev, bp->wol);
-	} else {
+	else
 		device_set_wakeup_capable(&pdev->dev, false);
-	}
 
 	bnxt_hwrm_set_cache_line_size(bp, cache_line_size());
 	bnxt_hwrm_coal_params_qcaps(bp);
@@ -12133,7 +10652,7 @@ static void bnxt_fw_init_one_p3(struct bnxt *bp)
 
 static int bnxt_probe_phy(struct bnxt *bp, bool fw_dflt);
 
-int bnxt_fw_init_one(struct bnxt *bp)
+static int bnxt_fw_init_one(struct bnxt *bp)
 {
 	int rc;
 
@@ -12154,6 +10673,11 @@ int bnxt_fw_init_one(struct bnxt *bp)
 	if (rc)
 		return rc;
 
+	/* In case fw capabilities have changed, destroy the unneeded
+	 * reporters and create newly capable ones.
+	 */
+	bnxt_dl_fw_reporters_destroy(bp, false);
+	bnxt_dl_fw_reporters_create(bp);
 	bnxt_fw_init_one_p3(bp);
 	return 0;
 }
@@ -12190,27 +10714,6 @@ static void bnxt_fw_reset_writel(struct bnxt *bp, int reg_idx)
 	}
 }
 
-bool bnxt_hwrm_reset_permitted(struct bnxt *bp)
-{
-	struct hwrm_func_qcfg_output *resp;
-	struct hwrm_func_qcfg_input *req;
-	bool result = true; /* firmware will enforce if unknown */
-
-	if (~bp->fw_cap & BNXT_FW_CAP_HOT_RESET_IF)
-		return result;
-
-	if (hwrm_req_init(bp, req, HWRM_FUNC_QCFG))
-		return result;
-
-	req->fid = cpu_to_le16(0xffff);
-	resp = hwrm_req_hold(bp, req);
-	if (!hwrm_req_send(bp, req))
-		result = !!(le16_to_cpu(resp->flags) &
-			    FUNC_QCFG_RESP_FLAGS_HOT_RESET_ALLOWED);
-	hwrm_req_drop(bp, req);
-	return result;
-}
-
 static void bnxt_reset_all(struct bnxt *bp)
 {
 	struct bnxt_fw_health *fw_health = bp->fw_health;
@@ -12235,27 +10738,10 @@ static void bnxt_reset_all(struct bnxt *bp)
 	bp->fw_reset_timestamp = jiffies;
 }
 
-static bool bnxt_fw_reset_timeout(struct bnxt *bp)
-{
-	return time_after(jiffies, bp->fw_reset_timestamp +
-			  (bp->fw_reset_max_dsecs * HZ / 10));
-}
-
-static void bnxt_fw_reset_abort(struct bnxt *bp, int rc)
-{
-	clear_bit(BNXT_STATE_IN_FW_RESET, &bp->state);
-	if (bp->fw_reset_state != BNXT_FW_RESET_STATE_POLL_VF) {
-		bnxt_ulp_start(bp, rc);
-		bnxt_dl_health_fw_status_update(bp, false);
-	}
-	bp->fw_reset_state = 0;
-	dev_close(bp->dev);
-}
-
 static void bnxt_fw_reset_task(struct work_struct *work)
 {
 	struct bnxt *bp = container_of(work, struct bnxt, fw_reset_task.work);
-	int rc = 0;
+	int rc;
 
 	if (!test_bit(BNXT_STATE_IN_FW_RESET, &bp->state)) {
 		netdev_err(bp->dev, "bnxt_fw_reset_task() called when not in fw reset mode!\n");
@@ -12273,7 +10759,8 @@ static void bnxt_fw_reset_task(struct work_struct *work)
 				   bp->fw_reset_timestamp));
 			goto fw_reset_abort;
 		} else if (n > 0) {
-			if (bnxt_fw_reset_timeout(bp)) {
+			if (time_after(jiffies, bp->fw_reset_timestamp +
+				       (bp->fw_reset_max_dsecs * HZ / 10))) {
 				clear_bit(BNXT_STATE_IN_FW_RESET, &bp->state);
 				bp->fw_reset_state = 0;
 				netdev_err(bp->dev, "Firmware reset aborted, bnxt_get_registered_vfs() returns %d\n",
@@ -12286,9 +10773,8 @@ static void bnxt_fw_reset_task(struct work_struct *work)
 		bp->fw_reset_timestamp = jiffies;
 		rtnl_lock();
 		if (test_bit(BNXT_STATE_ABORT_ERR, &bp->state)) {
-			bnxt_fw_reset_abort(bp, rc);
 			rtnl_unlock();
-			return;
+			goto fw_reset_abort;
 		}
 		bnxt_fw_reset_close(bp);
 		if (bp->fw_cap & BNXT_FW_CAP_ERR_RECOVER_RELOAD) {
@@ -12313,7 +10799,7 @@ static void bnxt_fw_reset_task(struct work_struct *work)
 			return;
 		}
 
-		if (!bp->fw_health->primary) {
+		if (!bp->fw_health->master) {
 			u32 wait_dsecs = bp->fw_health->normal_func_wait_dsecs;
 
 			bp->fw_reset_state = BNXT_FW_RESET_STATE_ENABLE_DEV;
@@ -12329,30 +10815,18 @@ static void bnxt_fw_reset_task(struct work_struct *work)
 		bnxt_queue_fw_reset_work(bp, bp->fw_reset_min_dsecs * HZ / 10);
 		return;
 	case BNXT_FW_RESET_STATE_ENABLE_DEV:
-		bnxt_inv_fw_health_reg(bp);
-		if (test_bit(BNXT_STATE_FW_FATAL_COND, &bp->state) &&
-		    !bp->fw_reset_min_dsecs) {
-			u16 val;
+		if (test_bit(BNXT_STATE_FW_FATAL_COND, &bp->state)) {
+			u32 val;
 
-			pci_read_config_word(bp->pdev, PCI_SUBSYSTEM_ID, &val);
-			if (val == 0xffff) {
-				if (bnxt_fw_reset_timeout(bp)) {
-					netdev_err(bp->dev, "Firmware reset aborted, PCI config space invalid\n");
-					rc = -ETIMEDOUT;
-					goto fw_reset_abort;
-				}
-				bnxt_queue_fw_reset_work(bp, HZ / 1000);
-				return;
-			}
+			val = bnxt_fw_health_readl(bp,
+						   BNXT_FW_RESET_INPROG_REG);
+			if (val)
+				netdev_warn(bp->dev, "FW reset inprog %x after min wait time.\n",
+					    val);
 		}
 		clear_bit(BNXT_STATE_FW_FATAL_COND, &bp->state);
-		clear_bit(BNXT_STATE_FW_NON_FATAL_COND, &bp->state);
-		if (test_and_clear_bit(BNXT_STATE_FW_ACTIVATE_RESET, &bp->state) &&
-		    !test_bit(BNXT_STATE_FW_ACTIVATE, &bp->state))
-			bnxt_dl_remote_reload(bp);
 		if (pci_enable_device(bp->pdev)) {
 			netdev_err(bp->dev, "Cannot re-enable PCI device\n");
-			rc = -ENODEV;
 			goto fw_reset_abort;
 		}
 		pci_set_master(bp->pdev);
@@ -12362,9 +10836,10 @@ static void bnxt_fw_reset_task(struct work_struct *work)
 		bp->hwrm_cmd_timeout = SHORT_HWRM_CMD_TIMEOUT;
 		rc = __bnxt_hwrm_ver_get(bp, true);
 		if (rc) {
-			if (bnxt_fw_reset_timeout(bp)) {
+			if (time_after(jiffies, bp->fw_reset_timestamp +
+				       (bp->fw_reset_max_dsecs * HZ / 10))) {
 				netdev_err(bp->dev, "Firmware reset aborted\n");
-				goto fw_reset_abort_status;
+				goto fw_reset_abort;
 			}
 			bnxt_queue_fw_reset_work(bp, HZ / 5);
 			return;
@@ -12379,19 +10854,13 @@ static void bnxt_fw_reset_task(struct work_struct *work)
 		}
 		rc = bnxt_open(bp->dev);
 		if (rc) {
-			netdev_err(bp->dev, "bnxt_open() failed during FW reset\n");
-			bnxt_fw_reset_abort(bp, rc);
-			rtnl_unlock();
-			return;
+			netdev_err(bp->dev, "bnxt_open_nic() failed\n");
+			clear_bit(BNXT_STATE_IN_FW_RESET, &bp->state);
+			dev_close(bp->dev);
 		}
 		bnxt_ulp_irq_restart(bp, rc);
 		rtnl_unlock();
 
-		if ((bp->fw_cap & BNXT_FW_CAP_ERROR_RECOVERY) &&
-		    bp->fw_health->enabled) {
-			bp->fw_health->last_fw_reset_cnt =
-				bnxt_fw_health_readl(bp, BNXT_FW_RESET_CNT_REG);
-		}
 		bp->fw_reset_state = 0;
 		/* Make sure fw_reset_state is 0 before clearing the flag */
 		smp_mb__before_atomic();
@@ -12400,18 +10869,11 @@ static void bnxt_fw_reset_task(struct work_struct *work)
 	}
 	return;
 
-fw_reset_abort_status:
-	if (bp->fw_health->status_reliable ||
-	    (bp->fw_cap & BNXT_FW_CAP_ERROR_RECOVERY)) {
-		u32 sts = bnxt_fw_health_readl(bp, BNXT_FW_HEALTH_REG);
-
-		netdev_err(bp->dev, "fw_health_status 0x%x\n", sts);
-	}
 fw_reset_abort:
 	clear_bit(BNXT_STATE_IN_FW_RESET, &bp->state);
 	bp->fw_reset_state = 0;
 	rtnl_lock();
-	bnxt_fw_reset_abort(bp, rc);
+	dev_close(bp->dev);
 	rtnl_unlock();
 }
 
@@ -12493,13 +10955,6 @@ static int bnxt_init_board(struct pci_dev *pdev, struct net_device *dev)
 	timer_setup(&bp->timer, bnxt_timer, 0);
 	bp->current_interval = BNXT_TIMER_INTERVAL;
 
-	bp->vxlan_fw_dst_port_id = INVALID_HW_RING_ID;
-	bp->nge_fw_dst_port_id = INVALID_HW_RING_ID;
-#ifndef HAVE_UDP_TUNNEL_NIC
-	atomic_set(&bp->vxlan_port_cnt, 0);
-	atomic_set(&bp->nge_port_cnt, 0);
-#endif
-
 	clear_bit(BNXT_STATE_OPEN, &bp->state);
 	return 0;
 
@@ -12531,7 +10986,7 @@ static int bnxt_change_mac_addr(struct net_device *dev, void *p)
 	if (rc)
 		return rc;
 
-	eth_hw_addr_set(dev, addr->sa_data);
+	memcpy(dev->dev_addr, addr->sa_data, dev->addr_len);
 	if (netif_running(dev)) {
 		bnxt_close_nic(bp, false, false);
 		rc = bnxt_open_nic(bp, false, false);
@@ -12549,12 +11004,6 @@ static int bnxt_change_mtu(struct net_device *dev, int new_mtu)
 		bnxt_close_nic(bp, true, false);
 
 	dev->mtu = new_mtu;
-	/* Due to hardware limitations, turn off LRO and GRO_HW on older
-	 * P3/P4 chips if MTU > 4K.
-	 */
-	if (BNXT_CHIP_P3(bp) || BNXT_CHIP_P4(bp))
-		netdev_update_features(dev);
-
 	bnxt_set_ring_params(bp);
 
 	if (netif_running(dev))
@@ -12567,7 +11016,7 @@ int bnxt_setup_mq_tc(struct net_device *dev, u8 tc)
 {
 	struct bnxt *bp = netdev_priv(dev);
 	bool sh = false;
-	int rc, tx_cp;
+	int rc;
 
 	if (tc > bp->max_tc) {
 		netdev_err(dev, "Too many traffic classes requested: %d. Max supported is %d.\n",
@@ -12598,9 +11047,8 @@ int bnxt_setup_mq_tc(struct net_device *dev, u8 tc)
 		netdev_reset_tc(dev);
 	}
 	bp->tx_nr_rings += bp->tx_nr_rings_xdp;
-	tx_cp = bnxt_num_tx_to_cp(bp, bp->tx_nr_rings);
-	bp->cp_nr_rings = sh ? max_t(int, tx_cp, bp->rx_nr_rings) :
-			       tx_cp + bp->rx_nr_rings;
+	bp->cp_nr_rings = sh ? max_t(int, bp->tx_nr_rings, bp->rx_nr_rings) :
+			       bp->tx_nr_rings + bp->rx_nr_rings;
 
 	if (netif_running(bp->dev))
 		return bnxt_open_nic(bp, true, false);
@@ -12613,7 +11061,8 @@ static int bnxt_setup_tc_block_cb(enum tc_setup_type type, void *type_data,
 {
 	struct bnxt *bp = cb_priv;
 
-	if (!bnxt_tc_flower_enabled(bp))
+	if (!bnxt_tc_flower_enabled(bp) ||
+	    !tc_cls_can_offload_and_chain0(bp->dev, type_data))
 		return -EOPNOTSUPP;
 
 	switch (type) {
@@ -12653,8 +11102,6 @@ static int bnxt_setup_tc(struct net_device *dev, enum tc_setup_type type,
 static bool bnxt_fltr_match(struct bnxt_ntuple_filter *f1,
 			    struct bnxt_ntuple_filter *f2)
 {
-	struct bnxt_flow_masks *masks1 = &f1->fmasks;
-	struct bnxt_flow_masks *masks2 = &f2->fmasks;
 	struct flow_keys *keys1 = &f1->fkeys;
 	struct flow_keys *keys2 = &f2->fkeys;
 
@@ -12726,13 +11173,10 @@ static int bnxt_rx_flow_steer(struct net_device *dev, const struct sk_buff *skb,
 		rc = -EPROTONOSUPPORT;
 		goto err_free;
 	}
-	new_fltr->fmasks = BNXT_FLOW_IPV4_MASK_ALL;
-	if (fkeys->basic.n_proto == htons(ETH_P_IPV6)) {
-		if (bp->hwrm_spec_code < 0x10601) {
-			rc = -EPROTONOSUPPORT;
-			goto err_free;
-		}
-		new_fltr->fmasks = BNXT_FLOW_IPV6_MASK_ALL;
+	if (fkeys->basic.n_proto == htons(ETH_P_IPV6) &&
+	    bp->hwrm_spec_code < 0x10601) {
+		rc = -EPROTONOSUPPORT;
+		goto err_free;
 	}
 	if ((fkeys->control.flags & FLOW_DIS_ENCAPSULATION) &&
 	    bp->hwrm_spec_code < 0x10601) {
@@ -12824,8 +11268,6 @@ static void bnxt_cfg_ntp_filters(struct bnxt *bp)
 			}
 		}
 	}
-	if (test_and_clear_bit(BNXT_HWRM_PF_UNLOAD_SP_EVENT, &bp->sp_event))
-		netdev_info(bp->dev, "Receive PF driver unload event!");
 }
 
 #else
@@ -12849,22 +11291,23 @@ static void bnxt_udp_tunnel_add(struct net_device *dev,
 
 	switch (ti->type) {
 	case UDP_TUNNEL_TYPE_VXLAN:
-		if (atomic_read(&bp->vxlan_port_cnt) &&
-		    bp->vxlan_port != ti->port)
+		if (bp->vxlan_port_cnt && bp->vxlan_port != ti->port)
 			return;
 
-		if (atomic_inc_return(&bp->vxlan_port_cnt) == 1) {
-			bp->vxlan_port_pending = ti->port;
+		bp->vxlan_port_cnt++;
+		if (bp->vxlan_port_cnt == 1) {
+			bp->vxlan_port = ti->port;
 			set_bit(BNXT_VXLAN_ADD_PORT_SP_EVENT, &bp->sp_event);
 			bnxt_queue_sp_work(bp);
 		}
 		break;
 	case UDP_TUNNEL_TYPE_GENEVE:
-		if (atomic_read(&bp->nge_port_cnt) && bp->nge_port != ti->port)
+		if (bp->nge_port_cnt && bp->nge_port != ti->port)
 			return;
 
-		if (atomic_inc_return(&bp->nge_port_cnt) == 1) {
-			bp->nge_port_pending = ti->port;
+		bp->nge_port_cnt++;
+		if (bp->nge_port_cnt == 1) {
+			bp->nge_port = ti->port;
 			set_bit(BNXT_GENEVE_ADD_PORT_SP_EVENT, &bp->sp_event);
 		}
 		break;
@@ -12888,20 +11331,21 @@ static void bnxt_udp_tunnel_del(struct net_device *dev,
 
 	switch (ti->type) {
 	case UDP_TUNNEL_TYPE_VXLAN:
-		if (!atomic_read(&bp->vxlan_port_cnt) ||
-		    bp->vxlan_port != ti->port)
+		if (!bp->vxlan_port_cnt || bp->vxlan_port != ti->port)
 			return;
+		bp->vxlan_port_cnt--;
 
-		if (atomic_dec_return(&bp->vxlan_port_cnt) != 0)
+		if (bp->vxlan_port_cnt != 0)
 			return;
 
 		set_bit(BNXT_VXLAN_DEL_PORT_SP_EVENT, &bp->sp_event);
 		break;
 	case UDP_TUNNEL_TYPE_GENEVE:
-		if (!atomic_read(&bp->nge_port_cnt) || bp->nge_port != ti->port)
+		if (!bp->nge_port_cnt || bp->nge_port != ti->port)
 			return;
+		bp->nge_port_cnt--;
 
-		if (atomic_dec_return(&bp->nge_port_cnt) != 0)
+		if (bp->nge_port_cnt != 0)
 			return;
 
 		set_bit(BNXT_GENEVE_DEL_PORT_SP_EVENT, &bp->sp_event);
@@ -12963,7 +11407,7 @@ int bnxt_get_port_parent_id(struct net_device *dev,
 {
 	struct bnxt *bp = netdev_priv(dev);
 
-	if (!bnxt_tc_is_switchdev_mode(bp))
+	if (bp->eswitch_mode != DEVLINK_ESWITCH_MODE_SWITCHDEV)
 		return -EOPNOTSUPP;
 
 	/* The PF and it's VF-reps only support the switchdev framework */
@@ -12989,7 +11433,7 @@ static const struct net_device_ops bnxt_netdev_ops = {
 	.ndo_stop		= bnxt_close,
 	.ndo_get_stats64	= bnxt_get_stats64,
 	.ndo_set_rx_mode	= bnxt_set_rx_mode,
-	.ndo_eth_ioctl		= bnxt_ioctl,
+	.ndo_do_ioctl		= bnxt_ioctl,
 	.ndo_validate_addr	= eth_validate_addr,
 	.ndo_set_mac_address	= bnxt_change_mac_addr,
 	.ndo_change_mtu		= bnxt_change_mtu,
@@ -13139,13 +11583,7 @@ static void _bnxt_get_max_rings(struct bnxt *bp, int *max_rx, int *max_tx,
 	if (bp->flags & BNXT_FLAG_AGG_RINGS)
 		*max_rx >>= 1;
 	if (bp->flags & BNXT_FLAG_CHIP_P5) {
-		int rc;
-
-		rc = __bnxt_trim_rings(bp, max_rx, max_tx, *max_cp, false);
-		if (rc) {
-			*max_rx = 0;
-			*max_tx = 0;
-		}
+		bnxt_trim_rings(bp, max_rx, max_tx, *max_cp, false);
 		/* On P5 chips, max_cp output param should be available NQs */
 		*max_cp = max_irq;
 	}
@@ -13252,7 +11690,7 @@ static int bnxt_set_dflt_rings(struct bnxt *bp, bool sh)
 	bp->tx_nr_rings = bp->tx_nr_rings_per_tc;
 
 	rc = __bnxt_reserve_rings(bp);
-	if (rc && rc != -ENODEV)
+	if (rc)
 		netdev_warn(bp->dev, "Unable to reserve tx rings\n");
 	bp->tx_nr_rings_per_tc = bp->tx_nr_rings;
 	if (sh)
@@ -13261,7 +11699,7 @@ static int bnxt_set_dflt_rings(struct bnxt *bp, bool sh)
 	/* Rings may have been trimmed, re-reserve the trimmed rings. */
 	if (bnxt_need_reserve_rings(bp)) {
 		rc = __bnxt_reserve_rings(bp);
-		if (rc && rc != -ENODEV)
+		if (rc)
 			netdev_warn(bp->dev, "2nd rings reservation failed.\n");
 		bp->tx_nr_rings_per_tc = bp->tx_nr_rings;
 	}
@@ -13287,10 +11725,7 @@ static int bnxt_init_dflt_ring_mode(struct bnxt *bp)
 	bnxt_clear_int_mode(bp);
 	rc = bnxt_set_dflt_rings(bp, true);
 	if (rc) {
-		if (BNXT_VF(bp) && rc == -ENODEV)
-			netdev_err(bp->dev, "Cannot configure VF rings while PF is unavailable.\n");
-		else
-			netdev_err(bp->dev, "Not enough rings available.\n");
+		netdev_err(bp->dev, "Not enough rings available.\n");
 		goto init_dflt_ring_err;
 	}
 	rc = bnxt_init_int_mode(bp);
@@ -13311,7 +11746,7 @@ int bnxt_restore_pf_fw_resources(struct bnxt *bp)
 	int rc;
 
 	ASSERT_RTNL();
-	bnxt_hwrm_func_qcaps(bp, false);
+	bnxt_hwrm_func_qcaps(bp);
 
 	if (netif_running(bp->dev))
 		__bnxt_close_nic(bp, true, false);
@@ -13401,17 +11836,14 @@ static int bnxt_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 	}
 
 	max_irqs = bnxt_get_max_irq(pdev);
-	dev = alloc_etherdev_mqs(sizeof(*bp), max_irqs * BNXT_MAX_QUEUE,
-				 max_irqs);
+	dev = alloc_etherdev_mq(sizeof(*bp), max_irqs);
 	if (!dev)
 		return -ENOMEM;
 
 	bp = netdev_priv(dev);
-	bp->board_idx = ent->driver_data;
-	bp->msg_enable = BNXT_DEF_MSG_ENABLE;
 	bnxt_set_max_func_irqs(bp, max_irqs);
 
-	if (bnxt_vf_pciid(bp->board_idx))
+	if (bnxt_vf_pciid(ent->driver_data))
 		bp->flags |= BNXT_FLAG_VF;
 
 	if (pdev->msix_cap)
@@ -13440,16 +11872,15 @@ static int bnxt_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (BNXT_CHIP_P5(bp))
 		bp->flags |= BNXT_FLAG_CHIP_P5;
 
-	rc = bnxt_alloc_rss_indir_tbl(bp);
-	if (rc)
-		goto init_err_pci_clean;
-
 	rc = bnxt_fw_init_one_p2(bp);
 	if (rc)
 		goto init_err_pci_clean;
 
 	dev->hw_features = NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM | NETIF_F_SG |
-			   NETIF_F_TSO | NETIF_F_TSO6 | NETIF_F_TSO_ECN |
+			   NETIF_F_TSO | NETIF_F_TSO6 |
+			   NETIF_F_GSO_UDP_TUNNEL | NETIF_F_GSO_GRE |
+			   NETIF_F_GSO_IPXIP4 |
+			   NETIF_F_GSO_UDP_TUNNEL_CSUM | NETIF_F_GSO_GRE_CSUM |
 			   NETIF_F_GSO_PARTIAL | NETIF_F_RXHASH |
 			   NETIF_F_RXCSUM | NETIF_F_GRO;
 
@@ -13477,7 +11908,6 @@ static int bnxt_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 #ifdef CONFIG_BNXT_SRIOV
 	init_waitqueue_head(&bp->sriov_cfg_wait);
 	mutex_init(&bp->sriov_lock);
-	mutex_init(&bp->vf_rep_lock);
 #endif
 	if (BNXT_SUPPORTS_TPA(bp)) {
 		bp->gro_func = bnxt_gro_func_5730x;
@@ -13516,12 +11946,8 @@ static int bnxt_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 	bnxt_set_ring_params(bp);
 	rc = bnxt_set_dflt_rings(bp, true);
 	if (rc) {
-		if (BNXT_VF(bp) && rc == -ENODEV) {
-			netdev_err(bp->dev, "Cannot configure VF rings while PF is unavailable.\n");
-		} else {
-			netdev_err(bp->dev, "Not enough rings available.\n");
-			rc = -ENOMEM;
-		}
+		netdev_err(bp->dev, "Not enough rings available.\n");
+		rc = -ENOMEM;
 		goto init_err_pci_clean;
 	}
 
@@ -13549,16 +11975,10 @@ static int bnxt_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 				goto init_err_pci_clean;
 			}
 		}
-		rc = bnxt_init_tc(bp);
-		if (rc)
-			netdev_err(dev, "Failed to initialize TC flower offload, err = %d.\n",
-				   rc);
+		bnxt_init_tc(bp);
 	}
 
-	bnxt_inv_fw_health_reg(bp);
-	rc = bnxt_dl_register(bp);
-	if (rc)
-		goto init_err_dl;
+	bnxt_dl_register(bp);
 
 	rc = register_netdev(dev);
 	if (rc)
@@ -13578,7 +11998,6 @@ static int bnxt_init_one(struct pci_dev *pdev, const struct pci_device_id *ent)
 
 init_err_cleanup:
 	bnxt_dl_unregister(bp);
-init_err_dl:
 	bnxt_shutdown_tc(bp);
 	bnxt_clear_int_mode(bp);
 
@@ -13588,8 +12007,6 @@ init_err_pci_clean:
 	bnxt_ethtool_free(bp);
 	kfree(bp->fw_health);
 	bp->fw_health = NULL;
-	kfree(bp->eem_info);
-	bp->eem_info = NULL;
 	bnxt_cleanup_pci(bp);
 	bnxt_free_ctx_mem(bp);
 	kfree(bp->ctx);
@@ -13773,14 +12190,12 @@ static pci_ers_result_t bnxt_io_slot_reset(struct pci_dev *pdev)
 		bnxt_ulp_start(bp, err);
 	}
 
-		bnxt_ulp_irq_stop(bp);
-		bnxt_clear_int_mode(bp);
-		err = bnxt_init_int_mode(bp);
-		bnxt_ulp_irq_restart(bp, err);
+	if (result != PCI_ERS_RESULT_RECOVERED) {
+		if (netif_running(netdev))
+			dev_close(netdev);
+		pci_disable_device(pdev);
 	}
 
-reset_exit:
-	bnxt_clear_reservations(bp, true);
 	rtnl_unlock();
 
 	return result;
@@ -13796,21 +12211,10 @@ reset_exit:
 static void bnxt_io_resume(struct pci_dev *pdev)
 {
 	struct net_device *netdev = pci_get_drvdata(pdev);
-	struct bnxt *bp = netdev_priv(netdev);
-	int err;
 
-	netdev_info(bp->dev, "PCI Slot Resume\n");
 	rtnl_lock();
 
-	err = bnxt_hwrm_func_qcaps(bp, true);
-	if (!err && netif_running(netdev))
-		err = bnxt_open(netdev);
-
-	bnxt_ulp_start(bp, err);
-	if (!err) {
-		bnxt_reenable_sriov(bp);
-		netif_device_attach(netdev);
-	}
+	netif_device_attach(netdev);
 
 	rtnl_unlock();
 }

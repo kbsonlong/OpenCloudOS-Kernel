@@ -1,7 +1,6 @@
 /* Broadcom NetXtreme-C/E network driver.
  *
- * Copyright (c) 2017-2018 Broadcom Limited
- * Copyright (c) 2018-2022 Broadcom Inc.
+ * Copyright (c) 2017 Broadcom Limited
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -18,7 +17,6 @@
 /* Structs used for storing the filter/actions of the TC cmd.
  */
 struct bnxt_tc_l2_key {
-	u16		src_fid;
 	u8		dmac[ETH_ALEN];
 	u8		smac[ETH_ALEN];
 	__be16		inner_vlan_tpid;
@@ -134,7 +132,6 @@ struct bnxt_tc_flow {
 struct bnxt_tc_tunnel_node {
 	struct ip_tunnel_key		key;
 	struct rhash_head		node;
-	enum bnxt_tc_tunnel_node_type	tunnel_node_type;
 
 	/* tunnel l2 info */
 	struct bnxt_tc_l2_key		l2_info;
@@ -144,11 +141,6 @@ struct bnxt_tc_tunnel_node {
 	__le32				tunnel_handle;
 
 	u32				refcount;
-	/* For the shared encap list maintained in neigh node */
-	struct list_head		encap_list_node;
-	/* A list of flows that share the encap tunnel node */
-	struct list_head		common_encap_flows;
-	struct bnxt_tc_neigh_node	*neigh_node;
 	struct rcu_head			rcu;
 };
 
@@ -161,7 +153,7 @@ struct bnxt_tc_tunnel_node {
  */
 struct bnxt_tc_l2_node {
 	/* hash key: first 16b of key */
-#define BNXT_TC_L2_KEY_LEN			18
+#define BNXT_TC_L2_KEY_LEN			16
 	struct bnxt_tc_l2_key	key;
 	struct rhash_head	node;
 
@@ -176,12 +168,7 @@ struct bnxt_tc_l2_node {
 
 struct bnxt_tc_flow_node {
 	/* hash key: provided by TC */
-	unsigned long	cookie;
-	u32		src_fid;
-};
-
-struct bnxt_tc_flow_node {
-	struct bnxt_tc_flow_node_key	key;
+	unsigned long			cookie;
 	struct rhash_head		node;
 
 	struct bnxt_tc_flow		flow;
@@ -204,10 +191,6 @@ struct bnxt_tc_flow_node {
 	struct bnxt_tc_l2_node		*decap_l2_node;
 	/* for the shared_flows list maintained in tunnel decap l2_node */
 	struct list_head		decap_l2_list_node;
-	/* For the shared flows list maintained in tunnel encap node */
-	struct list_head		encap_flow_list_node;
-	/* For the shared flows list which re-add failed when get neigh event */
-	struct list_head		failed_add_flow_node;
 
 	struct rcu_head			rcu;
 };
@@ -241,10 +224,6 @@ static inline void bnxt_shutdown_tc(struct bnxt *bp)
 }
 
 static inline void bnxt_tc_flow_stats_work(struct bnxt *bp)
-{
-}
-
-static inline void bnxt_tc_flush_flows(struct bnxt *bp)
 {
 }
 

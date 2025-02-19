@@ -2,7 +2,6 @@
  *
  * Copyright (c) 2014-2016 Broadcom Corporation
  * Copyright (c) 2016-2018 Broadcom Limited
- * Copyright (c) 2018-2022 Broadcom Inc.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -19,7 +18,6 @@
 #define DRV_VER_MIN	10
 #define DRV_VER_UPD	0
 
-#include <linux/ethtool.h>
 #include <linux/interrupt.h>
 #include <linux/rhashtable.h>
 #include <linux/crash_dump.h>
@@ -53,17 +51,6 @@ struct tx_bd {
 	__le64 tx_bd_haddr;
 } __packed;
 
-#define TX_OPAQUE_IDX_MASK	0x00ffffff
-#define TX_OPAQUE_RING_MASK	0xff000000
-#define TX_OPAQUE_RING_SHIFT	24
-
-#define SET_TX_OPAQUE(txr, idx)					\
-	(((txr)->tx_napi_idx << TX_OPAQUE_RING_SHIFT) | (idx))
-
-#define TX_OPAQUE_IDX(opq)	((opq) & TX_OPAQUE_IDX_MASK)
-#define TX_OPAQUE_RING(opq)	(((opq) & TX_OPAQUE_RING_MASK) >>	\
-				 TX_OPAQUE_RING_SHIFT)
-
 struct tx_bd_ext {
 	__le32 tx_bd_hsize_lflags;
 	#define TX_BD_FLAGS_TCP_UDP_CHKSUM			(1 << 0)
@@ -93,8 +80,6 @@ struct tx_bd_ext {
 	 #define TX_BD_CFA_META_KEY_SHIFT			 28
 	#define TX_BD_CFA_META_KEY_VLAN                         (1 << 28)
 };
-
-#define BNXT_TX_PTP_IS_SET(lflags) ((lflags) & cpu_to_le32(TX_BD_FLAGS_STAMP))
 
 struct rx_bd {
 	__le32 rx_bd_len_flags_type;
@@ -129,8 +114,6 @@ struct tx_cmp {
 	 #define CMP_TYPE_RX_L2_TPA_START_CMP			 19
 	 #define CMP_TYPE_RX_L2_TPA_END_CMP			 21
 	 #define CMP_TYPE_RX_TPA_AGG_CMP			 22
-	 #define CMP_TYPE_RX_L2_V3_CMP				 23
-	 #define CMP_TYPE_RX_L2_TPA_START_V3_CMP		 25
 	 #define CMP_TYPE_STATUS_CMP				 32
 	 #define CMP_TYPE_REMOTE_DRIVER_REQ			 34
 	 #define CMP_TYPE_REMOTE_DRIVER_RESP			 36
@@ -157,12 +140,8 @@ struct tx_cmp {
 	 #define TX_CMP_ERRORS_DMA_ERROR			 (1 << 6)
 	 #define TX_CMP_ERRORS_HINT_TOO_SHORT			 (1 << 7)
 
-	__le32 sq_cons_idx;
-	#define TX_CMP_SQ_CONS_IDX_MASK				0x00ffffff
+	__le32 tx_cmp_unsed_3;
 };
-
-#define TX_CMP_SQ_CONS_IDX(txcmp)					\
-	(le32_to_cpu(txcmp->sq_cons_idx) & TX_CMP_SQ_CONS_IDX_MASK)
 
 struct rx_cmp {
 	__le32 rx_cmp_len_flags_type;
@@ -190,8 +169,6 @@ struct rx_cmp {
 	 #define RX_CMP_AGG_BUFS_SHIFT				 1
 	#define RX_CMP_RSS_HASH_TYPE				(0x7f << 9)
 	 #define RX_CMP_RSS_HASH_TYPE_SHIFT			 9
-	#define RX_CMP_V3_RSS_HASH_TYPE				(0x1ff << 7)
-	 #define RX_CMP_V3_RSS_HASH_TYPE_SHIFT			 7
 	#define RX_CMP_PAYLOAD_OFFSET				(0xff << 16)
 	 #define RX_CMP_PAYLOAD_OFFSET_SHIFT			 16
 
@@ -255,7 +232,7 @@ struct rx_cmp_ext {
 	#define RX_CMPL_CFA_CODE_MASK				(0xffff << 16)
 	 #define RX_CMPL_CFA_CODE_SFT				 16
 
-	__le32 rx_cmp_timestamp;
+	__le32 rx_cmp_unused3;
 };
 
 #define RX_CMP_L2_ERRORS						\
@@ -321,8 +298,6 @@ struct rx_tpa_start_cmp {
 	#define RX_TPA_START_CMP_V1				(0x1 << 0)
 	#define RX_TPA_START_CMP_RSS_HASH_TYPE			(0x7f << 9)
 	 #define RX_TPA_START_CMP_RSS_HASH_TYPE_SHIFT		 9
-	#define RX_TPA_START_CMP_V3_RSS_HASH_TYPE		(0x1ff << 7)
-	 #define RX_TPA_START_CMP_V3_RSS_HASH_TYPE_SHIFT	 7
 	#define RX_TPA_START_CMP_AGG_ID				(0x7f << 25)
 	 #define RX_TPA_START_CMP_AGG_ID_SHIFT			 25
 	#define RX_TPA_START_CMP_AGG_ID_P5			(0xffff << 16)
@@ -340,11 +315,6 @@ struct rx_tpa_start_cmp {
 	   RX_TPA_START_CMP_RSS_HASH_TYPE) >>				\
 	  RX_TPA_START_CMP_RSS_HASH_TYPE_SHIFT) & RSS_PROFILE_ID_MASK)
 
-#define TPA_START_V3_HASH_TYPE(rx_tpa_start)				\
-	(((le32_to_cpu((rx_tpa_start)->rx_tpa_start_cmp_misc_v1) &	\
-	   RX_TPA_START_CMP_V3_RSS_HASH_TYPE) >>			\
-	  RX_TPA_START_CMP_V3_RSS_HASH_TYPE_SHIFT) & RSS_PROFILE_ID_MASK)
-
 #define TPA_START_AGG_ID(rx_tpa_start)					\
 	((le32_to_cpu((rx_tpa_start)->rx_tpa_start_cmp_misc_v1) &	\
 	 RX_TPA_START_CMP_AGG_ID) >> RX_TPA_START_CMP_AGG_ID_SHIFT)
@@ -357,14 +327,6 @@ struct rx_tpa_start_cmp {
 	((rx_tpa_start)->rx_tpa_start_cmp_len_flags_type &		\
 	 cpu_to_le32(RX_TPA_START_CMP_FLAGS_ERROR))
 
-#define TPA_START_VLAN_VALID(rx_tpa_start)				\
-	((rx_tpa_start)->rx_tpa_start_cmp_misc_v1 &			\
-	 cpu_to_le32(RX_TPA_START_METADATA1_VALID))
-
-#define TPA_START_VLAN_TPID_SEL(rx_tpa_start)				\
-	(le32_to_cpu((rx_tpa_start)->rx_tpa_start_cmp_misc_v1) &	\
-	 RX_TPA_START_METADATA1_TPID_SEL)
-
 struct rx_tpa_start_cmp_ext {
 	__le32 rx_tpa_start_cmp_flags2;
 	#define RX_TPA_START_CMP_FLAGS2_IP_CS_CALC		(0x1 << 0)
@@ -375,8 +337,6 @@ struct rx_tpa_start_cmp_ext {
 	#define RX_TPA_START_CMP_FLAGS2_CSUM_CMPL_VALID		(0x1 << 9)
 	#define RX_TPA_START_CMP_FLAGS2_EXT_META_FORMAT		(0x3 << 10)
 	 #define RX_TPA_START_CMP_FLAGS2_EXT_META_FORMAT_SHIFT	 10
-	#define RX_TPA_START_CMP_V3_FLAGS2_T_IP_TYPE		(0x1 << 10)
-	#define RX_TPA_START_CMP_V3_FLAGS2_AGG_GRO		(0x1 << 11)
 	#define RX_TPA_START_CMP_FLAGS2_CSUM_CMPL		(0xffff << 16)
 	 #define RX_TPA_START_CMP_FLAGS2_CSUM_CMPL_SHIFT	 16
 
@@ -405,15 +365,6 @@ struct rx_tpa_start_cmp_ext {
 	((le32_to_cpu((rx_tpa_start)->rx_tpa_start_cmp_cfa_code_v2) &	\
 	  RX_TPA_START_CMP_ERRORS_BUFFER_ERROR_MASK) >>			\
 	 RX_TPA_START_CMP_ERRORS_BUFFER_ERROR_SHIFT)
-
-#define TPA_START_V2_L4_CS_OK_CNT(flags2)				\
-	(((flags2) & RX_TPA_START_CMP_FLAGS2_L4_CS_OK_MASK) >>		\
-	 RX_TPA_START_CMP_FLAGS2_L4_CS_OK_SFT)
-
-#define TPA_START_METADATA0_TCI(rx_tpa_start)				\
-	((le32_to_cpu((rx_tpa_start)->rx_tpa_start_cmp_cfa_code_v2) &	\
-	  RX_TPA_START_CMP_METADATA0_TCI_MASK) >>			\
-	 RX_TPA_START_CMP_METADATA0_SFT)
 
 struct rx_tpa_end_cmp {
 	__le32 rx_tpa_end_cmp_len_flags_type;
@@ -444,7 +395,7 @@ struct rx_tpa_end_cmp {
 	 #define RX_TPA_END_CMP_PAYLOAD_OFFSET_SHIFT		 16
 	#define RX_TPA_END_CMP_AGG_ID				(0x7f << 25)
 	 #define RX_TPA_END_CMP_AGG_ID_SHIFT			 25
-	#define RX_TPA_END_CMP_AGG_ID_P5			(0x0fff << 16)
+	#define RX_TPA_END_CMP_AGG_ID_P5			(0xffff << 16)
 	 #define RX_TPA_END_CMP_AGG_ID_SHIFT_P5			 16
 
 	__le32 rx_tpa_end_cmp_tsdelta;
@@ -526,15 +477,6 @@ struct rx_tpa_end_cmp_ext {
 	  ASYNC_EVENT_CMPL_RESET_NOTIFY_EVENT_DATA1_REASON_CODE_MASK) ==\
 	 ASYNC_EVENT_CMPL_RESET_NOTIFY_EVENT_DATA1_REASON_CODE_FW_EXCEPTION_FATAL)
 
-#define EVENT_DATA1_RESET_NOTIFY_FW_ACTIVATION(data1)			\
-	(((data1) &							\
-	  ASYNC_EVENT_CMPL_RESET_NOTIFY_EVENT_DATA1_REASON_CODE_MASK) ==\
-	ASYNC_EVENT_CMPL_RESET_NOTIFY_EVENT_DATA1_REASON_CODE_FW_ACTIVATION)
-
-#define EVENT_DATA2_RESET_NOTIFY_FW_STATUS_CODE(data2)			\
-	((data2) &							\
-	ASYNC_EVENT_CMPL_RESET_NOTIFY_EVENT_DATA2_FW_STATUS_CODE_MASK)
-
 #define EVENT_DATA1_RECOVERY_MASTER_FUNC(data1)				\
 	!!((data1) &							\
 	   ASYNC_EVENT_CMPL_ERROR_RECOVERY_EVENT_DATA1_FLAGS_MASTER_FUNC)
@@ -549,31 +491,12 @@ struct nqe_cn {
 	#define NQ_CN_TYPE_SFT            0
 	#define NQ_CN_TYPE_CQ_NOTIFICATION  0x30UL
 	#define NQ_CN_TYPE_LAST            NQ_CN_TYPE_CQ_NOTIFICATION
-	#define NQ_CN_TOGGLE_MASK         0xc0UL
-	#define NQ_CN_TOGGLE_SFT          6
 	__le16	reserved16;
 	__le32	cq_handle_low;
 	__le32	v;
 	#define NQ_CN_V     0x1UL
 	__le32	cq_handle_high;
 };
-
-#define BNXT_NQ_HDL_IDX_MASK	0x00ffffff
-#define BNXT_NQ_HDL_TYPE_MASK	0xff000000
-#define BNXT_NQ_HDL_TYPE_SHIFT	24
-#define BNXT_NQ_HDL_TYPE_RX	0x00
-#define BNXT_NQ_HDL_TYPE_TX	0x01
-
-#define BNXT_NQ_HDL_IDX(hdl)	((hdl) & BNXT_NQ_HDL_IDX_MASK)
-#define BNXT_NQ_HDL_TYPE(hdl)	(((hdl) & BNXT_NQ_HDL_TYPE_MASK) >>	\
-				 BNXT_NQ_HDL_TYPE_SHIFT)
-
-#define BNXT_SET_NQ_HDL(cpr)						\
-	(((cpr)->cp_ring_type << BNXT_NQ_HDL_TYPE_SHIFT) | (cpr)->cp_idx)
-
-#define NQE_CN_TYPE(type)	((type) & NQ_CN_TYPE_MASK)
-#define NQE_CN_TOGGLE(type)	(((type) & NQ_CN_TOGGLE_MASK) >>	\
-				 NQ_CN_TOGGLE_SFT)
 
 #define DB_IDX_MASK						0xffffff
 #define DB_IDX_VALID						(0x1 << 26)
@@ -634,7 +557,7 @@ struct nqe_cn {
 #define BNXT_RX_PAGE_SIZE (1 << BNXT_RX_PAGE_SHIFT)
 
 #define BNXT_MAX_MTU		9500
-#define BNXT_PAGE_MODE_BUF_SIZE \
+#define BNXT_MAX_PAGE_MODE_MTU	\
 	((unsigned int)PAGE_SIZE - VLAN_ETH_HLEN - NET_IP_ALIGN -	\
 	 XDP_PACKET_HEADROOM - \
 	 SKB_DATA_ALIGN((unsigned int)sizeof(struct skb_shared_info)))
@@ -650,15 +573,15 @@ struct nqe_cn {
 #define MAX_TPA_SEGS_P5	0x3f
 
 #if (BNXT_PAGE_SHIFT == 16)
-#define MAX_RX_PAGES_AGG_ENA	1
-#define MAX_RX_PAGES	4
+#define MAX_RX_PAGES	1
 #define MAX_RX_AGG_PAGES	4
 #define MAX_TX_PAGES	1
+#define MAX_CP_PAGES	8
 #else
-#define MAX_RX_PAGES_AGG_ENA	8
-#define MAX_RX_PAGES	32
+#define MAX_RX_PAGES	8
 #define MAX_RX_AGG_PAGES	32
 #define MAX_TX_PAGES	8
+#define MAX_CP_PAGES	64
 #endif
 
 #define RX_DESC_CNT (BNXT_PAGE_SIZE / sizeof(struct rx_bd))
@@ -676,7 +599,6 @@ struct nqe_cn {
 #define HW_CMPD_RING_SIZE (sizeof(struct tx_cmp) * CP_DESC_CNT)
 
 #define BNXT_MAX_RX_DESC_CNT		(RX_DESC_CNT * MAX_RX_PAGES - 1)
-#define BNXT_MAX_RX_DESC_CNT_JUM_ENA	(RX_DESC_CNT * MAX_RX_PAGES_AGG_ENA - 1)
 #define BNXT_MAX_RX_JUM_DESC_CNT	(RX_DESC_CNT * MAX_RX_AGG_PAGES - 1)
 #define BNXT_MAX_TX_DESC_CNT		(TX_DESC_CNT * MAX_TX_PAGES - 1)
 
@@ -762,7 +684,6 @@ struct nqe_cn {
 #define BNXT_AGG_EVENT		2
 #define BNXT_TX_EVENT		4
 #define BNXT_REDIRECT_EVENT	8
-#define BNXT_TX_CMP_EVENT	0x10
 
 struct bnxt_sw_tx_bd {
 	union {
@@ -771,12 +692,13 @@ struct bnxt_sw_tx_bd {
 	};
 	DEFINE_DMA_UNMAP_ADDR(mapping);
 	DEFINE_DMA_UNMAP_LEN(len);
-	struct page		*page;
 	u8			is_gso;
 	u8			is_push;
 	u8			action;
-	unsigned short		nr_frags;
-	u16			rx_prod;
+	union {
+		unsigned short		nr_frags;
+		u16			rx_prod;
+	};
 };
 
 struct bnxt_sw_rx_bd {
@@ -821,8 +743,6 @@ struct bnxt_ring_struct {
 	};
 	u32			handle;
 	u8			queue_id;
-	u8			push_idx;
-	u32			seed; /* seed for DBR pacing */
 };
 
 struct tx_push_bd {
@@ -847,13 +767,9 @@ struct bnxt_db_info {
 
 struct bnxt_tx_ring_info {
 	struct bnxt_napi	*bnapi;
-	struct bnxt_cp_ring_info	*tx_cpr;
 	u16			tx_prod;
 	u16			tx_cons;
-	u16			tx_hw_cons;
 	u16			txq_index;
-	u8			tx_napi_idx;
-	u8			kick_pending;
 	struct bnxt_db_info	tx_db;
 
 	struct tx_bd		*tx_desc_ring[MAX_TX_PAGES];
@@ -869,10 +785,6 @@ struct bnxt_tx_ring_info {
 	u32			dev_state;
 
 	struct bnxt_ring_struct	tx_ring_struct;
-#ifdef HAVE_XDP_FRAME
-	/* Synchronize simultaneous xdp_xmit on same ring */
-	spinlock_t		xdp_tx_lock;
-#endif
 };
 
 #define BNXT_LEGACY_COAL_CMPL_PARAMS					\
@@ -920,7 +832,6 @@ struct bnxt_coal {
 	u16			idle_thresh;
 	u8			bufs_per_record;
 	u8			budget;
-	u16			flags;
 };
 
 struct bnxt_tpa_info {
@@ -949,8 +860,6 @@ struct bnxt_tpa_info {
 
 	u16			cfa_code; /* cfa_code in TPA start compl */
 	u8			agg_count;
-	u8			vlan_valid:1;
-	u8			cfa_code_valid:1;
 	struct rx_agg_cmp	*agg_arr;
 };
 
@@ -963,7 +872,6 @@ struct bnxt_tpa_idx_map {
 
 struct bnxt_rx_ring_info {
 	struct bnxt_napi	*bnapi;
-	struct bnxt_cp_ring_info	*rx_cpr;
 	u16			rx_prod;
 	u16			rx_agg_prod;
 	u16			rx_sw_agg_prod;
@@ -1004,10 +912,6 @@ struct bnxt_cp_ring_info {
 
 	u8			had_work_done:1;
 	u8			has_more_work:1;
-	u8			had_nqe_notify:1;
-	u8			toggle;
-	u8			cp_ring_type;
-	u8			cp_idx;
 
 	u32			last_cp_raw_cons;
 
@@ -1019,11 +923,11 @@ struct bnxt_cp_ring_info {
 	struct dim		dim;
 
 	union {
-		struct tx_cmp	**cp_desc_ring;
-		struct nqe_cn	**nq_desc_ring;
+		struct tx_cmp	*cp_desc_ring[MAX_CP_PAGES];
+		struct nqe_cn	*nq_desc_ring[MAX_CP_PAGES];
 	};
 
-	dma_addr_t		*cp_desc_mapping;
+	dma_addr_t		cp_desc_mapping[MAX_CP_PAGES];
 
 	struct ctx_hw_stats	*hw_stats;
 	dma_addr_t		hw_stats_map;
@@ -1034,17 +938,10 @@ struct bnxt_cp_ring_info {
 
 	struct bnxt_ring_struct	cp_ring_struct;
 
-	int			cp_ring_count;
-	struct bnxt_cp_ring_info *cp_ring_arr;
+	struct bnxt_cp_ring_info *cp_ring_arr[2];
+#define BNXT_RX_HDL	0
+#define BNXT_TX_HDL	1
 };
-
-#define BNXT_MAX_QUEUE		8
-#define BNXT_MAX_TXR_PER_NAPI	BNXT_MAX_QUEUE
-
-#define bnxt_for_each_napi_tx(iter, bnapi, txr)		\
-	for (iter = 0, txr = (bnapi)->tx_ring[0]; txr;	\
-	     txr = (iter < BNXT_MAX_TXR_PER_NAPI - 1) ?	\
-	     (bnapi)->tx_ring[++iter] : NULL)
 
 struct bnxt_napi {
 	struct napi_struct	napi;
@@ -1053,10 +950,11 @@ struct bnxt_napi {
 	int			index;
 	struct bnxt_cp_ring_info	cp_ring;
 	struct bnxt_rx_ring_info	*rx_ring;
-	struct bnxt_tx_ring_info	*tx_ring[BNXT_MAX_TXR_PER_NAPI];
+	struct bnxt_tx_ring_info	*tx_ring;
 
-	void			(*tx_int)(struct bnxt *bp,
-					  struct bnxt_napi *bnapi);
+	void			(*tx_int)(struct bnxt *, struct bnxt_napi *,
+					  int);
+	int			tx_pkts;
 	u8			events;
 
 	u32			flags;
@@ -1070,7 +968,7 @@ struct bnxt_irq {
 	unsigned int	vector;
 	u8		requested:1;
 	u8		have_cpumask:1;
-	char		name[IFNAMSIZ + 17];
+	char		name[IFNAMSIZ + 2];
 	cpumask_var_t	cpu_mask;
 };
 
@@ -1178,7 +1076,6 @@ struct bnxt_pf_info {
 #define BNXT_FIRST_VF_FID	128
 	u16	fw_fid;
 	u16	port_id;
-	u16	dflt_vnic_id;
 	u8	mac_addr[ETH_ALEN];
 	u32	first_vf_id;
 	u16	active_vfs;
@@ -1226,15 +1123,8 @@ struct bnxt_link_info {
 #define BNXT_LINK_SIGNAL	PORT_PHY_QCFG_RESP_LINK_SIGNAL
 #define BNXT_LINK_LINK		PORT_PHY_QCFG_RESP_LINK_LINK
 	u8			wire_speed;
-	u8			phy_state;
-#define BNXT_PHY_STATE_ENABLED		0
-#define BNXT_PHY_STATE_DISABLED		1
-
-	u8			link_state;
-#define BNXT_LINK_STATE_UNKNOWN	0
-#define BNXT_LINK_STATE_DOWN	1
-#define BNXT_LINK_STATE_UP	2
-#define BNXT_LINK_IS_UP(bp)	((bp)->link_info.link_state == BNXT_LINK_STATE_UP)
+	u8			loop_back;
+	u8			link_up;
 	u8			duplex;
 #define BNXT_LINK_DUPLEX_HALF	PORT_PHY_QCFG_RESP_DUPLEX_STATE_HALF
 #define BNXT_LINK_DUPLEX_FULL	PORT_PHY_QCFG_RESP_DUPLEX_STATE_FULL
@@ -1285,26 +1175,10 @@ struct bnxt_link_info {
 	u16			force_link_speed;
 	u32			preemphasis;
 	u8			module_status;
-	u8			active_fec_sig_mode;
 	u16			fec_cfg;
-#define BNXT_FEC_NONE		PORT_PHY_QCFG_RESP_FEC_CFG_FEC_NONE_SUPPORTED
-#define BNXT_FEC_AUTONEG_CAP	PORT_PHY_QCFG_RESP_FEC_CFG_FEC_AUTONEG_SUPPORTED
 #define BNXT_FEC_AUTONEG	PORT_PHY_QCFG_RESP_FEC_CFG_FEC_AUTONEG_ENABLED
-#define BNXT_FEC_ENC_BASE_R_CAP	\
-	PORT_PHY_QCFG_RESP_FEC_CFG_FEC_CLAUSE74_SUPPORTED
 #define BNXT_FEC_ENC_BASE_R	PORT_PHY_QCFG_RESP_FEC_CFG_FEC_CLAUSE74_ENABLED
-#define BNXT_FEC_ENC_RS_CAP	\
-	PORT_PHY_QCFG_RESP_FEC_CFG_FEC_CLAUSE91_SUPPORTED
-#define BNXT_FEC_ENC_LLRS_CAP	\
-	(PORT_PHY_QCFG_RESP_FEC_CFG_FEC_RS272_1XN_SUPPORTED |	\
-	 PORT_PHY_QCFG_RESP_FEC_CFG_FEC_RS272_IEEE_SUPPORTED)
-#define BNXT_FEC_ENC_RS		\
-	(PORT_PHY_QCFG_RESP_FEC_CFG_FEC_CLAUSE91_ENABLED |	\
-	 PORT_PHY_QCFG_RESP_FEC_CFG_FEC_RS544_1XN_ENABLED |	\
-	 PORT_PHY_QCFG_RESP_FEC_CFG_FEC_RS544_IEEE_ENABLED)
-#define BNXT_FEC_ENC_LLRS	\
-	(PORT_PHY_QCFG_RESP_FEC_CFG_FEC_RS272_1XN_ENABLED |	\
-	 PORT_PHY_QCFG_RESP_FEC_CFG_FEC_RS272_IEEE_ENABLED)
+#define BNXT_FEC_ENC_RS		PORT_PHY_QCFG_RESP_FEC_CFG_FEC_CLAUSE91_ENABLED
 
 	/* copy of requested setting from ethtool cmd */
 	u8			autoneg;
@@ -1325,52 +1199,7 @@ struct bnxt_link_info {
 	struct hwrm_port_phy_qcfg_output phy_qcfg_resp;
 };
 
-#define BNXT_FEC_RS544_ON					\
-	 (PORT_PHY_CFG_REQ_FLAGS_FEC_RS544_1XN_ENABLE |		\
-	  PORT_PHY_CFG_REQ_FLAGS_FEC_RS544_IEEE_ENABLE)
-
-#define BNXT_FEC_RS544_OFF					\
-	 (PORT_PHY_CFG_REQ_FLAGS_FEC_RS544_1XN_DISABLE |	\
-	  PORT_PHY_CFG_REQ_FLAGS_FEC_RS544_IEEE_DISABLE)
-
-#define BNXT_FEC_RS272_ON					\
-	 (PORT_PHY_CFG_REQ_FLAGS_FEC_RS272_1XN_ENABLE |		\
-	  PORT_PHY_CFG_REQ_FLAGS_FEC_RS272_IEEE_ENABLE)
-
-#define BNXT_FEC_RS272_OFF					\
-	 (PORT_PHY_CFG_REQ_FLAGS_FEC_RS272_1XN_DISABLE |	\
-	  PORT_PHY_CFG_REQ_FLAGS_FEC_RS272_IEEE_DISABLE)
-
-#define BNXT_PAM4_SUPPORTED(link_info)				\
-	((link_info)->support_pam4_speeds)
-
-#define BNXT_FEC_RS_ON(link_info)				\
-	(PORT_PHY_CFG_REQ_FLAGS_FEC_CLAUSE91_ENABLE |		\
-	 PORT_PHY_CFG_REQ_FLAGS_FEC_CLAUSE74_DISABLE |		\
-	 (BNXT_PAM4_SUPPORTED(link_info) ?			\
-	  (BNXT_FEC_RS544_ON | BNXT_FEC_RS272_OFF) : 0))
-
-#define BNXT_FEC_LLRS_ON					\
-	(PORT_PHY_CFG_REQ_FLAGS_FEC_CLAUSE91_ENABLE |		\
-	 PORT_PHY_CFG_REQ_FLAGS_FEC_CLAUSE74_DISABLE |		\
-	 BNXT_FEC_RS272_ON | BNXT_FEC_RS544_OFF)
-
-#define BNXT_FEC_RS_OFF(link_info)				\
-	(PORT_PHY_CFG_REQ_FLAGS_FEC_CLAUSE91_DISABLE |		\
-	 (BNXT_PAM4_SUPPORTED(link_info) ?			\
-	  (BNXT_FEC_RS544_OFF | BNXT_FEC_RS272_OFF) : 0))
-
-#define BNXT_FEC_BASE_R_ON(link_info)				\
-	(PORT_PHY_CFG_REQ_FLAGS_FEC_CLAUSE74_ENABLE |		\
-	 BNXT_FEC_RS_OFF(link_info))
-
-#define BNXT_FEC_ALL_OFF(link_info)				\
-	(PORT_PHY_CFG_REQ_FLAGS_FEC_CLAUSE74_DISABLE |		\
-	 BNXT_FEC_RS_OFF(link_info))
-
-#define BNXT_MAX_COSQ_NAME_LEN	16
-#define MAX_COS_PER_PORT	10
-#define BNXT_COSQ_NAME_ARR_SIZE	(BNXT_MAX_QUEUE * 2 * BNXT_MAX_COSQ_NAME_LEN)
+#define BNXT_MAX_QUEUE	8
 
 struct bnxt_queue_info {
 	u8	queue_id;
@@ -1407,8 +1236,6 @@ struct bnxt_test_info {
 #define BNXT_CAG_REG_LEGACY_INT_STATUS		0x4014
 #define BNXT_CAG_REG_BASE			0x300000
 
-#define BNXT_GRC_REG_STATUS_P5			0x520
-
 #define BNXT_GRCPF_REG_KONG_COMM		0xA00
 #define BNXT_GRCPF_REG_KONG_COMM_TRIGGER	0xB00
 
@@ -1427,9 +1254,6 @@ struct bnxt_tc_info {
 	struct rhashtable		flow_table;
 	struct rhashtable_params	flow_ht_params;
 
-	struct rhashtable		tf_flow_table;
-	struct rhashtable_params	tf_flow_ht_params;
-
 	/* hash table to store L2 keys of TC flows */
 	struct rhashtable		l2_table;
 	struct rhashtable_params	l2_ht_params;
@@ -1442,9 +1266,6 @@ struct bnxt_tc_info {
 	/* hash table to store tunnel encap entries */
 	struct rhashtable		encap_table;
 	struct rhashtable_params	encap_ht_params;
-	/* hash table to store neighbour */
-	struct rhashtable		neigh_table;
-	struct rhashtable_params	neigh_ht_params;
 
 	/* lock to atomically add/del an l2 node when a flow is
 	 * added or deleted.
@@ -1498,72 +1319,6 @@ struct bnxt_ctx_pg_info {
 	struct bnxt_ctx_pg_info **ctx_pg_tbl;
 };
 
-#define BNXT_MAX_TQM_SP_RINGS		1
-#define BNXT_MAX_TQM_FP_LEGACY_RINGS	8
-#define BNXT_MAX_TQM_FP_RINGS		9
-#define BNXT_MAX_TQM_LEGACY_RINGS	\
-	(BNXT_MAX_TQM_SP_RINGS + BNXT_MAX_TQM_FP_LEGACY_RINGS)
-#define BNXT_MAX_TQM_RINGS		\
-	(BNXT_MAX_TQM_SP_RINGS + BNXT_MAX_TQM_FP_RINGS)
-
-#define BNXT_BACKING_STORE_CFG_LEGACY_LEN	256
-#define BNXT_BACKING_STORE_CFG_LEN		\
-	sizeof(struct hwrm_func_backing_store_cfg_input)
-
-#define BNXT_SET_CTX_PAGE_ATTR(attr)					\
-do {									\
-	if (BNXT_PAGE_SIZE == 0x2000)					\
-		attr = FUNC_BACKING_STORE_CFG_REQ_SRQ_PG_SIZE_PG_8K;	\
-	else if (BNXT_PAGE_SIZE == 0x10000)				\
-		attr = FUNC_BACKING_STORE_CFG_REQ_QPC_PG_SIZE_PG_64K;	\
-	else								\
-		attr = FUNC_BACKING_STORE_CFG_REQ_QPC_PG_SIZE_PG_4K;	\
-} while (0)
-
-struct bnxt_ctx_mem_type {
-	u16	type;
-	u16	entry_size;
-	u32	flags;
-	u32	instance_bmap;
-	u8	init_value;
-	u8	entry_multiple;
-	u16	init_offset;
-#define	BNXT_CTX_INIT_INVALID_OFFSET	0xffff
-	u32	max_entries;
-	u32	min_entries;
-	u8	split_entry_cnt;
-#define BNXT_MAX_SPLIT_ENTRY	4
-	union {
-		struct {
-			u32	qp_l2_entries;
-			u32	qp_qp1_entries;
-		};
-		u32	srq_l2_entries;
-		u32	cq_l2_entries;
-		u32	vnic_entries;
-		struct {
-			u32	mrav_av_entries;
-			u32	mrav_num_entries_units;
-		};
-		u32	split[BNXT_MAX_SPLIT_ENTRY];
-	};
-	struct bnxt_ctx_pg_info	*pg_info;
-};
-
-#define BNXT_CTX_QP	FUNC_BACKING_STORE_QCAPS_V2_REQ_TYPE_QP
-#define BNXT_CTX_SRQ	FUNC_BACKING_STORE_QCAPS_V2_REQ_TYPE_SRQ
-#define BNXT_CTX_CQ	FUNC_BACKING_STORE_QCAPS_V2_REQ_TYPE_CQ
-#define BNXT_CTX_VNIC	FUNC_BACKING_STORE_QCAPS_V2_REQ_TYPE_VNIC
-#define BNXT_CTX_STAT	FUNC_BACKING_STORE_QCAPS_V2_REQ_TYPE_STAT
-#define BNXT_CTX_STQM	FUNC_BACKING_STORE_QCAPS_V2_REQ_TYPE_SP_TQM_RING
-#define BNXT_CTX_FTQM	FUNC_BACKING_STORE_QCAPS_V2_REQ_TYPE_FP_TQM_RING
-#define BNXT_CTX_MRAV	FUNC_BACKING_STORE_QCAPS_V2_REQ_TYPE_MRAV
-#define BNXT_CTX_TIM	FUNC_BACKING_STORE_QCAPS_V2_REQ_TYPE_TIM
-#define BNXT_CTX_TKC	FUNC_BACKING_STORE_QCAPS_V2_REQ_TYPE_TKC
-#define BNXT_CTX_RKC	FUNC_BACKING_STORE_QCAPS_V2_REQ_TYPE_RKC
-#define BNXT_CTX_MTQM	FUNC_BACKING_STORE_QCAPS_V2_REQ_TYPE_MP_TQM_RING
-#define BNXT_CTX_MAX	(BNXT_CTX_MTQM + 1)
-
 struct bnxt_ctx_mem_info {
 	u32	qp_max_entries;
 	u16	qp_min_qp1_entries;
@@ -1592,22 +1347,15 @@ struct bnxt_ctx_mem_info {
 
 	u32	flags;
 	#define BNXT_CTX_FLAG_INITED	0x01
-	struct bnxt_ctx_mem_type	ctx_arr[BNXT_CTX_MAX];
-};
 
-enum bnxt_health_severity {
-	SEVERITY_NORMAL = 0,
-	SEVERITY_WARNING,
-	SEVERITY_RECOVERABLE,
-	SEVERITY_FATAL,
-};
-
-enum bnxt_health_remedy {
-	REMEDY_DEVLINK_RECOVER,
-	REMEDY_POWER_CYCLE_DEVICE,
-	REMEDY_POWER_CYCLE_HOST,
-	REMEDY_FW_UPDATE,
-	REMEDY_HW_REPLACE,
+	struct bnxt_ctx_pg_info qp_mem;
+	struct bnxt_ctx_pg_info srq_mem;
+	struct bnxt_ctx_pg_info cq_mem;
+	struct bnxt_ctx_pg_info vnic_mem;
+	struct bnxt_ctx_pg_info stat_mem;
+	struct bnxt_ctx_pg_info mrav_mem;
+	struct bnxt_ctx_pg_info tim_mem;
+	struct bnxt_ctx_pg_info *tqm_mem[9];
 };
 
 struct bnxt_fw_health {
@@ -1634,8 +1382,6 @@ struct bnxt_fw_health {
 	u32 fw_reset_seq_regs[16];
 	u32 fw_reset_seq_vals[16];
 	u32 fw_reset_seq_delay_msec[16];
-	u32 echo_req_data1;
-	u32 echo_req_data2;
 	struct devlink_health_reporter	*fw_reporter;
 	struct devlink_health_reporter *fw_reset_reporter;
 	struct devlink_health_reporter *fw_fatal_reporter;
@@ -1659,23 +1405,6 @@ struct bnxt_fw_reporter_ctx {
 
 #define BNXT_FW_STATUS_HEALTHY		0x8000
 #define BNXT_FW_STATUS_SHUTDOWN		0x100000
-#define BNXT_FW_STATUS_RECOVERING	0x400000
-
-#define BNXT_FW_IS_HEALTHY(sts)		(((sts) & BNXT_FW_STATUS_HEALTH_MSK) ==\
-					 BNXT_FW_STATUS_HEALTHY)
-
-#define BNXT_FW_IS_BOOTING(sts)		(((sts) & BNXT_FW_STATUS_HEALTH_MSK) < \
-					 BNXT_FW_STATUS_HEALTHY)
-
-#define BNXT_FW_IS_ERR(sts)		(((sts) & BNXT_FW_STATUS_HEALTH_MSK) > \
-					 BNXT_FW_STATUS_HEALTHY)
-
-#define BNXT_FW_IS_RECOVERING(sts)	(BNXT_FW_IS_ERR(sts) &&		       \
-					 ((sts) & BNXT_FW_STATUS_RECOVERING))
-
-#define BNXT_FW_RETRY			5
-#define BNXT_FW_IF_RETRY		10
-#define BNXT_FW_SLOT_RESET_RETRY	4
 
 struct bnxt {
 	void __iomem		*bar0;
@@ -1709,8 +1438,6 @@ struct bnxt {
 #define CHIP_NUM_57508		0x1750
 #define CHIP_NUM_57504		0x1751
 #define CHIP_NUM_57502		0x1752
-
-#define CHIP_NUM_57608		0x1760
 
 #define CHIP_NUM_58802		0xd802
 #define CHIP_NUM_58804		0xd804
@@ -1778,7 +1505,7 @@ struct bnxt {
 	#define BNXT_FLAG_SHARED_RINGS	0x200
 	#define BNXT_FLAG_PORT_STATS	0x400
 	#define BNXT_FLAG_UDP_RSS_CAP	0x800
-	#define BNXT_FLAG_MULTI_ROOT	0x1000
+	#define BNXT_FLAG_EEE_CAP	0x1000
 	#define BNXT_FLAG_NEW_RSS_CAP	0x2000
 	#define BNXT_FLAG_WOL_CAP	0x4000
 	#define BNXT_FLAG_ROCEV1_CAP	0x8000
@@ -1790,11 +1517,9 @@ struct bnxt {
 	#define BNXT_FLAG_MULTI_HOST	0x100000
 	#define BNXT_FLAG_DSN_VALID	0x200000
 	#define BNXT_FLAG_DOUBLE_DB	0x400000
-	#define BNXT_FLAG_RX_CMPL_V2	0x800000
 	#define BNXT_FLAG_CHIP_NITRO_A0	0x1000000
 	#define BNXT_FLAG_DIM		0x2000000
 	#define BNXT_FLAG_ROCE_MIRROR_CAP	0x4000000
-	#define BNXT_FLAG_ECN_STATS		0x8000000
 	#define BNXT_FLAG_PORT_STATS_EXT	0x10000000
 	#define BNXT_FLAG_PCIE_STATS	0x40000000
 
@@ -1804,7 +1529,6 @@ struct bnxt {
 
 #define BNXT_PF(bp)		(!((bp)->flags & BNXT_FLAG_VF))
 #define BNXT_VF(bp)		((bp)->flags & BNXT_FLAG_VF)
-#define	BNXT_VF_IS_TRUSTED(bp)	((bp)->fw_cap & BNXT_FW_CAP_TRUSTED_VF)
 #define BNXT_NPAR(bp)		((bp)->port_partition_type)
 #define BNXT_MH(bp)		((bp)->flags & BNXT_FLAG_MULTI_HOST)
 #define BNXT_SINGLE_PF(bp)	(BNXT_PF(bp) && !BNXT_NPAR(bp) && !BNXT_MH(bp))
@@ -1813,7 +1537,6 @@ struct bnxt {
 #define BNXT_SUPPORTS_TPA(bp)	(!BNXT_CHIP_TYPE_NITRO_A0(bp) &&	\
 				 (!((bp)->flags & BNXT_FLAG_CHIP_P5) ||	\
 				  (bp)->max_tpa_v2) && !is_kdump_kernel())
-#define BNXT_RX_JUMBO_MODE(bp) ((bp)->flags & BNXT_FLAG_JUMBO)
 
 /* Chip class phase 5 */
 #define BNXT_CHIP_P5(bp)			\
@@ -1892,14 +1615,10 @@ struct bnxt {
 	u16			max_mtu;
 	u8			max_tc;
 	u8			max_lltc;	/* lossless TCs */
-	struct bnxt_queue_info	tx_q_info[BNXT_MAX_QUEUE];
-	struct bnxt_queue_info	rx_q_info[BNXT_MAX_QUEUE];
+	struct bnxt_queue_info	q_info[BNXT_MAX_QUEUE];
 	u8			tc_to_qidx[BNXT_MAX_QUEUE];
-	u8			tx_q_ids[BNXT_MAX_QUEUE];
-	u8			rx_q_ids[BNXT_MAX_QUEUE];
-	u8			tx_max_q;
-	u8			rx_max_q;
-	u8			is_asym_q;
+	u8			q_ids[BNXT_MAX_QUEUE];
+	u8			max_q;
 
 	unsigned int		current_interval;
 #define BNXT_TIMER_INTERVAL	HZ
@@ -1984,8 +1703,7 @@ struct bnxt {
 
 	u16			hwrm_max_req_len;
 	u16			hwrm_max_ext_req_len;
-	unsigned int		hwrm_cmd_timeout;
-	unsigned int		hwrm_cmd_max_timeout;
+	int			hwrm_cmd_timeout;
 	struct mutex		hwrm_cmd_lock;	/* serialize hwrm messages */
 	struct hwrm_ver_get_output	ver_resp;
 #define FW_VER_STR_LEN		32
@@ -1995,15 +1713,9 @@ struct bnxt {
 	__be16			vxlan_port;
 	u8			vxlan_port_cnt;
 	__le16			vxlan_fw_dst_port_id;
-	__le16			nge_fw_dst_port_id;
-	__be16			vxlan_port;
 	__be16			nge_port;
-#ifndef HAVE_UDP_TUNNEL_NIC
-	__be16			vxlan_port_pending;
-	__be16			nge_port_pending;
-	atomic_t		vxlan_port_cnt;
-	atomic_t		nge_port_cnt;
-#endif
+	u8			nge_port_cnt;
+	__le16			nge_fw_dst_port_id;
 	u8			port_partition_type;
 	u8			port_count;
 	u16			br_mode;
@@ -2056,9 +1768,6 @@ struct bnxt {
 	unsigned long		fw_reset_timestamp;
 
 	struct bnxt_fw_health	*fw_health;
-	struct bnxt_aux_dev	*aux_dev;
-
-	struct bnxt_dbr		dbr;
 
 	struct bnxt_hw_resc	hw_resc;
 	struct bnxt_pf_info	pf;
@@ -2074,7 +1783,6 @@ struct bnxt {
 	 * multiple paths such as ->sriov_configure() and
 	 * devlink ->eswitch_mode_set()
 	 */
-	struct mutex		vf_rep_lock;
 	struct mutex		sriov_lock;
 #endif
 
@@ -2101,20 +1809,6 @@ struct bnxt {
 	u32			lpi_tmr_lo;
 	u32			lpi_tmr_hi;
 
-	/* copied from flags and flags2 in hwrm_port_phy_qcaps_output */
-	u16			phy_flags;
-#define BNXT_PHY_FL_EEE_CAP		PORT_PHY_QCAPS_RESP_FLAGS_EEE_SUPPORTED
-#define BNXT_PHY_FL_EXT_LPBK		PORT_PHY_QCAPS_RESP_FLAGS_EXTERNAL_LPBK_SUPPORTED
-#define BNXT_PHY_FL_AN_PHY_LPBK		PORT_PHY_QCAPS_RESP_FLAGS_AUTONEG_LPBK_SUPPORTED
-#define BNXT_PHY_FL_SHARED_PORT_CFG	PORT_PHY_QCAPS_RESP_FLAGS_SHARED_PHY_CFG_SUPPORTED
-#define BNXT_PHY_FL_PORT_STATS_NO_RESET	PORT_PHY_QCAPS_RESP_FLAGS_CUMULATIVE_COUNTERS_ON_RESET
-#define BNXT_PHY_FL_NO_PHY_LPBK		PORT_PHY_QCAPS_RESP_FLAGS_LOCAL_LPBK_NOT_SUPPORTED
-#define BNXT_PHY_FL_FW_MANAGED_LKDN	PORT_PHY_QCAPS_RESP_FLAGS_FW_MANAGED_LINK_DOWN
-#define BNXT_PHY_FL_NO_FCS		PORT_PHY_QCAPS_RESP_FLAGS_NO_FCS
-#define BNXT_PHY_FL_NO_PAUSE		(PORT_PHY_QCAPS_RESP_FLAGS2_PAUSE_UNSUPPORTED << 8)
-#define BNXT_PHY_FL_NO_PFC		(PORT_PHY_QCAPS_RESP_FLAGS2_PFC_UNSUPPORTED << 8)
-#define BNXT_PHY_FL_BANK_SEL		(PORT_PHY_QCAPS_RESP_FLAGS2_BANK_ADDR_SUPPORTED << 8)
-
 	u8			num_tests;
 	struct bnxt_test_info	*test_info;
 
@@ -2136,50 +1830,6 @@ struct bnxt {
 	struct bnxt_tc_info	*tc_info;
 	struct dentry		*debugfs_pdev;
 	struct device		*hwmon_dev;
-	char			*tx_cosq_names;
-	char			*rx_cosq_names;
-	enum board_idx		board_idx;
-
-	struct bnxt_ctx_pg_info	*fw_crash_mem;
-	u32			fw_crash_len;
-#define BNXT_SET_CRASHDUMP_PAGE_ATTR(attr)				\
-do {									\
-	if (BNXT_PAGE_SIZE == 0x2000)					\
-		attr = DBG_CRASHDUMP_MEDIUM_CFG_REQ_PG_SIZE_PG_8K;	\
-	else if (BNXT_PAGE_SIZE == 0x10000)				\
-		attr = DBG_CRASHDUMP_MEDIUM_CFG_REQ_PG_SIZE_PG_64K;	\
-	else								\
-		attr = DBG_CRASHDUMP_MEDIUM_CFG_REQ_PG_SIZE_PG_4K;	\
-} while (0)
-
-	struct net_device *	(*get_pkt_dev)(struct bnxt *bp,
-					       struct rx_cmp_ext *rxcmp1,
-					       struct bnxt_tpa_info *tpa_info);
-	/* Truflow Related: START */
-	u16			tf_flags;
-	#define	BNXT_TF_FLAG_GFID_ENABLE	0x1
-#define BNXT_GFID_ENABLED(bp)	((bp)->tf_flags & BNXT_TF_FLAG_GFID_ENABLE)
-#define BNXT_SVIF_INVALID       0xFFFF
-	u16			port_svif;
-	u16			func_svif;
-	void			*ulp_ctx;
-	void			*tfp;
-	u16			tx_cfa_action;
-	u16			max_num_kflows;
-#define BNXT_ULP_APP_ID_SET_CONFIGURED	0x80
-	u8			app_id;
-	/* Truflow Related: END */
-
-#define BNXT_FW_CAP_UDP_TNL_OFFLOAD_DISABLED						\
-				(FUNC_QCAPS_RESP_TUNNEL_DISABLE_FLAG_DISABLE_VXLAN |	\
-				FUNC_QCAPS_RESP_TUNNEL_DISABLE_FLAG_DISABLE_NGE)
-#define BNXT_FW_CAP_GRE_TNL_OFFLOAD_DISABLED						\
-				(FUNC_QCAPS_RESP_TUNNEL_DISABLE_FLAG_DISABLE_NVGRE |	\
-				FUNC_QCAPS_RESP_TUNNEL_DISABLE_FLAG_DISABLE_L2GRE |	\
-				FUNC_QCAPS_RESP_TUNNEL_DISABLE_FLAG_DISABLE_GRE)
-
-	u16			tunnel_disable_flag;
-	u8			xdp_has_frags;
 };
 
 #define BNXT_RX_STATS_OFFSET(counter)			\
@@ -2191,9 +1841,6 @@ do {									\
 
 #define BNXT_RX_STATS_EXT_OFFSET(counter)		\
 	(offsetof(struct rx_port_stats_ext, counter) / 8)
-
-#define BNXT_RX_STATS_EXT_NUM_LEGACY			\
-	BNXT_RX_STATS_EXT_OFFSET(rx_fec_corrected_blocks)
 
 #define BNXT_TX_STATS_EXT_OFFSET(counter)		\
 	(offsetof(struct tx_port_stats_ext, counter) / 8)
@@ -2208,20 +1855,6 @@ do {									\
 #define SFF_MODULE_ID_QSFP			0xc
 #define SFF_MODULE_ID_QSFP_PLUS			0xd
 #define SFF_MODULE_ID_QSFP28			0x11
-#define SFF_MODULE_ID_QSFP_DD			0x18
-#define SFF_MODULE_ID_DSFP			0x1b
-#define SFF_MODULE_ID_QSFP_PLUS_CMIS		0x1e
-
-#define BNXT_SFF_MODULE_BANK_SUPPORTED(module_id)	\
-	((module_id) == SFF_MODULE_ID_QSFP_DD ||	\
-	(module_id) == SFF_MODULE_ID_QSFP28 ||		\
-	(module_id) == SFF_MODULE_ID_QSFP_PLUS_CMIS)
-
-#define SFF8636_FLATMEM_OFFSET			0x2
-#define SFF8636_FLATMEM_MASK			0x4
-#define SFF8636_OPT_PAGES_OFFSET		0xc3
-#define SFF8636_PAGE1_MASK			0x40
-#define SFF8636_PAGE2_MASK			0x80
 #define BNXT_MAX_PHY_I2C_RESP_SIZE		64
 
 static inline u32 bnxt_tx_avail(struct bnxt *bp, struct bnxt_tx_ring_info *txr)
@@ -2232,20 +1865,6 @@ static inline u32 bnxt_tx_avail(struct bnxt *bp, struct bnxt_tx_ring_info *txr)
 	return bp->tx_ring_size -
 		((txr->tx_prod - txr->tx_cons) & bp->tx_ring_mask);
 }
-
-static inline void bnxt_writeq(struct bnxt *bp, u64 val,
-			       volatile void __iomem *addr)
-{
-#ifdef DBR_DBG_DROP_ENABLE
-	struct bnxt_dbr_debug *debug = &bp->dbr.debug;
-
-	if (debug->drop_enable) {
-		if (++debug->drop_cnt >= debug->drop_ratio) {
-			debug->drop_cnt = 0;
-			return;
-		}
-	}
-#endif
 
 #if BITS_PER_LONG == 32
 #define writeq(val64, db)			\
@@ -2258,15 +1877,6 @@ do {						\
 
 #define writeq_relaxed writeq
 #endif
-
-#if BITS_PER_LONG == 32
-	spin_lock(&bp->db_lock);
-	lo_hi_writeq_relaxed(val, addr);
-	spin_unlock(&bp->db_lock);
-#else
-	writeq_relaxed(val, addr);
-#endif
-}
 
 /* For TX and RX ring doorbells with no ordering guarantee*/
 static inline void bnxt_db_write_relaxed(struct bnxt *bp,
@@ -2375,7 +1985,6 @@ int bnxt_hwrm_vnic_cfg(struct bnxt *bp, u16 vnic_id);
 int __bnxt_hwrm_get_tx_rings(struct bnxt *bp, u16 fid, int *tx_rings);
 int bnxt_nq_rings_in_use(struct bnxt *bp);
 int bnxt_hwrm_set_coal(struct bnxt *);
-int bnxt_num_tx_to_cp(struct bnxt *bp, int tx);
 unsigned int bnxt_get_max_func_stat_ctxs(struct bnxt *bp);
 unsigned int bnxt_get_avail_stat_ctxs_for_en(struct bnxt *bp);
 unsigned int bnxt_get_max_func_cp_rings(struct bnxt *bp);
@@ -2384,7 +1993,6 @@ int bnxt_get_avail_msix(struct bnxt *bp, int num);
 int bnxt_reserve_rings(struct bnxt *bp, bool irq_re_init);
 void bnxt_tx_disable(struct bnxt *bp);
 void bnxt_tx_enable(struct bnxt *bp);
-int bnxt_update_link(struct bnxt *bp, bool chng_link_state);
 int bnxt_hwrm_set_pause(struct bnxt *);
 int bnxt_hwrm_set_link_setting(struct bnxt *, bool, bool);
 int bnxt_hwrm_alloc_wol_fltr(struct bnxt *bp);
@@ -2394,9 +2002,7 @@ int bnxt_hwrm_fw_set_time(struct bnxt *);
 int bnxt_open_nic(struct bnxt *, bool, bool);
 int bnxt_half_open_nic(struct bnxt *bp);
 void bnxt_half_close_nic(struct bnxt *bp);
-int bnxt_close_nic(struct bnxt *bp, bool irq_re_init, bool link_re_init);
-int bnxt_dbg_hwrm_rd_reg(struct bnxt *bp, u32 reg_off, u16 num_words,
-			 u32 *reg_buf);
+int bnxt_close_nic(struct bnxt *, bool, bool);
 void bnxt_fw_exception(struct bnxt *bp);
 void bnxt_fw_reset(struct bnxt *bp);
 int bnxt_check_rings(struct bnxt *bp, int tx, int rx, bool sh, int tcs,

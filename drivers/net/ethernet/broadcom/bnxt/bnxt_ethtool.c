@@ -1,21 +1,16 @@
 /* Broadcom NetXtreme-C/E network driver.
  *
  * Copyright (c) 2014-2016 Broadcom Corporation
- * Copyright (c) 2016-2018 Broadcom Limited
- * Copyright (c) 2018-2022 Broadcom Inc.
+ * Copyright (c) 2016-2017 Broadcom Limited
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation.
  */
 
-#include <linux/bitops.h>
 #include <linux/ctype.h>
 #include <linux/stringify.h>
 #include <linux/ethtool.h>
-#ifdef HAVE_LINKMODE
-#include <linux/linkmode.h>
-#endif
 #include <linux/interrupt.h>
 #include <linux/pci.h>
 #include <linux/etherdevice.h>
@@ -49,9 +44,7 @@ static void bnxt_set_msglevel(struct net_device *dev, u32 value)
 }
 
 static int bnxt_get_coalesce(struct net_device *dev,
-			     struct ethtool_coalesce *coal,
-			     struct kernel_ethtool_coalesce *kernel_coal,
-			     struct netlink_ext_ack *extack)
+			     struct ethtool_coalesce *coal)
 {
 	struct bnxt *bp = netdev_priv(dev);
 	struct bnxt_coal *hw_coal;
@@ -67,11 +60,6 @@ static int bnxt_get_coalesce(struct net_device *dev,
 	coal->rx_max_coalesced_frames = hw_coal->coal_bufs / mult;
 	coal->rx_coalesce_usecs_irq = hw_coal->coal_ticks_irq;
 	coal->rx_max_coalesced_frames_irq = hw_coal->coal_bufs_irq / mult;
-#ifdef HAVE_CQE_ETHTOOL_COALESCE
-	if (hw_coal->flags &
-	    RING_CMPL_RING_CFG_AGGINT_PARAMS_REQ_FLAGS_TIMER_RESET)
-		kernel_coal->use_cqe_mode_rx = true;
-#endif
 
 	hw_coal = &bp->tx_coal;
 	mult = hw_coal->bufs_per_record;
@@ -79,69 +67,14 @@ static int bnxt_get_coalesce(struct net_device *dev,
 	coal->tx_max_coalesced_frames = hw_coal->coal_bufs / mult;
 	coal->tx_coalesce_usecs_irq = hw_coal->coal_ticks_irq;
 	coal->tx_max_coalesced_frames_irq = hw_coal->coal_bufs_irq / mult;
-#ifdef HAVE_CQE_ETHTOOL_COALESCE
-	if (hw_coal->flags &
-	    RING_CMPL_RING_CFG_AGGINT_PARAMS_REQ_FLAGS_TIMER_RESET)
-		kernel_coal->use_cqe_mode_tx = true;
-#endif
 
 	coal->stats_block_coalesce_usecs = bp->stats_coal_ticks;
 
 	return 0;
 }
 
-static int bnxt_get_per_queue_coalesce(struct net_device *dev, u32 queue,
-				       struct ethtool_coalesce *coal)
-{
-	struct bnxt *bp = netdev_priv(dev);
-	struct bnxt_cp_ring_info *cpr;
-	struct bnxt_coal *hw_coal;
-	u16 mult;
-
-	if (queue >= bp->rx_nr_rings && bp->flags & BNXT_FLAG_SHARED_RINGS)
-		return -EINVAL;
-
-	if (queue >= bp->rx_nr_rings && queue >= bp->tx_nr_rings_per_tc)
-		return -EINVAL;
-
-	if (queue >= bp->rx_nr_rings)
-		goto tx_coal;
-
-	coal->use_adaptive_rx_coalesce = bp->flags & BNXT_FLAG_DIM;
-
-	hw_coal = &bp->rx_coal;
-	mult = hw_coal->bufs_per_record;
-
-	if (!bp->bnapi) {
-		coal->rx_coalesce_usecs = hw_coal->coal_ticks;
-		coal->rx_max_coalesced_frames = hw_coal->coal_bufs / mult;
-	} else {
-		cpr = &bp->bnapi[queue]->cp_ring;
-		coal->rx_coalesce_usecs = cpr->rx_ring_coal.coal_ticks;
-		coal->rx_max_coalesced_frames = cpr->rx_ring_coal.coal_bufs / mult;
-	}
-	coal->rx_coalesce_usecs_irq = hw_coal->coal_ticks_irq;
-	coal->rx_max_coalesced_frames_irq = hw_coal->coal_bufs_irq / mult;
-
-tx_coal:
-	if (queue >= bp->tx_nr_rings_per_tc)
-		goto skip_tx_coal;
-
-	hw_coal = &bp->tx_coal;
-	mult = hw_coal->bufs_per_record;
-	coal->tx_coalesce_usecs = hw_coal->coal_ticks;
-	coal->tx_max_coalesced_frames = hw_coal->coal_bufs / mult;
-	coal->tx_coalesce_usecs_irq = hw_coal->coal_ticks_irq;
-	coal->tx_max_coalesced_frames_irq = hw_coal->coal_bufs_irq / mult;
-
-skip_tx_coal:
-	return 0;
-}
-
 static int bnxt_set_coalesce(struct net_device *dev,
-			     struct ethtool_coalesce *coal,
-			     struct kernel_ethtool_coalesce *kernel_coal,
-			     struct netlink_ext_ack *extack)
+			     struct ethtool_coalesce *coal)
 {
 	struct bnxt *bp = netdev_priv(dev);
 	bool update_stats = false;
@@ -158,26 +91,12 @@ static int bnxt_set_coalesce(struct net_device *dev,
 		}
 	}
 
-#ifdef HAVE_CQE_ETHTOOL_COALESCE
-	if ((kernel_coal->use_cqe_mode_rx || kernel_coal->use_cqe_mode_tx) &&
-	    !(bp->coal_cap.cmpl_params &
-	      RING_AGGINT_QCAPS_RESP_CMPL_PARAMS_TIMER_RESET))
-		return -EOPNOTSUPP;
-#endif
-
 	hw_coal = &bp->rx_coal;
 	mult = hw_coal->bufs_per_record;
 	hw_coal->coal_ticks = coal->rx_coalesce_usecs;
 	hw_coal->coal_bufs = coal->rx_max_coalesced_frames * mult;
 	hw_coal->coal_ticks_irq = coal->rx_coalesce_usecs_irq;
 	hw_coal->coal_bufs_irq = coal->rx_max_coalesced_frames_irq * mult;
-#ifdef HAVE_CQE_ETHTOOL_COALESCE
-	hw_coal->flags &=
-		~RING_CMPL_RING_CFG_AGGINT_PARAMS_REQ_FLAGS_TIMER_RESET;
-	if (kernel_coal->use_cqe_mode_rx)
-		hw_coal->flags |=
-			RING_CMPL_RING_CFG_AGGINT_PARAMS_REQ_FLAGS_TIMER_RESET;
-#endif
 
 	hw_coal = &bp->tx_coal;
 	mult = hw_coal->bufs_per_record;
@@ -185,13 +104,6 @@ static int bnxt_set_coalesce(struct net_device *dev,
 	hw_coal->coal_bufs = coal->tx_max_coalesced_frames * mult;
 	hw_coal->coal_ticks_irq = coal->tx_coalesce_usecs_irq;
 	hw_coal->coal_bufs_irq = coal->tx_max_coalesced_frames_irq * mult;
-#ifdef HAVE_CQE_ETHTOOL_COALESCE
-	hw_coal->flags &=
-		~RING_CMPL_RING_CFG_AGGINT_PARAMS_REQ_FLAGS_TIMER_RESET;
-	if (kernel_coal->use_cqe_mode_tx)
-		hw_coal->flags |=
-			RING_CMPL_RING_CFG_AGGINT_PARAMS_REQ_FLAGS_TIMER_RESET;
-#endif
 
 	if (bp->stats_coal_ticks != coal->stats_block_coalesce_usecs) {
 		u32 stats_ticks = coal->stats_block_coalesce_usecs;
@@ -257,7 +169,6 @@ static const char * const bnxt_ring_tpa2_stats_str[] = {
 	"rx_tpa_pkt",
 	"rx_tpa_bytes",
 	"rx_tpa_errors",
-	"rx_tpa_events",
 };
 
 static const char * const bnxt_ring_sw_stats_str[] = {
@@ -306,16 +217,10 @@ static const char * const bnxt_ring_sw_stats_str[] = {
 	BNXT_TX_STATS_EXT_PFC_ENTRY(6),				\
 	BNXT_TX_STATS_EXT_PFC_ENTRY(7)
 
-/* If BNXT_RX_STATS_EXT_ENTRY changes, bnxt_port_stats_cos_strcpy()
- * should be modified accordingly
- */
 #define BNXT_RX_STATS_EXT_COS_ENTRY(n)				\
 	BNXT_RX_STATS_EXT_ENTRY(rx_bytes_cos##n),		\
 	BNXT_RX_STATS_EXT_ENTRY(rx_packets_cos##n)
 
-/* If BNXT_TX_STATS_EXT_ENTRY changes, bnxt_port_stats_cos_strcpy()
- * should be modified accordingly
- */
 #define BNXT_TX_STATS_EXT_COS_ENTRY(n)				\
 	BNXT_TX_STATS_EXT_ENTRY(tx_bytes_cos##n),		\
 	BNXT_TX_STATS_EXT_ENTRY(tx_packets_cos##n)
@@ -388,8 +293,6 @@ static const char * const bnxt_ring_sw_stats_str[] = {
 enum {
 	RX_TOTAL_DISCARDS,
 	TX_TOTAL_DISCARDS,
-	RX_OOM_DISCARDS,
-	RX_NETPOLL_DISCARDS,
 };
 
 static struct {
@@ -398,30 +301,6 @@ static struct {
 } bnxt_sw_func_stats[] = {
 	{0, "rx_total_discard_pkts"},
 	{0, "tx_total_discard_pkts"},
-	{0, "rx_total_oom_discards"},
-	{0, "rx_total_netpoll_discards"},
-};
-
-static const char *const bnxt_generic_stats[] = {
-	"pcie_statistics_tx_tlp",
-	"pcie_statistics_rx_tlp",
-	"pcie_credit_fc_hdr_posted",
-	"pcie_credit_fc_hdr_nonposted",
-	"pcie_credit_fc_hdr_cmpl",
-	"pcie_credit_fc_data_posted",
-	"pcie_credit_fc_data_nonposted",
-	"pcie_credit_fc_data_cmpl",
-	"pcie_credit_fc_tgt_nonposted",
-	"pcie_credit_fc_tgt_data_posted",
-	"pcie_credit_fc_tgt_hdr_posted",
-	"pcie_credit_fc_cmpl_hdr_posted",
-	"pcie_credit_fc_cmpl_data_posted",
-	"pcie_cmpl_longest",
-	"pcie_cmpl_shortest",
-	"cache_miss_count_cfcq",
-	"cache_miss_count_cfcs",
-	"cache_miss_count_cfcc",
-	"cache_miss_count_cfcm",
 };
 
 static const struct {
@@ -526,8 +405,6 @@ static const struct {
 	BNXT_RX_STATS_EXT_ENTRY(rx_pcs_symbol_err),
 	BNXT_RX_STATS_EXT_ENTRY(rx_corrected_bits),
 	BNXT_RX_STATS_EXT_DISCARD_COS_ENTRIES,
-	BNXT_RX_STATS_EXT_ENTRY(rx_fec_corrected_blocks),
-	BNXT_RX_STATS_EXT_ENTRY(rx_fec_uncorrectable_blocks),
 };
 
 static const struct {
@@ -596,12 +473,9 @@ static const struct {
 static int bnxt_get_num_tpa_ring_stats(struct bnxt *bp)
 {
 	if (BNXT_SUPPORTS_TPA(bp)) {
-		if (bp->max_tpa_v2) {
-			if (BNXT_CHIP_P5_THOR(bp))
-				return BNXT_NUM_TPA_RING_STATS_P5;
-			return BNXT_NUM_TPA_RING_STATS_P5_THOR2;
-		}
-		return BNXT_NUM_TPA_RING_STATS;
+		if (bp->max_tpa_v2)
+			return ARRAY_SIZE(bnxt_ring_tpa2_stats_str);
+		return ARRAY_SIZE(bnxt_ring_tpa_stats_str);
 	}
 	return 0;
 }
@@ -630,16 +504,6 @@ static int bnxt_get_num_stats(struct bnxt *bp)
 			     bp->fw_tx_stats_ext_size;
 		if (bp->pri2cos_valid)
 			num_stats += BNXT_NUM_STATS_PRI;
-		num_stats -= bnxt_skip_port_stats_ext_count(bp);
-	}
-	if (bp->flags & BNXT_FLAG_ECN_STATS)
-		num_stats += BNXT_NUM_ECN_PORT_STATS;
-
-	if (bp->fw_cap & BNXT_FW_CAP_GENERIC_STATS) {
-		if (!bp->generic_stats.hw_stats)
-			return num_stats;
-
-		num_stats += BNXT_NUM_GENERIC_STATS;
 	}
 
 	if (bp->flags & BNXT_FLAG_PCIE_STATS)
@@ -659,8 +523,6 @@ static int bnxt_get_sset_count(struct net_device *dev, int sset)
 		if (!bp->num_tests)
 			return -EOPNOTSUPP;
 		return bp->num_tests;
-	case ETH_SS_PRIV_FLAGS:
-		return ARRAY_SIZE(bnxt_priv_flags);
 	default:
 		return -EOPNOTSUPP;
 	}
@@ -727,25 +589,25 @@ skip_ring_stats:
 		if (bp->pri2cos_valid) {
 			for (i = 0; i < 8; i++, j++) {
 				long n = bnxt_rx_bytes_pri_arr[i].base_off +
-					 bp->rx_pri2cos_idx[i];
+					 bp->pri2cos_idx[i];
 
 				buf[j] = le64_to_cpu(*(rx_port_stats_ext + n));
 			}
 			for (i = 0; i < 8; i++, j++) {
 				long n = bnxt_rx_pkts_pri_arr[i].base_off +
-					 bp->rx_pri2cos_idx[i];
+					 bp->pri2cos_idx[i];
 
 				buf[j] = le64_to_cpu(*(rx_port_stats_ext + n));
 			}
 			for (i = 0; i < 8; i++, j++) {
 				long n = bnxt_tx_bytes_pri_arr[i].base_off +
-					 bp->tx_pri2cos_idx[i];
+					 bp->pri2cos_idx[i];
 
 				buf[j] = le64_to_cpu(*(tx_port_stats_ext + n));
 			}
 			for (i = 0; i < 8; i++, j++) {
 				long n = bnxt_tx_pkts_pri_arr[i].base_off +
-					 bp->tx_pri2cos_idx[i];
+					 bp->pri2cos_idx[i];
 
 				buf[j] = le64_to_cpu(*(tx_port_stats_ext + n));
 			}
@@ -854,12 +716,6 @@ skip_tpa_stats:
 			memcpy(buf, bp->test_info->string,
 			       bp->num_tests * ETH_GSTRING_LEN);
 		break;
-	case ETH_SS_PRIV_FLAGS:
-		for (i = 0; i < ARRAY_SIZE(bnxt_priv_flags); i++) {
-			strscpy(buf, bnxt_priv_flags[i], ETH_GSTRING_LEN);
-			buf += ETH_GSTRING_LEN;
-		}
-		break;
 	default:
 		netdev_err(bp->dev, "bnxt_get_strings invalid request %x\n",
 			   stringset);
@@ -868,19 +724,12 @@ skip_tpa_stats:
 }
 
 static void bnxt_get_ringparam(struct net_device *dev,
-			       struct ethtool_ringparam *ering,
-			       struct kernel_ethtool_ringparam *kernel_ering,
-			       struct netlink_ext_ack *extack)
+			       struct ethtool_ringparam *ering)
 {
 	struct bnxt *bp = netdev_priv(dev);
 
-	if (bp->flags & BNXT_FLAG_AGG_RINGS) {
-		ering->rx_max_pending = BNXT_MAX_RX_DESC_CNT_JUM_ENA;
-		ering->rx_jumbo_max_pending = BNXT_MAX_RX_JUM_DESC_CNT;
-	} else {
-		ering->rx_max_pending = BNXT_MAX_RX_DESC_CNT;
-		ering->rx_jumbo_max_pending = 0;
-	}
+	ering->rx_max_pending = BNXT_MAX_RX_DESC_CNT;
+	ering->rx_jumbo_max_pending = BNXT_MAX_RX_JUM_DESC_CNT;
 	ering->tx_max_pending = BNXT_MAX_TX_DESC_CNT;
 
 	ering->rx_pending = bp->rx_ring_size;
@@ -889,9 +738,7 @@ static void bnxt_get_ringparam(struct net_device *dev,
 }
 
 static int bnxt_set_ringparam(struct net_device *dev,
-			      struct ethtool_ringparam *ering,
-			      struct kernel_ethtool_ringparam *kernel_ering,
-			      struct netlink_ext_ack *extack)
+			      struct ethtool_ringparam *ering)
 {
 	struct bnxt *bp = netdev_priv(dev);
 
@@ -919,7 +766,7 @@ static void bnxt_get_channels(struct net_device *dev,
 	struct bnxt *bp = netdev_priv(dev);
 	struct bnxt_hw_resc *hw_resc = &bp->hw_resc;
 	int max_rx_rings, max_tx_rings, tcs;
-	int max_tx_sch_inputs, tx_grps;
+	int max_tx_sch_inputs;
 
 	/* Get the most up-to-date max_tx_sch_inputs. */
 	if (netif_running(dev) && BNXT_NEW_RM(bp))
@@ -929,12 +776,6 @@ static void bnxt_get_channels(struct net_device *dev,
 	bnxt_get_max_rings(bp, &max_rx_rings, &max_tx_rings, true);
 	if (max_tx_sch_inputs)
 		max_tx_rings = min_t(int, max_tx_rings, max_tx_sch_inputs);
-
-	tcs = netdev_get_num_tc(dev);
-	tx_grps = max(tcs, 1);
-	if (bp->tx_nr_rings_xdp)
-		tx_grps++;
-	max_tx_rings /= tx_grps;
 	channel->max_combined = min_t(int, max_rx_rings, max_tx_rings);
 
 	if (bnxt_get_max_rings(bp, &max_rx_rings, &max_tx_rings, false)) {
@@ -944,6 +785,7 @@ static void bnxt_get_channels(struct net_device *dev,
 	if (max_tx_sch_inputs)
 		max_tx_rings = min_t(int, max_tx_rings, max_tx_sch_inputs);
 
+	tcs = netdev_get_num_tc(dev);
 	if (tcs > 1)
 		max_tx_rings /= tcs;
 
@@ -970,7 +812,6 @@ static int bnxt_set_channels(struct net_device *dev,
 	bool sh = false;
 	int tx_xdp = 0;
 	int rc = 0;
-	int tx_cp;
 
 	if (channel->other_count)
 		return -EINVAL;
@@ -1035,9 +876,8 @@ static int bnxt_set_channels(struct net_device *dev,
 	if (tcs > 1)
 		bp->tx_nr_rings = bp->tx_nr_rings_per_tc * tcs + tx_xdp;
 
-	tx_cp = bnxt_num_tx_to_cp(bp, bp->tx_nr_rings);
-	bp->cp_nr_rings = sh ? max_t(int, tx_cp, bp->rx_nr_rings) :
-			       tx_cp + bp->rx_nr_rings;
+	bp->cp_nr_rings = sh ? max_t(int, bp->tx_nr_rings, bp->rx_nr_rings) :
+			       bp->tx_nr_rings + bp->rx_nr_rings;
 
 	/* After changing number of rx channels, update NTUPLE feature. */
 	netdev_update_features(dev);
@@ -1086,7 +926,6 @@ static int bnxt_grxclsrule(struct bnxt *bp, struct ethtool_rxnfc *cmd)
 	struct ethtool_rx_flow_spec *fs =
 		(struct ethtool_rx_flow_spec *)&cmd->fs;
 	struct bnxt_ntuple_filter *fltr;
-	struct bnxt_flow_masks *fmasks;
 	struct flow_keys *fkeys;
 	int i, rc = -EINVAL;
 
@@ -1109,20 +948,11 @@ static int bnxt_grxclsrule(struct bnxt *bp, struct ethtool_rxnfc *cmd)
 fltr_found:
 	fkeys = &fltr->fkeys;
 	if (fkeys->basic.n_proto == htons(ETH_P_IP)) {
-		if (fkeys->basic.ip_proto == IPPROTO_ICMP ||
-		    fkeys->basic.ip_proto == IPPROTO_RAW) {
-			fs->flow_type = IP_USER_FLOW;
-			fs->h_u.usr_ip4_spec.ip_ver = ETH_RX_NFC_IP4;
-			if (fkeys->basic.ip_proto == IPPROTO_ICMP)
-				fs->h_u.usr_ip4_spec.proto = IPPROTO_ICMP;
-			else
-				fs->h_u.usr_ip4_spec.proto = IPPROTO_RAW;
-			fs->m_u.usr_ip4_spec.proto = BNXT_IP_PROTO_FULL_MASK;
-		} else if (fkeys->basic.ip_proto == IPPROTO_TCP) {
+		if (fkeys->basic.ip_proto == IPPROTO_TCP)
 			fs->flow_type = TCP_V4_FLOW;
-		} else if (fkeys->basic.ip_proto == IPPROTO_UDP) {
+		else if (fkeys->basic.ip_proto == IPPROTO_UDP)
 			fs->flow_type = UDP_V4_FLOW;
-		} else {
+		else
 			goto fltr_err;
 
 		fs->h_u.tcp_ip4_spec.ip4src = fkeys->addrs.v4addrs.src;
@@ -1141,9 +971,9 @@ fltr_found:
 
 		if (fkeys->basic.ip_proto == IPPROTO_TCP)
 			fs->flow_type = TCP_V6_FLOW;
-		} else if (fkeys->basic.ip_proto == IPPROTO_UDP) {
+		else if (fkeys->basic.ip_proto == IPPROTO_UDP)
 			fs->flow_type = UDP_V6_FLOW;
-		} else {
+		else
 			goto fltr_err;
 
 		*(struct in6_addr *)&fs->h_u.tcp_ip6_spec.ip6src[0] =
@@ -1302,8 +1132,6 @@ static int bnxt_srxfh(struct bnxt *bp, struct ethtool_rxnfc *cmd)
 	if (bp->rss_hash_cfg == rss_hash_cfg)
 		return 0;
 
-	if (bp->fw_cap & BNXT_FW_CAP_RSS_HASH_TYPE_DELTA)
-		bp->rss_hash_delta = bp->rss_hash_cfg ^ rss_hash_cfg;
 	bp->rss_hash_cfg = rss_hash_cfg;
 	if (netif_running(bp->dev)) {
 		bnxt_close_nic(bp, false, false);
@@ -1552,171 +1380,38 @@ u32 _bnxt_fw_to_ethtool_adv_spds(u16 fw_speeds, u8 fw_pause)
 static void bnxt_fw_to_ethtool_advertised_spds(struct bnxt_link_info *link_info,
 				struct ethtool_link_ksettings *lk_ksettings)
 {
-	switch (link_info->media_type) {
-	case PORT_PHY_QCFG_RESP_MEDIA_TYPE_TP:
-		return BNXT_MEDIA_TP;
-	case PORT_PHY_QCFG_RESP_MEDIA_TYPE_DAC:
-		return BNXT_MEDIA_CR;
-	default:
-		if (link_info->phy_type < ARRAY_SIZE(bnxt_phy_types))
-			return bnxt_phy_types[link_info->phy_type];
-		return BNXT_MEDIA_UNKNOWN;
-	}
-}
+	u16 fw_speeds = link_info->advertising;
+	u8 fw_pause = 0;
 
-enum bnxt_link_speed_indices {
-	BNXT_LINK_SPEED_UNKNOWN = 0,
-	BNXT_LINK_SPEED_100MB_IDX,
-	BNXT_LINK_SPEED_1GB_IDX,
-	BNXT_LINK_SPEED_10GB_IDX,
-	BNXT_LINK_SPEED_25GB_IDX,
-	BNXT_LINK_SPEED_40GB_IDX,
-	BNXT_LINK_SPEED_50GB_IDX,
-	BNXT_LINK_SPEED_100GB_IDX,
-	BNXT_LINK_SPEED_200GB_IDX,
-	__BNXT_LINK_SPEED_END
-};
+	if (link_info->autoneg & BNXT_AUTONEG_FLOW_CTRL)
+		fw_pause = link_info->auto_pause_setting;
 
 	BNXT_FW_TO_ETHTOOL_SPDS(fw_speeds, fw_pause, lk_ksettings, advertising);
 }
 
-static const enum ethtool_link_mode_bit_indices
-bnxt_link_modes[__BNXT_LINK_SPEED_END][2][__BNXT_MEDIA_END] = {
-	[BNXT_LINK_SPEED_100MB_IDX] = {
-		{
-			[BNXT_MEDIA_TP] = ETHTOOL_LINK_MODE_100baseT_Full_BIT,
-		},
-	},
-	[BNXT_LINK_SPEED_1GB_IDX] = {
-		{
-			[BNXT_MEDIA_TP] = ETHTOOL_LINK_MODE_1000baseT_Full_BIT,
-			/* historically baseT, but DAC is more correctly baseX */
-			[BNXT_MEDIA_CR] = ETHTOOL_LINK_MODE_1000baseX_Full_BIT,
-			[BNXT_MEDIA_KX] = ETHTOOL_LINK_MODE_1000baseKX_Full_BIT,
-			[BNXT_MEDIA_X] = ETHTOOL_LINK_MODE_1000baseX_Full_BIT,
-		},
-	},
-	[BNXT_LINK_SPEED_10GB_IDX] = {
-		{
-			[BNXT_MEDIA_TP] = ETHTOOL_LINK_MODE_10000baseT_Full_BIT,
-			[BNXT_MEDIA_CR] = ETHTOOL_LINK_MODE_10000baseCR_Full_BIT,
-			[BNXT_MEDIA_SR] = ETHTOOL_LINK_MODE_10000baseSR_Full_BIT,
-			[BNXT_MEDIA_LR_ER_FR] = ETHTOOL_LINK_MODE_10000baseLR_Full_BIT,
-			[BNXT_MEDIA_KR] = ETHTOOL_LINK_MODE_10000baseKR_Full_BIT,
-			[BNXT_MEDIA_KX] = ETHTOOL_LINK_MODE_10000baseKX4_Full_BIT,
-		},
-	},
-	[BNXT_LINK_SPEED_25GB_IDX] = {
-		{
-			[BNXT_MEDIA_CR] = ETHTOOL_LINK_MODE_25000baseCR_Full_BIT,
-			[BNXT_MEDIA_SR] = ETHTOOL_LINK_MODE_25000baseSR_Full_BIT,
-		},
-	},
-	[BNXT_LINK_SPEED_40GB_IDX] = {
-		{
-			[BNXT_MEDIA_CR] = ETHTOOL_LINK_MODE_40000baseCR4_Full_BIT,
-			[BNXT_MEDIA_SR] = ETHTOOL_LINK_MODE_40000baseSR4_Full_BIT,
-			[BNXT_MEDIA_LR_ER_FR] = ETHTOOL_LINK_MODE_40000baseLR4_Full_BIT,
-			[BNXT_MEDIA_KR] = ETHTOOL_LINK_MODE_40000baseKR4_Full_BIT,
-		},
-	},
-	[BNXT_LINK_SPEED_50GB_IDX] = {
-		[BNXT_SIG_MODE_NRZ] = {
-			[BNXT_MEDIA_CR] = ETHTOOL_LINK_MODE_50000baseCR2_Full_BIT,
-			[BNXT_MEDIA_SR] = ETHTOOL_LINK_MODE_50000baseSR2_Full_BIT,
-		},
-		[BNXT_SIG_MODE_PAM4] = {
-			[BNXT_MEDIA_CR] = ETHTOOL_LINK_MODE_50000baseCR_Full_BIT,
-			[BNXT_MEDIA_SR] = ETHTOOL_LINK_MODE_50000baseSR_Full_BIT,
-			[BNXT_MEDIA_LR_ER_FR] = ETHTOOL_LINK_MODE_50000baseLR_ER_FR_Full_BIT,
-		},
-	},
-	[BNXT_LINK_SPEED_100GB_IDX] = {
-		[BNXT_SIG_MODE_NRZ] = {
-			[BNXT_MEDIA_CR] = ETHTOOL_LINK_MODE_100000baseCR4_Full_BIT,
-			[BNXT_MEDIA_SR] = ETHTOOL_LINK_MODE_100000baseSR4_Full_BIT,
-			[BNXT_MEDIA_LR_ER_FR] = ETHTOOL_LINK_MODE_100000baseLR4_ER4_Full_BIT,
-		},
-		[BNXT_SIG_MODE_PAM4] = {
-			[BNXT_MEDIA_CR] = ETHTOOL_LINK_MODE_100000baseCR2_Full_BIT,
-			[BNXT_MEDIA_SR] = ETHTOOL_LINK_MODE_100000baseSR2_Full_BIT,
-			[BNXT_MEDIA_LR_ER_FR] = ETHTOOL_LINK_MODE_100000baseLR2_ER2_FR2_Full_BIT,
-		},
-	},
-	[BNXT_LINK_SPEED_200GB_IDX] = {
-		[BNXT_SIG_MODE_PAM4] = {
-			[BNXT_MEDIA_CR] = ETHTOOL_LINK_MODE_200000baseCR4_Full_BIT,
-			[BNXT_MEDIA_SR] = ETHTOOL_LINK_MODE_200000baseSR4_Full_BIT,
-			[BNXT_MEDIA_LR_ER_FR] = ETHTOOL_LINK_MODE_200000baseLR4_ER4_FR4_Full_BIT,
-		},
-	},
-};
-
-#define BNXT_LINK_MODE_UNKNOWN -1
-static enum ethtool_link_mode_bit_indices
-bnxt_get_link_mode(struct bnxt_link_info *link_info)
+static void bnxt_fw_to_ethtool_lp_adv(struct bnxt_link_info *link_info,
+				struct ethtool_link_ksettings *lk_ksettings)
 {
-	enum ethtool_link_mode_bit_indices link_mode;
-	enum bnxt_link_speed_indices speed;
-	enum bnxt_media_type media;
-	u8 sig_mode;
+	u16 fw_speeds = link_info->lp_auto_link_speeds;
+	u8 fw_pause = 0;
 
-	if (link_info->phy_link_status != BNXT_LINK_LINK)
-		return BNXT_LINK_MODE_UNKNOWN;
-
-	media = bnxt_get_media(link_info);
-	if (BNXT_AUTO_MODE(link_info->auto_mode)) {
-		speed = bnxt_fw_speed_idx(link_info->link_speed);
-		sig_mode = link_info->active_fec_sig_mode &
-			PORT_PHY_QCFG_RESP_SIGNAL_MODE_MASK;
-	} else {
-		speed = bnxt_fw_speed_idx(link_info->req_link_speed);
-		sig_mode = link_info->req_signal_mode;
-	}
-	if (sig_mode > BNXT_SIG_MODE_PAM4)
-		return BNXT_LINK_MODE_UNKNOWN;
-
-	/* Note ETHTOOL_LINK_MODE_10baseT_Half_BIT == 0 is a legal Linux
-	 * link mode, but since no such devices exist, the zeroes in the
-	 * map can be conveniently used to represent unknown link modes.
-	 */
-	link_mode = bnxt_link_modes[speed][sig_mode][media];
-	if (!link_mode)
-		return BNXT_LINK_MODE_UNKNOWN;
-
-	switch (link_mode) {
-	case ETHTOOL_LINK_MODE_100baseT_Full_BIT:
-		if (~link_info->duplex & BNXT_LINK_DUPLEX_FULL)
-			link_mode = ETHTOOL_LINK_MODE_100baseT_Half_BIT;
-		break;
-	case ETHTOOL_LINK_MODE_1000baseT_Full_BIT:
-		if (~link_info->duplex & BNXT_LINK_DUPLEX_FULL)
-			link_mode = ETHTOOL_LINK_MODE_1000baseT_Half_BIT;
-		break;
-	default:
-		break;
-	}
+	if (link_info->autoneg & BNXT_AUTONEG_FLOW_CTRL)
+		fw_pause = link_info->lp_pause;
 
 	BNXT_FW_TO_ETHTOOL_SPDS(fw_speeds, fw_pause, lk_ksettings,
 				lp_advertising);
 }
 
-static void bnxt_get_ethtool_modes(struct bnxt_link_info *link_info,
-				   struct ethtool_link_ksettings *lk_ksettings)
+static void bnxt_fw_to_ethtool_support_spds(struct bnxt_link_info *link_info,
+				struct ethtool_link_ksettings *lk_ksettings)
 {
-	struct bnxt *bp = container_of(link_info, struct bnxt, link_info);
-
-	if (!(bp->phy_flags & BNXT_PHY_FL_NO_PAUSE)) {
-		linkmode_set_bit(ETHTOOL_LINK_MODE_Pause_BIT,
-				 lk_ksettings->link_modes.supported);
-		linkmode_set_bit(ETHTOOL_LINK_MODE_Asym_Pause_BIT,
-				 lk_ksettings->link_modes.supported);
-	}
+	u16 fw_speeds = link_info->support_speeds;
 
 	BNXT_FW_TO_ETHTOOL_SPDS(fw_speeds, 0, lk_ksettings, supported);
 
-	if (~link_info->autoneg & BNXT_AUTONEG_FLOW_CTRL)
-		return;
+	ethtool_link_ksettings_add_link_mode(lk_ksettings, supported, Pause);
+	ethtool_link_ksettings_add_link_mode(lk_ksettings, supported,
+					     Asym_Pause);
 
 	if (link_info->support_auto_speeds)
 		ethtool_link_ksettings_add_link_mode(lk_ksettings, supported,
@@ -1752,39 +1447,20 @@ u32 bnxt_fw_to_ethtool_speed(u16 fw_link_speed)
 static int bnxt_get_link_ksettings(struct net_device *dev,
 				   struct ethtool_link_ksettings *lk_ksettings)
 {
-	struct ethtool_link_settings *base = &lk_ksettings->base;
-	enum ethtool_link_mode_bit_indices link_mode;
 	struct bnxt *bp = netdev_priv(dev);
-	struct bnxt_link_info *link_info;
-	enum bnxt_media_type media;
+	struct bnxt_link_info *link_info = &bp->link_info;
+	struct ethtool_link_settings *base = &lk_ksettings->base;
+	u32 ethtool_speed;
 
-	ethtool_link_ksettings_zero_link_mode(lk_ksettings, lp_advertising);
-	ethtool_link_ksettings_zero_link_mode(lk_ksettings, advertising);
 	ethtool_link_ksettings_zero_link_mode(lk_ksettings, supported);
-	base->duplex = DUPLEX_UNKNOWN;
-	base->speed = SPEED_UNKNOWN;
-	link_info = &bp->link_info;
-
 	mutex_lock(&bp->link_lock);
-	bnxt_get_ethtool_modes(link_info, lk_ksettings);
-	media = bnxt_get_media(link_info);
-	bnxt_get_ethtool_speeds(link_info->support_speeds,
-				media, BNXT_SIG_MODE_NRZ,
-				lk_ksettings->link_modes.supported);
-	bnxt_get_ethtool_speeds(link_info->support_pam4_speeds,
-				media, BNXT_SIG_MODE_PAM4,
-				lk_ksettings->link_modes.supported);
-	bnxt_fw_to_ethtool_support_fec(link_info, lk_ksettings);
-	link_mode = bnxt_get_link_mode(link_info);
-	if (link_mode != BNXT_LINK_MODE_UNKNOWN)
-		ethtool_params_from_link_mode(lk_ksettings, link_mode);
-	else
-		bnxt_get_default_speeds(lk_ksettings, link_info);
+	bnxt_fw_to_ethtool_support_spds(link_info, lk_ksettings);
 
+	ethtool_link_ksettings_zero_link_mode(lk_ksettings, advertising);
 	if (link_info->autoneg) {
-		bnxt_fw_to_ethtool_advertised_fec(link_info, lk_ksettings);
-		linkmode_set_bit(ETHTOOL_LINK_MODE_Autoneg_BIT,
-				 lk_ksettings->link_modes.advertising);
+		bnxt_fw_to_ethtool_advertised_spds(link_info, lk_ksettings);
+		ethtool_link_ksettings_add_link_mode(lk_ksettings,
+						     advertising, Autoneg);
 		base->autoneg = AUTONEG_ENABLE;
 		if (link_info->phy_link_status == BNXT_LINK_LINK)
 			bnxt_fw_to_ethtool_lp_adv(link_info, lk_ksettings);
@@ -1797,24 +1473,31 @@ static int bnxt_get_link_ksettings(struct net_device *dev,
 			base->duplex = DUPLEX_HALF;
 	} else {
 		base->autoneg = AUTONEG_DISABLE;
+		ethtool_speed =
+			bnxt_fw_to_ethtool_speed(link_info->req_link_speed);
+		base->duplex = DUPLEX_HALF;
+		if (link_info->req_duplex == BNXT_LINK_DUPLEX_FULL)
+			base->duplex = DUPLEX_FULL;
 	}
+	base->speed = ethtool_speed;
 
 	base->port = PORT_NONE;
 	if (link_info->media_type == PORT_PHY_QCFG_RESP_MEDIA_TYPE_TP) {
 		base->port = PORT_TP;
-		linkmode_set_bit(ETHTOOL_LINK_MODE_TP_BIT,
-				 lk_ksettings->link_modes.supported);
-		linkmode_set_bit(ETHTOOL_LINK_MODE_TP_BIT,
-				 lk_ksettings->link_modes.advertising);
+		ethtool_link_ksettings_add_link_mode(lk_ksettings, supported,
+						     TP);
+		ethtool_link_ksettings_add_link_mode(lk_ksettings, advertising,
+						     TP);
 	} else {
-		linkmode_set_bit(ETHTOOL_LINK_MODE_FIBRE_BIT,
-				 lk_ksettings->link_modes.supported);
-		linkmode_set_bit(ETHTOOL_LINK_MODE_FIBRE_BIT,
-				 lk_ksettings->link_modes.advertising);
+		ethtool_link_ksettings_add_link_mode(lk_ksettings, supported,
+						     FIBRE);
+		ethtool_link_ksettings_add_link_mode(lk_ksettings, advertising,
+						     FIBRE);
 
 		if (link_info->media_type == PORT_PHY_QCFG_RESP_MEDIA_TYPE_DAC)
 			base->port = PORT_DA;
-		else
+		else if (link_info->media_type ==
+			 PORT_PHY_QCFG_RESP_MEDIA_TYPE_FIBRE)
 			base->port = PORT_FIBRE;
 	}
 	base->phy_address = link_info->phy_addr;
@@ -1922,8 +1605,7 @@ static int bnxt_set_link_ksettings(struct net_device *dev,
 		/* any change to autoneg will cause link change, therefore the
 		 * driver should put back the original pause setting in autoneg
 		 */
-		if (!(bp->phy_flags & BNXT_PHY_FL_NO_PAUSE))
-			set_pause = true;
+		set_pause = true;
 	} else {
 		u16 fw_speed;
 		u8 phy_type = link_info->phy_type;
@@ -1951,32 +1633,12 @@ static int bnxt_set_link_ksettings(struct net_device *dev,
 		link_info->autoneg = 0;
 		link_info->advertising = 0;
 	}
-	if (((fec & ETHTOOL_FEC_AUTO) && !(fec_cfg & BNXT_FEC_AUTONEG_CAP)) ||
-	    ((fec & ETHTOOL_FEC_RS) && !(fec_cfg & BNXT_FEC_ENC_RS_CAP)) ||
-	    ((fec & ETHTOOL_FEC_LLRS) && !(fec_cfg & BNXT_FEC_ENC_LLRS_CAP)) ||
-	    ((fec & ETHTOOL_FEC_BASER) && !(fec_cfg & BNXT_FEC_ENC_BASE_R_CAP)))
-		return -EINVAL;
 
-	if (fec & ETHTOOL_FEC_AUTO) {
-		if (!link_info->autoneg)
-			return -EINVAL;
-		new_cfg = PORT_PHY_CFG_REQ_FLAGS_FEC_AUTONEG_ENABLE;
-	} else {
-		new_cfg = bnxt_ethtool_forced_fec_to_fw(link_info, fec);
-	}
+	if (netif_running(dev))
+		rc = bnxt_hwrm_set_link_setting(bp, set_pause, false);
 
-apply_fec:
-	rc = hwrm_req_init(bp, req, HWRM_PORT_PHY_CFG);
-	if (rc)
-		return rc;
-	req->flags = cpu_to_le32(new_cfg | PORT_PHY_CFG_REQ_FLAGS_RESET_PHY);
-	rc = hwrm_req_send(bp, req);
-	/* update current settings */
-	if (!rc) {
-		mutex_lock(&bp->link_lock);
-		bnxt_update_link(bp, false);
-		mutex_unlock(&bp->link_lock);
-	}
+set_setting_exit:
+	mutex_unlock(&bp->link_lock);
 	return rc;
 }
 
@@ -1992,24 +1654,6 @@ static void bnxt_get_pauseparam(struct net_device *dev,
 	epause->rx_pause = !!(link_info->req_flow_ctrl & BNXT_LINK_PAUSE_RX);
 	epause->tx_pause = !!(link_info->req_flow_ctrl & BNXT_LINK_PAUSE_TX);
 }
-
-#ifdef ETHTOOL_STAT_NOT_SET
-static void bnxt_get_pause_stats(struct net_device *dev,
-				 struct ethtool_pause_stats *epstat)
-{
-	struct bnxt *bp = netdev_priv(dev);
-	u64 *rx, *tx;
-
-	if (BNXT_VF(bp) || !(bp->flags & BNXT_FLAG_PORT_STATS))
-		return;
-
-	rx = bp->port_stats.sw_stats;
-	tx = bp->port_stats.sw_stats + BNXT_TX_PORT_STATS_BYTE_OFFSET / 8;
-
-	epstat->rx_pause_frames = BNXT_GET_RX_PORT_STATS64(rx, rx_pause_frames);
-	epstat->tx_pause_frames = BNXT_GET_TX_PORT_STATS64(tx, tx_pause_frames);
-}
-#endif /* ETHTOOL_STAT_NOT_SET */
 
 static int bnxt_set_pauseparam(struct net_device *dev,
 			       struct ethtool_pauseparam *epause)
@@ -2058,124 +1702,7 @@ static u32 bnxt_get_link(struct net_device *dev)
 	struct bnxt *bp = netdev_priv(dev);
 
 	/* TODO: handle MF, VF, driver close case */
-	return BNXT_LINK_IS_UP(bp);
-}
-
-int bnxt_hwrm_fw_sync(struct bnxt *bp, u16 fw_status)
-{
-	struct hwrm_fw_sync_output *resp;
-	struct hwrm_fw_sync_input *req;
-	u32 sync_action, sync_status;
-	int rc;
-
-	if (!BNXT_CHIP_P5(bp))
-		return 0;
-
-	rc = hwrm_req_init(bp, req, HWRM_FW_SYNC);
-	if (rc)
-		return rc;
-
-	hwrm_req_timeout(bp, req, FW_SYNC_TIMEOUT);
-
-	sync_action = FW_SYNC_REQ_SYNC_ACTION_ACTION;
-	if (fw_status & FW_HEALTH_CHECK_RESP_FW_STATUS_SBI_MISMATCH)
-		sync_action |= FW_SYNC_REQ_SYNC_ACTION_SYNC_SBI;
-	if (fw_status & FW_HEALTH_CHECK_RESP_FW_STATUS_SRT_MISMATCH)
-		sync_action |= FW_SYNC_REQ_SYNC_ACTION_SYNC_SRT;
-	if (fw_status & FW_HEALTH_CHECK_RESP_FW_STATUS_CRT_MISMATCH)
-		sync_action |= FW_SYNC_REQ_SYNC_ACTION_SYNC_CRT;
-	if (fw_status & FW_HEALTH_CHECK_RESP_FW_STATUS_CFG_MISMATCH)
-		sync_action |= FW_SYNC_REQ_SYNC_ACTION_SYNC_CFG;
-	if (fw_status & FW_HEALTH_CHECK_RESP_FW_STATUS_FRU_MISMATCH)
-		sync_action |= FW_SYNC_REQ_SYNC_ACTION_SYNC_FRU;
-	if (fw_status & FW_HEALTH_CHECK_RESP_FW_STATUS_DIR_HDR_MISMATCH)
-		sync_action |= FW_SYNC_REQ_SYNC_ACTION_SYNC_DIR_HDR;
-	if (fw_status & FW_HEALTH_CHECK_RESP_FW_STATUS_MBR_CORRUPT)
-		sync_action |= FW_SYNC_REQ_SYNC_ACTION_WRITE_MBR;
-
-	req->sync_action = cpu_to_le32(sync_action);
-
-	resp = hwrm_req_hold(bp, req);
-	rc = hwrm_req_send(bp, req);
-	if (!rc) {
-		sync_status = le32_to_cpu(resp->sync_status);
-		if (sync_status &
-		    (FW_SYNC_RESP_SYNC_STATUS_ERR_CODE_GENERAL | FW_SYNC_RESP_SYNC_STATUS_SYNC_ERR))
-			rc = -EIO;
-	}
-
-	hwrm_req_drop(bp, req);
-	return rc;
-}
-
-int bnxt_hwrm_get_fw_sync_status(struct bnxt *bp, u16 *fw_status)
-{
-	struct hwrm_fw_health_check_output *resp;
-	struct hwrm_fw_health_check_input *req;
-	int rc;
-
-	if (!BNXT_CHIP_P5(bp))
-		return 0;
-
-	rc = hwrm_req_init(bp, req, HWRM_FW_HEALTH_CHECK);
-	if (rc)
-		return rc;
-
-	resp = hwrm_req_hold(bp, req);
-	rc = hwrm_req_send(bp, req);
-	if (!rc)
-		*fw_status = le16_to_cpu(resp->fw_status);
-
-	hwrm_req_drop(bp, req);
-	return rc;
-}
-
-#define BNXT_FW_SYNC_STATUS_MISMATCH	(FW_HEALTH_CHECK_RESP_FW_STATUS_SBI_MISMATCH |	\
-					 FW_HEALTH_CHECK_RESP_FW_STATUS_SRT_MISMATCH |	\
-					 FW_HEALTH_CHECK_RESP_FW_STATUS_CRT_MISMATCH |	\
-					 FW_HEALTH_CHECK_RESP_FW_STATUS_DIR_HDR_MISMATCH | \
-					 FW_HEALTH_CHECK_RESP_FW_STATUS_MBR_CORRUPT |	\
-					 FW_HEALTH_CHECK_RESP_FW_STATUS_CFG_MISMATCH |	\
-					 FW_HEALTH_CHECK_RESP_FW_STATUS_FRU_MISMATCH)
-
-int bnxt_sync_firmware(struct bnxt *bp)
-{
-	u16 fw_status = 0;
-	int rc;
-
-	if (!BNXT_CHIP_P5(bp))
-		return 0;
-
-	rc = bnxt_hwrm_get_fw_sync_status(bp, &fw_status);
-	if (rc)
-		return rc;
-
-	if (fw_status & BNXT_FW_SYNC_STATUS_MISMATCH)
-		rc = bnxt_hwrm_fw_sync(bp, fw_status);
-
-	return rc;
-}
-
-int bnxt_hwrm_nvm_get_dev_info(struct bnxt *bp,
-			       struct hwrm_nvm_get_dev_info_output *nvm_dev_info)
-{
-	struct hwrm_nvm_get_dev_info_output *resp;
-	struct hwrm_nvm_get_dev_info_input *req;
-	int rc;
-
-	if (BNXT_VF(bp))
-		return -EOPNOTSUPP;
-
-	rc = hwrm_req_init(bp, req, HWRM_NVM_GET_DEV_INFO);
-	if (rc)
-		return rc;
-
-	resp = hwrm_req_hold(bp, req);
-	rc = hwrm_req_send(bp, req);
-	if (!rc)
-		memcpy(nvm_dev_info, resp, sizeof(struct hwrm_nvm_get_dev_info_output));
-	hwrm_req_drop(bp, req);
-	return rc;
+	return bp->link_info.link_up;
 }
 
 static void bnxt_print_admin_err(struct bnxt *bp)
@@ -2562,33 +2089,13 @@ static int bnxt_flash_package_from_file(struct net_device *dev,
 	if (resp->result) {
 		netdev_err(dev, "PKG install error = %d, problem_item = %d\n",
 			   (s8)resp->result, (int)resp->problem_item);
-		rc = nvm_update_err_to_stderr(dev, resp->result, extack);
+		rc = -ENOPKG;
 	}
 flash_pkg_exit:
 	mutex_unlock(&bp->hwrm_cmd_lock);
 err_exit:
 	if (rc == -EACCES)
 		bnxt_print_admin_err(bp);
-	return rc;
-}
-
-int bnxt_flash_package_from_file(struct net_device *dev, const char *filename,
-				 u32 install_type, struct netlink_ext_ack *extack)
-{
-	const struct firmware *fw;
-	int rc;
-
-	rc = request_firmware(&fw, filename, &dev->dev);
-	if (rc) {
-		netdev_err(dev, "PKG error %d requesting file: %s\n",
-			   rc, filename);
-		return rc;
-	}
-
-	rc = bnxt_flash_package_from_fw_obj(dev, fw, install_type, extack);
-
-	release_firmware(fw);
-
 	return rc;
 }
 
@@ -2603,7 +2110,7 @@ static int bnxt_flash_device(struct net_device *dev,
 	if (flash->region == ETHTOOL_FLASH_ALL_REGIONS ||
 	    flash->region > 0xffff)
 		return bnxt_flash_package_from_file(dev, flash->data,
-						    flash->region, NULL);
+						    flash->region);
 
 	return bnxt_flash_firmware_from_file(dev, flash->region, flash->data);
 }
@@ -2779,56 +2286,39 @@ static char *bnxt_parse_pkglog(int desired_field, u8 *data, size_t datalen)
 	return retval;
 }
 
-int bnxt_get_pkginfo(struct net_device *dev, char *ver, int size)
+static void bnxt_get_pkgver(struct net_device *dev)
 {
 	struct bnxt *bp = netdev_priv(dev);
 	u16 index = 0;
 	char *pkgver;
 	u32 pkglen;
 	u8 *pkgbuf;
-	int rc;
+	int len;
 
-	rc = bnxt_find_nvram_item(dev, BNX_DIR_TYPE_PKG_LOG,
-				  BNX_DIR_ORDINAL_FIRST, BNX_DIR_EXT_NONE,
-				  &index, NULL, &pkglen);
-	if (rc)
-		return rc;
+	if (bnxt_find_nvram_item(dev, BNX_DIR_TYPE_PKG_LOG,
+				 BNX_DIR_ORDINAL_FIRST, BNX_DIR_EXT_NONE,
+				 &index, NULL, &pkglen) != 0)
+		return;
 
 	pkgbuf = kzalloc(pkglen, GFP_KERNEL);
 	if (!pkgbuf) {
 		dev_err(&bp->pdev->dev, "Unable to allocate memory for pkg version, length = %u\n",
 			pkglen);
-		return -ENOMEM;
+		return;
 	}
 
-	rc = bnxt_get_nvram_item(dev, index, 0, pkglen, pkgbuf);
-	if (rc)
+	if (bnxt_get_nvram_item(dev, index, 0, pkglen, pkgbuf))
 		goto err;
 
 	pkgver = bnxt_parse_pkglog(BNX_PKG_LOG_FIELD_IDX_PKG_VERSION, pkgbuf,
 				   pkglen);
-	if (pkgver && *pkgver != 0 && isdigit(*pkgver))
-		strscpy(ver, pkgver, size);
-	else
-		rc = -ENOENT;
-
-err:
-	kfree(pkgbuf);
-
-	return rc;
-}
-
-static void bnxt_get_pkgver(struct net_device *dev)
-{
-	struct bnxt *bp = netdev_priv(dev);
-	char buf[FW_VER_STR_LEN];
-	int len;
-
-	if (!bnxt_get_pkginfo(dev, buf, sizeof(buf))) {
+	if (pkgver && *pkgver != 0 && isdigit(*pkgver)) {
 		len = strlen(bp->fw_ver_str);
 		snprintf(bp->fw_ver_str + len, FW_VER_STR_LEN - len - 1,
-			 "/pkg %s", buf);
+			 "/pkg %s", pkgver);
 	}
+err:
+	kfree(pkgbuf);
 }
 
 static int bnxt_get_eeprom(struct net_device *dev,
@@ -2914,7 +2404,7 @@ static int bnxt_set_eee(struct net_device *dev, struct ethtool_eee *edata)
 	if (!BNXT_SINGLE_PF(bp))
 		return -EOPNOTSUPP;
 
-	if (!(bp->phy_flags & BNXT_PHY_FL_EEE_CAP))
+	if (!(bp->flags & BNXT_FLAG_EEE_CAP))
 		return -EOPNOTSUPP;
 
 	mutex_lock(&bp->link_lock);
@@ -2965,7 +2455,7 @@ static int bnxt_get_eee(struct net_device *dev, struct ethtool_eee *edata)
 {
 	struct bnxt *bp = netdev_priv(dev);
 
-	if (!(bp->phy_flags & BNXT_PHY_FL_EEE_CAP))
+	if (!(bp->flags & BNXT_FLAG_EEE_CAP))
 		return -EOPNOTSUPP;
 
 	*edata = bp->eee;
@@ -2984,8 +2474,7 @@ static int bnxt_get_eee(struct net_device *dev, struct ethtool_eee *edata)
 }
 
 static int bnxt_read_sfp_module_eeprom_info(struct bnxt *bp, u16 i2c_addr,
-					    u16 page_number, u8 bank,
-					    bool bank_sel_en, u16 start_addr,
+					    u16 page_number, u16 start_addr,
 					    u16 data_length, u8 *buf)
 {
 	struct hwrm_port_phy_i2c_read_input req = {0};
@@ -3017,8 +2506,13 @@ static int bnxt_read_sfp_module_eeprom_info(struct bnxt *bp, u16 i2c_addr,
 	return rc;
 }
 
-static int bnxt_module_status_check(struct bnxt *bp)
+static int bnxt_get_module_info(struct net_device *dev,
+				struct ethtool_modinfo *modinfo)
 {
+	u8 data[SFF_DIAG_SUPPORT_OFFSET + 1];
+	struct bnxt *bp = netdev_priv(dev);
+	int rc;
+
 	/* No point in going further if phy status indicates
 	 * module is not inserted or if it is powered down or
 	 * if it is of type 10GBase-T
@@ -3031,22 +2525,8 @@ static int bnxt_module_status_check(struct bnxt *bp)
 	if (bp->hwrm_spec_code < 0x10202)
 		return -EOPNOTSUPP;
 
-	return 0;
-}
-
-static int bnxt_get_module_info(struct net_device *dev,
-				struct ethtool_modinfo *modinfo)
-{
-	u8 data[SFF_DIAG_SUPPORT_OFFSET + 1];
-	struct bnxt *bp = netdev_priv(dev);
-	int rc;
-
-	rc = bnxt_module_status_check(bp);
-	if (rc)
-		return rc;
-
-	rc = bnxt_read_sfp_module_eeprom_info(bp, I2C_DEV_ADDR_A0, 0, 0, false,
-					      0, SFF_DIAG_SUPPORT_OFFSET + 1,
+	rc = bnxt_read_sfp_module_eeprom_info(bp, I2C_DEV_ADDR_A0, 0, 0,
+					      SFF_DIAG_SUPPORT_OFFSET + 1,
 					      data);
 	if (!rc) {
 		u8 module_id = data[0];
@@ -3066,9 +2546,7 @@ static int bnxt_get_module_info(struct net_device *dev,
 			break;
 		case SFF_MODULE_ID_QSFP28:
 			modinfo->type = ETH_MODULE_SFF_8636;
-			modinfo->eeprom_len = ETH_MODULE_SFF_8636_MAX_LEN;
-			if (data[SFF8636_FLATMEM_OFFSET] & SFF8636_FLATMEM_MASK)
-				modinfo->eeprom_len = ETH_MODULE_SFF_8636_LEN;
+			modinfo->eeprom_len = ETH_MODULE_SFF_8636_LEN;
 			break;
 		default:
 			rc = -EOPNOTSUPP;
@@ -3082,35 +2560,18 @@ static int bnxt_get_module_eeprom(struct net_device *dev,
 				  struct ethtool_eeprom *eeprom,
 				  u8 *data)
 {
-	u8 pg_addr[5] = { I2C_DEV_ADDR_A0, I2C_DEV_ADDR_A0 };
-	u16 offset = eeprom->offset, length = eeprom->len;
-	u8 module_info[SFF_DIAG_SUPPORT_OFFSET + 1];
 	struct bnxt *bp = netdev_priv(dev);
-	u8 page = offset >> 7;
-	u8 max_pages = 2;
+	u16  start = eeprom->offset, length = eeprom->len;
 	int rc = 0;
 
-	rc = bnxt_read_sfp_module_eeprom_info(bp, I2C_DEV_ADDR_A0, 0, 0, false,
-					      0, SFF_DIAG_SUPPORT_OFFSET + 1,
-					      module_info);
-	if (rc)
-		return rc;
+	memset(data, 0, eeprom->len);
 
-	switch (module_info[0]) {
-	case SFF_MODULE_ID_SFP:
-		if (module_info[SFF_DIAG_SUPPORT_OFFSET]) {
-			pg_addr[2] = I2C_DEV_ADDR_A2;
-			pg_addr[3] = I2C_DEV_ADDR_A2;
-			max_pages = 4;
-		}
-		break;
-	case SFF_MODULE_ID_QSFP28: {
-		u8 opt_pages;
-
-		rc = bnxt_read_sfp_module_eeprom_info(bp, I2C_DEV_ADDR_A0, 0, 0,
-						      false,
-						      SFF8636_OPT_PAGES_OFFSET,
-						      1, &opt_pages);
+	/* Read A0 portion of the EEPROM */
+	if (start < ETH_MODULE_SFF_8436_LEN) {
+		if (start + eeprom->len > ETH_MODULE_SFF_8436_LEN)
+			length = ETH_MODULE_SFF_8436_LEN - start;
+		rc = bnxt_read_sfp_module_eeprom_info(bp, I2C_DEV_ADDR_A0, 0,
+						      start, length, data);
 		if (rc)
 			return rc;
 		start += length;
@@ -3124,8 +2585,7 @@ static int bnxt_get_module_eeprom(struct net_device *dev,
 		rc = bnxt_read_sfp_module_eeprom_info(bp, I2C_DEV_ADDR_A2, 0,
 						      start, length, data);
 	}
-
-	return bytes_copied;
+	return rc;
 }
 
 static int bnxt_nway_reset(struct net_device *dev)
@@ -3375,13 +2835,13 @@ static int bnxt_run_loopback(struct bnxt *bp)
 
 	cpr = &rxr->bnapi->cp_ring;
 	if (bp->flags & BNXT_FLAG_CHIP_P5)
-		cpr = rxr->rx_cpr;
+		cpr = cpr->cp_ring_arr[BNXT_RX_HDL];
 	pkt_size = min(bp->dev->mtu + ETH_HLEN, bp->rx_copy_thresh);
 	skb = netdev_alloc_skb(bp->dev, pkt_size);
 	if (!skb)
 		return -ENOMEM;
 	data = skb_put(skb, pkt_size);
-	ether_addr_copy(&data[i], bp->dev->dev_addr);
+	eth_broadcast_addr(data);
 	i += ETH_ALEN;
 	ether_addr_copy(&data[i], bp->dev->dev_addr);
 	i += ETH_ALEN;
@@ -3389,12 +2849,12 @@ static int bnxt_run_loopback(struct bnxt *bp)
 		data[i] = (u8)(i & 0xff);
 
 	map = dma_map_single(&bp->pdev->dev, skb->data, pkt_size,
-			     DMA_TO_DEVICE);
+			     PCI_DMA_TODEVICE);
 	if (dma_mapping_error(&bp->pdev->dev, map)) {
 		dev_kfree_skb(skb);
 		return -EIO;
 	}
-	bnxt_xmit_bd(bp, txr, map, pkt_size, NULL);
+	bnxt_xmit_bd(bp, txr, map, pkt_size);
 
 	/* Sync BD data before updating doorbell */
 	wmb();
@@ -3402,7 +2862,7 @@ static int bnxt_run_loopback(struct bnxt *bp)
 	bnxt_db_write(bp, &txr->tx_db, txr->tx_prod);
 	rc = bnxt_poll_loopback(bp, cpr, pkt_size);
 
-	dma_unmap_single(&bp->pdev->dev, map, pkt_size, DMA_TO_DEVICE);
+	dma_unmap_single(&bp->pdev->dev, map, pkt_size, PCI_DMA_TODEVICE);
 	dev_kfree_skb(skb);
 	return rc;
 }
@@ -3439,7 +2899,7 @@ static void bnxt_self_test(struct net_device *dev, struct ethtool_test *etest,
 	u8 test_mask = 0;
 	int rc = 0, i;
 
-	if (!bp->num_tests || !BNXT_PF(bp))
+	if (!bp->num_tests || !BNXT_SINGLE_PF(bp))
 		return;
 	memset(buf, 0, sizeof(u64) * bp->num_tests);
 	if (!netif_running(dev)) {
@@ -3448,13 +2908,13 @@ static void bnxt_self_test(struct net_device *dev, struct ethtool_test *etest,
 	}
 
 	if ((etest->flags & ETH_TEST_FL_EXTERNAL_LB) &&
-	    (bp->phy_flags & BNXT_PHY_FL_EXT_LPBK))
+	    (bp->test_info->flags & BNXT_TEST_FL_EXT_LPBK))
 		do_ext_lpbk = true;
 
 	if (etest->flags & ETH_TEST_FL_OFFLINE) {
-		if (bp->pf.active_vfs || !BNXT_SINGLE_PF(bp)) {
+		if (bp->pf.active_vfs) {
 			etest->flags |= ETH_TEST_FL_FAILED;
-			netdev_warn(dev, "Offline tests cannot be run with active VFs or on shared PF\n");
+			netdev_warn(dev, "Offline tests cannot be run with active VFs\n");
 			return;
 		}
 		offline = true;
@@ -3471,12 +2931,9 @@ static void bnxt_self_test(struct net_device *dev, struct ethtool_test *etest,
 	if (!offline) {
 		bnxt_run_fw_tests(bp, test_mask, &test_results);
 	} else {
-		bnxt_ulp_stop(bp);
-		rc = bnxt_close_nic(bp, true, false);
-		if (rc) {
-			bnxt_ulp_start(bp, rc);
+		rc = bnxt_close_nic(bp, false, false);
+		if (rc)
 			return;
-		}
 		bnxt_run_fw_tests(bp, test_mask, &test_results);
 
 		buf[BNXT_MACLPBK_TEST_IDX] = 1;
@@ -3486,7 +2943,6 @@ static void bnxt_self_test(struct net_device *dev, struct ethtool_test *etest,
 		if (rc) {
 			bnxt_hwrm_mac_loopback(bp, false);
 			etest->flags |= ETH_TEST_FL_FAILED;
-			bnxt_ulp_start(bp, rc);
 			return;
 		}
 		if (bnxt_run_loopback(bp))
@@ -3495,16 +2951,12 @@ static void bnxt_self_test(struct net_device *dev, struct ethtool_test *etest,
 			buf[BNXT_MACLPBK_TEST_IDX] = 0;
 
 		bnxt_hwrm_mac_loopback(bp, false);
-		if (bp->phy_flags & BNXT_PHY_FL_NO_PHY_LPBK)
-			goto skip_phy_loopback;
-
 		bnxt_hwrm_phy_loopback(bp, true, false);
 		msleep(1000);
 		if (bnxt_run_loopback(bp)) {
 			buf[BNXT_PHYLPBK_TEST_IDX] = 1;
 			etest->flags |= ETH_TEST_FL_FAILED;
 		}
-skip_phy_loopback:
 		if (do_ext_lpbk) {
 			etest->flags |= ETH_TEST_FL_EXTERNAL_LB_DONE;
 			bnxt_hwrm_phy_loopback(bp, true, true);
@@ -3516,8 +2968,7 @@ skip_phy_loopback:
 		}
 		bnxt_hwrm_phy_loopback(bp, false, false);
 		bnxt_half_close_nic(bp);
-		rc = bnxt_open_nic(bp, true, true);
-		bnxt_ulp_start(bp, rc);
+		rc = bnxt_open_nic(bp, false, true);
 	}
 	if (rc || bnxt_test_irq(bp)) {
 		buf[BNXT_IRQ_TEST_IDX] = 1;
@@ -3935,7 +3386,7 @@ void bnxt_ethtool_init(struct bnxt *bp)
 		bnxt_get_pkgver(dev);
 
 	bp->num_tests = 0;
-	if (bp->hwrm_spec_code < 0x10704 || !BNXT_PF(bp))
+	if (bp->hwrm_spec_code < 0x10704 || !BNXT_SINGLE_PF(bp))
 		return;
 
 	bnxt_hwrm_cmd_hdr_init(bp, &req, HWRM_SELFTEST_QLIST, -1, -1);
@@ -3949,7 +3400,6 @@ void bnxt_ethtool_init(struct bnxt *bp)
 		test_info = kzalloc(sizeof(*bp->test_info), GFP_KERNEL);
 	if (!test_info)
 		goto ethtool_init_exit;
-	}
 
 	bp->test_info = test_info;
 	bp->num_tests = resp->num_tests + BNXT_DRV_TESTS;
@@ -3971,7 +3421,7 @@ void bnxt_ethtool_init(struct bnxt *bp)
 		} else if (i == BNXT_EXTLPBK_TEST_IDX) {
 			strcpy(str, "Ext loopback test (offline)");
 		} else if (i == BNXT_IRQ_TEST_IDX) {
-			strcpy(str, "Interrupt_test (online)");
+			strcpy(str, "Interrupt_test (offline)");
 		} else {
 			strlcpy(str, fw_str, ETH_GSTRING_LEN);
 			strncat(str, " test", ETH_GSTRING_LEN - strlen(str));
@@ -3986,174 +3436,6 @@ void bnxt_ethtool_init(struct bnxt *bp)
 
 ethtool_init_exit:
 	mutex_unlock(&bp->hwrm_cmd_lock);
-}
-
-#ifdef ETHTOOL_RMON_HIST_MAX
-static void bnxt_get_eth_phy_stats(struct net_device *dev,
-				   struct ethtool_eth_phy_stats *phy_stats)
-{
-	struct bnxt *bp = netdev_priv(dev);
-	u64 *rx;
-
-	if (BNXT_VF(bp) || !(bp->flags & BNXT_FLAG_PORT_STATS_EXT))
-		return;
-
-	rx = bp->rx_port_stats_ext.sw_stats;
-	phy_stats->SymbolErrorDuringCarrier =
-		*(rx + BNXT_RX_STATS_EXT_OFFSET(rx_pcs_symbol_err));
-}
-
-static void bnxt_get_eth_mac_stats(struct net_device *dev,
-				   struct ethtool_eth_mac_stats *mac_stats)
-{
-	struct bnxt *bp = netdev_priv(dev);
-	u64 *rx, *tx;
-
-	if (BNXT_VF(bp) || !(bp->flags & BNXT_FLAG_PORT_STATS))
-		return;
-
-	rx = bp->port_stats.sw_stats;
-	tx = bp->port_stats.sw_stats + BNXT_TX_PORT_STATS_BYTE_OFFSET / 8;
-
-	mac_stats->FramesReceivedOK =
-		BNXT_GET_RX_PORT_STATS64(rx, rx_good_frames);
-	mac_stats->FramesTransmittedOK =
-		BNXT_GET_TX_PORT_STATS64(tx, tx_good_frames);
-	mac_stats->FrameCheckSequenceErrors =
-		BNXT_GET_RX_PORT_STATS64(rx, rx_fcs_err_frames);
-	mac_stats->AlignmentErrors =
-		BNXT_GET_RX_PORT_STATS64(rx, rx_align_err_frames);
-	mac_stats->OutOfRangeLengthField =
-		BNXT_GET_RX_PORT_STATS64(rx, rx_oor_len_frames);
-}
-
-static void bnxt_get_eth_ctrl_stats(struct net_device *dev,
-				    struct ethtool_eth_ctrl_stats *ctrl_stats)
-{
-	struct bnxt *bp = netdev_priv(dev);
-	u64 *rx;
-
-	if (BNXT_VF(bp) || !(bp->flags & BNXT_FLAG_PORT_STATS))
-		return;
-
-	rx = bp->port_stats.sw_stats;
-	ctrl_stats->MACControlFramesReceived =
-		BNXT_GET_RX_PORT_STATS64(rx, rx_ctrl_frames);
-}
-
-static const struct ethtool_rmon_hist_range bnxt_rmon_ranges[] = {
-	{    0,    64 },
-	{   65,   127 },
-	{  128,   255 },
-	{  256,   511 },
-	{  512,  1023 },
-	{ 1024,  1518 },
-	{ 1519,  2047 },
-	{ 2048,  4095 },
-	{ 4096,  9216 },
-	{ 9217, 16383 },
-	{}
-};
-
-static void bnxt_get_rmon_stats(struct net_device *dev,
-				struct ethtool_rmon_stats *rmon_stats,
-				const struct ethtool_rmon_hist_range **ranges)
-{
-	struct bnxt *bp = netdev_priv(dev);
-	u64 *rx, *tx;
-
-	if (BNXT_VF(bp) || !(bp->flags & BNXT_FLAG_PORT_STATS))
-		return;
-
-	rx = bp->port_stats.sw_stats;
-	tx = bp->port_stats.sw_stats + BNXT_TX_PORT_STATS_BYTE_OFFSET / 8;
-
-	rmon_stats->jabbers =
-		BNXT_GET_RX_PORT_STATS64(rx, rx_jbr_frames);
-	rmon_stats->oversize_pkts =
-		BNXT_GET_RX_PORT_STATS64(rx, rx_ovrsz_frames);
-	rmon_stats->undersize_pkts =
-		BNXT_GET_RX_PORT_STATS64(rx, rx_undrsz_frames);
-
-	rmon_stats->hist[0] = BNXT_GET_RX_PORT_STATS64(rx, rx_64b_frames);
-	rmon_stats->hist[1] = BNXT_GET_RX_PORT_STATS64(rx, rx_65b_127b_frames);
-	rmon_stats->hist[2] = BNXT_GET_RX_PORT_STATS64(rx, rx_128b_255b_frames);
-	rmon_stats->hist[3] = BNXT_GET_RX_PORT_STATS64(rx, rx_256b_511b_frames);
-	rmon_stats->hist[4] =
-		BNXT_GET_RX_PORT_STATS64(rx, rx_512b_1023b_frames);
-	rmon_stats->hist[5] =
-		BNXT_GET_RX_PORT_STATS64(rx, rx_1024b_1518b_frames);
-	rmon_stats->hist[6] =
-		BNXT_GET_RX_PORT_STATS64(rx, rx_1519b_2047b_frames);
-	rmon_stats->hist[7] =
-		BNXT_GET_RX_PORT_STATS64(rx, rx_2048b_4095b_frames);
-	rmon_stats->hist[8] =
-		BNXT_GET_RX_PORT_STATS64(rx, rx_4096b_9216b_frames);
-	rmon_stats->hist[9] =
-		BNXT_GET_RX_PORT_STATS64(rx, rx_9217b_16383b_frames);
-
-	rmon_stats->hist_tx[0] =
-		BNXT_GET_TX_PORT_STATS64(tx, tx_64b_frames);
-	rmon_stats->hist_tx[1] =
-		BNXT_GET_TX_PORT_STATS64(tx, tx_65b_127b_frames);
-	rmon_stats->hist_tx[2] =
-		BNXT_GET_TX_PORT_STATS64(tx, tx_128b_255b_frames);
-	rmon_stats->hist_tx[3] =
-		BNXT_GET_TX_PORT_STATS64(tx, tx_256b_511b_frames);
-	rmon_stats->hist_tx[4] =
-		BNXT_GET_TX_PORT_STATS64(tx, tx_512b_1023b_frames);
-	rmon_stats->hist_tx[5] =
-		BNXT_GET_TX_PORT_STATS64(tx, tx_1024b_1518b_frames);
-	rmon_stats->hist_tx[6] =
-		BNXT_GET_TX_PORT_STATS64(tx, tx_1519b_2047b_frames);
-	rmon_stats->hist_tx[7] =
-		BNXT_GET_TX_PORT_STATS64(tx, tx_2048b_4095b_frames);
-	rmon_stats->hist_tx[8] =
-		BNXT_GET_TX_PORT_STATS64(tx, tx_4096b_9216b_frames);
-	rmon_stats->hist_tx[9] =
-		BNXT_GET_TX_PORT_STATS64(tx, tx_9217b_16383b_frames);
-
-	*ranges = bnxt_rmon_ranges;
-}
-#endif
-
-int bnxt_set_priv_flags(struct net_device *dev, u32 flags)
-{
-	struct bnxt *bp = netdev_priv(dev);
-	bool reload = false;
-	int rc = 0;
-
-	if (flags >> ARRAY_SIZE(bnxt_priv_flags))
-		return -EINVAL;
-
-	if (flags & (1 << BNXT_PRIV_FLAG_NUMA_DIRECT)) {
-		if (~bp->flags & BNXT_FLAG_MULTI_ROOT)
-			return -EOPNOTSUPP;
-		reload |= !(bp->flags & BNXT_FLAG_NUMA_DIRECT);
-		bp->flags |= BNXT_FLAG_NUMA_DIRECT;
-	} else {
-		reload |= !!(bp->flags & BNXT_FLAG_NUMA_DIRECT);
-		bp->flags &= ~BNXT_FLAG_NUMA_DIRECT;
-	}
-
-	if (reload && netif_running(dev)) {
-		rc = bnxt_close_nic(bp, true, false);
-		if (!rc)
-			rc = bnxt_open_nic(bp, true, false);
-	}
-
-	return rc;
-}
-
-u32 bnxt_get_priv_flags(struct net_device *dev)
-{
-	struct bnxt *bp = netdev_priv(dev);
-	u32 flags = 0;
-
-	if (bp->flags & BNXT_FLAG_NUMA_DIRECT)
-		flags |= 1 << BNXT_PRIV_FLAG_NUMA_DIRECT;
-
-	return flags;
 }
 
 void bnxt_ethtool_free(struct bnxt *bp)
@@ -4172,7 +3454,6 @@ const struct ethtool_ops bnxt_ethtool_ops = {
 	.set_wol		= bnxt_set_wol,
 	.get_coalesce		= bnxt_get_coalesce,
 	.set_coalesce		= bnxt_set_coalesce,
-	.get_per_queue_coalesce = bnxt_get_per_queue_coalesce,
 	.get_msglevel		= bnxt_get_msglevel,
 	.set_msglevel		= bnxt_set_msglevel,
 	.get_sset_count		= bnxt_get_sset_count,

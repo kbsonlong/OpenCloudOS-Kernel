@@ -1,8 +1,7 @@
 /* Broadcom NetXtreme-C/E network driver.
  *
  * Copyright (c) 2014-2016 Broadcom Corporation
- * Copyright (c) 2016-2018 Broadcom Limited
- * Copyright (c) 2018-2021 Broadcom Inc.
+ * Copyright (c) 2016-2017 Broadcom Limited
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -22,12 +21,12 @@
 #include "bnxt_dcb.h"
 
 #ifdef CONFIG_BNXT_DCB
-static int bnxt_tx_queue_to_tc(struct bnxt *bp, u8 queue_id)
+static int bnxt_queue_to_tc(struct bnxt *bp, u8 queue_id)
 {
 	int i, j;
 
 	for (i = 0; i < bp->max_tc; i++) {
-		if (bp->tx_q_info[i].queue_id == queue_id) {
+		if (bp->q_info[i].queue_id == queue_id) {
 			for (j = 0; j < bp->max_tc; j++) {
 				if (bp->tc_to_qidx[j] == i)
 					return j;
@@ -37,9 +36,7 @@ static int bnxt_tx_queue_to_tc(struct bnxt *bp, u8 queue_id)
 	return -EINVAL;
 }
 
-static int bnxt_hwrm_queue_pri2cos_cfg(struct bnxt *bp,
-				       struct ieee_ets *ets,
-				       u32 path_dir)
+static int bnxt_hwrm_queue_pri2cos_cfg(struct bnxt *bp, struct ieee_ets *ets)
 {
 	struct hwrm_queue_pri2cos_cfg_input req = {0};
 	int rc = 0, i;
@@ -57,7 +54,7 @@ static int bnxt_hwrm_queue_pri2cos_cfg(struct bnxt *bp,
 			QUEUE_PRI2COS_CFG_REQ_ENABLES_PRI0_COS_QUEUE_ID << i);
 
 		qidx = bp->tc_to_qidx[ets->prio_tc[i]];
-		pri2cos[i] = q_info[qidx].queue_id;
+		pri2cos[i] = bp->q_info[qidx].queue_id;
 	}
 	rc = hwrm_send_message(bp, &req, sizeof(req), HWRM_CMD_TIMEOUT);
 	return rc;
@@ -82,7 +79,7 @@ static int bnxt_hwrm_queue_pri2cos_qcfg(struct bnxt *bp, struct ieee_ets *ets)
 			u8 queue_id = pri2cos[i];
 			int tc;
 
-			tc = bnxt_tx_queue_to_tc(bp, queue_id);
+			tc = bnxt_queue_to_tc(bp, queue_id);
 			if (tc >= 0)
 				ets->prio_tc[i] = tc;
 		}
@@ -108,7 +105,7 @@ static int bnxt_hwrm_queue_cos2bw_cfg(struct bnxt *bp, struct ieee_ets *ets,
 			qidx);
 
 		memset(&cos2bw, 0, sizeof(cos2bw));
-		cos2bw.queue_id = bp->tx_q_info[qidx].queue_id;
+		cos2bw.queue_id = bp->q_info[qidx].queue_id;
 		if (ets->tc_tsa[i] == IEEE_8021QAZ_TSA_STRICT) {
 			cos2bw.tsa =
 				QUEUE_COS2BW_QCFG_RESP_QUEUE_ID0_TSA_ASSIGN_SP;
@@ -120,11 +117,9 @@ static int bnxt_hwrm_queue_cos2bw_cfg(struct bnxt *bp, struct ieee_ets *ets,
 			/* older firmware requires min_bw to be set to the
 			 * same weight value in percent.
 			 */
-			if (BNXT_FW_MAJ(bp) < 218) {
-				cos2bw.min_bw =
-					cpu_to_le32((ets->tc_tx_bw[i] * 100) |
-						    BW_VALUE_UNIT_PERCENT1_100);
-			}
+			cos2bw.min_bw =
+				cpu_to_le32((ets->tc_tx_bw[i] * 100) |
+					    BW_VALUE_UNIT_PERCENT1_100);
 		}
 		data = &req.unused_0 + qidx * (sizeof(cos2bw) - 4);
 		memcpy(data, &cos2bw.queue_id, sizeof(cos2bw) - 4);
@@ -155,14 +150,14 @@ static int bnxt_hwrm_queue_cos2bw_qcfg(struct bnxt *bp, struct ieee_ets *ets)
 	}
 
 	data = &resp->queue_id0 + offsetof(struct bnxt_cos2bw_cfg, queue_id);
-	for (i = 0; i < bp->max_tc; i++, data += sizeof(cos2bw.cfg)) {
+	for (i = 0; i < bp->max_tc; i++, data += sizeof(cos2bw) - 4) {
 		int tc;
 
-		memcpy(&cos2bw.cfg, data, sizeof(cos2bw.cfg));
+		memcpy(&cos2bw.queue_id, data, sizeof(cos2bw) - 4);
 		if (i == 0)
 			cos2bw.queue_id = resp->queue_id0;
 
-		tc = bnxt_tx_queue_to_tc(bp, cos2bw.queue_id);
+		tc = bnxt_queue_to_tc(bp, cos2bw.queue_id);
 		if (tc < 0)
 			continue;
 
@@ -187,7 +182,7 @@ static int bnxt_queue_remap(struct bnxt *bp, unsigned int lltc_mask)
 	/* Assign lossless TCs first */
 	for (i = 0, j = 0; i < max; ) {
 		if (lltc_mask & (1 << i)) {
-			if (BNXT_LLQ(bp->rx_q_info[j].queue_profile)) {
+			if (BNXT_LLQ(bp->q_info[j].queue_profile)) {
 				bp->tc_to_qidx[i] = j;
 				__set_bit(j, &qmap);
 				i++;
@@ -225,8 +220,7 @@ static int bnxt_queue_remap(struct bnxt *bp, unsigned int lltc_mask)
 			netdev_warn(bp->dev, "failed to config BW, rc = %d\n", rc);
 			return rc;
 		}
-		rc = bnxt_hwrm_queue_pri2cos_cfg(bp, bp->ieee_ets,
-						 QUEUE_PRI2COS_CFG_REQ_FLAGS_PATH_BIDIR);
+		rc = bnxt_hwrm_queue_pri2cos_cfg(bp, bp->ieee_ets);
 		if (rc) {
 			netdev_warn(bp->dev, "failed to config prio, rc = %d\n", rc);
 			return rc;
@@ -265,7 +259,7 @@ static int bnxt_hwrm_queue_pfc_cfg(struct bnxt *bp, struct ieee_pfc *pfc)
 		if (tc_mask & (1 << i)) {
 			u8 qidx = bp->tc_to_qidx[i];
 
-			if (!BNXT_LLQ(bp->rx_q_info[qidx].queue_profile)) {
+			if (!BNXT_LLQ(bp->q_info[qidx].queue_profile)) {
 				need_q_remap = true;
 				break;
 			}
@@ -446,7 +440,6 @@ static int bnxt_hwrm_queue_dscp2pri_cfg(struct bnxt *bp, struct dcb_app *app,
 static int bnxt_ets_validate(struct bnxt *bp, struct ieee_ets *ets, u8 *tc)
 {
 	int total_ets_bw = 0;
-	bool zero = false;
 	u8 max_tc = 0;
 	int i;
 
@@ -467,20 +460,13 @@ static int bnxt_ets_validate(struct bnxt *bp, struct ieee_ets *ets, u8 *tc)
 			break;
 		case IEEE_8021QAZ_TSA_ETS:
 			total_ets_bw += ets->tc_tx_bw[i];
-			zero = zero || !ets->tc_tx_bw[i];
 			break;
 		default:
 			return -ENOTSUPP;
 		}
 	}
-	if (total_ets_bw > 100) {
-		netdev_warn(bp->dev, "rejecting ETS config exceeding available bandwidth\n");
+	if (total_ets_bw > 100)
 		return -EINVAL;
-	}
-	if (zero && total_ets_bw == 100) {
-		netdev_warn(bp->dev, "rejecting ETS config starving a TC\n");
-		return -EINVAL;
-	}
 
 	if (max_tc >= bp->max_tc)
 		*tc = bp->max_tc;
@@ -529,52 +515,35 @@ error:
 static int bnxt_dcbnl_ieee_setets(struct net_device *dev, struct ieee_ets *ets)
 {
 	struct bnxt *bp = netdev_priv(dev);
-	bool alloc = !bp->ieee_ets;
+	struct ieee_ets *my_ets = bp->ieee_ets;
 	u8 max_tc = 0;
-	int rc;
+	int rc, i;
 
 	if (!(bp->dcbx_cap & DCB_CAP_DCBX_VER_IEEE) ||
 	    !(bp->dcbx_cap & DCB_CAP_DCBX_HOST))
 		return -EINVAL;
 
 	rc = bnxt_ets_validate(bp, ets, &max_tc);
-	if (rc)
-		return rc;
-	if (alloc) {
-		bp->ieee_ets = kmalloc(sizeof(*ets), GFP_KERNEL);
-		if (!bp->ieee_ets)
-			return -ENOMEM;
-	}
-	rc = bnxt_setup_mq_tc(dev, max_tc);
-	if (rc)
-		goto error;
-	rc = bnxt_hwrm_queue_cos2bw_cfg(bp, ets, max_tc);
-	if (rc)
-		goto error;
-
-	if (!bp->is_asym_q) {
-		rc = bnxt_hwrm_queue_pri2cos_cfg(bp, ets,
-						 QUEUE_PRI2COS_CFG_REQ_FLAGS_PATH_BIDIR);
+	if (!rc) {
+		if (!my_ets) {
+			my_ets = kzalloc(sizeof(*my_ets), GFP_KERNEL);
+			if (!my_ets)
+				return -ENOMEM;
+			/* initialize PRI2TC mappings to invalid value */
+			for (i = 0; i < IEEE_8021QAZ_MAX_TCS; i++)
+				my_ets->prio_tc[i] = IEEE_8021QAZ_MAX_TCS;
+			bp->ieee_ets = my_ets;
+		}
+		rc = bnxt_setup_mq_tc(dev, max_tc);
 		if (rc)
-			goto error;
-	} else {
-		rc = bnxt_hwrm_queue_pri2cos_cfg(bp, ets,
-						 QUEUE_PRI2COS_QCFG_REQ_FLAGS_PATH_TX);
+			return rc;
+		rc = bnxt_hwrm_queue_cos2bw_cfg(bp, ets, max_tc);
 		if (rc)
-			goto error;
-
-		rc = bnxt_hwrm_queue_pri2cos_cfg(bp, ets,
-						 QUEUE_PRI2COS_QCFG_REQ_FLAGS_PATH_RX);
+			return rc;
+		rc = bnxt_hwrm_queue_pri2cos_cfg(bp, ets);
 		if (rc)
-			goto error;
-	}
-
-	memcpy(bp->ieee_ets, ets, sizeof(*ets));
-	return 0;
-error:
-	if (alloc) {
-		kfree(bp->ieee_ets);
-		bp->ieee_ets = NULL;
+			return rc;
+		memcpy(my_ets, ets, sizeof(*my_ets));
 	}
 	return rc;
 }
@@ -626,8 +595,7 @@ static int bnxt_dcbnl_ieee_setpfc(struct net_device *dev, struct ieee_pfc *pfc)
 	int rc;
 
 	if (!(bp->dcbx_cap & DCB_CAP_DCBX_VER_IEEE) ||
-	    !(bp->dcbx_cap & DCB_CAP_DCBX_HOST) ||
-	    (bp->phy_flags & BNXT_PHY_FL_NO_PAUSE))
+	    !(bp->dcbx_cap & DCB_CAP_DCBX_HOST))
 		return -EINVAL;
 
 	if (!my_pfc) {
