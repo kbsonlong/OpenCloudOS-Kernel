@@ -552,6 +552,7 @@ enum dmi_field {
 #ifdef CONFIG_ARM64
 	DMI_PROCESSOR_VENDOR,
 	DMI_SOCKET_DESIGNATION,
+	DMI_PROCESSOR_VERSION,
 #endif
 	DMI_STRING_MAX,
 	DMI_OEM_STRING,	/* special case - will not be in dmi_ident */
