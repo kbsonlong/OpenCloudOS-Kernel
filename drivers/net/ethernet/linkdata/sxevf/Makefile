@@ -39,10 +39,7 @@ ccflags-y += -DSXE_HOST_DRIVER
 ccflags-y += -DSXE_DRIVER_RELEASE
 ccflags-$(CONFIG_DCB) += -DSXE_DCB_CONFIGURE
 
-os_type = $(shell sed -n '/^ID=/p' /etc/os-release | awk -F '=' '{print $$2}' | sed 's/\"//g' | sed 's/ID=//g')
-ifeq (${os_type}, opencloudos)
 ccflags-y += -DOPENCLOUDOS
-endif
 
 # 生成 linux kernel version code
 ifneq ($(wildcard $(CURDIR)/vercode_build.sh),)
