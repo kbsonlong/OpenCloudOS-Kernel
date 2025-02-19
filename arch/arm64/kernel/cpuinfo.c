@@ -128,6 +128,17 @@ static const char *const compat_hwcap2_str[] = {
 };
 #endif /* CONFIG_COMPAT */
 
+static void set_hisi_model_name(struct seq_file *m, const u32 midr)
+{
+	if (MIDR_PARTNUM(midr) == HISI_CPU_PART_TSV110)
+		seq_printf(m, "model name\t: %s %s\n",
+			dmi_get_system_info(DMI_SYS_VENDOR),
+			dmi_get_system_info(DMI_PRODUCT_NAME));
+	else
+		seq_printf(m, "model name\t: %s\n",
+			dmi_get_system_info(DMI_PROCESSOR_VERSION));
+}
+
 static int c_show(struct seq_file *m, void *v)
 {
 	int i, j;
@@ -150,10 +161,8 @@ static int c_show(struct seq_file *m, void *v)
 			seq_puts(m, "model name\t: Phytium 1500 Series\n");
 		else if (is_virtual())
 			seq_puts(m, "model name\t: Virtual\n");
-		else if (is_huawei())
-			seq_printf(m, "model name\t: %s %s\n",
-				dmi_get_system_info(DMI_SYS_VENDOR),
-				dmi_get_system_info(DMI_PRODUCT_NAME));
+		else if (MIDR_IMPLEMENTOR(midr) == ARM_CPU_IMP_HISI)
+			set_hisi_model_name(m, midr);
 		else
 			seq_puts(m, "model name\t: Unknown(jws) Model\n");
 

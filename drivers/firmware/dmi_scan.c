@@ -466,6 +466,7 @@ static void __init dmi_decode(const struct dmi_header *dm, void *dummy)
 	case 4:		/* Processor Information */
 		dmi_save_ident(dm, DMI_PROCESSOR_VENDOR, 7);
 		dmi_save_ident(dm, DMI_SOCKET_DESIGNATION, 4);
+		dmi_save_ident(dm, DMI_PROCESSOR_VERSION, 16);
 		break;
 #endif
 	case 9:		/* System Slots */
