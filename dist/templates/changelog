@@ -1,3 +1,56 @@
+* Wed Mar 26 2025 Jianping Liu <frankjpliu@tencent.com> - 5.4.241-30.0017.19
+- EDAC/amd64: Add support for Hygon family 18h model 8h
+- x86/amd_nb: Add support for Hygon family 18h model 8h
+- x86/cpu/hygon: Refactor the CPU topology deriving method for Hygon
+- EDAC/amd64: Get instance_id for Hygon family 18h model 10h
+- EDAC/amd64: Get correct memory type for Hygon family 18h model 10h
+- EDAC/amd64: Check if umc channel is enabled for Hygon family 18h model 10h
+- EDAC/amd64: Adjust address translation for Hygon family 18h model 10h
+- x86/amd_nb: Add helper function to identify Hygon family 18h model 10h
+- iommu/hygon: Add support for Hygon family 18h model 10h IOAPIC
+- x86/amd_nb: Get DF_ID from F5 device for Hygon family 18h model 7h
+- EDAC/mce_amd: Add LS and IF mce types for Hygon family 18h model 7h
+- EDAC/amd64: Get intlv_num_dies from F0x60 for Hygon family 18h model 6h
+- EDAC/amd64: Fix the calculation of instance_id for Hygon family 18h model 6h
+- EDAC/amd64: Use u16 for some umc variables for Hygon family 18h model 4h
+- EDAC/amd64: Fix the calculation of cs_id for Hygon family 18h model 4h
+- x86/amd_nb: Fix northbridge init warning in guest for Hygon family 18h model 4h
+- KVM: x86/svm: Add set_guest_pat_wb parameter for non-passthrough application scenarios
+- pinctrl: Add device HID for Hygon GPIO controller
+- !324 hisi_ptt: Move type check to the beginning of hisi_ptt_pmu_event_init()
+- hwtracing: hisi_ptt: Move type check to the beginning of hisi_ptt_pmu_event_init()
+- !317 Add support for Hygon model 7h/10h processors
+- perf/x86/uncore: Refine the L3 PMU code for model6h backport patch
+- EDAC/amd64: Add model10h name support for edac family type
+- ALSA: hda: Add support for Hygon family 18h model 10h HD-Audio
+- hwmon/k10temp: Add support for Hygon family 18h model 10h
+- EDAC/amd64: Add support for Hygon family 18h model 10h
+- x86/amd_nb: Add support for Hygon family 18h model 10h
+- x86/cpu: Get LLC ID for Hygon family 18h model 10h
+- perf/x86/uncore: Add L3 PMU support for Hygon family 18h model 7h
+- EDAC/amd64: Add support for Hygon family 18h model 7h
+- x86/amd_nb: Add support for Hygon family 18h model 7h
+- bnxt_en: update driver from linux-5.4.290
+- arm64: add AmpereOne cpuinfo
+- Revert "scsi: hisi_sas: use threaded irq to process CQ interrupts"
+- scsi: hisi_sas: replace spin_lock/spin_unlock with irqsave version
+- Revert "scsi: hisi_sas: replace spin_lock_irqsave/spin_unlock_restore with spin_lock/spin_unlock"
+- block: limit request dispatch loop duration
+- hygon: fix a bug caused by the incorrect order of the hygon_fpu switch
+- config: turn SCSI_HISI_SAS/SCSI_HISI_SAS_PCI to m
+- !312 [linux-5.4/devel]montage: update Mont-TSSE driver update Montage Mont-TSSE driver from 1.0.0 to 1.1.2 in 5.4
+- montage: update Mont-TSSE driver
+- Merge branch 'linux-5.4/devel' into linux-5.4/lts/5.4.241-30.0017
+- drivers,linkdata: fix compile error at not OpenCloudOS
+- !308 arch/arm64: fixes an issue where the hisi cpu model name is displayed as unknown
+- arch/arm64: fixes an issue where the hisi cpu model name is displayed as unknown
+- drivers,linkdata: fix tkci compile error after merge OCK linux-6.6/devel
+- !302 linkdata: Add support for sxe/sxevf Controller driver in 5.4 kernel
+- fix compile error when using allyesconfig config 1
+- !304 perf/x86/uncore: Add support for Hygon family 18h model 4h-7h and 10h DF PMU
+- perf/x86/uncore: Add support for Hygon family 18h model 4h-7h and 10h DF PMU
+- Add support for sxe/sxevf Controller driver in 5.4 kernel
+
 * Tue Dec 31 2024 Jianping Liu <frankjpliu@tencent.com> - 5.4.241-30.0017.18
 - mm/vmalloc: make cond_resched() in __purge_vmap_area_lazy() more conservative
 - mm/vmalloc: add cond_resched() in __purge_vmap_area_lazy()
