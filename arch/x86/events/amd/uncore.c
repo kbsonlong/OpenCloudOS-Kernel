@@ -246,6 +246,7 @@ static int amd_uncore_event_init(struct perf_event *event)
 			event_mask = HYGON_F18H_M4H_RAW_EVENT_MASK_NB;
 		if (boot_cpu_data.x86_model == 0x6 ||
 		    boot_cpu_data.x86_model == 0x7 ||
+		    boot_cpu_data.x86_model == 0x8 ||
 		    boot_cpu_data.x86_model == 0x10)
 			event_mask = HYGON_F18H_M6H_RAW_EVENT_MASK_NB;
 	}
