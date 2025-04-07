@@ -19,7 +19,7 @@ if NET_VENDOR_MUCSE
 config MXGBE
 	tristate "Mucse(R) 1/10/25/40GbE PCI Express adapters support"
         depends on PCI
-        imply PTP_1588_CLOCK
+        depends on PTP_1588_CLOCK_OPTIONAL
         help
           This driver supports Mucse(R) 1/10/25/40GbE PCI Express family of
           adapters. 
@@ -55,7 +55,7 @@ config MXGBE_MSIX_COUNT
 config MGBE
 	tristate "Mucse(R) 1GbE PCI Express adapters support"
         depends on PCI
-        imply PTP_1588_CLOCK
+        depends on PTP_1588_CLOCK_OPTIONAL
         help
           This driver supports Mucse(R) 1GbE PCI Express family of
           adapters. 
