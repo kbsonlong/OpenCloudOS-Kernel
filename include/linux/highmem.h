@@ -261,6 +261,10 @@ static inline void copy_user_highpage(struct page *to, struct page *from,
 
 #endif
 
+#ifndef __HAVE_ARCH_COPY_USER_HIGHPAGE_MC
+#define copy_user_highpage_mc copy_user_highpage
+#endif
+
 #ifndef __HAVE_ARCH_COPY_HIGHPAGE
 
 static inline void copy_highpage(struct page *to, struct page *from)
@@ -293,5 +297,9 @@ static inline void memcpy_to_page(struct page *page, size_t offset,
 	memcpy(to + offset, from, len);
 	kunmap_atomic(to);
 }
+
+#ifndef __HAVE_ARCH_COPY_HIGHPAGE_MC
+#define copy_highpage_mc copy_highpage
+#endif
 
 #endif /* _LINUX_HIGHMEM_H */
