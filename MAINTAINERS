@@ -7426,8 +7426,10 @@ F:	Documentation/devicetree/bindings/net/hisilicon*.txt
 
 HISILICON PMU DRIVER
 M:	Shaokun Zhang <zhangshaokun@hisilicon.com>
+M:      Qi Liu <liuqi115@huawei.com>
 W:	http://www.hisilicon.com
 S:	Supported
+F:      Documentation/admin-guide/perf/hisi-pcie-pmu.rst
 F:	drivers/perf/hisilicon
 F:	Documentation/admin-guide/perf/hisi-pmu.rst
 F:	Documentation/admin-guide/perf/hns3-pmu.rst
