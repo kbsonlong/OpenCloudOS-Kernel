@@ -2359,7 +2359,14 @@ static int elf_core_dump(struct coredump_params *cprm)
 			page = get_dump_page(addr);
 			if (page) {
 				void *kaddr = kmap(page);
+
+#if defined(CONFIG_ARM64) && defined(CONFIG_ARCH_HAS_UACCESS_MCSAFE)
+				current->is_coredump_mcs = 1;
+#endif
 				stop = !dump_emit(cprm, kaddr, PAGE_SIZE);
+#if defined(CONFIG_ARM64) && defined(CONFIG_ARCH_HAS_UACCESS_MCSAFE)
+				current->is_coredump_mcs = 0;
+#endif
 				kunmap(page);
 				put_page(page);
 			} else
