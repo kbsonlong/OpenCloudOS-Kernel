@@ -191,7 +191,7 @@ static int rnpgbe_ptp_adjfreq(struct ptp_clock_info *ptp, long scaled_ppm)
 		printk(KERN_DEBUG "adapter_of contail is null\n");
 		return 0;
 	}
-	addend = adjust_by_scaled_ppm(pf->default_addend, scaled_ppm);
+	addend = adjust_by_scaled_ppm_rnpgbe(pf->default_addend, scaled_ppm);
 	spin_lock_irqsave(&pf->ptp_lock, flags);
 	pf->hwts_ops->config_addend(pf->ptp_addr, addend);
 	spin_unlock_irqrestore(&pf->ptp_lock, flags);

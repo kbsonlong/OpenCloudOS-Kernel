@@ -7455,8 +7455,6 @@ static inline void _kc_bitmap_set_value8(unsigned long *map,
 
 /*****************************************************************************/
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 7, 0))
-u64 _kc_pci_get_dsn(struct pci_dev *dev);
-#define pci_get_dsn(dev) _kc_pci_get_dsn(dev)
 /* add a check for the Oracle UEK 5.4.17 kernel which
  * backported the rename of the aer functions
  */

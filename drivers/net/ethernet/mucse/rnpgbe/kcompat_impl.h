@@ -936,7 +936,7 @@ static inline void _kc_netif_napi_add(struct net_device *dev,
  * 3dc167ba5729 ("sched/cputime: Improve cputime_adjust()")
  */
 #ifdef NEED_MUL_U64_U64_DIV_U64
-u64 mul_u64_u64_div_u64(u64 a, u64 mul, u64 div);
+u64 mul_u64_u64_div_u64_rnpgbe(u64 a, u64 mul, u64 div);
 #endif /* NEED_MUL_U64_U64_DIV_U64 */
 
 
@@ -948,7 +948,7 @@ u64 mul_u64_u64_div_u64(u64 a, u64 mul, u64 div);
  */
 #ifdef NEED_DIFF_BY_SCALED_PPM
 static inline bool
-diff_by_scaled_ppm(u64 base, long scaled_ppm, u64 *diff)
+diff_by_scaled_ppm_rnpgbe(u64 base, long scaled_ppm, u64 *diff)
 {
         bool negative = false;
 
@@ -957,18 +957,18 @@ diff_by_scaled_ppm(u64 base, long scaled_ppm, u64 *diff)
                 scaled_ppm = -scaled_ppm;
         }
 
-        *diff = mul_u64_u64_div_u64(base, (u64)scaled_ppm,
+        *diff = mul_u64_u64_div_u64_rnpgbe(base, (u64)scaled_ppm,
                                     1000000ULL << 16);
 
         return negative;
 }
 
 static inline u64
-adjust_by_scaled_ppm(u64 base, long scaled_ppm)
+adjust_by_scaled_ppm_rnpgbe(u64 base, long scaled_ppm)
 {
         u64 diff;
 
-        if (diff_by_scaled_ppm(base, scaled_ppm, &diff))
+        if (diff_by_scaled_ppm_rnpgbe(base, scaled_ppm, &diff))
                 return base - diff;
 
         return base + diff;
