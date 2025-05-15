@@ -416,14 +416,17 @@ static s32 cqm_buf_unused_node_alloc_page(struct hinic3_hwdev *handle, struct ta
 }
 
 static const struct malloc_memory g_malloc_funcs[] = {
-	{check_use_vram, cqm_buf_vram_kalloc},
-	{check_for_use_node_alloc, cqm_buf_use_node_alloc_page},
-	{check_for_nouse_node_alloc, cqm_buf_unused_node_alloc_page}
+	{.check_alloc_mode = check_use_vram,
+	 .malloc_func = cqm_buf_vram_kalloc},
+	{.check_alloc_mode = check_for_use_node_alloc,
+	 .malloc_func = cqm_buf_use_node_alloc_page},
+	{.check_alloc_mode = check_for_nouse_node_alloc,
+	 .malloc_func = cqm_buf_unused_node_alloc_page}
 };
 
 static const struct free_memory g_free_funcs[] = {
-	{check_use_vram, cqm_buf_vram_free},
-	{check_use_non_vram, cqm_buf_free_page_common}
+	{.check_alloc_mode = check_use_vram, .free_func = cqm_buf_vram_free},
+	{.check_alloc_mode = check_use_non_vram, .free_func = cqm_buf_free_page_common}
 };
 
 static s32 cqm_buf_alloc_page(struct tag_cqm_handle *cqm_handle, struct tag_cqm_buf *buf)
