@@ -478,14 +478,14 @@ struct sm_module_handle {
 };
 
 const struct sm_module_handle sm_module_cmd_handle[] = {
-	{SM_CTR_RD16,		 sm_rd16},
-	{SM_CTR_RD32,		 sm_rd32},
-	{SM_CTR_RD64_PAIR,	 sm_rd64_pair},
-	{SM_CTR_RD64,		 sm_rd64},
-	{SM_CTR_RD16_CLEAR,	 sm_rd16_clear},
-	{SM_CTR_RD32_CLEAR,	 sm_rd32_clear},
-	{SM_CTR_RD64_PAIR_CLEAR, sm_rd64_pair_clear},
-	{SM_CTR_RD64_CLEAR,	 sm_rd64_clear}
+	{.sm_cmd_name = SM_CTR_RD16,		.sm_func = sm_rd16},
+	{.sm_cmd_name = SM_CTR_RD32,		.sm_func = sm_rd32},
+	{.sm_cmd_name = SM_CTR_RD64_PAIR,	.sm_func = sm_rd64_pair},
+	{.sm_cmd_name = SM_CTR_RD64,		.sm_func = sm_rd64},
+	{.sm_cmd_name = SM_CTR_RD16_CLEAR,	.sm_func = sm_rd16_clear},
+	{.sm_cmd_name = SM_CTR_RD32_CLEAR,	.sm_func = sm_rd32_clear},
+	{.sm_cmd_name = SM_CTR_RD64_PAIR_CLEAR,	.sm_func = sm_rd64_pair_clear},
+	{.sm_cmd_name = SM_CTR_RD64_CLEAR,	.sm_func = sm_rd64_clear}
 };
 
 int send_to_sm(void *hwdev, struct msg_module *nt_msg,

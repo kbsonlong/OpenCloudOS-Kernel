@@ -62,7 +62,7 @@ void lld_dev_cnt_init(struct hinic3_pcidev *pci_adapter)
 	atomic_set(&pci_adapter->ref_cnt, 0);
 }
 
-void lld_dev_hold(struct hinic3_lld_dev *dev)
+void hinic3_lld_dev_hold(struct hinic3_lld_dev *dev)
 {
 	struct hinic3_pcidev *pci_adapter = NULL;
 
@@ -73,7 +73,7 @@ void lld_dev_hold(struct hinic3_lld_dev *dev)
 	atomic_inc(&pci_adapter->ref_cnt);
 }
 
-void lld_dev_put(struct hinic3_lld_dev *dev)
+void hinic3_lld_dev_put(struct hinic3_lld_dev *dev)
 {
 	struct hinic3_pcidev *pci_adapter = NULL;
 
@@ -372,7 +372,7 @@ struct hinic3_lld_dev *hinic3_get_lld_dev_by_chip_name(const char *chip_name)
 	dev = get_dst_type_lld_dev_by_chip_name(chip_name, TYPE_VF);
 out:
 	if (dev)
-		lld_dev_hold(dev);
+		hinic3_lld_dev_hold(dev);
 	lld_put();
 	return dev;
 }
@@ -430,7 +430,7 @@ static struct hinic3_lld_dev *get_lld_dev_by_dev_name(const char *dev_name,
 		list_for_each_entry(dev, &chip_node->func_list, node) {
 			if (is_pcidev_match_dev_name(dev_name, dev, type)) {
 				if (hold)
-					lld_dev_hold(&dev->lld_dev);
+					hinic3_lld_dev_hold(&dev->lld_dev);
 				lld_put();
 				return &dev->lld_dev;
 			}
@@ -455,7 +455,7 @@ struct hinic3_lld_dev *hinic3_get_lld_dev_by_chip_and_port(const char *chip_name
 
 			if (hinic3_physical_port_id(dev->hwdev) == port_id &&
 			    !strncmp(chip_node->chip_name, chip_name, IFNAMSIZ)) {
-				lld_dev_hold(&dev->lld_dev);
+				hinic3_lld_dev_hold(&dev->lld_dev);
 				lld_put();
 
 				return &dev->lld_dev;
@@ -560,7 +560,7 @@ static struct hinic3_lld_dev *get_ppf_lld_dev(struct hinic3_lld_dev *lld_dev, bo
 	list_for_each_entry(dev, &chip_node->func_list, node) {
 		if (dev->hwdev && hinic3_func_type(dev->hwdev) == TYPE_PPF) {
 			if (hold)
-				lld_dev_hold(&dev->lld_dev);
+				hinic3_lld_dev_hold(&dev->lld_dev);
 			lld_put();
 			return &dev->lld_dev;
 		}

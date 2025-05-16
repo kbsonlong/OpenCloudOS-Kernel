@@ -532,7 +532,7 @@ EXPORT_SYMBOL(hinic3_set_ppf_flr_type);
 
 int hinic3_set_ppf_tbl_hotreplace_flag(void *hwdev, u8 flag)
 {
-	struct comm_cmd_ppf_tbl_htrp_config htr_info = {};
+	struct comm_cmd_ppf_tbl_htrp_config htr_info;
 	u16 out_size = sizeof(struct comm_cmd_ppf_tbl_htrp_config);
 	struct hinic3_hwdev *dev = hwdev;
 	int ret;
@@ -542,6 +542,7 @@ int hinic3_set_ppf_tbl_hotreplace_flag(void *hwdev, u8 flag)
 		return -EINVAL;
 	}
 
+	memset(&htr_info, 0, sizeof(htr_info));
 	htr_info.hotreplace_flag = flag;
 	ret = comm_msg_to_mgmt_sync(hwdev, COMM_MGMT_CMD_SET_PPF_TBL_HTR_FLG,
 				    &htr_info, sizeof(htr_info), &htr_info, &out_size);

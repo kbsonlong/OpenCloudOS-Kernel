@@ -30,8 +30,8 @@
 #define DEVICE_VENDOR_MAX_LEN		17
 #define READ_RSFEC_REGISTER_DELAY_TIME_MS		500
 
-struct parse_tlv_info g_page_info = {0};
-struct drv_mag_cmd_get_xsfp_tlv_rsp g_xsfp_tlv_info = {0};
+struct parse_tlv_info g_page_info;
+struct drv_mag_cmd_get_xsfp_tlv_rsp g_xsfp_tlv_info;
 
 static int mag_msg_to_mgmt_sync(void *hwdev, u16 cmd, void *buf_in, u16 in_size,
 				void *buf_out, u16 *out_size);
@@ -499,15 +499,15 @@ struct port_type_table {
 };
 
 static const struct port_type_table port_optical_type_table_s[] = {
-	{LINK_PORT_UNKNOWN,	"UNKNOWN"},
-	{LINK_PORT_OPTICAL_MM,	"optical_sr"},
-	{LINK_PORT_OPTICAL_SM,	"optical_lr"},
-	{LINK_PORT_PAS_COPPER,	"copper"},
-	{LINK_PORT_ACC,		"ACC"},
-	{LINK_PORT_BASET,	"baset"},
-	{LINK_PORT_AOC,		"AOC"},
-	{LINK_PORT_ELECTRIC,	"electric"},
-	{LINK_PORT_BACKBOARD_INTERFACE,	"interface"},
+	{.port_type = LINK_PORT_UNKNOWN,	.port_type_name = "UNKNOWN"},
+	{.port_type = LINK_PORT_OPTICAL_MM,	.port_type_name = "optical_sr"},
+	{.port_type = LINK_PORT_OPTICAL_SM,	.port_type_name = "optical_lr"},
+	{.port_type = LINK_PORT_PAS_COPPER,	.port_type_name = "copper"},
+	{.port_type = LINK_PORT_ACC,		.port_type_name = "ACC"},
+	{.port_type = LINK_PORT_BASET,		.port_type_name = "baset"},
+	{.port_type = LINK_PORT_AOC,		.port_type_name = "AOC"},
+	{.port_type = LINK_PORT_ELECTRIC,	.port_type_name = "electric"},
+	{.port_type = LINK_PORT_BACKBOARD_INTERFACE,	.port_type_name = "interface"},
 };
 
 static char *get_port_type_name(u32 type)
