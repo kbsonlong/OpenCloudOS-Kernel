@@ -331,10 +331,11 @@ static void fault_report_show(struct hinic3_hwdev *hwdev,
 	char fault_type[FAULT_TYPE_MAX][FAULT_SHOW_STR_LEN + 1] = {
 		"chip", "ucode", "mem rd timeout", "mem wr timeout",
 		"reg rd timeout", "reg wr timeout", "phy fault", "tsensor fault"};
-	char type_str[FAULT_SHOW_STR_LEN + 1] = {0};
+	char type_str[FAULT_SHOW_STR_LEN + 1];
 	struct fault_event_stats *fault = NULL;
 	int ret;
 
+	memset(type_str, 0, FAULT_SHOW_STR_LEN + 1);
 	sdk_err(hwdev->dev_hdl, "Fault event report received, func_id: %u\n",
 		hinic3_global_func_id(hwdev));
 
@@ -581,9 +582,10 @@ static void sw_watchdog_timeout_info_show(struct hinic3_hwdev *hwdev,
 static void mgmt_watchdog_timeout_event_handler(void *hwdev, void *buf_in, u16 in_size,
 						void *buf_out, u16 *out_size)
 {
-	struct hinic3_event_info event_info = { 0 };
+	struct hinic3_event_info event_info;
 	struct hinic3_hwdev *dev = hwdev;
 
+	memset(&event_info, 0, sizeof(struct hinic3_event_info));
 	sw_watchdog_timeout_info_show(dev, buf_in, in_size, buf_out, out_size);
 
 	if (dev->event_callback) {
@@ -819,11 +821,12 @@ static int dma_attr_table_init(struct hinic3_hwdev *hwdev)
 static int init_aeqs_msix_attr(struct hinic3_hwdev *hwdev)
 {
 	struct hinic3_aeqs *aeqs = hwdev->aeqs;
-	struct interrupt_info info = {0};
+	struct interrupt_info info;
 	struct hinic3_eq *eq = NULL;
 	int q_id;
 	int err;
 
+	memset(&info, 0, sizeof(struct interrupt_info));
 	info.lli_set = 0;
 	info.interrupt_coalesc_set = 1;
 	info.pending_limt = HINIC3_DEAULT_EQ_MSIX_PENDING_LIMIT;
@@ -848,11 +851,12 @@ static int init_aeqs_msix_attr(struct hinic3_hwdev *hwdev)
 static int init_ceqs_msix_attr(struct hinic3_hwdev *hwdev)
 {
 	struct hinic3_ceqs *ceqs = hwdev->ceqs;
-	struct interrupt_info info = {0};
+	struct interrupt_info info;
 	struct hinic3_eq *eq = NULL;
 	u16 q_id;
 	int err;
 
+	memset(&info, 0, sizeof(struct interrupt_info));
 	info.lli_set = 0;
 	info.interrupt_coalesc_set = 1;
 	info.pending_limt = HINIC3_DEAULT_EQ_MSIX_PENDING_LIMIT;
@@ -898,10 +902,11 @@ static void hinic3_comm_clp_to_mgmt_free(struct hinic3_hwdev *hwdev)
 
 static int hinic3_comm_aeqs_init(struct hinic3_hwdev *hwdev)
 {
-	struct irq_info aeq_irqs[HINIC3_MAX_AEQS] = {{0} };
+	struct irq_info aeq_irqs[HINIC3_MAX_AEQS];
 	u16 num_aeqs, resp_num_irq = 0, i;
 	int err;
 
+	memset(aeq_irqs, 0, sizeof(struct irq_info) * HINIC3_MAX_AEQS);
 	num_aeqs = HINIC3_HWIF_NUM_AEQS(hwdev->hwif);
 	if (num_aeqs > HINIC3_MAX_AEQS) {
 		sdk_warn(hwdev->dev_hdl, "Adjust aeq num to %d\n",
@@ -939,9 +944,10 @@ aeqs_init_err:
 
 static void hinic3_comm_aeqs_free(struct hinic3_hwdev *hwdev)
 {
-	struct irq_info aeq_irqs[HINIC3_MAX_AEQS] = {{0} };
+	struct irq_info aeq_irqs[HINIC3_MAX_AEQS];
 	u16 num_irqs, i;
 
+	memset(aeq_irqs, 0, sizeof(struct irq_info) * HINIC3_MAX_AEQS);
 	hinic3_get_aeq_irqs(hwdev, (struct irq_info *)aeq_irqs, &num_irqs);
 
 	hinic3_aeqs_free(hwdev);
@@ -952,10 +958,11 @@ static void hinic3_comm_aeqs_free(struct hinic3_hwdev *hwdev)
 
 static int hinic3_comm_ceqs_init(struct hinic3_hwdev *hwdev)
 {
-	struct irq_info ceq_irqs[HINIC3_MAX_CEQS] = {{0} };
+	struct irq_info ceq_irqs[HINIC3_MAX_CEQS];
 	u16 num_ceqs, resp_num_irq = 0, i;
 	int err;
 
+	memset(ceq_irqs, 0, sizeof(struct irq_info) * HINIC3_MAX_CEQS);
 	num_ceqs = HINIC3_HWIF_NUM_CEQS(hwdev->hwif);
 	if (num_ceqs > HINIC3_MAX_CEQS) {
 		sdk_warn(hwdev->dev_hdl, "Adjust ceq num to %d\n",
@@ -995,10 +1002,11 @@ ceqs_init_err:
 
 static void hinic3_comm_ceqs_free(struct hinic3_hwdev *hwdev)
 {
-	struct irq_info ceq_irqs[HINIC3_MAX_CEQS] = {{0} };
+	struct irq_info ceq_irqs[HINIC3_MAX_CEQS];
 	u16 num_irqs;
 	int i;
 
+	memset(ceq_irqs, 0, sizeof(struct irq_info) * HINIC3_MAX_CEQS);
 	hinic3_get_ceq_irqs(hwdev, (struct irq_info *)ceq_irqs, &num_irqs);
 
 	hinic3_ceqs_free(hwdev);
@@ -2094,13 +2102,14 @@ static void hinic3_update_channel_status(struct hinic3_hwdev *hwdev)
 
 static void hinic3_heartbeat_lost_handler(struct work_struct *work)
 {
-	struct hinic3_event_info event_info = { 0 };
+	struct hinic3_event_info event_info;
 	struct hinic3_hwdev *hwdev = container_of(work, struct hinic3_hwdev,
 						  heartbeat_lost_work);
 	u16 src, level;
 
 	atomic_inc(&hwdev->hw_stats.heart_lost_stats);
 
+	memset(&event_info, 0, sizeof(struct hinic3_event_info));
 	if (hwdev->event_callback) {
 		event_info.service = EVENT_SRV_COMM;
 		event_info.type =

@@ -370,7 +370,7 @@ do {								\
 #define hinic3_err(nic_dev, msglvl, format, arg...)	\
 	hinic_msg(err, nic_dev, msglvl, format, ## arg)
 
-struct hinic3_uld_info *get_nic_uld_info(void);
+struct hinic3_uld_info *get_nic3_uld_info(void);
 
 u32 hinic3_get_io_stats_size(const struct hinic3_nic_dev *nic_dev);
 

@@ -84,11 +84,11 @@ static const struct attribute_group hinic3_attr_group = {
 	.attrs		= hinic3_attributes,
 };
 
-struct hinic3_uld_info g_uld_info[SERVICE_T_MAX] = { {0} };
+struct hinic3_uld_info g_uld_info[SERVICE_T_MAX];
 
 #define HINIC3_EVENT_PROCESS_TIMEOUT	10000
 #define HINIC3_WAIT_EVENT_PROCESS_TIMEOUT 100
-struct mutex		g_uld_mutex;
+struct mutex		g_hinic3_uld_mutex;
 #define BUS_MAX_DEV_NUM 256
 #define HINIC3_SLAVE_WORK_MAX_NUM	20
 
@@ -102,7 +102,7 @@ DEFINE_MUTEX(g_vf_offset_lock);
 
 void hinic3_uld_lock_init(void)
 {
-	mutex_init(&g_uld_mutex);
+	mutex_init(&g_hinic3_uld_mutex);
 }
 
 static const char *s_uld_name[SERVICE_T_MAX] = {
@@ -241,7 +241,7 @@ static void attach_ulds(struct hinic3_pcidev *dev)
 		lld_hold();
 	}
 
-	mutex_lock(&g_uld_mutex);
+	mutex_lock(&g_hinic3_uld_mutex);
 
 	for (type = SERVICE_T_OVS; type < SERVICE_T_MAX; type++) {
 		if (g_uld_info[type].probe) {
@@ -254,7 +254,7 @@ static void attach_ulds(struct hinic3_pcidev *dev)
 			attach_uld(dev, type, &g_uld_info[type]);
 		}
 	}
-	mutex_unlock(&g_uld_mutex);
+	mutex_unlock(&g_hinic3_uld_mutex);
 
 	if (is_in_kexec == 0) {
 		lld_put();
@@ -266,7 +266,7 @@ static void detach_ulds(struct hinic3_pcidev *dev)
 	enum hinic3_service_type type;
 
 	lld_hold();
-	mutex_lock(&g_uld_mutex);
+	mutex_lock(&g_hinic3_uld_mutex);
 	for (type = SERVICE_T_MAX - 1; type > SERVICE_T_NIC; type--) {
 		if (g_uld_info[type].probe)
 			detach_uld(dev, type);
@@ -274,7 +274,7 @@ static void detach_ulds(struct hinic3_pcidev *dev)
 
 	if (g_uld_info[SERVICE_T_NIC].probe)
 		detach_uld(dev, SERVICE_T_NIC);
-	mutex_unlock(&g_uld_mutex);
+	mutex_unlock(&g_hinic3_uld_mutex);
 	lld_put();
 }
 
@@ -298,11 +298,11 @@ int hinic3_register_uld(enum hinic3_service_type type,
 	}
 
 	lld_hold();
-	mutex_lock(&g_uld_mutex);
+	mutex_lock(&g_hinic3_uld_mutex);
 
 	if (g_uld_info[type].probe) {
 		pr_err("%s driver has registered\n", s_uld_name[type]);
-		mutex_unlock(&g_uld_mutex);
+		mutex_unlock(&g_hinic3_uld_mutex);
 		lld_put();
 		return -EINVAL;
 	}
@@ -325,7 +325,7 @@ int hinic3_register_uld(enum hinic3_service_type type,
 		}
 	}
 
-	mutex_unlock(&g_uld_mutex);
+	mutex_unlock(&g_hinic3_uld_mutex);
 	lld_put();
 
 	pr_info("Register %s driver succeed\n", s_uld_name[type]);
@@ -347,7 +347,7 @@ void hinic3_unregister_uld(enum hinic3_service_type type)
 	}
 
 	lld_hold();
-	mutex_lock(&g_uld_mutex);
+	mutex_lock(&g_hinic3_uld_mutex);
 	chip_list = get_hinic3_chip_list();
 	list_for_each_entry(chip_node, chip_list, node) {
 		/* detach vf first */
@@ -366,7 +366,7 @@ void hinic3_unregister_uld(enum hinic3_service_type type)
 
 	uld_info = &g_uld_info[type];
 	memset(uld_info, 0, sizeof(struct hinic3_uld_info));
-	mutex_unlock(&g_uld_mutex);
+	mutex_unlock(&g_hinic3_uld_mutex);
 	lld_put();
 }
 EXPORT_SYMBOL(hinic3_unregister_uld);
@@ -618,17 +618,17 @@ void *hinic3_get_ppf_hwdev_by_pdev(struct pci_dev *pdev)
 		return NULL;
 
 	chip_node = pci_adapter->chip_node;
-	lld_dev_hold(&pci_adapter->lld_dev);
+	hinic3_lld_dev_hold(&pci_adapter->lld_dev);
 	list_for_each_entry(dev, &chip_node->func_list, node) {
 		if (dev->lld_state == HINIC3_IN_REMOVE)
 			continue;
 
 		if (dev->hwdev && hinic3_func_type(dev->hwdev) == TYPE_PPF) {
-			lld_dev_put(&pci_adapter->lld_dev);
+			hinic3_lld_dev_put(&pci_adapter->lld_dev);
 			return dev->hwdev;
 		}
 	}
-	lld_dev_put(&pci_adapter->lld_dev);
+	hinic3_lld_dev_put(&pci_adapter->lld_dev);
 
 	return NULL;
 }
@@ -797,19 +797,19 @@ int __set_vroce_func_state(struct hinic3_pcidev *pci_adapter)
 		return err;
 	}
 
-	mutex_lock(&g_uld_mutex);
+	mutex_lock(&g_hinic3_uld_mutex);
 
 	if (!!enable_vroce) {
 		if (!g_uld_info[SERVICE_T_ROCE].probe) {
 			sdk_info(&pdev->dev, "Uld(roce_info) has not been registered!\n");
-			mutex_unlock(&g_uld_mutex);
+			mutex_unlock(&g_hinic3_uld_mutex);
 			return 0;
 		}
 
 		err = attach_uld(pci_adapter, SERVICE_T_ROCE, &g_uld_info[SERVICE_T_ROCE]);
 		if (0 != err) {
 			sdk_err(&pdev->dev, "Failed to initialize VROCE.\n");
-			mutex_unlock(&g_uld_mutex);
+			mutex_unlock(&g_hinic3_uld_mutex);
 			return err;
 		}
 	} else {
@@ -818,7 +818,7 @@ int __set_vroce_func_state(struct hinic3_pcidev *pci_adapter)
 			detach_uld(pci_adapter, SERVICE_T_ROCE);
 	}
 
-	mutex_unlock(&g_uld_mutex);
+	mutex_unlock(&g_hinic3_uld_mutex);
 
 	return 0;
 }
@@ -903,7 +903,7 @@ static void __multi_host_mgmt(struct hinic3_pcidev *dev,
 			return;
 
 		/* find func_idx pci_adapter and disable or enable nic */
-		lld_dev_hold(&dev->lld_dev);
+		hinic3_lld_dev_hold(&dev->lld_dev);
 		list_for_each_entry(cur_dev, &dev->chip_node->func_list, node) {
 			if (cur_dev->lld_state == HINIC3_IN_REMOVE || hinic3_pdev_is_virtfn(cur_dev->pcidev))
 				continue;
@@ -916,7 +916,7 @@ static void __multi_host_mgmt(struct hinic3_pcidev *dev,
 				nic_state->status = 1;
 			break;
 		}
-		lld_dev_put(&dev->lld_dev);
+		hinic3_lld_dev_put(&dev->lld_dev);
 		break;
 	default:
 		sdk_warn(&dev->pcidev->dev, "Received unknown multi-host mgmt event: %u\n",
