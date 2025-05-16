@@ -22,15 +22,15 @@
 
 static int g_nictool_ref_cnt;
 
-static dev_t g_dev_id = {0};
+static dev_t g_dev_id;
 static struct class *g_nictool_class;
 static struct cdev g_nictool_cdev;
 
 #define HINIC3_MAX_BUF_SIZE (2048 * 1024)
 
-void *g_card_node_array[MAX_CARD_NUM] = {0};
-void *g_card_vir_addr[MAX_CARD_NUM] = {0};
-u64 g_card_phy_addr[MAX_CARD_NUM] = {0};
+void *g_card_node_array[MAX_CARD_NUM];
+void *g_card_vir_addr[MAX_CARD_NUM];
+u64 g_card_phy_addr[MAX_CARD_NUM];
 int card_id;
 
 #define HIADM3_DEV_PATH		"/dev/hinic3_nictool_dev"
@@ -419,23 +419,23 @@ static int get_mbox_cnt(struct hinic3_lld_dev *lld_dev, const void *buf_in,
 }
 
 struct hw_drv_module_handle hw_driv_module_cmd_handle[] = {
-	{FUNC_TYPE,		  get_func_type},
-	{GET_FUNC_IDX,		  get_func_id},
-	{GET_HW_STATS,		  (hw_driv_module)get_hw_driver_stats},
-	{CLEAR_HW_STATS,	  clear_hw_driver_stats},
-	{GET_SELF_TEST_RES,	  get_self_test_result},
-	{GET_CHIP_FAULT_STATS,	  (hw_driv_module)get_chip_faults_stats},
-	{GET_SINGLE_CARD_INFO,	  (hw_driv_module)get_single_card_info},
-	{IS_DRV_IN_VM,		  is_driver_in_vm},
-	{GET_CHIP_ID,		  get_all_chip_id_cmd},
-	{GET_PF_DEV_INFO,	  get_pf_dev_info},
-	{CMD_FREE_MEM,		  free_knl_mem},
-	{GET_CHIP_INFO,		  get_card_func_info},
-	{GET_FUNC_CAP,		  get_pf_cap_info},
-	{GET_DRV_VERSION,	  get_hw_drv_version},
-	{GET_PF_ID,		  get_pf_id},
-	{GET_OS_HOT_REPLACE_INFO, get_os_hot_replace_info},
-	{GET_MBOX_CNT,		  (hw_driv_module)get_mbox_cnt},
+	{.driv_cmd_name = FUNC_TYPE,		.driv_func = get_func_type},
+	{.driv_cmd_name = GET_FUNC_IDX,		.driv_func = get_func_id},
+	{.driv_cmd_name = GET_HW_STATS,		.driv_func = (hw_driv_module)get_hw_driver_stats},
+	{.driv_cmd_name = CLEAR_HW_STATS,	.driv_func = clear_hw_driver_stats},
+	{.driv_cmd_name = GET_SELF_TEST_RES,	.driv_func = get_self_test_result},
+	{.driv_cmd_name = GET_CHIP_FAULT_STATS,	.driv_func = (hw_driv_module)get_chip_faults_stats},
+	{.driv_cmd_name = GET_SINGLE_CARD_INFO,	.driv_func = (hw_driv_module)get_single_card_info},
+	{.driv_cmd_name = IS_DRV_IN_VM,		.driv_func = is_driver_in_vm},
+	{.driv_cmd_name = GET_CHIP_ID,		.driv_func = get_all_chip_id_cmd},
+	{.driv_cmd_name = GET_PF_DEV_INFO,	.driv_func = get_pf_dev_info},
+	{.driv_cmd_name = CMD_FREE_MEM,		.driv_func = free_knl_mem},
+	{.driv_cmd_name = GET_CHIP_INFO,	.driv_func = get_card_func_info},
+	{.driv_cmd_name = GET_FUNC_CAP,		.driv_func = get_pf_cap_info},
+	{.driv_cmd_name = GET_DRV_VERSION,	.driv_func = get_hw_drv_version},
+	{.driv_cmd_name = GET_PF_ID,		.driv_func = get_pf_id},
+	{.driv_cmd_name = GET_OS_HOT_REPLACE_INFO, .driv_func = get_os_hot_replace_info},
+	{.driv_cmd_name = GET_MBOX_CNT,		.driv_func = (hw_driv_module)get_mbox_cnt},
 };
 
 static int alloc_tmp_buf(void *hwdev, struct msg_module *nt_msg, u32 in_size,
@@ -635,7 +635,7 @@ static long hinicadm_k_unlocked_ioctl(struct file *pfile, unsigned long arg)
 	}
 
 	if (nt_msg.msg_formate == DEV_NAME_TEST) {
-		lld_dev_put(lld_dev);
+		hinic3_lld_dev_put(lld_dev);
 		return 0;
 	}
 
@@ -669,7 +669,7 @@ out_free_buf:
 	free_tmp_buf(hinic3_get_sdk_hwdev_by_lld(lld_dev), &nt_msg, buf_in, buf_out);
 
 out_free_lock:
-	lld_dev_put(lld_dev);
+	hinic3_lld_dev_put(lld_dev);
 	return (long)ret;
 }
 

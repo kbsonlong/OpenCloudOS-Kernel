@@ -1404,7 +1404,7 @@ struct hinic3_lld_dev *hinic3_get_lld_dev_by_netdev(struct net_device *netdev)
 }
 EXPORT_SYMBOL(hinic3_get_lld_dev_by_netdev);
 
-struct hinic3_uld_info g_nic_uld_info = {
+struct hinic3_uld_info g_nic3_uld_info = {
 	.probe = nic_probe,
 	.remove = nic_remove,
 	.suspend = NULL,
@@ -1413,9 +1413,9 @@ struct hinic3_uld_info g_nic_uld_info = {
 	.ioctl = nic_ioctl,
 };
 
-struct hinic3_uld_info *get_nic_uld_info(void)
+struct hinic3_uld_info *get_nic3_uld_info(void)
 {
-	return &g_nic_uld_info;
+	return &g_nic3_uld_info;
 }
 
 #define HINIC3_NIC_DRV_DESC "Intelligent Network Interface Card Driver"
@@ -1433,7 +1433,7 @@ static __init int hinic3_nic_lld_init(void)
 		return err;
 	}
 
-	err = hinic3_register_uld(SERVICE_T_NIC, &g_nic_uld_info);
+	err = hinic3_register_uld(SERVICE_T_NIC, &g_nic3_uld_info);
 	if (err) {
 		pr_err("Register hinic3 uld failed\n");
 		hinic3_lld_exit();

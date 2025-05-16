@@ -275,7 +275,7 @@ int hinic3_sm_ctr_rd64_pair(void *hwdev, u8 node, u8 instance,
 int hinic3_sm_ctr_rd64_pair_clear(void *hwdev, u8 node, u8 instance, u32 ctr_id,
 				  u64 *value1, u64 *value2)
 {
-	struct chipif_sml_ctr_rd_req req = {0};
+	struct chipif_sml_ctr_rd_req req;
 	union ctr_rd_rsp rsp;
 	int ret;
 
@@ -286,6 +286,8 @@ int hinic3_sm_ctr_rd64_pair_clear(void *hwdev, u8 node, u8 instance, u32 ctr_id,
 
 	if (!COMM_SUPPORT_API_CHAIN((struct hinic3_hwdev *)hwdev))
 		return -EPERM;
+
+	memset(&req, 0, sizeof(req));
 
 	hinic3_sml_ctr_read_build_req(&req, instance,
 				      CHIPIF_SM_CTR_OP_READ_CLEAR,
@@ -358,7 +360,7 @@ EXPORT_SYMBOL(hinic3_sm_ctr_rd64);
 int hinic3_sm_ctr_rd64_clear(void *hwdev, u8 node, u8 instance, u32 ctr_id,
 			     u64 *value)
 {
-	struct chipif_sml_ctr_rd_req req = {0};
+	struct chipif_sml_ctr_rd_req req;
 	union ctr_rd_rsp rsp;
 	int ret;
 
@@ -367,6 +369,8 @@ int hinic3_sm_ctr_rd64_clear(void *hwdev, u8 node, u8 instance, u32 ctr_id,
 
 	if (!COMM_SUPPORT_API_CHAIN((struct hinic3_hwdev *)hwdev))
 		return -EPERM;
+
+	memset(&req, 0, sizeof(req));
 
 	hinic3_sml_ctr_read_build_req(&req, instance,
 				      CHIPIF_SM_CTR_OP_READ_CLEAR,
@@ -388,7 +392,7 @@ int hinic3_sm_ctr_rd64_clear(void *hwdev, u8 node, u8 instance, u32 ctr_id,
 
 int hinic3_api_csr_rd32(void *hwdev, u8 dest, u32 addr, u32 *val)
 {
-	struct hinic3_csr_request_api_data api_data = {0};
+	struct hinic3_csr_request_api_data api_data;
 	u32 csr_val = 0;
 	u16 in_size = sizeof(api_data);
 	int ret;
@@ -458,7 +462,7 @@ int hinic3_api_csr_wr32(void *hwdev, u8 dest, u32 addr, u32 val)
 
 int hinic3_api_csr_rd64(void *hwdev, u8 dest, u32 addr, u64 *val)
 {
-	struct hinic3_csr_request_api_data api_data = {0};
+	struct hinic3_csr_request_api_data api_data;
 	u64 csr_val = 0;
 	u16 in_size = sizeof(api_data);
 	int ret;

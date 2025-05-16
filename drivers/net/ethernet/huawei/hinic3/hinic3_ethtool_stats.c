@@ -35,12 +35,12 @@ struct hinic3_ethtool_fec {
 };
 
 static struct hinic3_ethtool_fec hinic3_ethtool_fec_info[HINIC_ETHTOOL_FEC_INFO_LEN] = {
-	{PORT_FEC_NOT_SET,  0xFF},  /* The ethtool does not have the corresponding enumeration variable */
-	{PORT_FEC_RSFEC,    0x32},  /* ETHTOOL_LINK_MODE_FEC_RS_BIT */
-	{PORT_FEC_BASEFEC,  0x33},  /* ETHTOOL_LINK_MODE_FEC_BASER_BIT */
-	{PORT_FEC_NOFEC,    0x31},  /* ETHTOOL_LINK_MODE_FEC_NONE_BIT */
-	{PORT_FEC_LLRSFEC,  0x4A},  /* ETHTOOL_LINK_MODE_FEC_LLRS_BIT: Available only in later versions */
-	{PORT_FEC_AUTO,     0XFF}   /* The ethtool does not have the corresponding enumeration variable */
+	{.hinic_fec_offset = PORT_FEC_NOT_SET,  .ethtool_bit_offset = 0xFF},
+	{.hinic_fec_offset = PORT_FEC_RSFEC,    .ethtool_bit_offset = 0x32},
+	{.hinic_fec_offset = PORT_FEC_BASEFEC,  .ethtool_bit_offset = 0x33},
+	{.hinic_fec_offset = PORT_FEC_NOFEC,    .ethtool_bit_offset = 0x31},
+	{.hinic_fec_offset = PORT_FEC_LLRSFEC,  .ethtool_bit_offset = 0x4A},
+	{.hinic_fec_offset = PORT_FEC_AUTO,     .ethtool_bit_offset = 0XFF}
 };
 
 struct hinic3_stats {

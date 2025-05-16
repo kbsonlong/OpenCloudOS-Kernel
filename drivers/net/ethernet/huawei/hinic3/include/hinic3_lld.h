@@ -66,25 +66,25 @@ void lld_put(void);
  * @param chip_name: chip name
  *
  * The value of lld_dev reference increases when lld_dev is obtained. The caller needs
- * to release the reference by calling lld_dev_put.
+ * to release the reference by calling hinic3_lld_dev_put.
  **/
 struct hinic3_lld_dev *hinic3_get_lld_dev_by_chip_name(const char *chip_name);
 
 /**
- * @brief lld_dev_hold - get reference to lld_dev
+ * @brief hinic3_lld_dev_hold - get reference to lld_dev
  * @param dev: lld device
  *
  * Hold reference to device to keep it from being freed
  **/
-void lld_dev_hold(struct hinic3_lld_dev *dev);
+void hinic3_lld_dev_hold(struct hinic3_lld_dev *dev);
 
 /**
- * @brief lld_dev_put - release reference to lld_dev
+ * @brief hinic3_lld_dev_put - release reference to lld_dev
  * @param dev: lld device
  *
  * Release reference to device to allow it to be freed
  **/
-void lld_dev_put(struct hinic3_lld_dev *dev);
+void hinic3_lld_dev_put(struct hinic3_lld_dev *dev);
 
 /**
  * @brief hinic3_get_lld_dev_by_dev_name - get lld device by uld device name
@@ -93,7 +93,7 @@ void lld_dev_put(struct hinic3_lld_dev *dev);
  *	all ULD names to get uld_dev
  *
  * The value of lld_dev reference increases when lld_dev is obtained. The caller needs
- * to release the reference by calling lld_dev_put.
+ * to release the reference by calling hinic3_lld_dev_put.
  **/
 struct hinic3_lld_dev *hinic3_get_lld_dev_by_dev_name(const char *dev_name,
 						      enum hinic3_service_type type);
@@ -131,7 +131,7 @@ void *hinic3_get_ppf_dev(void);
  * @param lld_dev: current function's lld device
  *
  * The value of lld_dev reference increases when lld_dev is obtained. The caller needs
- * to release the reference by calling lld_dev_put.
+ * to release the reference by calling hinic3_lld_dev_put.
  **/
 struct hinic3_lld_dev *hinic3_get_ppf_lld_dev(struct hinic3_lld_dev *lld_dev);
 
