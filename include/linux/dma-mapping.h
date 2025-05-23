@@ -268,6 +268,10 @@ size_t dma_direct_max_mapping_size(struct device *dev);
 #ifdef CONFIG_HAS_DMA
 #include <asm/dma-mapping.h>
 
+#ifdef CONFIG_PSWIOTLB
+#include <linux/pswiotlb-dma.h>
+#endif
+
 static inline const struct dma_map_ops *get_dma_ops(struct device *dev)
 {
 	if (dev->dma_ops)
@@ -289,10 +293,20 @@ static inline dma_addr_t dma_map_page_attrs(struct device *dev,
 	dma_addr_t addr;
 
 	BUG_ON(!valid_dma_direction(dir));
+#ifdef CONFIG_PSWIOTLB
+	if (check_if_pswiotlb_is_applicable(dev) &&
+				!pswiotlb_bypass_is_needed(dev, 0, dir)) {
+		addr = pswiotlb_dma_map_page_distribute(dev, page, offset,
+				size, dir, attrs);
+		return addr;
+	}
+#endif
 	if (dma_is_direct(ops))
-		addr = dma_direct_map_page(dev, page, offset, size, dir, attrs);
+		addr = dma_direct_map_page(dev, page, offset,
+				size, dir, attrs);
 	else
-		addr = ops->map_page(dev, page, offset, size, dir, attrs);
+		addr = ops->map_page(dev, page, offset,
+				size, dir, attrs);
 	debug_dma_map_page(dev, page, offset, size, dir, addr);
 
 	return addr;
@@ -304,6 +318,13 @@ static inline void dma_unmap_page_attrs(struct device *dev, dma_addr_t addr,
 	const struct dma_map_ops *ops = get_dma_ops(dev);
 
 	BUG_ON(!valid_dma_direction(dir));
+#ifdef CONFIG_PSWIOTLB
+	if (check_if_pswiotlb_is_applicable(dev)) {
+		pswiotlb_dma_unmap_page_attrs_distribute(dev, addr,
+				size, dir, attrs);
+		return;
+	}
+#endif
 	if (dma_is_direct(ops))
 		dma_direct_unmap_page(dev, addr, size, dir, attrs);
 	else if (ops->unmap_page)
@@ -323,6 +344,14 @@ static inline int dma_map_sg_attrs(struct device *dev, struct scatterlist *sg,
 	int ents;
 
 	BUG_ON(!valid_dma_direction(dir));
+#ifdef CONFIG_PSWIOTLB
+	if (check_if_pswiotlb_is_applicable(dev) &&
+		!pswiotlb_bypass_is_needed(dev, nents, dir)) {
+		ents = pswiotlb_dma_map_sg_attrs_distribute(dev, sg,
+					nents, dir, attrs);
+		return ents;
+	}
+#endif
 	if (dma_is_direct(ops))
 		ents = dma_direct_map_sg(dev, sg, nents, dir, attrs);
 	else
@@ -340,6 +369,13 @@ static inline void dma_unmap_sg_attrs(struct device *dev, struct scatterlist *sg
 	const struct dma_map_ops *ops = get_dma_ops(dev);
 
 	BUG_ON(!valid_dma_direction(dir));
+#ifdef CONFIG_PSWIOTLB
+	if (check_if_pswiotlb_is_applicable(dev)) {
+		pswiotlb_dma_unmap_sg_attrs_distribute(dev, sg,
+				nents, dir, attrs);
+		return;
+	}
+#endif
 	debug_dma_unmap_sg(dev, sg, nents, dir);
 	if (dma_is_direct(ops))
 		dma_direct_unmap_sg(dev, sg, nents, dir, attrs);
@@ -390,6 +426,13 @@ static inline void dma_sync_single_for_cpu(struct device *dev, dma_addr_t addr,
 	const struct dma_map_ops *ops = get_dma_ops(dev);
 
 	BUG_ON(!valid_dma_direction(dir));
+#ifdef CONFIG_PSWIOTLB
+	if (check_if_pswiotlb_is_applicable(dev)) {
+		pswiotlb_dma_sync_single_for_cpu_distribute(dev, addr,
+							    size, dir);
+		return;
+	}
+#endif
 	if (dma_is_direct(ops))
 		dma_direct_sync_single_for_cpu(dev, addr, size, dir);
 	else if (ops->sync_single_for_cpu)
@@ -404,6 +447,14 @@ static inline void dma_sync_single_for_device(struct device *dev,
 	const struct dma_map_ops *ops = get_dma_ops(dev);
 
 	BUG_ON(!valid_dma_direction(dir));
+#ifdef CONFIG_PSWIOTLB
+	if (check_if_pswiotlb_is_applicable(dev)) {
+		pswiotlb_dma_sync_single_for_device_distribute(dev, addr,
+							size, dir);
+		return;
+	}
+#endif
+
 	if (dma_is_direct(ops))
 		dma_direct_sync_single_for_device(dev, addr, size, dir);
 	else if (ops->sync_single_for_device)
@@ -418,6 +469,12 @@ dma_sync_sg_for_cpu(struct device *dev, struct scatterlist *sg,
 	const struct dma_map_ops *ops = get_dma_ops(dev);
 
 	BUG_ON(!valid_dma_direction(dir));
+#ifdef CONFIG_PSWIOTLB
+	if (check_if_pswiotlb_is_applicable(dev)) {
+		pswiotlb_dma_sync_sg_for_cpu_distribute(dev, sg, nelems, dir);
+		return;
+	}
+#endif
 	if (dma_is_direct(ops))
 		dma_direct_sync_sg_for_cpu(dev, sg, nelems, dir);
 	else if (ops->sync_sg_for_cpu)
@@ -432,6 +489,13 @@ dma_sync_sg_for_device(struct device *dev, struct scatterlist *sg,
 	const struct dma_map_ops *ops = get_dma_ops(dev);
 
 	BUG_ON(!valid_dma_direction(dir));
+#ifdef CONFIG_PSWIOTLB
+	if (check_if_pswiotlb_is_applicable(dev)) {
+		pswiotlb_dma_sync_sg_for_device_distribute(dev, sg,
+							nelems, dir);
+		return;
+	}
+#endif
 	if (dma_is_direct(ops))
 		dma_direct_sync_sg_for_device(dev, sg, nelems, dir);
 	else if (ops->sync_sg_for_device)
