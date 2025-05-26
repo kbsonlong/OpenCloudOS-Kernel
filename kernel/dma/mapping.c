@@ -301,7 +301,9 @@ void *dma_alloc_attrs(struct device *dev, size_t size, dma_addr_t *dma_handle,
 	void *cpu_addr;
 
 	WARN_ON_ONCE(!dev->coherent_dma_mask);
-
+#ifdef CONFIG_PSWIOTLB
+	check_if_pswiotlb_is_applicable(dev);
+#endif
 	if (dma_alloc_from_dev_coherent(dev, size, dma_handle, &cpu_addr))
 		return cpu_addr;
 
