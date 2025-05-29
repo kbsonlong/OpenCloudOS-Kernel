@@ -998,6 +998,9 @@ struct device_dma_parameters {
 	 * sg limitations.
 	 */
 	unsigned int max_segment_size;
+#ifdef CONFIG_PSWIOTLB
+	unsigned int min_align_mask;
+#endif
 	unsigned long segment_boundary_mask;
 };
 
@@ -1173,6 +1176,8 @@ struct dev_links_info {
  * @dma_pools:	Dma pools (if dma'ble device).
  * @dma_mem:	Internal for coherent mem override.
  * @cma_area:	Contiguous memory area for dma allocations
+ * @dma_p_io_tlb_mem: Phytium Software IO TLB allocator.  Not for driver use.
+ * @dma_uses_p_io_tlb: %true if device has used the Phytium software IO TLB.
  * @archdata:	For arch-specific additions.
  * @of_node:	Associated device tree node.
  * @fwnode:	Associated device node supplied by platform firmware.
@@ -1295,6 +1300,16 @@ struct device {
     defined(CONFIG_ARCH_HAS_SYNC_DMA_FOR_CPU) || \
     defined(CONFIG_ARCH_HAS_SYNC_DMA_FOR_CPU_ALL)
 	bool			dma_coherent:1;
+#endif
+
+#ifdef CONFIG_PSWIOTLB
+	struct p_io_tlb_mem	*dma_p_io_tlb_mem;
+	bool			dma_uses_p_io_tlb;
+	bool			can_use_pswiotlb;
+#endif
+
+#if defined(CONFIG_NUMA) && defined(CONFIG_PSWIOTLB)
+	int	local_node; /* NUMA node this device is really belong to */
 #endif
 };
 

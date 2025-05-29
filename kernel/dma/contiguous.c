@@ -24,6 +24,10 @@
 #include <linux/dma-contiguous.h>
 #include <linux/cma.h>
 
+#ifdef CONFIG_PSWIOTLB
+#include <linux/pswiotlb-dma.h>
+#endif
+
 #ifdef CONFIG_CMA_SIZE_MBYTES
 #define CMA_SIZE_MBYTES CONFIG_CMA_SIZE_MBYTES
 #else
@@ -234,6 +238,11 @@ struct page *dma_alloc_contiguous(struct device *dev, size_t size, gfp_t gfp)
 	struct page *page = NULL;
 	struct cma *cma = NULL;
 
+#ifdef CONFIG_PSWIOTLB
+	if (check_if_pswiotlb_is_applicable(dev))
+		return NULL;
+#endif
+
 	if (dev && dev->cma_area)
 		cma = dev->cma_area;
 	else if (count > 1)
@@ -263,6 +272,13 @@ struct page *dma_alloc_contiguous(struct device *dev, size_t size, gfp_t gfp)
  */
 void dma_free_contiguous(struct device *dev, struct page *page, size_t size)
 {
+#ifdef CONFIG_PSWIOTLB
+	if (check_if_pswiotlb_is_applicable(dev)) {
+		__free_pages(page, get_order(size));
+		return;
+	}
+#endif
+
 	if (!cma_release(dev_get_cma_area(dev), page,
 			 PAGE_ALIGN(size) >> PAGE_SHIFT))
 		__free_pages(page, get_order(size));
