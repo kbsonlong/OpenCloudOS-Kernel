@@ -6,8 +6,10 @@ else
 OS_TYPE ?= $(shell sed -n '/^ID=/p' /etc/os-release | awk -F '=' '{print $$2}' | sed 's/\"//g')
 endif
 
-ifeq ($(OS_TYPE), $(findstring $(OS_TYPE), centos opencloudos))
+ifeq ($(OS_TYPE), centos)
 OS_VERSION_ID ?= $(shell cat /etc/centos-release | grep 'release' | awk -F 'release ' '{print $$2}' | awk -F " " '{print $$1}'|awk -F "." '{print $$1"."$$2}')
+else ifeq ($(OS_TYPE), $(findstring $(OS_TYPE), tencentos opencloudos velinux))
+OS_VERSION_ID ?= $(shell sed -n '/^VERSION_ID/p' /etc/os-release | awk -F '=' '{print $$2}' | sed 's/\"//g')
 else ifeq ($(OS_TYPE), uos)
 	OS_VERSION ?= $(shell uname -r)
 	OS_PATCH_VERSION ?= $(shell echo $(OS_VERSION) | awk -F '-' '{print $$2}' | awk -F '.' '{print $$1}')
@@ -34,8 +36,6 @@ else ifeq ($(OS_TYPE), ubuntu)
 OS_VERSION_ID ?= $(shell sed -n '/^PRETTY_NAME/p' /etc/os-release | awk -F "\"" '{print $$2}'| awk -F ' ' '{print $$2}')
 else ifeq ($(OS_TYPE), debian)
 OS_VERSION_ID ?= $(shell cat /etc/debian_version)
-else ifneq ($(OS_TYPE), velinux)
-OS_VERSION_ID ?= $(shell sed -n '/^VERSION_ID/p' /etc/os-release | awk -F '=' '{print $$2}' | sed 's/\"//g')
 endif
 
 ifeq ($(OS_TYPE),openEuler)
