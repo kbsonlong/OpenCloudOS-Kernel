@@ -873,7 +873,7 @@ static int kvm_vcpu_ioctl_enable_cap(struct kvm_vcpu *vcpu,
 {
 	int r = 0;
 
-	if (!kvm_vm_ioctl_check_extension(vcpu->kvm, cap->cap))
+	if (!(vcpu->kvm, cap->cap))
 		return -EINVAL;
 	if (cap->flags)
 		return -EINVAL;
