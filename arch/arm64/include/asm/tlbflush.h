@@ -15,6 +15,7 @@
 #include <linux/sched.h>
 #include <asm/cputype.h>
 #include <asm/mmu.h>
+#include <linux/mmu_notifier.h>
 
 #ifdef ARM64_ASM_ARCH
 #define ARM64_ASM_PREAMBLE ".arch " ARM64_ASM_ARCH "\n"
@@ -256,6 +257,7 @@ static inline void flush_tlb_mm(struct mm_struct *mm)
 	dsb(ishst);
 	__tlbi(aside1is, asid);
 	__tlbi_user(aside1is, asid);
+	mmu_notifier_arch_invalidate_secondary_tlbs(mm, 0, -1UL);
 	dsb(ish);
 }
 
@@ -267,6 +269,8 @@ static inline void flush_tlb_page_nosync(struct vm_area_struct *vma,
 	dsb(ishst);
 	__tlbi(vale1is, addr);
 	__tlbi_user(vale1is, addr);
+	mmu_notifier_arch_invalidate_secondary_tlbs(vma->vm_mm, uaddr & PAGE_MASK,
+							(uaddr & PAGE_MASK) + PAGE_SIZE);
 }
 
 static inline void flush_tlb_page(struct vm_area_struct *vma,
@@ -353,7 +357,10 @@ static inline void __flush_tlb_range(struct vm_area_struct *vma,
 				     int tlb_level)
 {
 	unsigned long asid, pages;
+	unsigned long ustart, uend;
 
+	ustart = start;
+	uend = end;
 	start = round_down(start, stride);
 	end = round_up(end, stride);
 	pages = (end - start) >> PAGE_SHIFT;
@@ -368,6 +375,13 @@ static inline void __flush_tlb_range(struct vm_area_struct *vma,
 	     (end - start) >= (MAX_TLBI_OPS * stride)) ||
 	    pages >= MAX_TLBI_RANGE_PAGES) {
 		flush_tlb_mm(vma->vm_mm);
+		/*
+		 * We think it is necessary to obtain the accurate address in the callback.
+		 * However, the address of flush_tlb_mm is from 0 to -1, so we have added
+		 * the callback with the accurate address here
+		 */
+		mmu_notifier_arch_invalidate_secondary_tlbs(vma->vm_mm, ustart, uend);
+		dsb(ish);
 		return;
 	}
 
@@ -379,6 +393,7 @@ static inline void __flush_tlb_range(struct vm_area_struct *vma,
 	else
 		__flush_tlb_range_op(vae1is, start, pages, stride, asid, tlb_level, true);
 
+	mmu_notifier_arch_invalidate_secondary_tlbs(vma->vm_mm, ustart, uend);
 	dsb(ish);
 }
 
