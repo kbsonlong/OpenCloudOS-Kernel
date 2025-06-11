@@ -1260,11 +1260,31 @@ config NET_NS
 
 endif # NAMESPACES
 
+config SCHED_KEEP_ON_CORE
+	bool "Prefer physical cores when migrating tasks"
+	depends on SCHED_SMT
+	depends on ARCH_SUPPORTS_SCHED_KEEP_ON_CORE
+	default n
+	help
+		When cpu hyperthreading is enabled, one physical core can virtualize
+		multiple logical cpus. Assume that physical core0 virtualizes two
+		logical cpus, cpu0 and cpu1. Only when the load of cpu0 exceeds the
+		ratio to the capacity of cpu0, the task will be migrated to the cpu1,
+		otherwise the task will not be migrated and the cpu0 will still be
+		used.
+
 config SECURITY_MONITOR
 	bool "security monitor"
 	default y
 	help
 		Allow user to add security monitor
+
+# For architectures that want to enable the support for SCHED_KEEP_ON_CORE
+#
+config ARCH_SUPPORTS_SCHED_KEEP_ON_CORE
+       bool
+
+#
 #
 # For architectures that want to enable the support for SCHED_PARAL
 #
