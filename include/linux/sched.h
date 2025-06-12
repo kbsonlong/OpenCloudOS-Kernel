@@ -2188,6 +2188,7 @@ int set_prefer_cpus_ptr(struct task_struct *p,
 int sched_prefer_cpus_fork(struct task_struct *p, struct cpumask *mask);
 void sched_prefer_cpus_free(struct task_struct *p);
 void dynamic_affinity_enable(void);
+bool sched_paral_used(void);
 #endif
 
 #endif

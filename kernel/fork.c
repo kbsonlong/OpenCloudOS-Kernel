@@ -106,6 +106,10 @@
 
 #include <trace/events/sched.h>
 
+#ifdef CONFIG_SCHED_PARAL
+#include <asm/prefer_numa.h>
+#endif
+
 #define CREATE_TRACE_POINTS
 #include <trace/events/task.h>
 
@@ -2208,6 +2212,11 @@ static __latent_entropy struct task_struct *copy_process(
 	retval = sched_prefer_cpus_fork(p, current->prefer_cpus);
 	if (retval)
 		goto bad_fork_put_pidfd;
+#endif
+
+#ifdef CONFIG_SCHED_PARAL
+	if (sched_paral_used())
+		set_task_paral_node(p);
 #endif
 
 	p->nr_dirtied = 0;
