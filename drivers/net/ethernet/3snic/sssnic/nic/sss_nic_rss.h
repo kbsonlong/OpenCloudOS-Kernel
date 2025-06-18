@@ -38,14 +38,23 @@ u32 sss_nic_get_rxfh_indir_size(struct net_device *netdev);
 u32 sss_nic_get_rxfh_key_size(struct net_device *netdev);
 
 #ifdef HAVE_RXFH_HASHFUNC
+#ifdef HAVE_RXFH_PARAM
+int sss_nic_get_rxfh(struct net_device *netdev, struct ethtool_rxfh_param *rxfh_param);
+#else
 int sss_nic_get_rxfh(struct net_device *netdev, u32 *indir, u8 *key, u8 *hfunc);
+#endif
 #else /* HAVE_RXFH_HASHFUNC */
 int sss_nic_get_rxfh(struct net_device *netdev, u32 *indir, u8 *key);
 #endif /* HAVE_RXFH_HASHFUNC */
 
 #ifdef HAVE_RXFH_HASHFUNC
+#ifdef HAVE_RXFH_PARAM
+int sss_nic_set_rxfh(struct net_device *netdev, struct ethtool_rxfh_param *rxfh_param,
+			struct netlink_ext_ack *extack);
+#else
 int sss_nic_set_rxfh(struct net_device *netdev, const u32 *indir, const u8 *key,
 		     const u8 hfunc);
+#endif
 #else
 #ifdef HAVE_RXFH_NONCONST
 int sss_nic_set_rxfh(struct net_device *netdev, u32 *indir, u8 *key);

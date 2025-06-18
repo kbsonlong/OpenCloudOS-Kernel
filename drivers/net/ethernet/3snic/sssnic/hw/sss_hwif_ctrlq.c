@@ -802,7 +802,7 @@ static void sss_ctrlq_update_cmd_info(struct sss_ctrlq *ctrlq,
 }
 
 static int sss_ctrlq_arm_ceq_handler(struct sss_ctrlq *ctrlq,
-				      struct sss_ctrlq_wqe *wqe, u16 ci)
+				     struct sss_ctrlq_wqe *wqe, u16 ci)
 {
 	struct sss_wqe_ctrl *ctrl = &wqe->inline_wqe.wqe_scmd.ctrl;
 	u32 info = sss_hw_cpu32((ctrl)->info);
@@ -816,7 +816,7 @@ static int sss_ctrlq_arm_ceq_handler(struct sss_ctrlq *ctrlq,
 }
 
 static int sss_ctrlq_default_handler(struct sss_ctrlq *ctrlq,
-				      struct sss_ctrlq_wqe *wqe, u16 ci)
+				     struct sss_ctrlq_wqe *wqe, u16 ci)
 {
 	struct sss_wqe_ctrl *ctrl = &wqe->wqe_lcmd.ctrl;
 	u32 info = sss_hw_cpu32((ctrl)->info);
@@ -834,7 +834,7 @@ static int sss_ctrlq_default_handler(struct sss_ctrlq *ctrlq,
 }
 
 static int sss_ctrlq_async_cmd_handler(struct sss_ctrlq *ctrlq,
-					struct sss_ctrlq_wqe *wqe, u16 ci)
+				       struct sss_ctrlq_wqe *wqe, u16 ci)
 {
 	struct sss_wqe_ctrl *ctrl = &wqe->wqe_lcmd.ctrl;
 	u32 info = sss_hw_cpu32((ctrl)->info);
@@ -851,7 +851,7 @@ static int sss_ctrlq_async_cmd_handler(struct sss_ctrlq *ctrlq,
 }
 
 static int sss_ctrlq_pseudo_timeout_handler(struct sss_ctrlq *ctrlq,
-					     struct sss_ctrlq_wqe *wqe, u16 ci)
+					    struct sss_ctrlq_wqe *wqe, u16 ci)
 {
 	sss_free_ctrlq_cmd_buf(SSS_TO_HWDEV(ctrlq), &ctrlq->cmd_info[ci]);
 	sss_erase_wqe_complete_bit(ctrlq, wqe, ci);
@@ -860,7 +860,7 @@ static int sss_ctrlq_pseudo_timeout_handler(struct sss_ctrlq *ctrlq,
 }
 
 static int sss_ctrlq_timeout_handler(struct sss_ctrlq *ctrlq,
-				      struct sss_ctrlq_wqe *wqe, u16 ci)
+				     struct sss_ctrlq_wqe *wqe, u16 ci)
 {
 	u32 i;
 	u32 *data = (u32 *)wqe;
@@ -881,7 +881,7 @@ static int sss_ctrlq_timeout_handler(struct sss_ctrlq *ctrlq,
 }
 
 static int sss_ctrlq_force_stop_handler(struct sss_ctrlq *ctrlq,
-					 struct sss_ctrlq_wqe *wqe, u16 ci)
+					struct sss_ctrlq_wqe *wqe, u16 ci)
 {
 	return sss_ctrlq_async_cmd_handler(ctrlq, wqe, ci);
 }

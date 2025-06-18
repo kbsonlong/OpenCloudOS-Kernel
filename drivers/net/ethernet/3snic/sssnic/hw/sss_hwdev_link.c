@@ -23,6 +23,10 @@
 #define SSS_FW_CFG_MAX_INDEX       8
 #define SSS_FW_CFG_MIN_INDEX       1
 
+#ifndef DEVLINK_SUPPORT_FLASH_UPDATE_COMPONENT
+#define DEVLINK_SUPPORT_FLASH_UPDATE_COMPONENT          BIT(0)
+#endif
+
 enum sss_devlink_param_id {
 	SSS_DEVLINK_PARAM_ID_BASE = DEVLINK_PARAM_GENERIC_ID_MAX,
 	SSS_DEVLINK_PARAM_ID_ACTIVATE_FW,
@@ -193,6 +197,7 @@ struct sss_cmd_switch_config {
 	u8 data[7];
 };
 
+#ifndef DEVLINK_HAS_NO_FLASH_UPDATE
 static bool sss_check_image_valid(struct sss_hwdev *hwdev,
 				  struct sss_firmware_image *image, u32 image_size)
 {
@@ -481,12 +486,15 @@ alloc_host_image_err:
 
 	return ret;
 }
+#endif
 
 static const struct devlink_ops g_devlink_ops = {
 #ifdef DEVLINK_HAVE_SUPPORTED_FLASH_UPDATE_PARAMS
 	.supported_flash_update_params = DEVLINK_SUPPORT_FLASH_UPDATE_COMPONENT,
 #endif
+#ifndef DEVLINK_HAS_NO_FLASH_UPDATE
 	.flash_update = sss_devlink_flash_update,
+#endif
 };
 
 static int sss_chip_activate_firmware(struct sss_hwdev *hwdev, u8 cfg_num)

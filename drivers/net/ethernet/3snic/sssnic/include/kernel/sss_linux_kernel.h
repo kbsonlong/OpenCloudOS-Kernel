@@ -4,6 +4,7 @@
 #ifndef SSS_LINUX_KERNEL_H_
 #define SSS_LINUX_KERNEL_H_
 
+#include <linux/bitops.h>
 #include <net/checksum.h>
 #include <net/ipv6.h>
 #include <linux/string.h>
@@ -41,6 +42,8 @@
 #ifndef __GFP_COMP
 #define __GFP_COMP 0
 #endif
+
+#define HAS_PCIE_ERR_RPT_FUNC
 
 /* ************************************************************************ */
 #if (KERNEL_VERSION(2, 6, 22) <= LINUX_VERSION_CODE)
@@ -313,6 +316,45 @@ static inline void _kc_do_gettimeofday(struct timeval *tv)
 #endif /* >= 5.9.0 */
 
 /* ************************************************************************ */
+#if (KERNEL_VERSION(5, 15, 0) <= LINUX_VERSION_CODE)
+#define HAS_PCIE_ERR_RPT_FUNC
+#endif /* >= 5.15.0 */
+
+
+#if (KERNEL_VERSION(5, 18, 0) > LINUX_VERSION_CODE)
+#define HAS_SET_DMA_MASK_FUNC
+#endif /* < 5.18.0 */
+
+/* ************************************************************************ */
+#if (KERNEL_VERSION(6, 2, 0) <= LINUX_VERSION_CODE)
+#define HAVE_BFP_WARN_NETDEV_PARAM
+#define USE_OLD_PCI_FUNCTION
+#include <linux/filter.h>
+#endif /* >= 6.2.0 */
+
+/* ************************************************************************ */
+#if (KERNEL_VERSION(6, 5, 0) <= LINUX_VERSION_CODE)
+#define HAVE_BFP_WARN_NETDEV_PARAM
+#define CLASS_CREATE_WITH_ONE_PARAM
+#endif /* >= 6.5.0 */
+
+/* ************************************************************************ */
+#if (KERNEL_VERSION(6, 6, 0) <= LINUX_VERSION_CODE)
+#define HAVE_BFP_WARN_NETDEV_PARAM
+#define USE_OLD_PCI_FUNCTION
+#define CLASS_CREATE_WITH_ONE_PARAM
+#ifdef HAS_PCIE_ERR_RPT_FUNC
+#undef HAS_PCIE_ERR_RPT_FUNC
+#endif
+#endif /* >= 6.6.0 */
+
+/* ************************************************************************ */
+#if (KERNEL_VERSION(6, 8, 0) <= LINUX_VERSION_CODE)
+#define strlcpy strscpy
+#define HAVE_RXFH_PARAM
+#endif /* >= 6.8.0 */
+
+/* ************************************************************************ */
 #if (KERNEL_VERSION(5, 10, 0) > LINUX_VERSION_CODE)
 #define HAVE_DEVLINK_FW_FILE_NAME_PARAM
 #endif /* < 5.10.0 */
@@ -412,7 +454,7 @@ ETHTOOL_COALESCE_RX_MAX_FRAMES_LOW | ETHTOOL_COALESCE_RX_MAX_FRAMES_HIGH)
 #endif /* > 5.9.0 */
 
 #if IS_BUILTIN(CONFIG_NET_DEVLINK)
-#ifndef HAVE_DEVLINK_FLASH_UPDATE_PARAMS
+#if !defined(HAVE_DEVLINK_FLASH_UPDATE_PARAMS) && !defined(__BCLINUX_21_10__)
 #define HAVE_DEVLINK_FLASH_UPDATE_PARAMS
 #endif
 #endif

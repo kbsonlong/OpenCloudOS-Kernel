@@ -837,11 +837,20 @@ u32 sss_nic_get_rxfh_key_size(struct net_device *netdev)
 }
 
 #ifdef HAVE_RXFH_HASHFUNC
+#ifdef HAVE_RXFH_PARAM
+int sss_nic_get_rxfh(struct net_device *netdev, struct ethtool_rxfh_param *rxfh_param)
+#else
 int sss_nic_get_rxfh(struct net_device *netdev, u32 *indir, u8 *hash_key, u8 *hfunc)
+#endif
 #else
 int sss_nic_get_rxfh(struct net_device *netdev, u32 *indir, u8 *hash_key)
 #endif
 {
+#ifdef HAVE_RXFH_PARAM
+	u8 *hfunc = &rxfh_param->hfunc;
+	u32 *indir = rxfh_param->indir;
+	u8 *hash_key = rxfh_param->key;
+#endif
 	struct sss_nic_dev *nic_dev = netdev_priv(netdev);
 	int ret = 0;
 
@@ -869,8 +878,13 @@ int sss_nic_get_rxfh(struct net_device *netdev, u32 *indir, u8 *hash_key)
 }
 
 #ifdef HAVE_RXFH_HASHFUNC
+#ifdef HAVE_RXFH_PARAM
+int sss_nic_set_rxfh(struct net_device *netdev, struct ethtool_rxfh_param *rxfh_param,
+			struct netlink_ext_ack *extack)
+#else
 int sss_nic_set_rxfh(struct net_device *netdev, const u32 *indir, const u8 *hash_key,
 		     const u8 hfunc)
+#endif
 #else
 #ifdef HAVE_RXFH_NONCONST
 int sss_nic_set_rxfh(struct net_device *netdev, u32 *indir, u8 *hash_key)
@@ -879,6 +893,12 @@ int sss_nic_set_rxfh(struct net_device *netdev, const u32 *indir, const u8 *hash
 #endif
 #endif /* HAVE_RXFH_HASHFUNC */
 {
+#ifdef HAVE_RXFH_PARAM
+	u8 hfunc = rxfh_param->hfunc;
+	u32 *indir = rxfh_param->indir;
+	u8 *hash_key = rxfh_param->key;
+#endif
+
 	struct sss_nic_dev *nic_dev = netdev_priv(netdev);
 	int ret = 0;
 
@@ -1000,4 +1020,3 @@ int sss_nic_set_rxfh_indir(struct net_device *netdev, const u32 *indir)
 }
 
 #endif /* defined(ETHTOOL_GRSSH) && defined(ETHTOOL_SRSSH) */
-

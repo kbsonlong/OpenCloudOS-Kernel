@@ -761,7 +761,7 @@ void sss_nic_add_ethtool_link_mode(struct sss_nic_cmd_link_settings *cmd,
 	u32 i;
 
 	for (i = 0; i < SSSNIC_LINK_MODE_MAX_NUMBERS; i++) {
-		if (test_bit(i, (unsigned long *)&hw_mode))
+		if (hw_mode & BIT(i))
 			SSSNIC_ETHTOOL_ADD_SPPED_LINK_MODE(cmd, i, op);
 	}
 }
@@ -1055,4 +1055,3 @@ void sss_nic_get_io_stats(const struct sss_nic_dev *nic_dev, void *stats)
 					&nic_dev->rq_desc_group[qid].stats, qid);
 	}
 }
-

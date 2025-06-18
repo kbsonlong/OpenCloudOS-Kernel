@@ -191,14 +191,16 @@ struct sss_pci_adapter *sss_get_adapter_by_pcidev(struct pci_dev *pdev)
 }
 
 static bool sss_chip_node_exist(struct sss_pci_adapter *adapter,
-				unsigned char bus_id)
+				unsigned char bus_id,
+				int domain)
 {
 	struct sss_card_node *chip_node = NULL;
 
 	sss_chip_node_lock();
 	if (bus_id != 0) {
 		list_for_each_entry(chip_node, &g_chip_list, node) {
-			if (chip_node->bus_id == bus_id) {
+			if (chip_node->bus_id == bus_id
+				&& chip_node->domain == domain) {
 				adapter->chip_node = chip_node;
 				sss_chip_node_unlock();
 				return true;
@@ -219,13 +221,16 @@ static bool sss_chip_node_exist(struct sss_pci_adapter *adapter,
 	return false;
 }
 
-static unsigned char sss_get_pci_bus_id(struct sss_pci_adapter *adapter)
+static unsigned char sss_get_pci_bus_id(struct sss_pci_adapter *adapter, int *domain)
 {
 	struct pci_dev *pf_pdev = NULL;
 	unsigned char bus_id = 0;
+	*domain = 0;
 
-	if (!pci_is_root_bus(adapter->pcidev->bus))
+	if (!pci_is_root_bus(adapter->pcidev->bus)) {
 		bus_id = adapter->pcidev->bus->number;
+		*domain = pci_domain_nr(adapter->pcidev->bus);
+	}
 
 	if (bus_id == 0)
 		return bus_id;
@@ -233,6 +238,7 @@ static unsigned char sss_get_pci_bus_id(struct sss_pci_adapter *adapter)
 	if (adapter->pcidev->is_virtfn) {
 		pf_pdev = adapter->pcidev->physfn;
 		bus_id = pf_pdev->bus->number;
+		*domain = pci_domain_nr(adapter->pcidev->bus);
 	}
 
 	return bus_id;
@@ -265,10 +271,11 @@ int sss_alloc_chip_node(struct sss_pci_adapter *adapter)
 	struct sss_card_node *chip_node = NULL;
 	unsigned char card_id;
 	unsigned char bus_id;
+	int domain = 0;
 
-	bus_id = sss_get_pci_bus_id(adapter);
+	bus_id = sss_get_pci_bus_id(adapter, &domain);
 
-	if (sss_chip_node_exist(adapter, bus_id))
+	if (sss_chip_node_exist(adapter, bus_id, domain))
 		return 0;
 
 	chip_node = kzalloc(sizeof(*chip_node), GFP_KERNEL);
@@ -276,6 +283,8 @@ int sss_alloc_chip_node(struct sss_pci_adapter *adapter)
 		return -ENOMEM;
 
 	chip_node->bus_id = bus_id;
+	chip_node->domain = domain;
+	printk("domain %d, bus %x\n", domain, bus_id);
 
 	if (!sss_alloc_card_id(&card_id)) {
 		kfree(chip_node);
@@ -721,4 +730,3 @@ struct sss_hal_dev *sss_get_lld_dev_by_chip_and_port(const char *chip_name, u8 p
 
 	return NULL;
 }
-

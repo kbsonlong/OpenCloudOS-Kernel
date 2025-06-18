@@ -1138,4 +1138,3 @@ int sss_nic_set_pf_rate(struct sss_nic_dev *nic_dev, u8 speed)
 
 	return 0;
 }
-

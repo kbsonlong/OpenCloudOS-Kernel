@@ -169,24 +169,29 @@ do { \
 #endif
 
 /* ************************************************************************ */
-#if (KERNEL_VERSION(5, 15, 0) <= LINUX_VERSION_CODE)
+#if (KERNEL_VERSION(5, 10, 0) <= LINUX_VERSION_CODE)
 #ifndef HAVE_ETHTOOL_COALESCE_EXTACK
 #define HAVE_ETHTOOL_COALESCE_EXTACK
 #endif
-#endif /* 5.15.0 */
+#endif /* 5.10.0 */
 
 /* ************************************************************************ */
-#if (KERNEL_VERSION(5, 17, 0) <= LINUX_VERSION_CODE)
+#if (KERNEL_VERSION(5, 10, 0) <= LINUX_VERSION_CODE)
 #ifndef HAVE_ETHTOOL_RINGPARAM_EXTACK
 #define HAVE_ETHTOOL_RINGPARAM_EXTACK
 #endif
-#endif /* 5.17.0 */
+#endif /* 5.10.0 */
 
 
 #if (KERNEL_VERSION(5, 10, 0) < LINUX_VERSION_CODE)
 #define HAVE_DEVLINK_FLASH_UPDATE_PARAMS_FW
 #endif /* (KERNEL_VERSION(5, 10, 0) < LINUX_VERSION_CODE)*/
 
+#if (KERNEL_VERSION(4,19,90) >= LINUX_VERSION_CODE)
+#define devlink_params_publish(x) do{}while(0)
+#define devlink_params_unpublish(x) do{}while(0)
+#define DEVLINK_HAS_NO_FLASH_UPDATE
+#endif
 
 #if (KERNEL_VERSION(5,15,0) <= LINUX_VERSION_CODE)
 #ifndef HAS_DEVLINK_ALLOC_SETS_DEV
@@ -195,9 +200,7 @@ do { \
 #ifndef NO_DEVLINK_REGISTER_SETS_DEV
 #define NO_DEVLINK_REGISTER_SETS_DEV
 #endif
-#endif
 
-#if (KERNEL_VERSION(5,15,0) <= LINUX_VERSION_CODE)
 #ifndef NO_DEVLINK_PARAMS_PUBLISH
 #define NO_DEVLINK_PARAMS_PUBLISH
 #endif
@@ -211,6 +214,7 @@ do { \
 
 #ifndef DEVLINK_REGISTER_RETURN_VOID
 #define DEVLINK_REGISTER_RETURN_VOID
+
 #endif
 
 #endif
@@ -221,16 +225,26 @@ do { \
 #endif
 #endif
 
-#include "sss_kcompat_openeuler.h"
-#include "sss_kcompat_opencloudos.h"
-#include "sss_kcompat_tencentos.h"
-#include "sss_kcompat_kylin.h"
-#include "sss_kcompat_rhel.h"
-#include "sss_kcompat_uos.h"
-#include "sss_kcompat_bclinux.h"
-#include "sss_kcompat_kylinsecos.h"
-#include "sss_kcompat_sles.h"
-#include "sss_kcompat_fusionos.h"
-#include "sss_kcompat_kos.h"
+#if (KERNEL_VERSION(6,0,0) <= LINUX_VERSION_CODE)
+/*
+ * NEED_NETIF_NAPI_ADD_NO_WEIGHT
+ *
+ * Upstream commit b48b89f9c189 ("net: drop the weight argument from
+ * netif_napi_add") removes weight argument from function call.
+ */
+#define NEED_NETIF_NAPI_ADD_NO_WEIGHT
+#endif
+
+#if (KERNEL_VERSION(6, 2, 0) <= LINUX_VERSION_CODE)
+#define HAVE_ETHTOOL_RINGPARAM_EXTACK
+#endif
+
+#ifndef HAVE_ETHTOOL_COALESCE_EXTACK
+#define HAVE_ETHTOOL_COALESCE_EXTACK
+#endif
+
+#ifndef HAVE_ETHTOOL_RINGPARAM_EXTACK
+#define HAVE_ETHTOOL_RINGPARAM_EXTACK
+#endif
 
 #endif
