@@ -59,6 +59,11 @@ config KVM_ARM_PMU
 config KVM_INDIRECT_VECTORS
        def_bool KVM && (HARDEN_BRANCH_PREDICTOR || HARDEN_EL2_VECTORS)
 
+config VIRT_VTIMER_IRQ_BYPASS
+       bool "MBIGEN enable vtimer irq bypass"
+       depends on KVM && ARM64 && ARCH_HISI && HISILICON_IRQ_MBIGEN
+       default n
+
 source "drivers/vhost/Kconfig"
 
 endif # VIRTUALIZATION

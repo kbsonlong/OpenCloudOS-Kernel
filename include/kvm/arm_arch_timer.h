@@ -51,6 +51,15 @@ struct arch_timer_context {
 	u32				host_timer_irq_flags;
 };
 
+#ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
+struct vtimer_mbigen_context {
+       /* Active state in vtimer mbigen */
+       bool active;
+
+       bool loaded;
+};
+#endif
+
 struct timer_map {
 	struct arch_timer_context *direct_vtimer;
 	struct arch_timer_context *direct_ptimer;
@@ -65,10 +74,17 @@ struct arch_timer_cpu {
 
 	/* Is the timer enabled */
 	bool			enabled;
+#ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
+       /* Info for vtimer mbigen device */
+       struct vtimer_mbigen_context mbigen_ctx;
+#endif
 };
 
 int kvm_timer_hyp_init(bool);
 int kvm_timer_enable(struct kvm_vcpu *vcpu);
+#ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
+int kvm_vtimer_config(struct kvm *kvm);
+#endif
 int kvm_timer_vcpu_reset(struct kvm_vcpu *vcpu);
 void kvm_timer_vcpu_init(struct kvm_vcpu *vcpu);
 void kvm_timer_sync_hwstate(struct kvm_vcpu *vcpu);
@@ -99,6 +115,9 @@ bool kvm_arch_timer_get_input_level(int vintid);
 #define vcpu_vtimer(v)	(&(v)->arch.timer_cpu.timers[TIMER_VTIMER])
 #define vcpu_ptimer(v)	(&(v)->arch.timer_cpu.timers[TIMER_PTIMER])
 
+#ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
+#define vcpu_vtimer_mbigen(v)  (&(v)->arch.timer_cpu.mbigen_ctx)
+#endif
 #define arch_timer_ctx_index(ctx)	((ctx) - vcpu_timer((ctx)->vcpu)->timers)
 
 u64 kvm_arm_timer_read_sysreg(struct kvm_vcpu *vcpu,

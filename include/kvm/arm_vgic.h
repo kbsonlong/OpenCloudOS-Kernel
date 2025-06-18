@@ -49,6 +49,16 @@ struct shadow_dev {
 	struct work_struct      destroy;
 };
 #endif
+#ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
+/* Information about HiSilicon implementation of vtimer (GICv4.1-based) */
+struct vtimer_info {
+       u32 intid;
+
+       bool (*get_active_stat)(struct kvm_vcpu *vcpu, int vintid);
+       void (*set_active_stat)(struct kvm_vcpu *vcpu, int vintid, bool active);
+};
+u16 kvm_vgic_get_vcpu_vpeid(struct kvm_vcpu *vcpu);
+#endif
 
 enum vgic_type {
 	VGIC_V2,		/* Good ol' GICv2 */
@@ -88,6 +98,14 @@ struct vgic_global {
 	/* Hardware has GICv4? */
 	bool			has_gicv4;
 	bool			has_gicv4_1;
+
+#ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
+/*
+	* Hardware (HiSilicon implementation) has vtimer interrupt
+	* direct injection support?
+	*/
+	bool                    has_direct_vtimer;
+#endif
 
 	/* GIC system register CPU interface */
 	struct static_key_false gicv3_cpuif;
@@ -156,6 +174,10 @@ struct vgic_irq {
 
 	void *owner;			/* Opaque pointer to reserve an interrupt
 					   for in-kernel devices. */
+
+#ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
+       struct vtimer_info *vtimer_info;        /* vtimer interrupt only */
+#endif
 };
 
 struct vgic_register_region;
@@ -250,6 +272,10 @@ struct vgic_dist {
 
 	/* Wants SGIs without active state */
 	bool			nassgireq;
+#ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
+	/* Indicate whether the vtimer irqbypass mode is used */
+	bool			vtimer_irqbypass;
+#endif
 
 	struct vgic_irq		*spis;
 
@@ -324,6 +350,12 @@ struct vgic_cpu {
 	unsigned int used_lrs;
 	struct vgic_irq private_irqs[VGIC_NR_PRIVATE_IRQS];
 
+#ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
+       /* Indicate whether the vtimer irqbypass mode is used */
+       bool vtimer_irqbypass;
+       struct vtimer_info vtimer;
+#endif
+
 	raw_spinlock_t ap_list_lock;	/* Protects the ap_list */
 
 	/*
@@ -392,6 +424,16 @@ void kvm_vgic_reset_mapped_irq(struct kvm_vcpu *vcpu, u32 vintid);
 
 void vgic_v3_dispatch_sgi(struct kvm_vcpu *vcpu, u64 reg, bool allow_group1);
 
+#ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
+/**
+ * kvm_vgic_vtimer_irqbypass_support - Get the vtimer irqbypass HW capability
+ */
+static inline bool kvm_vgic_vtimer_irqbypass_support(void)
+{
+	return kvm_vgic_global_state.has_direct_vtimer;
+}
+#endif
+
 /**
  * kvm_vgic_get_max_vcpus - Get the maximum number of VCPUs allowed by HW
  *
@@ -420,6 +462,12 @@ int kvm_vgic_v4_set_forwarding(struct kvm *kvm, int irq,
 
 int kvm_vgic_v4_unset_forwarding(struct kvm *kvm, int irq,
 				 struct kvm_kernel_irq_routing_entry *irq_entry);
+
+#ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
+int kvm_vgic_config_vtimer_irqbypass(struct kvm_vcpu *vcpu, u32 vintid,
+               bool (*get_as)(struct kvm_vcpu *, int),
+               void (*set_as)(struct kvm_vcpu *, int, bool));
+#endif
 
 int vgic_v4_load(struct kvm_vcpu *vcpu);
 void vgic_v4_commit(struct kvm_vcpu *vcpu);

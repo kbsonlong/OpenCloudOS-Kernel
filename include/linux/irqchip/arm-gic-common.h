@@ -34,6 +34,10 @@ struct gic_kvm_info {
 	bool		has_v4;
 	/* rvpeid support */
 	bool		has_v4_1;
+#ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
+	/* vtimer irqbypass support */
+    bool        has_vtimer;
+#endif
 };
 
 const struct gic_kvm_info *gic_get_kvm_info(void);
