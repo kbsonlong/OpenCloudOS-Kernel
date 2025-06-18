@@ -10,24 +10,24 @@
 #include "vgic.h"
 
 static void kvm_populate_msi(struct kvm_kernel_irq_routing_entry *e,
-	struct kvm_msi *msi);
+				struct kvm_msi *msi);
 
 void kire_arch_cached_data_update(struct kvm *kvm,
-struct kvm_kernel_irq_routing_entry *e)
+			struct kvm_kernel_irq_routing_entry *e)
 {
-struct vgic_dist *dist = &kvm->arch.vgic;
-struct kire_data *cache = &e->cache;
-struct shadow_dev *sdev;
-struct kvm_msi msi;
+	struct vgic_dist *dist = &kvm->arch.vgic;
+	struct kire_data *cache = &e->cache;
+	struct shadow_dev *sdev;
+	struct kvm_msi msi;
 
-kvm_populate_msi(e, &msi);
+	kvm_populate_msi(e, &msi);
 
-raw_spin_lock(&dist->sdev_list_lock);
-sdev = kvm_shadow_dev_get(kvm, &msi);
-raw_spin_unlock(&dist->sdev_list_lock);
+	raw_spin_lock(&dist->sdev_list_lock);
+	sdev = kvm_shadow_dev_get(kvm, &msi);
+	raw_spin_unlock(&dist->sdev_list_lock);
 
-cache->valid = !!sdev;
-cache->data = sdev;
+	cache->valid = !!sdev;
+	cache->data = sdev;
 }
 
 /**
