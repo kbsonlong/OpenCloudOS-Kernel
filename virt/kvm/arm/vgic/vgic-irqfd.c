@@ -9,6 +9,7 @@
 #include <kvm/arm_vgic.h>
 #include "vgic.h"
 
+#ifdef CONFIG_VIRT_PLAT_DEV
 static void kvm_populate_msi(struct kvm_kernel_irq_routing_entry *e,
 				struct kvm_msi *msi);
 
@@ -29,6 +30,7 @@ void kire_arch_cached_data_update(struct kvm *kvm,
 	cache->valid = !!sdev;
 	cache->data = sdev;
 }
+#endif
 
 /**
  * vgic_irqfd_set_irq: inject the IRQ corresponding to the
