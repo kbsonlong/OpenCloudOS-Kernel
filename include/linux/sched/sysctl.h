@@ -31,6 +31,9 @@ extern unsigned int sysctl_cpu_qos_tick_gran;
 extern unsigned int sysctl_cpu_qos_tick_granularity;
 extern unsigned int sysctl_cpu_qos_latency_recoup;
 extern unsigned int sysctl_cpu_qos_recoup_granularity;
+#ifdef CONFIG_QOS_SCHED_DYNAMIC_AFFINITY
+extern int sysctl_sched_util_low_pct;
+#endif
 
 enum sched_tunable_scaling {
 	SCHED_TUNABLESCALING_NONE,
@@ -52,6 +55,10 @@ extern __read_mostly unsigned int sysctl_sched_nr_migrate;
 int sched_proc_update_handler(struct ctl_table *table, int write,
 		void __user *buffer, size_t *length,
 		loff_t *ppos);
+#endif
+
+#ifdef CONFIG_SCHED_KEEP_ON_CORE
+extern int sysctl_sched_util_ratio;
 #endif
 
 /*
