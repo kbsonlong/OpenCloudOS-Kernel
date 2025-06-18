@@ -126,6 +126,19 @@ static inline bool vgic_irq_is_multi_sgi(struct vgic_irq *irq)
 	return vgic_irq_get_lr_count(irq) > 1;
 }
 
+static inline bool vgic_direct_sgi_or_ppi(struct vgic_irq *irq)
+{
+	bool direct_sgi = irq->hw && vgic_irq_is_sgi(irq->intid);
+#ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
+	bool direct_ppi = !!(irq->vtimer_info);
+
+	return direct_sgi || direct_ppi;
+#else
+	return direct_sgi;
+#endif
+}
+
+
 /*
  * This struct provides an intermediate representation of the fields contained
  * in the GICH_VMCR and ICH_VMCR registers, such that code exporting the GIC
@@ -326,5 +339,9 @@ static inline bool kvm_has_gicv3(struct kvm *kvm)
 		irqchip_in_kernel(kvm) &&
 		kvm->arch.vgic.vgic_model == KVM_DEV_TYPE_ARM_VGIC_V3);
 }
+
+#ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
+void vgic_v4_configure_vtimer(struct kvm *kvm);
+#endif
 
 #endif

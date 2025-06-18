@@ -595,6 +595,10 @@ int vgic_v3_map_resources(struct kvm *kvm)
 		vgic_v4_configure_vsgis(kvm);
 	dist->ready = true;
 
+#ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
+	if (kvm_vgic_vtimer_irqbypass_support())
+		vgic_v4_configure_vtimer(kvm);
+#endif
 out:
 	return ret;
 }
@@ -653,6 +657,12 @@ int vgic_v3_probe(const struct gic_kvm_info *info)
 			 kvm_vgic_global_state.has_gicv4_1 ? ".1" : "",
 			 gicv4_enable ? "en" : "dis");
 	}
+
+#ifdef CONFIG_VIRT_VTIMER_IRQ_BYPASS
+	kvm_vgic_global_state.has_direct_vtimer = info->has_vtimer && gicv4_enable;
+	if (kvm_vgic_global_state.has_direct_vtimer)
+		kvm_info("vtimer-irqbypass support enabled at GIC level\n");
+#endif
 
 	if (!info->vcpu.start) {
 		kvm_info("GICv3: no GICV resource entry\n");
