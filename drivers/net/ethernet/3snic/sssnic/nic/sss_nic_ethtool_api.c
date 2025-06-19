@@ -219,7 +219,7 @@ int sss_nic_check_coal_param_support(struct net_device *netdev,
 		return -EOPNOTSUPP;
 	}
 #else
-   	struct ethtool_coalesce tmp_coal = {0};
+	struct ethtool_coalesce tmp_coal = {0};
 
 	tmp_coal.cmd = coal->cmd;
 	tmp_coal.rx_coalesce_usecs = coal->rx_coalesce_usecs;
@@ -718,7 +718,7 @@ static struct sk_buff *sss_nic_alloc_loop_skb(struct sss_nic_dev *nic_dev)
 	if (!skb)
 		return skb;
 
-	eth_hdr = __skb_put(skb, ETH_HLEN);
+	eth_hdr = (struct ethhdr *)__skb_put(skb, ETH_HLEN);
 	eth_hdr->h_proto = htons(ETH_P_ARP);
 	ether_addr_copy(eth_hdr->h_dest, nic_dev->netdev->dev_addr);
 	eth_zero_addr(eth_hdr->h_source);

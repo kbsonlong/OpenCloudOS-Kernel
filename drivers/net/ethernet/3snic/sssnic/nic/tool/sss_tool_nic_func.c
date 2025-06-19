@@ -36,8 +36,8 @@ static int sss_tool_get_nic_version(void *out_buf, const u32 *out_len)
 		return -EINVAL;
 	}
 
-	ret = snprintf(ver_info->ver, sizeof(ver_info->ver), "%s",
-		       SSSNIC_DRV_VERSION);
+	ret = snprintf(ver_info->ver, sizeof(ver_info->ver), "%s  %s",
+		       SSSNIC_DRV_VERSION, __TIME_STR__);
 	if (ret < 0)
 		return -EINVAL;
 
@@ -106,4 +106,3 @@ int sss_tool_ioctl(void *uld_dev, u32 cmd, const void *in_buf,
 
 	return sss_tool_cmd_to_nic_driver(uld_dev, cmd, in_buf, in_len, out_buf, out_len);
 }
-

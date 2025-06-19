@@ -866,4 +866,3 @@ int sss_nic_tx_poll(struct sss_nic_sq_desc *sq_desc, int budget)
 
 	return pkt_cnt;
 }
-

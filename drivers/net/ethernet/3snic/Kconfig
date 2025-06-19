@@ -6,6 +6,7 @@
 config NET_VENDOR_3SNIC
 	bool "3SNIC smart NIC devices"
 	default y
+	select NET_DEVLINK
 	depends on PCI
 	depends on VLAN_8021Q || VLAN_8021Q_MODULE
 	depends on PCI_ATS
