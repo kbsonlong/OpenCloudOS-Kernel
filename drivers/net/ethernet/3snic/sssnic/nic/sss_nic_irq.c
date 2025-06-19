@@ -46,7 +46,11 @@ static int sss_nic_napi_poll(struct napi_struct *napi, int budget)
 
 static void sss_nic_add_napi(struct sss_nic_irq_cfg *nic_irq, int budget)
 {
+#ifdef NEED_NETIF_NAPI_ADD_NO_WEIGHT
+	netif_napi_add_weight(nic_irq->netdev, &nic_irq->napi, sss_nic_napi_poll, budget);
+#else
 	netif_napi_add(nic_irq->netdev, &nic_irq->napi, sss_nic_napi_poll, budget);
+#endif
 	napi_enable(&nic_irq->napi);
 }
 

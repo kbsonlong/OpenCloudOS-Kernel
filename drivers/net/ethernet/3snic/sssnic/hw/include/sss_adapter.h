@@ -22,7 +22,8 @@ struct sss_card_node {
 	struct list_head func_list;
 	char chip_name[IFNAMSIZ];
 	u8 bus_id;
-	u8 resvd[7];
+	s32 domain;
+	u8 resvd[3];
 	u16 func_num;
 	atomic_t channel_timeout_cnt;
 	void *func_handle_array[SSS_MAX_FUNC];

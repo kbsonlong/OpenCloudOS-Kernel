@@ -20,10 +20,3 @@ config SSSNIC
 
 	  To compile this driver as a module, choose M here. The module
 	  will be called sssnic.
-
-config SSSNIC_HW
-	tristate
-	depends on PCI
-	depends on VLAN_8021Q || VLAN_8021Q_MODULE
-	depends on PCI_ATS
-	default n
