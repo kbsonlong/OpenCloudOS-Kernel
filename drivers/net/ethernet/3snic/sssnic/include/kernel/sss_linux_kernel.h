@@ -320,6 +320,9 @@ static inline void _kc_do_gettimeofday(struct timeval *tv)
 #define HAS_PCIE_ERR_RPT_FUNC
 #endif /* >= 5.15.0 */
 
+#if (KERNEL_VERSION(5, 17, 0) <= LINUX_VERSION_CODE)
+#define HAS_DEV_ADDR_SET_FUNC
+#endif /* >= 5.17.0 */
 
 #if (KERNEL_VERSION(5, 18, 0) > LINUX_VERSION_CODE)
 #define HAS_SET_DMA_MASK_FUNC

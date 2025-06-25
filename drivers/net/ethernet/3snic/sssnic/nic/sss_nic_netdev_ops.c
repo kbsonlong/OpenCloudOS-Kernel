@@ -286,7 +286,11 @@ static int sss_nic_ndo_set_mac_address(struct net_device *netdev, void *mac_addr
 	if (ret)
 		return ret;
 
+#ifdef HAS_DEV_ADDR_SET_FUNC
+	dev_addr_set(netdev, set_addr->sa_data);
+#else
 	ether_addr_copy((u8*)(netdev->dev_addr), set_addr->sa_data);
+#endif
 
 	nicif_info(nic_dev, drv, netdev,
 		   "Success to set new mac addr: %pM\n", set_addr->sa_data);
