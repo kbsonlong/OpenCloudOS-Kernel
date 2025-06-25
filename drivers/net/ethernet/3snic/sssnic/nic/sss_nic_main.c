@@ -420,13 +420,19 @@ static int sss_nic_init_mac_addr(struct sss_nic_dev *nic_dev)
 {
 	int ret;
 	struct net_device *netdev = nic_dev->netdev;
+	unsigned char addr[MAX_ADDR_LEN];
 
-	ret = sss_nic_get_default_mac(nic_dev, (u8 *)(netdev->dev_addr));
+	memset(addr, 0, sizeof(addr));
+	ret = sss_nic_get_default_mac(nic_dev, addr);
 	if (ret != 0) {
 		nic_err(nic_dev->dev_hdl, "Fail to get MAC address\n");
 		return ret;
 	}
-
+#ifdef HAS_DEV_ADDR_SET_FUNC
+	dev_addr_set(netdev, addr);
+#else
+	ether_addr_copy((u8*)(netdev->dev_addr), addr);
+#endif
 	if (!is_valid_ether_addr(netdev->dev_addr)) {
 		nic_info(nic_dev->dev_hdl,
 			 "Invalid default mac address %pM\n", netdev->dev_addr);
@@ -606,6 +612,7 @@ static int sss_nic_dev_params_init(struct net_device *netdev,
 	SET_NETDEV_DEV(netdev, &pdev->dev);
 
 	mutex_init(&nic_dev->qp_mutex);
+	mutex_init(&nic_dev->sfp_mutex);
 	sema_init(&nic_dev->port_sem, 1);
 
 	nic_dev->vlan_bitmap = kzalloc(SSSNIC_VLAN_BITMAP_SIZE(nic_dev), GFP_KERNEL);
