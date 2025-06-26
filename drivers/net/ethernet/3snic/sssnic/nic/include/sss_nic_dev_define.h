@@ -179,6 +179,10 @@ struct sss_nic_dev {
 
 	struct sss_nic_service_cap	nic_svc_cap;
 
+	// 读取sfp eeprom间隔太短，温度/电压会异常，因此缓存该数值，间隔1s内读取会使用缓存的值
+	struct mutex			sfp_mutex;
+	unsigned long			last_jitters;
+	u8						last_resp[SSSNIC_STD_SFP_INFO_MAX_SIZE];
 };
 
 #define SSSNIC_TEST_NIC_DEV_FLAG(nic_dev, flag)				\
