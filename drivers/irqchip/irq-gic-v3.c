@@ -103,6 +103,7 @@ static DEFINE_PER_CPU(bool, has_rss);
 #define DEFAULT_PMR_VALUE	0xf0
 
 #ifdef CONFIG_ARM64
+#include <asm/daifflags.h>
 #include <asm/cpufeature.h>
 
 static inline bool has_v3_3_nmi(void)
@@ -693,6 +694,10 @@ static asmlinkage void __exception_irq_entry gic_handle_irq(struct pt_regs *regs
 	if (gic_prio_masking_enabled()) {
 		gic_pmr_mask_irqs();
 		gic_arch_enable_irqs();
+	} else if (has_v3_3_nmi()) {
+#ifdef CONFIG_ARM64_NMI
+		_allint_clear();
+#endif
 	}
 
 	/* Treat anything but SGIs in a uniform way */
