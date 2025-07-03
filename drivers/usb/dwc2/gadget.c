@@ -326,7 +326,7 @@ static void dwc2_hsotg_init_fifo(struct dwc2_hsotg *hsotg)
 		    GNPTXFSIZ);
 
 	/*
-	 * arange all the rest of the TX FIFOs, as some versions of this
+	 * arrange all the rest of the TX FIFOs, as some versions of this
 	 * block have overlapping default addresses. This also ensures
 	 * that if the settings have been changed, then they are set to
 	 * known values.

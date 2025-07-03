@@ -1386,7 +1386,7 @@ struct ps3_cmd * ps3_scsi_task_mgr_reset_build(struct ps3_instance *instance,
 
 	if ((priv_data->dev_type == PS3_DEV_TYPE_UNKNOWN) ||
 		(disk_id == PS3_INVALID_DEV_ID)) {
-		LOG_ERROR("host_no:%u unknow dev type !\n",
+		LOG_ERROR("host_no:%u unknown dev type !\n",
 			PS3_HOST(instance));
 		goto l_out;
 	}
@@ -1487,7 +1487,7 @@ S32 ps3_scsi_task_mgr_abort(struct ps3_instance *instance,
 	LOG_DEBUG("host_no:%u enter !\n", PS3_HOST(instance));
 	if ((priv_data->dev_type == PS3_DEV_TYPE_UNKNOWN) ||
 		(disk_id == PS3_INVALID_DEV_ID)) {
-		LOG_ERROR("host_no:%u unknow dev type !\n",
+		LOG_ERROR("host_no:%u unknown dev type !\n",
 			PS3_HOST(instance));
 		ret = -PS3_FAILED;
 		goto l_out;
