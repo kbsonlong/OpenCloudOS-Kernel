@@ -242,6 +242,20 @@ void __mmu_notifier_invalidate_range(struct mm_struct *mm,
 	srcu_read_unlock(&srcu, id);
 }
 
+void __mmu_notifier_arch_invalidate_secondary_tlbs(struct mm_struct *mm,
+						unsigned long start, unsigned long end)
+{
+	struct mmu_notifier *mn;
+	int id;
+
+	id = srcu_read_lock(&srcu);
+	hlist_for_each_entry_rcu(mn, &mm->mmu_notifier_mm->list, hlist) {
+		if (mn->ops->arch_invalidate_secondary_tlbs)
+			mn->ops->arch_invalidate_secondary_tlbs(mn, mm, start, end);
+	}
+	srcu_read_unlock(&srcu, id);
+}
+
 /*
  * Same as mmu_notifier_register but here the caller must hold the
  * mmap_sem in write mode.
