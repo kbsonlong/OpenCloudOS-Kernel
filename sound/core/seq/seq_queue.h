@@ -26,7 +26,7 @@ struct snd_seq_queue {
 	
 	struct snd_seq_timer *timer;	/* time keeper for this queue */
 	int	owner;		/* client that 'owns' the timer */
-	bool	locked;		/* timer is only accesibble by owner if set */
+	bool	locked;		/* timer is only accessible by owner if set */
 	bool	klocked;	/* kernel lock (after START) */
 	bool	check_again;	/* concurrent access happened during check */
 	bool	check_blocked;	/* queue being checked */

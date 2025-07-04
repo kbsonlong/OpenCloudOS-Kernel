@@ -4874,7 +4874,7 @@ Date:   Mon Aug 2 10:52:39 2021 -0400
     we now define a bigger maximum RX ring size when the RX jumbo ring is not
     used.  The maximum RX ring size is now up to 8K when the RX jumbo ring
     is not used.  The maximum completion ring size also needs to be scaled
-    up to accomodate the larger maximum RX ring size.
+    up to accommodatee the larger maximum RX ring size.
     
     Note that when the RX jumbo ring is re-enabled, the RX ring size will
     automatically drop if it exceeds the maximum.

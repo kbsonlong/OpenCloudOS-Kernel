@@ -165,7 +165,7 @@ static int p2sb_cache_resources(void)
 
 	/*
 	 * If the BIOS does not hide the P2SB device then its resources
-	 * are accesilble. Cache them only if the P2SB device is hidden.
+	 * are accessible. Cache them only if the P2SB device is hidden.
 	 */
 	if (p2sb_hidden_by_bios)
 		ret = p2sb_scan_and_cache(bus, devfn_p2sb);
