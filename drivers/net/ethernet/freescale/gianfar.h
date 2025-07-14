@@ -1304,7 +1304,7 @@ static inline void gfar_wmb(void)
 	 */
 	eieio();
 #else
-	wmb(); /* order write acesses for BD (or FCB) fields */
+	wmb(); /* order write accesses for BD (or FCB) fields */
 #endif
 }
 

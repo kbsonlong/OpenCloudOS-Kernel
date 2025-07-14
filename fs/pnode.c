@@ -603,7 +603,7 @@ int propagate_umount(struct list_head *list)
 				/*
 				 * If the child has already been visited it is
 				 * know that it's entire peer group and all of
-				 * their slaves in the propgation tree for the
+				 * their slaves in the propagation tree for the
 				 * mountpoint has already been visited and there
 				 * is no need to visit this subtree again.
 				 */
@@ -611,7 +611,7 @@ int propagate_umount(struct list_head *list)
 				continue;
 			} else if (child->mnt.mnt_flags & MNT_UMOUNT) {
 				/*
-				 * We have come accross an partially unmounted
+				 * We have come across an partially unmounted
 				 * mount in list that has not been visited yet.
 				 * Remember it has been visited and continue
 				 * about our merry way.

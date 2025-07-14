@@ -247,7 +247,7 @@ static void gmc_v10_0_flush_vm_hub(struct amdgpu_device *adev, uint32_t vmid,
 
 	spin_lock(&adev->gmc.invalidate_lock);
 	/*
-	 * It may lose gpuvm invalidate acknowldege state across power-gating
+	 * It may lose gpuvm invalidate acknowledge state across power-gating
 	 * off cycle, add semaphore acquire before invalidation and semaphore
 	 * release after invalidation to avoid entering power gated state
 	 * to WA the Issue
@@ -479,7 +479,7 @@ static uint64_t gmc_v10_0_emit_flush_gpu_tlb(struct amdgpu_ring *ring,
 	unsigned int eng = ring->vm_inv_eng;
 
 	/*
-	 * It may lose gpuvm invalidate acknowldege state across power-gating
+	 * It may lose gpuvm invalidate acknowledge state across power-gating
 	 * off cycle, add semaphore acquire before invalidation and semaphore
 	 * release after invalidation to avoid entering power gated state
 	 * to WA the Issue
