@@ -63,6 +63,15 @@ struct kvm_vmid {
 	u32    vmid;
 };
 
+#ifdef CONFIG_ARCH_PHYTIUM
+/*
+ * (Op0, Op1, CRn, CRm, Op2) of ID registers is (3, 0, 0, crm, op2),
+ * where 0<=crm<8, 0<=op2<8.
+ */
+#define KVM_ARM_ID_REG_MAX_NUM 64
+#define IDREG_IDX(id)      ((sys_reg_CRm(id) << 3) | sys_reg_Op2(id))
+#endif
+
 struct kvm_arch {
 	struct kvm_vmid vmid;
 
@@ -84,6 +93,13 @@ struct kvm_arch {
 
 	/* Mandated version of PSCI */
 	u32 psci_version;
+
+#ifdef CONFIG_ARCH_PHYTIUM
+	bool ran_once;
+
+	/* ID registers for the guest. */
+	u64 id_regs[KVM_ARM_ID_REG_MAX_NUM];
+#endif
 };
 
 #define KVM_NR_MEM_OBJS     40
@@ -565,6 +581,11 @@ int kvm_arm_vcpu_arch_has_attr(struct kvm_vcpu *vcpu,
 			       struct kvm_device_attr *attr);
 
 static inline void __cpu_init_stage2(void) {}
+
+#ifdef CONFIG_ARCH_PHYTIUM
+void set_default_id_regs(struct kvm *kvm);
+int kvm_set_id_reg_feature(struct kvm *kvm, u32 id, u8 field_shift, u8 fval);
+#endif
 
 /* Guest/host FPSIMD coordination helpers */
 int kvm_arch_vcpu_run_map_fp(struct kvm_vcpu *vcpu);
