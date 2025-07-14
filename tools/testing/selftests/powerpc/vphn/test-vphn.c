@@ -104,8 +104,8 @@ static struct test {
 		}
 	},
 	{
-		/* Parsing the next 16-bit value out of the next 64-bit input
-		 * value.
+		/* Parsing the next 16-bit value out of the next 64-bit 
+		 * input value.
 		 */
 		"vphn: 5 x 16-bit values",
 		{
