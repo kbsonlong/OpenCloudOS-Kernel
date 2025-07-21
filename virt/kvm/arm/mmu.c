@@ -141,6 +141,28 @@ static bool kvm_is_device_pfn(unsigned long pfn)
 	return !pfn_valid(pfn);
 }
 
+#define KVM_PTE_LEAF_ATTR_LO_S2_MEMATTR GENMASK(5, 2)
+static bool stage2_pte_cacheable(u64 pte)
+{
+        u64 memattr = pte & KVM_PTE_LEAF_ATTR_LO_S2_MEMATTR;
+        return memattr == PAGE_S2_MEMATTR(NORMAL);
+}
+#define KVM_PTE_LEAF_ATTR_HI_S2_XN      BIT(54)
+static bool stage2_pte_executable(u64 pte)
+{
+         return !(pte & KVM_PTE_LEAF_ATTR_HI_S2_XN);
+}
+
+static void clean_dcache_guest_page(kvm_pfn_t pfn, unsigned long size)
+{
+        __clean_dcache_guest_page(pfn, size);
+}
+
+static void invalidate_icache_guest_page(kvm_pfn_t pfn, unsigned long size)
+{
+        __invalidate_icache_guest_page(pfn, size);
+}
+
 /**
  * stage2_dissolve_pmd() - clear and flush huge PMD entry
  * @kvm:	pointer to kvm structure.
@@ -1173,6 +1195,13 @@ retry:
 		pmd_clear(pmd);
 		kvm_tlb_flush_vmid_ipa(kvm, addr);
 	} else {
+        /* Flush data cache before installation of the new PTE */
+		if (stage2_pte_cacheable(pmd_val(*new_pmd)))
+			kvm_flush_dcache_pmd(*new_pmd);
+
+        if (stage2_pte_executable(pmd_val(*new_pmd)))
+			invalidate_icache_guest_page(pmd_pfn(*new_pmd), S2_PMD_SIZE);
+
 		get_page(virt_to_page(pmd));
 	}
 
@@ -1359,6 +1388,13 @@ static int stage2_set_pte(struct kvm *kvm, struct kvm_mmu_memory_cache *cache,
 		kvm_set_pte(pte, __pte(0));
 		kvm_tlb_flush_vmid_ipa(kvm, addr);
 	} else {
+		/* Flush data cache before installation of the new PTE */
+		if (stage2_pte_cacheable(pte_val(*new_pte)))
+			kvm_flush_dcache_pte(*new_pte);
+
+		if (stage2_pte_executable(pte_val(*new_pte)))
+			invalidate_icache_guest_page(pte_pfn(*new_pte), PAGE_SIZE);
+
 		get_page(virt_to_page(pte));
 	}
 
@@ -1650,16 +1686,6 @@ void kvm_arch_mmu_enable_log_dirty_pt_masked(struct kvm *kvm,
 	kvm_mmu_write_protect_pt_masked(kvm, slot, gfn_offset, mask);
 }
 
-static void clean_dcache_guest_page(kvm_pfn_t pfn, unsigned long size)
-{
-	__clean_dcache_guest_page(pfn, size);
-}
-
-static void invalidate_icache_guest_page(kvm_pfn_t pfn, unsigned long size)
-{
-	__invalidate_icache_guest_page(pfn, size);
-}
-
 static void kvm_send_hwpoison_signal(unsigned long address,
 				     struct vm_area_struct *vma)
 {
@@ -1854,12 +1880,6 @@ static int user_mem_abort(struct kvm_vcpu *vcpu, phys_addr_t fault_ipa,
 
 	if (writable)
 		kvm_set_pfn_dirty(pfn);
-
-	if (fault_status != FSC_PERM && !is_iomap(flags))
-		clean_dcache_guest_page(pfn, vma_pagesize);
-
-	if (exec_fault)
-		invalidate_icache_guest_page(pfn, vma_pagesize);
 
 	/*
 	 * If we took an execution fault we have made the
@@ -2165,7 +2185,6 @@ int kvm_set_spte_hva(struct kvm *kvm, unsigned long hva, pte_t pte)
 	 * We've moved a page around, probably through CoW, so let's treat it
 	 * just like a translation fault and clean the cache to the PoC.
 	 */
-	clean_dcache_guest_page(pfn, PAGE_SIZE);
 	stage2_pte = kvm_pfn_pte(pfn, PAGE_S2);
 	handle_hva_to_gpa(kvm, hva, end, &kvm_set_spte_handler, &stage2_pte);
 
