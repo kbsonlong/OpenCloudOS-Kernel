@@ -274,7 +274,7 @@ static void sxe_link_up_handle(struct sxe_adapter *adapter)
 			speed_str  = "10 Mbps";
 			break;
 		default:
-			speed_str  = "unknow speed";
+			speed_str  = "unknown speed";
 			break;
 		}
 	LOG_MSG_WARN(drv, "nic link is up, speed: %s\n", speed_str);

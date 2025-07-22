@@ -548,7 +548,7 @@ static s32 sxe_fnav_rule_parse_to_flow(
 		flow->m_u.usr_ip4_spec.proto = 0;
 		break;
 	default:
-		LOG_ERROR_BDF("unknow flow type[%u]\n",
+		LOG_ERROR_BDF("unknown flow type[%u]\n",
 				rule->rule_info.ntuple.flow_type);
 		ret = -EINVAL;
 		goto l_ret;
@@ -793,13 +793,13 @@ STATIC int sxe_fnav_flow_type_parse(
 				flow->m_u.usr_ip4_spec.proto);
 			fallthrough;
 		default:
-			LOG_WARN("unknow IP_USER_FLOW proto[%u]\n",
+			LOG_WARN("unknown IP_USER_FLOW proto[%u]\n",
 				flow->h_u.usr_ip4_spec.proto);
 			ret = -EINVAL;
 		}
 		break;
 	default:
-		LOG_WARN("unknow flow type[0x%x]\n",
+		LOG_WARN("n flow type[0x%x]\n",
 				flow->flow_type & ~FLOW_EXT);
 		ret = -EINVAL;
 	}

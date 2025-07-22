@@ -1513,10 +1513,10 @@ struct scmi_msg_resp_domain_name_get {
  * @cmd_id: The specific command ID to use.
  * @res_id: The specific resource ID to use.
  * @name: A pointer to the preallocated area where the retrieved name will be
- *	  stored as a NULL terminated string.
+ *	 stored as a NULL terminated string.
  * @len: The len in bytes of the @name char array.
  *
- * Return: 0 on Succcess
+ * Return: 0 on Success
  */
 static int scmi_common_extended_name_get(const struct scmi_protocol_handle *ph,
 					 u8 cmd_id, u32 res_id, char *name,
