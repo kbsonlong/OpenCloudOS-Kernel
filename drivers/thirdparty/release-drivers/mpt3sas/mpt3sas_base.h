@@ -1625,7 +1625,7 @@ typedef void (*MPT3SAS_FLUSH_RUNNING_CMDS)(struct MPT3SAS_ADAPTER *ioc);
  * @max_sges_in_main_message: number sg elements in main message
  * @max_sges_in_chain_message: number sg elements per chain
  * @chains_needed_per_io: max chains per io
- * @chain_segment_sz: givesthe max number of SGEs accomodate on single
+ * @chain_segment_sz: givesthe max number of SGEs accommodate on single
  * 		      chain buffer
  * @chains_per_prp_buffer: number of chain segments can fit in a PRP buffer
  * @hi_priority_smid:

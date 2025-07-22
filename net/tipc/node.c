@@ -1970,7 +1970,7 @@ static bool tipc_node_check_state(struct tipc_node *n, struct sk_buff *skb,
 		return false;
 	}
 
-	/* Check and update node accesibility if applicable */
+	/* Check and update node accessibility if applicable */
 	if (state == SELF_UP_PEER_COMING) {
 		if (!tipc_link_is_up(l))
 			return true;
