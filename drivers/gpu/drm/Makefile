@@ -121,3 +121,4 @@ obj-$(CONFIG_DRM_PANFROST) += panfrost/
 obj-$(CONFIG_DRM_ASPEED_GFX) += aspeed/
 obj-$(CONFIG_DRM_MCDE) += mcde/
 obj-$(CONFIG_DRM_PHYTIUM) += phytium/
+obj-$(CONFIG_DRM_YHGCH)  += yhgch/

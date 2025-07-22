@@ -362,6 +362,8 @@ source "drivers/gpu/drm/mcde/Kconfig"
 
 source "drivers/gpu/drm/phytium/Kconfig"
 
+source "drivers/gpu/drm/yhgch/Kconfig"
+
 # Keep legacy drivers last
 
 menuconfig DRM_LEGACY
