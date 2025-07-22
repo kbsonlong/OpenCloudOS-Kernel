@@ -102,7 +102,7 @@
 #define REG_GPIO0_OUT		0xd3ce00
 
 struct gpy_priv {
-	/* serialize mailbox acesses */
+	/* serialize mailbox accesses */
 	struct mutex mbox_lock;
 
 	u8 fw_major;

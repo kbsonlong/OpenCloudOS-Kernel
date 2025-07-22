@@ -104,8 +104,8 @@ static struct test {
 		}
 	},
 	{
-		/* Parsing the next 16-bit value out of the next 64-bit input
-		 * value.
+		/* Parsing the next 16-bit value out of the next 64-bit 
+		 * input value.
 		 */
 		"vphn: 5 x 16-bit values",
 		{
@@ -275,7 +275,7 @@ static struct test {
 		}
 	},
 	{
-		/* Parse a 32-bit value split accross two consecutives 64-bit
+		/* Parse a 32-bit value split across two consecutive 64-bit
 		 * input values.
 		 */
 		"vphn: 16-bit value followed by 2 x 32-bit values",
