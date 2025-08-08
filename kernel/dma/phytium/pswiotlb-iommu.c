@@ -78,8 +78,6 @@ struct iommu_dma_cookie {
  * The following functions are ported from
  * ./drivers/iommu/dma-iommu.c
  * ./drivers/iommu/iommu.c
- * static size_t iommu_pgsize(struct iommu_domain *domain, unsigned long iova,
- *		phys_addr_t paddr, size_t size, size_t *count);
  * static int __iommu_map(struct iommu_domain *domain, unsigned long iova,
  *		phys_addr_t paddr, size_t size, int prot, gfp_t gfp);
  * static int dma_info_to_prot(enum dma_data_direction dir, bool coherent,
@@ -96,40 +94,6 @@ struct iommu_dma_cookie {
  *		int nents, dma_addr_t dma_addr);
  * static void __invalidate_sg(struct scatterlist *sg, int nents);
  */
-static size_t iommu_pgsize(struct iommu_domain *domain,
-			unsigned long addr_merge, size_t size)
-{
-	unsigned int pgsize_idx;
-	size_t pgsize;
-
-	/* Max page size that still fits into 'size' */
-	pgsize_idx = __fls(size);
-
-	/* need to consider alignment requirements ? */
-	if (likely(addr_merge)) {
-		/* Max page size allowed by address */
-		unsigned int align_pgsize_idx = __ffs(addr_merge);
-
-		pgsize_idx = min(pgsize_idx, align_pgsize_idx);
-	}
-
-	/* build a mask of acceptable page sizes */
-	pgsize = (1UL << (pgsize_idx + 1)) - 1;
-
-	/* throw away page sizes not supported by the hardware */
-	pgsize &= domain->pgsize_bitmap;
-
-	/* make sure we're still sane */
-	BUG_ON(!pgsize);
-
-	/* pick the biggest page */
-	pgsize_idx = __fls(pgsize);
-	pgsize = 1UL << pgsize_idx;
-
-	return pgsize;
-}
-
-
 static int __iommu_map(struct iommu_domain *domain, unsigned long iova,
 		phys_addr_t paddr, size_t size, int prot, gfp_t gfp)
 {
@@ -367,7 +331,7 @@ static void __iommu_dma_unmap(struct device *dev, dma_addr_t dma_addr,
 	WARN_ON(unmapped != size);
 
 	if (!cookie->fq_domain)
-		iommu_tlb_sync(domain, &iotlb_gather);
+		iommu_iotlb_sync(domain, &iotlb_gather);
 	iommu_dma_free_iova(cookie, dma_addr, size);
 }
 
