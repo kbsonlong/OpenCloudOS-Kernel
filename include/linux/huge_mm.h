@@ -75,8 +75,11 @@ extern struct kobj_attribute shmem_enabled_attr;
  * Mask of all large folio orders supported for anonymous THP; all orders up to
  * and including PMD_ORDER, except order-0 (which is not "huge") and order-1
  * (which is a limitation of the THP implementation).
+ *
+ * OpenCloudOS-kernel only support 16Kb, 32Kb, 64Kb size mTHP, clear other orders'
+ * bit
  */
-#define THP_ORDERS_ALL_ANON	((BIT(PMD_ORDER + 1) - 1) & ~(BIT(0) | BIT(1)))
+#define THP_ORDERS_ALL_ANON BIT(PMD_ORDER) | BIT(2) | BIT(3) | BIT(4)
 
 /*
  * Mask of all large folio orders supported for file THP.
