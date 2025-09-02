@@ -9,6 +9,10 @@
 #include <linux/stringify.h>
 #include <asm/asm.h>
 
+#define ALT_FLAGS_SHIFT		16
+#define ALT_FLAG_NOT		BIT(0)
+#define ALT_NOT(feature)	((ALT_FLAG_NOT << ALT_FLAGS_SHIFT) | (feature))
+
 /*
  * Alternative inline assembly for SMP.
  *
