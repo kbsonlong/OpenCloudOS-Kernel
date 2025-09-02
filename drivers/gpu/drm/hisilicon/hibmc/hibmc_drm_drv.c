@@ -32,6 +32,10 @@ static const struct file_operations hibmc_fops = {
 	DRM_VRAM_MM_FILE_OPERATIONS
 };
 
+#define HIBMC_DP_HOST_SERDES_CTRL		0x1f001c
+#define HIBMC_DP_HOST_SERDES_CTRL_VAL		0x8a00
+#define HIBMC_DP_HOST_SERDES_CTRL_MASK		0x7ffff
+
 static irqreturn_t hibmc_drm_interrupt(int irq, void *arg)
 {
 	struct drm_device *dev = (struct drm_device *)arg;
@@ -105,6 +109,14 @@ static int hibmc_kms_init(struct hibmc_drm_private *priv)
 	if (ret) {
 		DRM_ERROR("failed to init de: %d\n", ret);
 		return ret;
+	}
+
+	/* if DP existed, init DP */
+	if ((readl(priv->mmio + HIBMC_DP_HOST_SERDES_CTRL) &
+	     HIBMC_DP_HOST_SERDES_CTRL_MASK) == HIBMC_DP_HOST_SERDES_CTRL_VAL) {
+		ret = hibmc_dp_init(priv);
+		if (ret)
+			DRM_ERROR("failed to init dp: %d\n", ret);
 	}
 
 	ret = hibmc_vdac_init(priv);
@@ -365,6 +377,8 @@ static int hibmc_pci_probe(struct pci_dev *pdev,
 		DRM_ERROR("failed to enable pci device: %d\n", ret);
 		goto err_free;
 	}
+
+	pci_set_master(pdev);
 
 	ret = hibmc_load(dev);
 	if (ret) {
