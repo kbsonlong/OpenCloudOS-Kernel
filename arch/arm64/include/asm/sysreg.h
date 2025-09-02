@@ -170,6 +170,9 @@
 #define SYS_ID_AA64MMFR0_EL1		sys_reg(3, 0, 0, 7, 0)
 #define SYS_ID_AA64MMFR1_EL1		sys_reg(3, 0, 0, 7, 1)
 #define SYS_ID_AA64MMFR2_EL1		sys_reg(3, 0, 0, 7, 2)
+#define SYS_ID_AA64MMFR3_EL1		sys_reg(3, 0, 0, 7, 3)
+
+#define REG_TCR2_EL1			S3_0_C2_C0_3
 
 #define SYS_SCTLR_EL1			sys_reg(3, 0, 1, 0, 0)
 #define SYS_ACTLR_EL1			sys_reg(3, 0, 1, 0, 1)
@@ -520,6 +523,7 @@
 #endif
 
 /* SCTLR_EL1 specific flags. */
+#define SCTLR_EL1_TIDCP     (BIT(63))
 #define SCTLR_EL1_UCI		(BIT(26))
 #define SCTLR_EL1_E0E		(BIT(24))
 #define SCTLR_EL1_SPAN		(BIT(23))
@@ -590,6 +594,7 @@
 
 /* id_aa64isar2 */
 #define ID_AA64ISAR2_CLEARBHB_SHIFT	28
+#define ID_AA64ISAR2_BC_SHIFT       20
 #define ID_AA64ISAR2_RPRES_SHIFT	4
 #define ID_AA64ISAR2_WFXT_SHIFT		0
 
@@ -678,6 +683,7 @@
 
 /* id_aa64mmfr1 */
 #define ID_AA64MMFR1_ECBHB_SHIFT	60
+#define ID_AA64MMFR1_TIDCP1_SHIFT   52
 #define ID_AA64MMFR1_PAN_SHIFT		20
 #define ID_AA64MMFR1_LOR_SHIFT		16
 #define ID_AA64MMFR1_HPD_SHIFT		12
@@ -688,6 +694,15 @@
 #define ID_AA64MMFR1_VMIDBITS_8		0
 #define ID_AA64MMFR1_VMIDBITS_16	2
 
+#define ID_AA64MMFR1_TIDCP1_NI      0
+#define ID_AA64MMFR1_TIDCP1_IMP     1
+
+#define ID_AA64MMFR1_EL1_ETS_ETS2	UL(0b0010)
+#define ID_AA64MMFR1_EL1_ETS_ETS3	UL(0b0011)
+
+#define ID_AA64MMFR1_EL1_HAFDBS_HAFT	UL(0b0011)
+#define ID_AA64MMFR1_EL1_HAFDBS_HDBSS	UL(0b0100)
+
 /* id_aa64mmfr2 */
 #define ID_AA64MMFR2_TTL_SHIFT		48
 #define ID_AA64MMFR2_FWB_SHIFT		40
@@ -697,6 +712,10 @@
 #define ID_AA64MMFR2_LSM_SHIFT		8
 #define ID_AA64MMFR2_UAO_SHIFT		4
 #define ID_AA64MMFR2_CNP_SHIFT		0
+
+/* id_aa64mmfr3 */
+#define ID_AA64MMFR3_EL1_TCRX		GENMASK(3, 0)
+#define ID_AA64MMFR3_EL1_TCRX_SHIFT	0
 
 /* id_aa64dfr0 */
 #define ID_AA64DFR0_PMSVER_SHIFT	32
@@ -772,6 +791,7 @@
 #define CPACR_EL1_ZEN_EL0EN	(BIT(17)) /* enable EL0 access, if EL1EN set */
 #define CPACR_EL1_ZEN		(CPACR_EL1_ZEN_EL1EN | CPACR_EL1_ZEN_EL0EN)
 
+#define TCR2_EL1x_HAFT		GENMASK(11, 11)
 
 /* Safe value for MPIDR_EL1: Bit31:RES1, Bit30:U:0, Bit24:MT:0 */
 #define SYS_MPIDR_SAFE_VAL	(BIT(31))

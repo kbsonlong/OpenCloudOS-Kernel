@@ -19,6 +19,9 @@
 
 /*
  * HWCAP flags - for AT_HWCAP
+ *
+ * Bits 62 and 63 are reserved for use by libc.
+ * Bits 32-61 are unallocated for potential use by libc.
  */
 #define HWCAP_FP		(1 << 0)
 #define HWCAP_ASIMD		(1 << 1)
@@ -67,5 +70,6 @@
 #define HWCAP2_FRINT		(1 << 8)
 #define HWCAP2_ECV		(1 << 9)
 #define HWCAP2_DGH		(1 << 10)
+#define HWCAP2_HBC      (1UL << 44)
 
 #endif /* _UAPI__ASM_HWCAP_H */
